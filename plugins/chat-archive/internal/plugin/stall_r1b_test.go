@@ -171,8 +171,9 @@ func TestStallStopAndReconfigureBounded(t *testing.T) {
 	}
 }
 
-// TestStatusShowsWritePath: the status route reports the write queue's length and peak and the
-// metadata budget's bytes and peak against the budget (plugin 0.1.7). 0.1.6's queue_entries and hold_*
+// TestStatusShowsWritePath: the status route reports the write queue's length and peak, the oldest
+// unwritten envelope's age and its peak, the shed, the writer's commits, rate and commit percentiles,
+// the maintenance deferral, and the metadata budget's bytes and peak against the budget (plugin 0.1.7). 0.1.6's queue_entries and hold_*
 // keys are kept and report 0: the queue has no slot limit and the hold budget is gone.
 func TestStatusShowsWritePath(t *testing.T) {
 	h := plugintest.New(t, nil, "")
@@ -184,7 +185,9 @@ func TestStatusShowsWritePath(t *testing.T) {
 	if wp["queue_entries"] != float64(0) || wp["hold_budget_bytes"] != float64(0) || wp["metadata_budget_bytes"] != float64(hooks.MetadataBytes) {
 		t.Fatalf("write_path %v", wp)
 	}
-	for _, k := range []string{"queue", "queue_peak", "hold_bytes", "hold_peak_bytes", "metadata_bytes", "metadata_peak_bytes"} {
+	for _, k := range []string{"queue", "queue_peak", "hold_bytes", "hold_peak_bytes", "metadata_bytes", "metadata_peak_bytes",
+		"head_age_ms", "head_age_peak_ms", "shedding", "shed_bodies", "commits", "envelopes_per_s", "commit_p50_ms",
+		"commit_p99_ms", "maintain_deferred_s"} {
 		if _, ok := wp[k].(float64); !ok {
 			t.Fatalf("write_path.%s missing: %v", k, wp)
 		}

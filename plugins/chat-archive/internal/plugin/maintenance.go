@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"errors"
+	"math"
 	"runtime"
 	"runtime/metrics"
 	"time"
@@ -25,6 +26,41 @@ var (
 	PushEvery     = 60 * time.Second
 	RequeueChunk  = 64
 )
+
+// Routine maintenance waits while the write queue is behind (plugin 0.1.7). Maintain (GC, the
+// incremental vacuum and wal_checkpoint(TRUNCATE)) takes the single write connection the writer needs,
+// so it is skipped while the oldest envelope not yet written (queued, or in the write in progress) has
+// waited more than MaintainDeferAge. Once the deferral has lasted MaintainDeferCap, one pass runs every
+// MaintainDeferEvery, so a long backlog cannot stop GC for good. Eviction under disk pressure is not
+// deferred: it prevents disk_guard sheds.
+var (
+	MaintainDeferAge   = 5 * time.Second
+	MaintainDeferCap   = time.Hour
+	MaintainDeferEvery = 10 * time.Minute
+)
+
+// maintDefer is the maintenance loop's deferral state: since is when the current deferral began (zero
+// while the queue is current), forced when the last pass ran despite it.
+type maintDefer struct {
+	since, forced time.Time
+}
+
+// due reports whether a routine pass runs at now, with the write queue's head headAge old, and
+// whether it runs only because the deferral reached its cap (forced).
+func (d *maintDefer) due(now time.Time, headAge time.Duration) (run, forced bool) {
+	if headAge <= MaintainDeferAge {
+		d.since, d.forced = time.Time{}, time.Time{}
+		return true, false
+	}
+	if d.since.IsZero() {
+		d.since = now
+	}
+	if now.Sub(d.since) < MaintainDeferCap || !d.forced.IsZero() && now.Sub(d.forced) < MaintainDeferEvery {
+		return false, false
+	}
+	d.forced = now
+	return true, true
+}
 
 // snapshot is the in-memory status the maintenance goroutine refreshes; the status route and
 // heartbeats read it and never touch SQLite.
@@ -57,13 +93,14 @@ func (p *Plugin) maintenance(ctx context.Context, rs *runtimeState) {
 	t := time.NewTicker(SnapshotEvery)
 	defer t.Stop()
 	lastGC := time.Time{}
+	var d maintDefer
 	for {
 		safego.Checkpoint("maintenance")
 		p.runJob(ctx, rs)
 		p.refreshSnapshot(context.Background(), rs)
 		if time.Since(lastGC) >= GCEvery {
 			lastGC = time.Now()
-			p.gc(ctx, rs)
+			p.gc(ctx, rs, &d)
 		}
 		select {
 		case <-ctx.Done():
@@ -73,8 +110,23 @@ func (p *Plugin) maintenance(ctx context.Context, rs *runtimeState) {
 	}
 }
 
-func (p *Plugin) gc(ctx context.Context, rs *runtimeState) {
-	for i := 0; i < 16; i++ {
+// gc runs the routine maintenance pass unless the write queue is behind (maintDefer), then the
+// pressure ladder's eviction and the idle sweep, which are never deferred.
+func (p *Plugin) gc(ctx context.Context, rs *runtimeState, d *maintDefer) {
+	now := time.Now()
+	run, forced := d.due(now, rs.capture.HeadAge(now))
+	if d.since.IsZero() {
+		rs.maintDeferSince.Store(0)
+	} else {
+		rs.maintDeferSince.Store(d.since.UnixNano())
+	}
+	switch {
+	case !run:
+		p.engine.Stats.Count("maintain_deferred", 1)
+	case forced:
+		p.engine.Stats.Count("maintain_forced", 1)
+	}
+	for i := 0; run && i < 16; i++ {
 		gctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		more, err := rs.ob.Maintain(gctx)
 		cancel()
@@ -231,6 +283,7 @@ func (p *Plugin) heartbeat(rs *runtimeState, state string) wire.Heartbeat {
 		Uploader: rs.up.Stats(), Runtime: readRuntime(rs, rs.capture, p.engine.Pool), Masker: rs.capture.MaskerStats(),
 		Faults: st.Faults(),
 	}
+	hb.Runtime.WritePath = p.heartbeatWritePath(rs)
 	if s := p.hostSchema.Load(); s > 0 {
 		hb.HostVersion = sprint("schema:%d", s)
 	}
@@ -239,6 +292,37 @@ func (p *Plugin) heartbeat(rs *runtimeState, state string) wire.Heartbeat {
 	}
 	return hb
 }
+
+// maintDeferred returns how long routine maintenance has been deferred for the write queue (0: not).
+func maintDeferred(rs *runtimeState) time.Duration {
+	if at := rs.maintDeferSince.Load(); at != 0 {
+		return max(time.Since(time.Unix(0, at)), 0)
+	}
+	return 0
+}
+
+// heartbeatWritePath is the heartbeat's runtime.write_path. Its peaks are the ones since the previous
+// heartbeat, so each heartbeat reports its own minute; the status route keeps the peaks since the start.
+func (p *Plugin) heartbeatWritePath(rs *runtimeState) *wire.WritePathStats {
+	now := time.Now()
+	wp := rs.capture.WritePath(now, true)
+	e := p.engine
+	return &wire.WritePathStats{
+		Queue: uint64(wp.Queue), QueuePeak: uint64(wp.QueuePeak),
+		HeadAgeMS: uint64(wp.HeadAge.Milliseconds()), HeadAgePeakMS: uint64(wp.HeadAgePeak.Milliseconds()),
+		MetadataBytes: uint64(max(e.Metadata.Used(), 0)), MetadataPeakBytes: uint64(max(e.Metadata.WindowPeak(), 0)),
+		PoolBytes: uint64(max(e.Pool.Used(), 0)), PoolPeakBytes: uint64(max(e.Pool.WindowPeak(), 0)),
+		Shedding: wp.Shedding, WriteUnavailable: e.Stats.HasFault("write_unavailable"),
+		Commits: wp.Writer.Commits, EnvelopesPerS: round2(wp.Writer.EnvelopesPerS),
+		CommitP50MS: durMS(wp.Writer.CommitP50), CommitP99MS: durMS(wp.Writer.CommitP99),
+		MaintainDeferredS: uint64(maintDeferred(rs).Seconds()),
+	}
+}
+
+// durMS is d in milliseconds to two decimals.
+func durMS(d time.Duration) float64 { return round2(float64(d) / float64(time.Millisecond)) }
+
+func round2(v float64) float64 { return math.Round(v*100) / 100 }
 
 // status is the management status body: counts, names and times only, never content.
 func (p *Plugin) status() map[string]any {
@@ -270,7 +354,8 @@ func (p *Plugin) status() map[string]any {
 		"last_hook_at": hs.LastHookAt, "last_usage_at": hs.LastUsageAt, "calls": hs.Calls, "hook_errors": hs.Errors,
 		"hook_p50_us": hs.P50us, "hook_p99_us": hs.P99us, "dropped": st.Dropped(), "counters": st.Other(),
 		"recovered_panics": st.Panics(), "recovered_panic_types": st.PanicTypes(), "faults": st.Faults(), "requeue_jobs": p.jobs.snapshot(),
-		"pool": map[string]int64{"used": p.engine.Pool.Used(), "stream": p.engine.Pool.StreamUsed()},
+		"pool": map[string]int64{"used": p.engine.Pool.Used(), "stream": p.engine.Pool.StreamUsed(), "peak": p.engine.Pool.Peak(),
+			"cap": p.engine.Pool.Cap()},
 	}
 	if reason != "" {
 		out["reason"] = reason
@@ -290,12 +375,22 @@ func (p *Plugin) status() map[string]any {
 		out["runtime"] = readRuntime(rs, rs.capture, p.engine.Pool)
 		out["media_fetch_queue"] = rs.up.Media().Len()
 		// 0.1.7's write queue has no slot limit and no hold budget: queue_entries and the hold_* keys are
-		// kept for readers of 0.1.6's status and report 0.
-		q, qPeak := rs.capture.WriteQueue()
+		// kept for readers of 0.1.6's status and report 0. Peaks are since the start; the writer's rate
+		// and commit percentiles cover the last minute.
+		wp := rs.capture.WritePath(time.Now(), false)
 		meta, metaPeak := rs.capture.MetadataBytes()
-		out["write_path"] = map[string]int64{"queue": int64(q), "queue_peak": int64(qPeak), "queue_entries": 0,
+		shedding := 0
+		if wp.Shedding {
+			shedding = 1
+		}
+		out["write_path"] = map[string]any{"queue": wp.Queue, "queue_peak": wp.QueuePeak, "queue_entries": 0,
 			"hold_bytes": 0, "hold_peak_bytes": 0, "hold_budget_bytes": 0,
-			"metadata_bytes": meta, "metadata_peak_bytes": metaPeak, "metadata_budget_bytes": p.engine.Metadata.Cap()}
+			"metadata_bytes": meta, "metadata_peak_bytes": metaPeak, "metadata_budget_bytes": p.engine.Metadata.Cap(),
+			"head_age_ms": wp.HeadAge.Milliseconds(), "head_age_peak_ms": wp.HeadAgePeak.Milliseconds(),
+			"shedding": shedding, "shed_bodies": st.Dropped()["write_shed"],
+			"commits": wp.Writer.Commits, "envelopes_per_s": round2(wp.Writer.EnvelopesPerS),
+			"commit_p50_ms": durMS(wp.Writer.CommitP50), "commit_p99_ms": durMS(wp.Writer.CommitP99),
+			"maintain_deferred_s": int64(maintDeferred(rs).Seconds())}
 	}
 	if fixture.Enabled {
 		out["fixture_records"] = p.engine.Fixture.Snapshot()

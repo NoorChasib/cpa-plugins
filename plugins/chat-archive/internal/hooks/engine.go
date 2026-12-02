@@ -85,6 +85,7 @@ type LabelCache interface {
 type Pool struct {
 	cap, streamCap   int64
 	used, streamUsed atomic.Int64
+	peak             Peak
 }
 
 // NewPool returns a pool of the given size with a stream sub-budget.
@@ -101,6 +102,7 @@ func (p *Pool) TryReserve(n int64) bool {
 			return false
 		}
 		if p.used.CompareAndSwap(u, u+n) {
+			p.peak.Observe(u + n)
 			return true
 		}
 	}
@@ -120,6 +122,7 @@ func (p *Pool) TryReserveRequest(n int64) bool {
 			return false
 		}
 		if p.used.CompareAndSwap(u, u+n) {
+			p.peak.Observe(u + n)
 			return true
 		}
 	}
@@ -199,10 +202,14 @@ func (c *HeaderCharge) Bytes() int64 {
 	return c.n
 }
 
-// Used returns the reserved bytes; StreamUsed the stream part; Free what is left.
+// Used returns the reserved bytes; StreamUsed the stream part; Free what is left; Cap the size.
+// Peak is the most reserved at once since the start, WindowPeak since its last call (heartbeats).
 func (p *Pool) Used() int64       { return p.used.Load() }
 func (p *Pool) StreamUsed() int64 { return p.streamUsed.Load() }
 func (p *Pool) Free() int64       { return p.cap - p.used.Load() }
+func (p *Pool) Cap() int64        { return p.cap }
+func (p *Pool) Peak() int64       { return p.peak.Max() }
+func (p *Pool) WindowPeak() int64 { return p.peak.TakeWindow(p.used.Load()) }
 
 // ---- work items ----
 

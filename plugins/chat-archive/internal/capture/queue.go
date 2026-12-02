@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
 )
 
@@ -85,7 +86,7 @@ type writeQueue struct {
 	closed bool
 	ready  chan struct{} // one slot: a push since the consumer last looked
 	n      atomic.Int64
-	peak   atomic.Int64
+	peak   hooks.Peak
 }
 
 func newWriteQueue() *writeQueue { return &writeQueue{ready: make(chan struct{}, 1)} }
@@ -101,12 +102,7 @@ func (q *writeQueue) push(r writeReq) bool {
 	l := int64(len(q.nodes) - q.head)
 	q.n.Store(l)
 	q.mu.Unlock()
-	for {
-		p := q.peak.Load()
-		if l <= p || q.peak.CompareAndSwap(p, l) {
-			break
-		}
-	}
+	q.peak.Observe(l)
 	select {
 	case q.ready <- struct{}{}:
 	default:
@@ -233,8 +229,8 @@ func (q *writeQueue) headAt() int64 {
 	return 0
 }
 
-// WriteQueue returns the write queue's length now and at its peak.
-func (rt *Runtime) WriteQueue() (now, peak int) { return int(rt.q.n.Load()), int(rt.q.peak.Load()) }
+// WriteQueue returns the write queue's length now and at its peak since the start.
+func (rt *Runtime) WriteQueue() (now, peak int) { return int(rt.q.n.Load()), int(rt.q.peak.Max()) }
 
 // MetadataBytes returns the metadata budget's bytes now and at its peak.
 func (rt *Runtime) MetadataBytes() (now, peak int64) {

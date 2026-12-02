@@ -78,6 +78,32 @@ type RuntimeStats struct {
 	Goroutines        uint64 `json:"goroutines"`
 	ActiveStreams     uint64 `json:"active_streams"`
 	GCCycles          uint64 `json:"gc_cycles"`
+	// WritePath is the capture write path's state (plugin 0.1.7 and later; absent before, and in a
+	// recovered heartbeat). Older readers ignore it.
+	WritePath *WritePathStats `json:"write_path,omitempty"`
+}
+
+// WritePathStats is Heartbeat.Runtime.WritePath: the write queue in front of the outbox and the
+// budgets its envelopes keep. Each *_peak is the highest value since the previous heartbeat of the
+// boot (at least the value now); the rates and percentiles cover the last minute. The outbox's free
+// bytes and pressure, the uploader's last error class and the write_unavailable and write_shedding
+// faults are in the heartbeat's outbox, uploader and faults fields.
+type WritePathStats struct {
+	Queue             uint64  `json:"queue"`               // envelopes queued for the writer
+	QueuePeak         uint64  `json:"queue_peak"`          //
+	HeadAgeMS         uint64  `json:"head_age_ms"`         // how long the oldest envelope not yet written has waited
+	HeadAgePeakMS     uint64  `json:"head_age_peak_ms"`    //
+	MetadataBytes     uint64  `json:"metadata_bytes"`      // the metadata budget's bytes (0.1.6's hold budget)
+	MetadataPeakBytes uint64  `json:"metadata_peak_bytes"` //
+	PoolBytes         uint64  `json:"pool_bytes"`          // the content pool's reserved bytes, streams included
+	PoolPeakBytes     uint64  `json:"pool_peak_bytes"`     //
+	Shedding          bool    `json:"shedding"`            // the writer writes queued bodies as metadata only
+	WriteUnavailable  bool    `json:"write_unavailable"`   // an outbox write is failing or has not returned
+	Commits           uint64  `json:"commits"`             // the writer's outbox transactions since the start
+	EnvelopesPerS     float64 `json:"envelopes_per_s"`     // envelopes written, last minute
+	CommitP50MS       float64 `json:"commit_p50_ms"`       // one transaction's duration, last minute
+	CommitP99MS       float64 `json:"commit_p99_ms"`       //
+	MaintainDeferredS uint64  `json:"maintain_deferred_s"` // how long routine maintenance has waited for the queue
 }
 
 // MaskerStats is Heartbeat.Masker.

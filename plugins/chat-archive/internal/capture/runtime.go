@@ -78,6 +78,11 @@ type Runtime struct {
 	shedding atomic.Bool
 	shedFrom atomic.Int64
 	swapFn   func(*writeReq)
+
+	// Write-path gauges (writestats.go): the queue head's age peaks and the writer's commits.
+	headAge    hooks.Peak
+	wstats     writeStats
+	inflightAt atomic.Int64 // the write in progress' first enqueue time (unix ns), 0 between writes
 }
 
 // finished returns a written or dropped envelope's budgets. The writer's compressed copy is made
@@ -597,6 +602,7 @@ func (rt *Runtime) writer(ctx context.Context) {
 		var g writeGroup
 		now := time.Now()
 		full := rt.q.popShed(&g, rt.shedder(now))
+		rt.notePopped(&g, now)
 		if len(g.reqs) == 0 {
 			// Idle: wake for a push, the stop, or write_shedding's clear time.
 			var clear <-chan time.Time
@@ -635,7 +641,7 @@ func (rt *Runtime) writer(ctx context.Context) {
 			}
 			timer.Stop()
 		}
-		rt.flush(g.reqs)
+		rt.flushGroup(&g)
 	}
 }
 
@@ -643,11 +649,13 @@ func (rt *Runtime) writer(ctx context.Context) {
 func (rt *Runtime) flushQueued() {
 	for {
 		var g writeGroup
-		rt.q.popShed(&g, rt.shedder(time.Now()))
+		now := time.Now()
+		rt.q.popShed(&g, rt.shedder(now))
+		rt.notePopped(&g, now)
 		if len(g.reqs) == 0 {
 			return
 		}
-		rt.flush(g.reqs)
+		rt.flushGroup(&g)
 	}
 }
 
@@ -718,6 +726,8 @@ func (rt *Runtime) flush(group []writeReq) {
 		start := time.Now()
 		var err error
 		if res, err = rt.outboxWrite(rt.cut, envs); err == nil {
+			end := time.Now()
+			rt.wstats.record(end, len(envs), end.Sub(start))
 			break
 		}
 		if rt.cut.Err() != nil {
