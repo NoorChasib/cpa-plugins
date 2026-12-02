@@ -51,10 +51,13 @@ var DroppedNames = []string{"body_budget", "handoff_full", "control_full", "usag
 // stream queue or stream budget; dropped.stream_overflow counts the responses that lost them).
 // fallback_refused counts body envelopes queued without a metadata-only fallback because the metadata
 // budget refused its bytes: such an envelope is written with its body, never shed at pop.
+//
+// drop_saves counts writes of this boot's dropped counters to the outbox (the uploader's drop-save
+// loop and the save before each heartbeat).
 var OtherNames = []string{"state_evicted", "ignored_model_list", "recovered_refused", "reused_request_id", "lifecycle_unverified",
 	"numbering_evicted", "segments_parked", "ownership_held", "segments_uncertain", "completion_rekeyed.outbox",
 	"completion_rekeyed.archive", "metadata_budget.attempt", "metadata_budget.response", "metadata_budget.begin",
-	"metadata_budget.completion", "stream_overflow_chunks", "fallback_refused"}
+	"metadata_budget.completion", "stream_overflow_chunks", "fallback_refused", "drop_saves"}
 
 // Stats holds every counter the plugin reports. Counters are cumulative for the plugin instance
 // (one boot_id). Hook-side updates are atomics only, plus, for a drop, a non-blocking send on a

@@ -33,6 +33,7 @@ var (
 	HeartbeatEvery   = 60 * time.Second
 	FinalHeartbeat   = 2 * time.Second
 	DropSaveGap      = 100 * time.Millisecond // a burst of drops is saved in one write
+	DropSaveEvery    = 5 * time.Second        // while drops continue, the drop-save loop writes at most this often
 	DropSaveRetry    = time.Second            // after a failed save
 	MissingRefLimit  = 3
 	haveCacheEntries = 200_000
@@ -792,14 +793,22 @@ func refusedForGood(err error) bool {
 	return errors.As(err, &se) && se.StatusCode >= 400 && se.StatusCode < 500 && se.StatusCode != http.StatusRequestTimeout
 }
 
-// saveDrops saves the dropped counters whenever a drop signals, a burst in one write.
+// saveDrops saves the dropped counters when a drop signals: DropSaveGap after the first drop, a burst
+// in one write, and while drops continue at most once per DropSaveEvery (each save is an fsynced
+// commit on the connection the capture writer needs). The save before each heartbeat is separate
+// (heartbeats), so a heartbeat's counters are always in the record before it is sent.
 func (u *Uploader) saveDrops(ctx context.Context) {
 	sig := u.opts.Stats.DropSignal()
+	var last time.Time // this loop's last write
 	for {
 		safego.Checkpoint("drop_save")
 		var retry <-chan time.Time
-		if err := u.SaveDrops(ctx); err != nil && ctx.Err() == nil && !u.stopping() {
+		wrote, err := u.saveDrops1(ctx)
+		if err != nil && ctx.Err() == nil && !u.stopping() {
 			retry = time.After(DropSaveRetry)
+		}
+		if wrote {
+			last = time.Now()
 		}
 		select {
 		case <-ctx.Done():
@@ -809,7 +818,11 @@ func (u *Uploader) saveDrops(ctx context.Context) {
 		case <-sig:
 		case <-retry:
 		}
-		u.sleep(ctx, DropSaveGap)
+		wait := DropSaveGap
+		if !last.IsZero() {
+			wait = max(wait, DropSaveEvery-time.Since(last))
+		}
+		u.sleep(ctx, wait)
 	}
 }
 
@@ -817,8 +830,14 @@ func (u *Uploader) saveDrops(ctx context.Context) {
 // (outbox.BootCounters) unless none were counted or neither they nor that n changed since the last
 // save. Without Options.Boot it does nothing.
 func (u *Uploader) SaveDrops(ctx context.Context) error {
+	_, err := u.saveDrops1(ctx)
+	return err
+}
+
+// saveDrops1 is SaveDrops that also reports whether it wrote (counted drop_saves).
+func (u *Uploader) saveDrops1(ctx context.Context) (bool, error) {
 	if u.opts.Boot.BootID == "" {
-		return nil
+		return false, nil
 	}
 	u.saveMu.Lock()
 	defer u.saveMu.Unlock()
@@ -829,15 +848,16 @@ func (u *Uploader) SaveDrops(ctx context.Context) error {
 	}
 	n := u.lastN.Load()
 	if total == 0 || total == u.savedTotal && n == u.savedN {
-		return nil
+		return false, nil
 	}
 	b := u.opts.Boot
 	b.N, b.Dropped = n, d
 	if err := u.opts.Outbox.SaveBootCounters(ctx, b); err != nil {
-		return err
+		return false, err
 	}
 	u.savedTotal, u.savedN = total, n
-	return nil
+	u.opts.Stats.Count("drop_saves", 1)
+	return true, nil
 }
 
 // haveCache is the in-memory have-cache: a FIFO-bounded set of hashes the archive holds outside
