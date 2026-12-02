@@ -32,7 +32,8 @@ func (h Hook) String() string { return hookNames[h] }
 // the outbox skipped because their key was already queued: the envelope it skipped is not stored.
 var DroppedNames = []string{"body_budget", "handoff_full", "control_full", "usage_queue", "stream_overflow",
 	"mask_timeout", "oversize", "oversize_rpc", "parse_error", "disk_guard", "outbox_cap", "disk_hard",
-	"encode_error", "stopped", "media_fetch", "duplicate_key", "hold_oversize", "storage_unavailable"}
+	"encode_error", "stopped", "media_fetch", "duplicate_key", "hold_oversize", "storage_unavailable",
+	"metadata_budget"}
 
 // OtherNames are plugin counters that are not drops. recovered_refused counts the saved counters of an
 // earlier boot that the archive refused for good, so they were deleted unreported (uploader).
@@ -44,9 +45,13 @@ var DroppedNames = []string{"body_budget", "handoff_full", "control_full", "usag
 // segment's owner was settled; segments_uncertain completions settled without causal evidence;
 // completion_rekeyed.outbox and completion_rekeyed.archive bare completions moved to their
 // started_at key because the outbox or the archive already held the bare key.
+//
+// metadata_budget.<kind> counts, by kind, the records the metadata budget refused (each also counts
+// dropped.metadata_budget).
 var OtherNames = []string{"state_evicted", "ignored_model_list", "recovered_refused", "reused_request_id", "lifecycle_unverified",
 	"numbering_evicted", "segments_parked", "ownership_held", "segments_uncertain", "completion_rekeyed.outbox",
-	"completion_rekeyed.archive"}
+	"completion_rekeyed.archive", "metadata_budget.attempt", "metadata_budget.response", "metadata_budget.begin",
+	"metadata_budget.completion"}
 
 // Stats holds every counter the plugin reports. Counters are cumulative for the plugin instance
 // (one boot_id). Hook-side updates are atomics only, plus, for a drop, a non-blocking send on a

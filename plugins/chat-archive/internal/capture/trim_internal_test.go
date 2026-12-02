@@ -4,9 +4,9 @@ package capture
 // (4 x the raw body plus its decoded headers) is released down to the bytes the queued envelope
 // retains, and the writer releases the rest once the envelope is written or dropped. These tests pin
 // the accounting: each reservation is returned exactly once (the pool ends at 0, never below) on
-// every path (written, retried then written, dropped, refused at a stop, cut at a stop), the hold
-// still charges what a split kept beyond its reservation, and a body that does not fit the pool is
-// still shed with its counter. Every value is synthetic.
+// every path (written, retried then written, dropped, cut at a stop), a split that kept more than its
+// reservation is topped up from the pool (plugin 0.1.7; 0.1.6 charged the hold budget), and a body
+// that does not fit the pool is still shed with its counter. Every value is synthetic.
 
 import (
 	"bytes"
@@ -71,28 +71,28 @@ func textResponse(e *hooks.Engine, id string, seed int64, size int) (r *hooks.Re
 
 // TestQueuedBodyKeepsRetainedBytes: with the writer held, a queued begin and a queued response
 // each keep only their envelope's retained bytes in the content pool (well under the 4 x
-// reservation), charge nothing to the hold, and return the rest when the writer finishes them. A
-// begin whose split outgrew its reservation keeps the whole reservation, and the hold charges the
-// bytes beyond it.
+// reservation), charge nothing to the metadata budget, and return the rest when the writer finishes
+// them. A begin whose split outgrew its reservation keeps the whole reservation topped up from the
+// pool to what it retains.
 func TestQueuedBodyKeepsRetainedBytes(t *testing.T) {
-	rt, e := holdRuntime(t, HoldBytes, 1)
+	rt, e := queueRuntime(t, 1)
 	const size = 512 << 10
 	check := func(kind string, need int64) {
 		t.Helper()
-		r := <-rt.writes
+		r := takeWrite(t, rt)
 		retained := retainedBytes(r.env, 0)
 		pool := e.Pool.Used()
-		hold, _ := rt.HoldBytes()
-		t.Logf("%s: reservation %d KiB, pool after hand-over %d KiB, retained %d KiB, hold %d", kind, need>>10, pool>>10, retained>>10, hold)
+		meta, _ := rt.MetadataBytes()
+		t.Logf("%s: reservation %d KiB, pool after hand-over %d KiB, retained %d KiB, metadata %d", kind, need>>10, pool>>10, retained>>10, meta)
 		if pool < retained || pool > retained+4096 || pool > need/3 {
 			t.Fatalf("%s: pool %d after the hand-over, want the envelope's retained %d (plus its commit data), reservation %d", kind, pool, retained, need)
 		}
-		if hold != 0 || r.held != 0 {
-			t.Fatalf("%s: hold %d (req %d), want 0", kind, hold, r.held)
+		if meta != 0 || r.meta != 0 {
+			t.Fatalf("%s: metadata %d (req %d), want 0", kind, meta, r.meta)
 		}
 		rt.finished(r)
-		if now, _ := rt.HoldBytes(); e.Pool.Used() != 0 || now != 0 {
-			t.Fatalf("%s: pool %d, hold %d after the writer finished", kind, e.Pool.Used(), now)
+		if now, _ := rt.MetadataBytes(); e.Pool.Used() != 0 || now != 0 {
+			t.Fatalf("%s: pool %d, metadata %d after the writer finished", kind, e.Pool.Used(), now)
 		}
 	}
 	b, need, _ := textBegin(e, "trim-b", 1, size)
@@ -103,7 +103,7 @@ func TestQueuedBodyKeepsRetainedBytes(t *testing.T) {
 	check("response", need)
 
 	// A gzip body that decodes to about 8 MiB from a few KiB: its envelope retains more than its
-	// reservation, so the pool keeps the whole reservation and the hold charges the rest.
+	// reservation, so the reservation is topped up from the pool to what it retains.
 	plain, _ := json.Marshal(map[string]any{"model": "m", "max_tokens": 1, "messages": []any{map[string]any{"role": "user",
 		"content": strings.Repeat("synthetic compressible text ", (8<<20)/28)}}})
 	var gz bytes.Buffer
@@ -117,14 +117,14 @@ func TestQueuedBodyKeepsRetainedBytes(t *testing.T) {
 	}
 	rt.doBegin(&hooks.Begin{Req: protocol.BeforeAuth{RequestID: "trim-gz", SourceFormat: "claude", Body: gz.Bytes(), BodyLen: gz.Len(), Headers: h},
 		ObservedAt: time.Now(), Reserved: need})
-	r := <-rt.writes
-	hold, _ := rt.HoldBytes()
-	if e.Pool.Used() != need || r.held != hold || hold < retainedBytes(r.env, 0)-need {
-		t.Fatalf("over-reservation split: pool %d (reservation %d), hold %d (req %d), retained %d", e.Pool.Used(), need, hold, r.held, retainedBytes(r.env, 0))
+	r := takeWrite(t, rt)
+	meta, _ := rt.MetadataBytes()
+	if e.Pool.Used() <= need || e.Pool.Used() < retainedBytes(r.env, 0) || r.meta != 0 || meta != 0 {
+		t.Fatalf("over-reservation split: pool %d (reservation %d), metadata %d (req %d), retained %d", e.Pool.Used(), need, meta, r.meta, retainedBytes(r.env, 0))
 	}
 	rt.finished(r)
-	if now, _ := rt.HoldBytes(); e.Pool.Used() != 0 || now != 0 {
-		t.Fatalf("pool %d, hold %d after the writer finished", e.Pool.Used(), now)
+	if now, _ := rt.MetadataBytes(); e.Pool.Used() != 0 || now != 0 {
+		t.Fatalf("pool %d, metadata %d after the writer finished", e.Pool.Used(), now)
 	}
 	if d := nonZero(e.Stats.Dropped()); len(d) != 0 {
 		t.Fatalf("dropped %v", d)
@@ -154,16 +154,16 @@ func offerBodies(t *testing.T, rt *Runtime, e *hooks.Engine, prefix string, n, s
 
 func balanced(t *testing.T, rt *Runtime, e *hooks.Engine) {
 	t.Helper()
-	if now, _ := rt.HoldBytes(); e.Pool.Used() != 0 || now != 0 || rt.hold.waiting() != 0 {
-		t.Fatalf("pool %d, hold %d, %d waiting: a reservation was not returned exactly once", e.Pool.Used(), now, rt.hold.waiting())
+	if now, _ := rt.MetadataBytes(); e.Pool.Used() != 0 || now != 0 || queued(rt) != 0 {
+		t.Fatalf("pool %d, metadata %d, %d queued: a reservation was not returned exactly once", e.Pool.Used(), now, queued(rt))
 	}
 }
 
 // TestTrimBalancesAcrossWriteRetryShedStop: queued begins and responses whose reservations were
 // trimmed return the rest exactly once whether the writer writes them, retries them and then writes
 // them, drops them (a permanent error, a failure run past the retry window) or the stop cuts them
-// (queued behind a stalled write, or refused while waiting for a full write channel). Each path ends
-// with the pool and the hold at 0, and stored plus counted equals offered.
+// (queued behind a stalled write, or queued with no writer at all). Each path ends with the pool and
+// the metadata budget at 0, and stored plus counted equals offered.
 func TestTrimBalancesAcrossWriteRetryShedStop(t *testing.T) {
 	const n, size = 8, 256 << 10
 	const envs = 2 * n
@@ -231,11 +231,11 @@ func TestTrimBalancesAcrossWriteRetryShedStop(t *testing.T) {
 		}
 		balanced(t, rt, e)
 	})
-	t.Run("stop_refused", func(t *testing.T) {
-		// No writer and a 2-slot write channel: the producers after the second wait in rt.write
-		// and are refused when the drain bound passes, returning their trimmed reservation.
-		rt, e := holdRuntime(t, HoldBytes, 1)
-		rt.writes = make(chan writeReq, 2)
+	t.Run("stop_no_writer", func(t *testing.T) {
+		// No writer: the producers never wait (0.1.6's waited at a full channel and were refused at
+		// the drain bound); every begin is queued, and the stop counts each stopped and returns its
+		// trimmed reservation.
+		rt, e := queueRuntime(t, 1)
 		var wg sync.WaitGroup
 		for i := 0; i < n; i++ {
 			b, _, ok := textBegin(e, fmt.Sprintf("ref-%d", i), int64(i), size)
@@ -245,31 +245,30 @@ func TestTrimBalancesAcrossWriteRetryShedStop(t *testing.T) {
 			wg.Add(1)
 			go func() { defer wg.Done(); rt.doBegin(b) }()
 		}
-		waitUntil(t, "the channel full", 5*time.Second, func() bool { return len(rt.writes) == 2 })
-		time.Sleep(50 * time.Millisecond)
-		rt.drainStop()
 		wg.Wait()
-		if got := e.Stats.Dropped()["stopped"]; got != n-2 {
-			t.Fatalf("stopped %d, want %d", got, n-2)
+		if queued(rt) != n || e.Stats.Dropped()["stopped"] != 0 {
+			t.Fatalf("%d queued, stopped %d; want %d queued", queued(rt), e.Stats.Dropped()["stopped"], n)
 		}
-		for len(rt.writes) > 0 {
-			rt.finished(<-rt.writes)
+		rt.StopBy(time.Now().Add(200 * time.Millisecond))
+		if got := e.Stats.Dropped()["stopped"]; got != n {
+			t.Fatalf("stopped %d, want %d", got, n)
 		}
 		balanced(t, rt, e)
 	})
 }
 
 // TestTrimmedPoolAdmitsMoreAndStillSheds: with the writer held and a 16 MiB pool, 1 MiB begins
-// are admitted until the next one's 4 x reservation does not fit. Queued begins keep about their
-// own size, so more than three times as many are queued as when each kept its whole reservation (3);
-// the first that does not fit is shed by the hook with its counter (body_budget) and queued as
-// metadata. Releasing the queued envelopes returns the pool to 0.
+// are admitted until the next one's 4 x reservation does not fit the 14 MiB request bodies may use
+// (87.5%, plugin 0.1.7). Queued begins keep about their own size, so more than twice as many are
+// queued as when each kept its whole reservation (3); the first that does not fit is shed by the hook
+// with its counter (body_budget) and queued as metadata. Releasing the queued envelopes returns the
+// pool to 0.
 func TestTrimmedPoolAdmitsMoreAndStillSheds(t *testing.T) {
-	rt, e := holdRuntime(t, HoldBytes, 1)
+	rt, e := queueRuntime(t, 1)
 	e.Pool = hooks.NewPool(16<<20, 8<<20)
 	e.SetConfig(&hooks.Config{Configured: true, Capture: "full", MaxRPC: protocol.MaxRPCDefault})
 	e.Start()
-	queued := 0
+	admitted := 0
 	for i := 0; i < 64 && e.Stats.Dropped()["body_budget"] == 0; i++ {
 		body, _ := json.Marshal(map[string]any{"model": "m", "max_tokens": 1, "messages": []any{map[string]any{"role": "user", "content": synthText(int64(i), 1<<20)}}})
 		raw, _ := json.Marshal(map[string]any{"RequestID": fmt.Sprintf("adm-%d", i), "SourceFormat": "claude", "Model": "m", "RequestedModel": "m",
@@ -277,25 +276,28 @@ func TestTrimmedPoolAdmitsMoreAndStillSheds(t *testing.T) {
 		e.BeforeAuth(raw)
 		for len(e.Handoff) > 0 {
 			rt.doWork(<-e.Handoff)
-			queued++
+			admitted++
 		}
 	}
-	t.Logf("queued %d 1 MiB begins in a 16 MiB pool (pool %.1f MiB), then body_budget %d", queued, float64(e.Pool.Used())/(1<<20), e.Stats.Dropped()["body_budget"])
+	t.Logf("queued %d 1 MiB begins in a 16 MiB pool (pool %.1f MiB), then body_budget %d", admitted, float64(e.Pool.Used())/(1<<20), e.Stats.Dropped()["body_budget"])
 	if e.Stats.Dropped()["body_budget"] != 1 {
 		t.Fatalf("dropped %v, want the begin that did not fit counted body_budget", e.Stats.Dropped())
 	}
-	if queued < 10 {
-		t.Fatalf("%d begins queued before the pool refused one, want at least 10 (3 when each keeps 4 x its body)", queued)
+	if admitted < 8 {
+		t.Fatalf("%d begins queued before the pool refused one, want at least 8 (3 when each keeps 4 x its body)", admitted)
 	}
 	if len(e.Control) != 1 {
 		t.Fatalf("%d metadata begins on the control queue, want the shed one", len(e.Control))
 	}
-	if len(rt.writes) != queued {
-		t.Fatalf("%d envelopes queued for %d begins", len(rt.writes), queued)
+	if c := <-e.Control; c.Charge <= 0 || e.Metadata.Used() != c.Charge {
+		t.Fatalf("the shed begin's metadata charge %d, budget %d", c.Charge, e.Metadata.Used())
+	} else {
+		e.Metadata.Release(c.Charge)
 	}
-	for len(rt.writes) > 0 {
-		rt.finished(<-rt.writes)
+	if queued(rt) != admitted {
+		t.Fatalf("%d envelopes queued for %d begins", queued(rt), admitted)
 	}
+	finishQueued(rt)
 	balanced(t, rt, e)
 }
 
@@ -340,17 +342,16 @@ func blockedBegin(t *testing.T, e *hooks.Engine, n int, freed *atomic.Int32) (*h
 		ObservedAt: time.Now(), Reserved: need}, need
 }
 
-// TestBlockedWorkerReleasesTrimmedHeaders: a worker waiting on a full write queue keeps its item
-// reachable. Once the trim has returned the decoded headers' charge to the pool, the worker must not
-// still hold those header strings: a response's ContentType and ContentEncoding are the header values
-// themselves, so with 8 MiB values each one would keep 8 MiB live that neither the pool nor the hold
-// counts. Every value is synthetic.
+// TestBlockedWorkerReleasesTrimmedHeaders: a caller may keep a work item reachable while its envelope
+// is queued (0.1.6's worker did while it waited on a full write channel). Once the trim has returned
+// the decoded headers' charge to the pool, neither the item nor the queued envelope may still hold
+// those header strings: a response's ContentType and ContentEncoding are the header values themselves,
+// so with 8 MiB values each one would keep 8 MiB live that no budget counts. Every value is synthetic.
 func TestBlockedWorkerReleasesTrimmedHeaders(t *testing.T) {
 	const n = 8 << 20
 	for _, kind := range []string{"response", "begin"} {
 		t.Run(kind, func(t *testing.T) {
-			rt, e := holdRuntime(t, HoldBytes, 1)
-			rt.writes = make(chan writeReq) // no writer and no free slot: the worker waits in rt.write
+			rt, e := queueRuntime(t, 1) // no writer: the envelope stays queued
 			var freed atomic.Int32
 			var need int64
 			var item any // the test keeps the item reachable, as the waiting worker does
@@ -370,15 +371,15 @@ func TestBlockedWorkerReleasesTrimmedHeaders(t *testing.T) {
 				runtime.GC()
 				time.Sleep(10 * time.Millisecond)
 			}
-			hold, _ := rt.HoldBytes()
-			t.Logf("%s: reservation %d KiB, pool while blocked %d KiB, hold %d KiB, header values freed %d of 2",
-				kind, need>>10, e.Pool.Used()>>10, hold>>10, freed.Load())
+			meta, _ := rt.MetadataBytes()
+			t.Logf("%s: reservation %d KiB, pool while queued %d KiB, metadata %d KiB, header values freed %d of 2",
+				kind, need>>10, e.Pool.Used()>>10, meta>>10, freed.Load())
 			if freed.Load() != 2 {
-				t.Fatalf("%s: %d of 2 header values freed while the worker waits with its pool charge returned (pool %d of %d)",
+				t.Fatalf("%s: %d of 2 header values freed while the envelope is queued with its pool charge returned (pool %d of %d)",
 					kind, freed.Load(), e.Pool.Used(), need)
 			}
-			rt.finished(<-rt.writes)
 			<-done
+			rt.finished(takeWrite(t, rt))
 			runtime.KeepAlive(item)
 			balanced(t, rt, e)
 		})

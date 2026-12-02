@@ -112,7 +112,7 @@ func (e *Engine) BeforeAuth(raw []byte) []byte {
 		return out
 	}
 	need := int64(req.BodyLen)*BodyReserveFactor + HandoffHeaderBytes(req.Headers)
-	if !e.Pool.TryReserve(need) {
+	if !e.Pool.TryReserveRequest(need) {
 		e.Stats.Drop("body_budget")
 		e.record(HookBeforeAuth, 0, req.BodyLen, "body_budget")
 		e.metaBegin(b, wire.DroppedBodyBudget)
@@ -143,15 +143,28 @@ func (e *Engine) BeforeAuth(raw []byte) []byte {
 	return out
 }
 
+// metaBegin queues a metadata-only begin. It is charged to the metadata budget first (begins are
+// refused from 87.5%); a refused begin is reported by its completion as begin_written=false.
 func (e *Engine) metaBegin(b *Begin, reason string) {
 	b.MetaOnly = reason
 	if reason == "" {
 		b.MetaOnly = "metadata"
 	}
 	b.Req.Body = nil
+	e.sendControl(Control{Begin: b}, MetaBegin, BeginCharge(b))
+}
+
+// sendControl charges a Control item of kind k to the metadata budget and makes its non-blocking
+// send; a refused charge (metadata_budget) or a full queue (control_full) drops the item, counted.
+func (e *Engine) sendControl(c Control, k MetaKind, n int64) {
+	if !e.ChargeMeta(k, n) {
+		return
+	}
+	c.Charge = n
 	select {
-	case e.Control <- Control{Begin: b}:
+	case e.Control <- c:
 	default:
+		e.Metadata.Release(n)
 		e.Stats.Drop("control_full")
 	}
 }
@@ -187,11 +200,7 @@ func (e *Engine) AfterAuth(raw []byte) []byte {
 		en.NextOrdinal++
 		a.Ordinal = en.NextOrdinal
 	})
-	select {
-	case e.Control <- Control{Attempt: a}:
-	default:
-		e.Stats.Drop("control_full")
-	}
+	e.sendControl(Control{Attempt: a}, MetaAttempt, AttemptCharge(a))
 	return OK
 }
 
@@ -293,11 +302,7 @@ func (e *Engine) metaResponse(r *Response, reason string) {
 		r.MetaOnly = "metadata"
 	}
 	r.Body = nil
-	select {
-	case e.Control <- Control{Response: r}:
-	default:
-		e.Stats.Drop("control_full")
-	}
+	e.sendControl(Control{Response: r}, MetaResponse, ResponseCharge(r))
 }
 
 // StreamChunk handles response.intercept_stream_chunk: header-init (ChunkIndex -1) and payload
@@ -468,11 +473,8 @@ func (e *Engine) Complete(raw []byte) []byte {
 		return OK
 	}
 	defer e.leave()
-	select {
-	case e.Control <- Control{Done: &Done{Req: req, ChunksQueued: queued, ObservedAt: start}}:
-	default:
-		e.Stats.Drop("control_full")
-	}
+	d := &Done{Req: req, ChunksQueued: queued, ObservedAt: start}
+	e.sendControl(Control{Done: d}, MetaCompletion, DoneCharge(d))
 	return OK
 }
 
@@ -505,17 +507,24 @@ func (e *Engine) UsageHook(raw []byte) []byte {
 	}
 	defer e.leave()
 	// The record reserves its bytes from the usage budget whole; when it does not fit it sheds its failure body, then
-	// its response headers, and a record that does not fit even bare is dropped whole. A failed whole reservation counts
-	// usage_queue once, however many steps follow; a full usage channel drops the record and counts it once more.
-	// Every step charges the metadata the record keeps (usageMetaBytes), whose fields have no cap of their own.
+	// its response headers, and a record that does not fit even bare is dropped whole. The extras (failure body and
+	// response headers) are kept only while the budget stays within UsageExtrasPermille, so they never crowd out bare
+	// records, which may use all of it. A failed whole reservation counts usage_queue once, however many steps follow;
+	// a full usage channel drops the record and counts it once more. Every step charges the metadata the record keeps
+	// (usageMetaBytes), whose fields have no cap of their own.
 	meta := usageMetaBytes(&rec)
+	extras := int64(UsageQueueBytes) * UsageExtrasPermille / 1000
+	limit := int64(UsageQueueBytes)
+	if rec.FailureBody != "" || rec.ResponseHeaders != nil {
+		limit = extras
+	}
 	size := int64(len(rec.FailureBody)) + headerBytes(rec.ResponseHeaders) + meta
-	if !e.reserveUsage(size) {
+	if !e.reserveUsage(size, limit) {
 		e.Stats.Drop("usage_queue")
 		rec.FailureBody = ""
-		if size = headerBytes(rec.ResponseHeaders) + meta; !e.reserveUsage(size) {
+		if size = headerBytes(rec.ResponseHeaders) + meta; rec.ResponseHeaders == nil || !e.reserveUsage(size, extras) {
 			rec.ResponseHeaders = nil
-			if size = meta; !e.reserveUsage(size) {
+			if size = meta; !e.reserveUsage(size, UsageQueueBytes) {
 				return OK
 			}
 		}
@@ -529,11 +538,12 @@ func (e *Engine) UsageHook(raw []byte) []byte {
 	return OK
 }
 
-// reserveUsage adds n to the usage queue's bytes when the total stays within UsageQueueBytes, and reports whether it did.
-func (e *Engine) reserveUsage(n int64) bool {
+// reserveUsage adds n to the usage queue's bytes when the total stays within limit (at most UsageQueueBytes), and
+// reports whether it did.
+func (e *Engine) reserveUsage(n, limit int64) bool {
 	for {
 		cur := e.usageBytes.Load()
-		if cur+n > UsageQueueBytes {
+		if cur+n > limit {
 			return false
 		}
 		if e.usageBytes.CompareAndSwap(cur, cur+n) {

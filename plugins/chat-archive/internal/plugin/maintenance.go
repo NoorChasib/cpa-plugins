@@ -289,10 +289,13 @@ func (p *Plugin) status() map[string]any {
 		out["masker"] = rs.capture.MaskerStats()
 		out["runtime"] = readRuntime(rs, rs.capture, p.engine.Pool)
 		out["media_fetch_queue"] = rs.up.Media().Len()
+		// 0.1.7's write queue has no slot limit and no hold budget: queue_entries and the hold_* keys are
+		// kept for readers of 0.1.6's status and report 0.
 		q, qPeak := rs.capture.WriteQueue()
-		hold, holdPeak := rs.capture.HoldBytes()
-		out["write_path"] = map[string]int64{"queue": int64(q), "queue_peak": int64(qPeak), "queue_entries": capture.WriteQueueEntries,
-			"hold_bytes": hold, "hold_peak_bytes": holdPeak, "hold_budget_bytes": capture.HoldBytes}
+		meta, metaPeak := rs.capture.MetadataBytes()
+		out["write_path"] = map[string]int64{"queue": int64(q), "queue_peak": int64(qPeak), "queue_entries": 0,
+			"hold_bytes": 0, "hold_peak_bytes": 0, "hold_budget_bytes": 0,
+			"metadata_bytes": meta, "metadata_peak_bytes": metaPeak, "metadata_budget_bytes": p.engine.Metadata.Cap()}
 	}
 	if fixture.Enabled {
 		out["fixture_records"] = p.engine.Fixture.Snapshot()

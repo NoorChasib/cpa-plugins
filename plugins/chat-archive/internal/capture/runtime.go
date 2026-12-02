@@ -44,7 +44,8 @@ type Options struct {
 type Runtime struct {
 	opts   Options
 	prefix *PrefixMap
-	writes chan writeReq
+	// q is the write queue (queue.go): producers append without waiting, the writer pops.
+	q *writeQueue
 
 	pressure      atomic.Int32
 	pressureByCap atomic.Bool
@@ -68,34 +69,17 @@ type Runtime struct {
 	// obWrite is the outbox write (Outbox.Write unless a test replaces it).
 	obWrite func(context.Context, []outbox.NewEnvelope) (outbox.WriteResult, error)
 
-	// hold is the write path's byte budget (hold.go); queuePeak the write channel's peak length.
-	hold      *holdBudget
-	queuePeak atomic.Int64
-
 	activeStreams atomic.Int64
 	streamAccum   atomic.Int64
 }
 
-// writeReq is one envelope for the writer. release returns the budget the envelope's bytes are
-// counted against (what is left of the body's content-pool reservation once trimKept cut it down to
-// the bytes the envelope retains, or a usage item's queue bytes), and held is what it reserved from
-// the hold budget for the bytes it keeps beyond that; the writer returns both after the outbox
-// transaction that wrote the envelope returned, or when it drops the envelope, so a queued
-// envelope's pieces stay inside the budgets until they are on disk. The writer's compressed copy
-// is made for one piece or envelope at a time while it inserts it and is garbage once inserted.
-type writeReq struct {
-	env     outbox.NewEnvelope
-	commit  func(inserted bool)
-	release func()
-	held    int64
-}
-
-// finished returns a written or dropped envelope's budgets.
+// finished returns a written or dropped envelope's budgets. The writer's compressed copy is made
+// for one piece or envelope at a time while it inserts it and is garbage once inserted.
 func (rt *Runtime) finished(r writeReq) {
 	if r.release != nil {
 		r.release()
 	}
-	rt.hold.release(r.held)
+	rt.opts.Engine.Metadata.Release(r.meta)
 }
 
 func (rt *Runtime) stats() *hooks.Stats { return rt.opts.Engine.Stats }
@@ -112,7 +96,7 @@ func Start(opts Options) *Runtime {
 	if opts.Prefix == nil {
 		opts.Prefix = NewPrefixMap()
 	}
-	rt := &Runtime{opts: opts, prefix: opts.Prefix, writes: make(chan writeReq, WriteQueueEntries)}
+	rt := &Runtime{opts: opts, prefix: opts.Prefix}
 	rt.initContexts()
 	rec := opts.Engine.Stats.Panic
 	ps := opts.Outbox.Pressure()
@@ -133,8 +117,8 @@ func (rt *Runtime) initContexts() {
 	rt.drainCtx, rt.drainStop = context.WithCancel(context.Background())
 	rt.writerCtx, rt.writerEnd = context.WithCancel(context.Background())
 	rt.cut, rt.cutStop = context.WithCancel(context.Background())
-	if rt.hold == nil {
-		rt.hold = newHoldBudget(HoldBytes)
+	if rt.q == nil {
+		rt.q = newWriteQueue()
 	}
 }
 
@@ -154,11 +138,12 @@ func (rt *Runtime) Stop() { rt.StopBy(time.Time{}) }
 // goroutine processes the queued stream and control items and writes each stream still open as a
 // partial response (finishStreams), while the workers keep running; then the workers process the
 // queued bodies and usage items; then the writer flushes what it holds, its outbox writes also
-// bounded by deadline. Past the drain bound, unfinished bodies and whatever is still queued are
-// counted stopped and released, never written; an exchange's completion that waited for a drained
-// body is still handed to the writer until deadline (or DrainTimeout), else counted stopped. The
-// writer's outbox context (cut) ends at the same time: a write still waiting for the connection or
-// in a retry's backoff then stops, and its group is counted stopped.
+// bounded by deadline. None of them waits on the writer: enqueueing never waits. Past the drain
+// bound, unfinished bodies and whatever is still queued on the hook queues are counted stopped and
+// released, never written; an exchange's completion that waited for a drained body is still queued
+// for the writer. The writer's outbox context (cut) ends at deadline (or DrainTimeout): a write still
+// waiting for the connection or in a retry's backoff then stops, its group and every envelope still
+// queued are counted stopped.
 func (rt *Runtime) StopBy(deadline time.Time) {
 	bound := DrainTimeout
 	finalBy := time.Now().Add(DrainTimeout)
@@ -175,15 +160,24 @@ func (rt *Runtime) StopBy(deadline time.Time) {
 	rt.runCancel()
 	rt.wg.Wait()
 	rt.drainStop()
-	rt.drainChannels(finalBy)
+	rt.drainChannels()
 	rt.writerEnd()
 	rt.writerWG.Wait()
+	// The writer flushed the queue as it exited; what is left (no writer ran, or it exited by a panic)
+	// is counted stopped. The queue is closed, so nothing can be queued after this.
+	for _, r := range rt.q.close() {
+		rt.stats().Drop("stopped")
+		if r.commit != nil {
+			r.commit(false)
+		}
+		rt.finished(r)
+	}
 }
 
 // drainChannels counts every queued item stopped and releases its reservation. When a drained
 // body was the last work an exchange's completion waited for, the completion (recording the begin
-// or response as not written) still goes to the writer, which is running, until by.
-func (rt *Runtime) drainChannels(by time.Time) {
+// or response as not written) still goes to the writer, which is running.
+func (rt *Runtime) drainChannels() {
 	e := rt.opts.Engine
 	for {
 		select {
@@ -192,19 +186,19 @@ func (rt *Runtime) drainChannels(by time.Time) {
 			if w.Begin != nil {
 				e.Pool.Release(w.Begin.Reserved)
 				for _, d := range e.WorkDone(w.Begin.Req.RequestID, true, false) {
-					rt.completeDeferredBy(d, by)
+					rt.completeDeferred(d)
 				}
 			}
 			if w.Response != nil {
 				e.Pool.Release(w.Response.Reserved)
 				w.Response.HeaderCharge.Unref()
 				for _, d := range e.WorkDone(w.Response.RequestID, false, false) {
-					rt.completeDeferredBy(d, by)
+					rt.completeDeferred(d)
 				}
 			}
 		case c := <-e.Control:
 			e.Stats.Drop("stopped")
-			_ = c
+			e.Metadata.Release(c.Charge)
 		case s := <-e.Stream:
 			e.Stats.Drop("stopped")
 			if s.Reserved > 0 {
@@ -223,45 +217,60 @@ func (rt *Runtime) drainChannels(by time.Time) {
 	}
 }
 
-// write hands an envelope to the writer. It blocks until accepted or the runtime drains. It
-// owns release (nil for envelopes with no budget), which returns carried bytes: called at once
-// when the envelope is not accepted, else by the writer once the envelope is written or dropped.
-// extra is the commit callback's data. The envelope first reserves what it keeps beyond carried
-// from the hold budget, in FIFO order; one over HoldEnvelopeMax is not written (hold_oversize).
+// write hands an envelope to the writer (enqueue) with nothing charged to the metadata budget yet.
 func (rt *Runtime) write(env outbox.NewEnvelope, commit func(bool), release func(), carried, extra int64) bool {
+	return rt.enqueue(env, commit, release, carried, extra, 0)
+}
+
+// enqueue appends an envelope to the write queue. It never waits. It owns release (nil for envelopes
+// with no budget), which returns carried bytes, and charged, the metadata-budget bytes already taken
+// for the envelope (a Control item's charge from its hook): both are returned at once when the
+// envelope is not queued, else by the writer once it is written or dropped. extra is the commit
+// callback's data. What the envelope keeps beyond carried is its metadata charge: charged is adjusted
+// to it, without a limit, since the record was admitted already. One that keeps more than EnvelopeMax
+// is not written (hold_oversize).
+func (rt *Runtime) enqueue(env outbox.NewEnvelope, commit func(bool), release func(), carried, extra, charged int64) bool {
+	meta := rt.opts.Engine.Metadata
 	fail := func(name string) bool {
 		rt.stats().Drop(name)
 		if release != nil {
 			release()
 		}
+		meta.Release(charged)
 		return false
 	}
 	if !wire.ValidKey(env.Key) {
 		return fail("encode_error")
 	}
 	held := heldBytes(env, extra, carried)
-	if held > HoldEnvelopeMax {
+	if held > EnvelopeMax {
 		return fail("hold_oversize")
 	}
-	if !rt.hold.acquire(rt.drainCtx, held) {
-		return fail("stopped")
+	meta.Adjust(held - charged)
+	r := writeReq{env: env, commit: commit, release: release, meta: held, at: time.Now().UnixNano()}
+	if !rt.q.push(r) {
+		// The writer exited at a stop: nothing more can be written.
+		rt.stats().Drop("stopped")
+		rt.finished(r)
+		return false
 	}
-	select {
-	case rt.writes <- writeReq{env: env, commit: commit, release: release, held: held}:
-		rt.noteQueue()
-		return true
-	case <-rt.drainCtx.Done():
-		rt.hold.release(held)
-		return fail("stopped")
-	}
+	return true
 }
 
 // ---- workers ----
 
+// worker processes bodies and usage records. Usage records come first: a worker takes a queued
+// usage record before it waits on both queues, so token rows are not held behind body splits.
 func (rt *Runtime) worker(ctx context.Context) {
 	e := rt.opts.Engine
 	for {
 		safego.Checkpoint("worker")
+		select {
+		case u := <-e.Usage:
+			rt.doUsage(&u)
+			continue
+		default:
+		}
 		select {
 		case <-ctx.Done():
 			rt.finishWork()
@@ -288,6 +297,12 @@ func (rt *Runtime) finishWork() {
 	e := rt.opts.Engine
 	for rt.drainCtx.Err() == nil {
 		select {
+		case u := <-e.Usage:
+			rt.doUsage(&u)
+			continue
+		default:
+		}
+		select {
 		case w := <-e.Handoff:
 			rt.doWork(w)
 		case u := <-e.Usage:
@@ -313,9 +328,9 @@ func (rt *Runtime) poolRelease(n int64) func() {
 // headers; a stream response's headers are charged with its segment instead, see handOff) covers the raw body, the decoded body and the split while the worker builds; once the
 // envelope is built only its own bytes stay alive, so a queued begin or response holds about its
 // envelope's size in the pool during a stall instead of four times its body. When the envelope
-// retains more than its reservation, the whole reservation is kept and the hold budget charges the
-// rest (heldBytes). The caller drops its references to the raw body, the headers and the split
-// before calling it, so nothing the released bytes covered stays reachable.
+// retains more than its reservation, the reservation was topped up first (topUp), so the whole of it
+// is kept. The caller drops its references to the raw body, the headers and the split before calling
+// it, so nothing the released bytes covered stays reachable.
 func (rt *Runtime) trimKept(reserved int64, env outbox.NewEnvelope, extra int64) int64 {
 	keep := min(reserved, retainedBytes(env, extra))
 	rt.opts.Engine.Pool.Release(reserved - keep)
@@ -350,12 +365,17 @@ func (rt *Runtime) doBegin(b *hooks.Begin) {
 	if err != nil {
 		return
 	}
-	if sr.sp != nil && heldBytes(env, commit.bytes(), reserved) > HoldEnvelopeMax {
-		// Its split outgrew its reservation by more than one envelope may hold (a highly compressed
-		// body, say): the body is shed and the begin written as metadata only.
-		e.Stats.Drop("body_budget")
-		if env, commit, err = rt.buildBegin(b, splitResult{dropped: wire.DroppedBodyBudget}, kept, hints); err != nil {
-			return
+	if sr.sp != nil {
+		if r, ok := rt.topUp(env, commit.bytes(), reserved, true); ok {
+			reserved = r
+		} else {
+			// Its split outgrew its reservation by more than one envelope may keep (a highly
+			// compressed body, say), or the pool cannot cover the rest: the body is shed and the
+			// begin written as metadata only.
+			e.Stats.Drop("body_budget")
+			if env, commit, err = rt.buildBegin(b, splitResult{dropped: wire.DroppedBodyBudget}, kept, hints); err != nil {
+				return
+			}
 		}
 	}
 	b.Req.Body, b.Req.Headers = nil, nil
@@ -405,11 +425,15 @@ func (rt *Runtime) doResponse(r *hooks.Response) {
 	if err != nil {
 		return
 	}
-	if sr.sp != nil && heldBytes(env, commit.bytes(), reserved) > HoldEnvelopeMax {
-		// As in doBegin: the body is shed and the response written as metadata only.
-		e.Stats.Drop("body_budget")
-		if env, commit, urls, err = rt.buildResponse(r, splitResult{dropped: wire.DroppedBodyBudget}); err != nil {
-			return
+	if sr.sp != nil {
+		if rr, ok := rt.topUp(env, commit.bytes(), reserved, false); ok {
+			reserved = rr
+		} else {
+			// As in doBegin: the body is shed and the response written as metadata only.
+			e.Stats.Drop("body_budget")
+			if env, commit, urls, err = rt.buildResponse(r, splitResult{dropped: wire.DroppedBodyBudget}); err != nil {
+				return
+			}
 		}
 	}
 	// A media URL can be a slice of the decoded body; the copies keep only their own bytes.
@@ -418,7 +442,7 @@ func (rt *Runtime) doResponse(r *hooks.Response) {
 	}
 	// ContentType and ContentEncoding are the decoded header values themselves (HeaderGet and a
 	// one-line HeaderList return them unchanged), so they go with the headers: the trim returns their
-	// charge, and the worker can wait on a full write queue with r still reachable.
+	// charge while r may stay reachable (a caller that keeps the item).
 	// A stream response's header charge is not trimmed: its segment may still hold the same map, and
 	// the last reference returns it.
 	r.Body, r.Headers, r.ContentType, r.ContentEncoding = nil, nil, "", ""
@@ -442,21 +466,26 @@ func (rt *Runtime) doResponse(r *hooks.Response) {
 }
 
 // doUsage writes usage.attempt. The item's usage-queue bytes stay counted until the writer wrote
-// the envelope, so masked failure bodies queued for a slow writer stay inside the 32 MiB bound.
+// the envelope, so masked failure bodies queued for a slow writer stay inside the usage budget. What
+// the envelope keeps beyond the hook's charge is charged to the usage budget too (without a limit:
+// the record was admitted), so usage records never use the metadata budget.
 func (rt *Runtime) doUsage(u *hooks.UsageItem) {
 	e := rt.opts.Engine
 	n := u.Bytes
-	release := func() { e.UsageDequeued(n) }
 	env, err := rt.buildUsage(rt.drainCtx, u)
 	u.Rec.FailureBody = ""
 	if err != nil {
 		if err == errStopped {
 			rt.stats().Drop("stopped")
 		}
-		release()
+		e.UsageDequeued(n)
 		return
 	}
-	rt.write(env, nil, release, n, 0)
+	if over := heldBytes(env, 0, n); over > 0 && over <= EnvelopeMax {
+		e.UsageCharge(over)
+		n += over
+	}
+	rt.write(env, nil, func() { e.UsageDequeued(n) }, n, 0)
 }
 
 // completeDeferred writes a completion whose Handoff work just finished.
@@ -465,59 +494,39 @@ func (rt *Runtime) completeDeferred(d *hooks.Done) {
 	rt.writeCompletion(d, cs)
 }
 
-// completeDeferredBy writes a deferred completion at a stop, after the drain bound: it waits for
-// the writer until by, and counts the completion dropped.stopped when the writer did not take it.
-func (rt *Runtime) completeDeferredBy(d *hooks.Done, by time.Time) {
-	cs := rt.opts.Engine.FinishDeferred(d)
-	env, err := rt.buildCompletion(d, cs)
-	if err != nil {
-		return
+// topUp covers what a built body envelope keeps beyond its reservation: it reserves the rest from
+// the content pool without waiting (a request body within hooks.RequestPoolPermille of it) and returns
+// the grown reservation. It reports false, reserving nothing, when the rest is over EnvelopeMax or
+// does not fit; the caller then sheds the body (body_budget).
+func (rt *Runtime) topUp(env outbox.NewEnvelope, extra, reserved int64, request bool) (int64, bool) {
+	over := heldBytes(env, extra, reserved)
+	if over == 0 {
+		return reserved, true
 	}
-	if !wire.ValidKey(env.Key) {
-		rt.stats().Drop("encode_error")
-		return
+	if over > EnvelopeMax {
+		return reserved, false
 	}
-	held := heldBytes(env, 0, 0)
-	if held > HoldEnvelopeMax {
-		rt.stats().Drop("hold_oversize")
-		return
+	p := rt.opts.Engine.Pool
+	if request && !p.TryReserveRequest(over) || !request && !p.TryReserve(over) {
+		return reserved, false
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), by)
-	defer cancel()
-	if !rt.hold.acquire(ctx, held) {
-		rt.stats().Drop("stopped")
-		return
-	}
-	req := writeReq{env: env, held: held}
-	select {
-	case rt.writes <- req:
-		return
-	default:
-	}
-	select {
-	case rt.writes <- req:
-	case <-ctx.Done():
-		rt.hold.release(held)
-		rt.stats().Drop("stopped")
-	}
+	return reserved + over, true
 }
 
+// writeCompletion queues a completion. Its hook's metadata charge (d.Charge) moves to its envelope,
+// adjusted to the envelope's size.
 func (rt *Runtime) writeCompletion(d *hooks.Done, cs hooks.CompletionState) {
+	charged := d.Charge
+	d.Charge = 0
 	env, err := rt.buildCompletion(d, cs)
 	if err != nil {
+		rt.opts.Engine.Metadata.Release(charged)
 		return
 	}
-	rt.write(env, nil, nil, 0, 0)
+	rt.enqueue(env, nil, nil, 0, 0, charged)
 }
 
 // ---- writer ----
-
-// Writer grouping: at most 50 envelopes, 32 MiB or 25 ms per transaction.
-const (
-	groupEnvelopes = 50
-	groupBytes     = 32 << 20
-	groupLinger    = 25 * time.Millisecond
-)
 
 // Write retries: a group whose outbox write fails is written again, in order, after a backoff that
 // doubles from RetryBackoffMin to RetryBackoffMax, for RetryWindow from its first failed attempt. It
@@ -530,57 +539,51 @@ var (
 	WriteAlertAfter = 10 * time.Second
 )
 
-func reqBytes(r writeReq) int64 {
-	n := int64(len(r.env.Body))
-	for _, p := range r.env.Pieces {
-		n += int64(len(p.Bytes))
-	}
-	return n
-}
-
+// writer pops a contiguous prefix of the write queue per transaction (writeGroup), waiting up to
+// groupLinger for a group to fill, and flushes it. At its end it flushes everything still queued, in
+// order and in groups, then returns; flush counts what the stop's cut leaves unwritten.
 func (rt *Runtime) writer(ctx context.Context) {
 	for {
 		safego.Checkpoint("writer")
-		var group []writeReq
-		select {
-		case r := <-rt.writes:
-			group = append(group, r)
-		case <-ctx.Done():
-			// Flush everything still queued, then exit.
-			for {
+		var g writeGroup
+		full := rt.q.popInto(&g)
+		if len(g.reqs) == 0 {
+			select {
+			case <-rt.q.ready:
+				continue
+			case <-ctx.Done():
+				rt.flushQueued()
+				return
+			}
+		}
+		if !full {
+			timer := time.NewTimer(groupLinger)
+		gather:
+			for !full {
 				select {
-				case r := <-rt.writes:
-					group = append(group, r)
-					if len(group) >= groupEnvelopes {
-						rt.flush(group)
-						group = nil
-					}
-					continue
-				default:
+				case <-rt.q.ready:
+					full = rt.q.popInto(&g)
+				case <-timer.C:
+					break gather
+				case <-ctx.Done():
+					break gather
 				}
-				break
 			}
-			if len(group) > 0 {
-				rt.flush(group)
-			}
+			timer.Stop()
+		}
+		rt.flush(g.reqs)
+	}
+}
+
+// flushQueued flushes everything queued, in order and in groups (the writer's exit).
+func (rt *Runtime) flushQueued() {
+	for {
+		var g writeGroup
+		rt.q.popInto(&g)
+		if len(g.reqs) == 0 {
 			return
 		}
-		size := reqBytes(group[0])
-		timer := time.NewTimer(groupLinger)
-	gather:
-		for len(group) < groupEnvelopes && size < groupBytes {
-			select {
-			case r := <-rt.writes:
-				group = append(group, r)
-				size += reqBytes(r)
-			case <-timer.C:
-				break gather
-			case <-ctx.Done():
-				break gather
-			}
-		}
-		timer.Stop()
-		rt.flush(group)
+		rt.flush(g.reqs)
 	}
 }
 

@@ -134,10 +134,13 @@ func TestUsageSourceRules(t *testing.T) {
 func TestUsageQueueBudgetHeldWriter(t *testing.T) {
 	e := running(t, "full")
 	hdr := func(n int) map[string][]string { return map[string][]string{"X-Synthetic": {strings.Repeat("h", n)}} }
-	call := func(body string, h map[string][]string) {
+	call := func(body string, h map[string][]string, session ...string) {
 		fields := map[string]any{"RequestID": "u-held", "Provider": "claude", "Model": "model-x", "Failure": map[string]any{"Body": body}}
 		if h != nil {
 			fields["ResponseHeaders"] = h
+		}
+		if len(session) > 0 {
+			fields["SessionID"] = session[0]
 		}
 		raw, _ := json.Marshal(fields)
 		e.UsageHook(raw)
@@ -161,9 +164,11 @@ func TestUsageQueueBudgetHeldWriter(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		call("", hdr(1<<20))
 	}
-	// Leave less than a bare record's room, then send bodyless, headerless records: dropped whole.
-	if rem := UsageQueueBytes - e.usageBytes.Load(); rem > bare+100 {
-		call(strings.Repeat("f", int(rem-bare-100)), nil)
+	// Leave less than a bare record's room, then send bodyless, headerless records: dropped whole. Since
+	// 0.1.7 a failure body is kept only below half the budget, so the room is filled with bare records
+	// whose session id is long (each is charged a bare record's bytes plus its session id).
+	for rem := UsageQueueBytes - e.usageBytes.Load(); rem > bare+100; rem = UsageQueueBytes - e.usageBytes.Load() {
+		call("", nil, strings.Repeat("s", int(min(rem-bare-100, 3<<20))))
 	}
 	if rem := UsageQueueBytes - e.usageBytes.Load(); rem >= bare {
 		t.Fatalf("%d bytes left, want less than a bare record", rem)

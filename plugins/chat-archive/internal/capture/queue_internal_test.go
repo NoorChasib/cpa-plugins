@@ -1,9 +1,10 @@
 package capture
 
-// The write path's hold budget (K10, plugin 0.1.6): FIFO admission bounded by a context, the
-// 32 MiB per-envelope ceiling with its counted fallback, the stop with producers waiting on a full
-// hold, and the retained-byte estimate against the heap each envelope kind keeps alive. Every value
-// is synthetic.
+// The write queue (plugin 0.1.7; it replaced 0.1.6's write channel and hold budget): the 32 MiB
+// per-envelope ceiling with its counted fallback, the pool top-up of a split that outgrew its
+// reservation, a stop with a stalled writer, and the retained-byte estimate against the heap each
+// envelope kind keeps alive. Order, grouping and budget-return tests are in queue_order_internal_test.go.
+// Every value is synthetic.
 
 import (
 	"bytes"
@@ -16,13 +17,11 @@ import (
 	"net/http"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
@@ -34,64 +33,8 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
 )
 
-// TestHoldAdmissionFIFO: reservations are granted in arrival order; a later small one does not
-// pass an earlier large one that does not fit yet; a waiter whose context ends leaves the queue and
-// the one behind it is admitted when it fits; 0 bytes never wait.
-func TestHoldAdmissionFIFO(t *testing.T) {
-	h := newHoldBudget(100)
-	if !h.acquire(context.Background(), 60) {
-		t.Fatal("first reservation refused")
-	}
-	var order []int
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	queued := 0
-	start := func(id int, n int64, ctx context.Context) {
-		wg.Add(1)
-		queued++
-		want := queued
-		go func() {
-			defer wg.Done()
-			if h.acquire(ctx, n) {
-				mu.Lock()
-				order = append(order, id)
-				mu.Unlock()
-			}
-		}()
-		waitUntil(t, "the reservation queued", time.Second, func() bool { return h.waiting() >= want })
-	}
-	cctx, cancel := context.WithCancel(context.Background())
-	start(1, 50, cctx)                 // does not fit (60 + 50 > 100): waits
-	start(2, 10, context.Background()) // would fit, but waits behind 1
-	if h.waiting() != 2 {
-		t.Fatalf("%d waiting, want 2", h.waiting())
-	}
-	if !h.acquire(context.Background(), 0) {
-		t.Fatal("a 0-byte reservation waited")
-	}
-	cancel() // 1 gives up; 2 now fits and is admitted
-	waitUntil(t, "2 admitted", time.Second, func() bool { mu.Lock(); defer mu.Unlock(); return len(order) == 1 })
-	queued = 0
-	start(3, 40, context.Background()) // 60 + 10 + 40 > 100: waits
-	start(4, 5, context.Background())  // fits (60 + 10 + 5), but waits behind 3: FIFO
-	time.Sleep(20 * time.Millisecond)
-	if h.waiting() != 2 {
-		t.Fatalf("%d waiting, want 3 and 4: a later reservation passed an earlier one", h.waiting())
-	}
-	h.release(60)
-	wg.Wait()
-	sort.Ints(order)
-	if fmt.Sprint(order) != "[2 3 4]" {
-		t.Fatalf("admitted %v, want 2, 3 and 4", order)
-	}
-	if now, peak := h.now.Load(), h.peak.Load(); now != 55 || peak != 70 {
-		t.Fatalf("hold now %d peak %d, want 55 and 70", now, peak)
-	}
-}
-
-// holdRuntime is a runtime whose writer is not running (nothing leaves the write channel) and
-// whose hold budget is capacity bytes.
-func holdRuntime(t *testing.T, capacity int64, workers int) (*Runtime, *hooks.Engine) {
+// queueRuntime is a runtime whose writer is not running (nothing leaves the write queue).
+func queueRuntime(t *testing.T, workers int) (*Runtime, *hooks.Engine) {
 	t.Helper()
 	e := hooks.NewEngine()
 	ob, err := outbox.Open(outbox.Options{Dir: filepath.Join(t.TempDir(), "data"), CapBytes: 1 << 40, Retention: time.Hour})
@@ -100,45 +43,114 @@ func holdRuntime(t *testing.T, capacity int64, workers int) (*Runtime, *hooks.En
 	}
 	t.Cleanup(func() { ob.Close() })
 	m, _ := mask.New(mask.Config{})
-	rt := &Runtime{opts: Options{Engine: e, Outbox: ob, Workers: workers, Masker: NewMaskerHolder(m, 0, 1<<20)}, prefix: NewPrefixMap(),
-		writes: make(chan writeReq, WriteQueueEntries), hold: newHoldBudget(capacity)}
+	rt := &Runtime{opts: Options{Engine: e, Outbox: ob, Workers: workers, Masker: NewMaskerHolder(m, 0, 1<<20)}, prefix: NewPrefixMap()}
 	rt.initContexts()
 	t.Cleanup(rt.drainStop)
 	return rt, e
 }
 
-// TestHoldWriteOverCeilingCounted: an envelope that would hold more than HoldEnvelopeMax is never
-// queued. It is counted hold_oversize, its carried budget is released, and the hold stays empty.
-func TestHoldWriteOverCeilingCounted(t *testing.T) {
-	rt, e := holdRuntime(t, HoldBytes, 1)
+// queued returns the write queue's length.
+func queued(rt *Runtime) int { return int(rt.q.n.Load()) }
+
+// takeWrite pops the write queue's head, waiting up to 5 s for one (the test is the writer).
+func takeWrite(t testing.TB, rt *Runtime) writeReq {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); {
+		if r, ok := popOne(rt); ok {
+			return r
+		}
+		select {
+		case <-rt.q.ready:
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatal("timed out waiting for a queued envelope")
+	return writeReq{}
+}
+
+// popOne pops the write queue's head, if any.
+func popOne(rt *Runtime) (writeReq, bool) {
+	q := rt.q
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.head == len(q.nodes) {
+		return writeReq{}, false
+	}
+	r := q.nodes[q.head]
+	q.nodes[q.head] = writeReq{}
+	q.head++
+	q.compactLocked()
+	q.n.Store(int64(len(q.nodes) - q.head))
+	return r, true
+}
+
+// finishQueued finishes every queued envelope as a writer that dropped them would.
+func finishQueued(rt *Runtime) {
+	for r, ok := popOne(rt); ok; r, ok = popOne(rt) {
+		rt.finished(r)
+	}
+}
+
+// pumpWrites is a writer stand-in: until stop closes it pops every queued envelope and passes it to
+// fn. It returns a channel closed once it stopped.
+func pumpWrites(rt *Runtime, stop <-chan struct{}, fn func(writeReq)) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			for r, ok := popOne(rt); ok; r, ok = popOne(rt) {
+				fn(r)
+			}
+			select {
+			case <-rt.q.ready:
+			case <-stop:
+				return
+			}
+		}
+	}()
+	return done
+}
+
+// TestWriteOverCeilingCounted: an envelope that would keep more than EnvelopeMax beyond its carried
+// budget is never queued. It is counted hold_oversize, its carried budget and its metadata charge are
+// released, and the metadata budget stays empty. Just under the ceiling it is queued and its metadata
+// charge is what it keeps, until the writer finishes it.
+func TestWriteOverCeilingCounted(t *testing.T) {
+	rt, e := queueRuntime(t, 1)
 	env := outbox.NewEnvelope{Kind: wire.KindExchangeBegin, Key: "ex/oversize-1/begin/0", CreatedAt: time.Now(),
 		Body: json.RawMessage(`{"headers":"` + strings.Repeat("h", 40<<20) + `"}`)}
 	var released atomic.Bool
-	if rt.write(env, nil, func() { released.Store(true) }, 1<<20, 0) {
+	if !e.Metadata.TryCharge(hooks.MetaBegin, 4096) {
+		t.Fatal("charge")
+	}
+	if rt.enqueue(env, nil, func() { released.Store(true) }, 1<<20, 0, 4096) {
 		t.Fatal("an envelope over the ceiling was queued")
 	}
-	if e.Stats.Dropped()["hold_oversize"] != 1 || !released.Load() || len(rt.writes) != 0 {
-		t.Fatalf("hold_oversize %d, released %v, queued %d", e.Stats.Dropped()["hold_oversize"], released.Load(), len(rt.writes))
+	if e.Stats.Dropped()["hold_oversize"] != 1 || !released.Load() || queued(rt) != 0 {
+		t.Fatalf("hold_oversize %d, released %v, queued %d", e.Stats.Dropped()["hold_oversize"], released.Load(), queued(rt))
 	}
-	if now, _ := rt.HoldBytes(); now != 0 {
-		t.Fatalf("hold %d after a refused envelope", now)
+	if now := e.Metadata.Used(); now != 0 {
+		t.Fatalf("metadata budget %d after a refused envelope", now)
 	}
-	// Just under the ceiling it is queued, alone in an otherwise empty hold.
 	env.Body = json.RawMessage(`{"headers":"` + strings.Repeat("h", 30<<20) + `"}`)
 	if !rt.write(env, nil, nil, 0, 0) {
 		t.Fatal("an envelope under the ceiling was refused")
 	}
-	if now, _ := rt.HoldBytes(); now < 30<<20 || now > HoldEnvelopeMax {
-		t.Fatalf("hold %d for a 30 MiB envelope", now)
+	if now, _ := rt.MetadataBytes(); now < 30<<20 || now > EnvelopeMax {
+		t.Fatalf("metadata budget %d for a 30 MiB envelope", now)
+	}
+	rt.finished(takeWrite(t, rt))
+	if now := e.Metadata.Used(); now != 0 {
+		t.Fatalf("metadata budget %d after the writer finished", now)
 	}
 }
 
-// TestHoldSplitOverCeilingShedsBody: a begin whose gzip body decodes to far more than its
+// TestSplitOverCeilingShedsBody: a begin whose gzip body decodes to far more than its
 // reservation (4 × the compressed size), past the ceiling, keeps its envelope as metadata only:
 // the body is counted body_budget, nothing is counted hold_oversize, and the metadata envelope
 // keeps only its own bytes of the reservation for the writer (the rest is returned at once).
-func TestHoldSplitOverCeilingShedsBody(t *testing.T) {
-	rt, e := holdRuntime(t, HoldBytes, 1)
+func TestSplitOverCeilingShedsBody(t *testing.T) {
+	rt, e := queueRuntime(t, 1)
 	text := strings.Repeat("synthetic highly compressible text ", (40<<20)/35)
 	plain, _ := json.Marshal(map[string]any{"model": "m", "max_tokens": 1, "messages": []any{map[string]any{"role": "user", "content": text}}})
 	var gz bytes.Buffer
@@ -156,7 +168,7 @@ func TestHoldSplitOverCeilingShedsBody(t *testing.T) {
 	if d := e.Stats.Dropped(); d["body_budget"] != 1 || d["hold_oversize"] != 0 {
 		t.Fatalf("dropped %v, want body_budget 1", d)
 	}
-	r := <-rt.writes
+	r := takeWrite(t, rt)
 	var eb wire.ExchangeBegin
 	if err := json.Unmarshal(r.env.Body, &eb); err != nil || eb.Body.Dropped != wire.DroppedBodyBudget || len(r.env.Pieces) != 0 {
 		t.Fatalf("begin body dropped %q with %d pieces (%v), want metadata only", eb.Body.Dropped, len(r.env.Pieces), err)
@@ -170,65 +182,71 @@ func TestHoldSplitOverCeilingShedsBody(t *testing.T) {
 	}
 }
 
-// TestStopWhileHoldFull: with the writer blocked and the hold budget full, producers wait in
-// rt.write. At the stop the waiting producers give up at the drain bound (stopped, budgets
-// returned), the writer's queued envelopes are counted stopped at its cut, the hold returns to 0
-// and stored plus counted equals offered. The stop stays within its deadline.
-func TestStopWhileHoldFull(t *testing.T) {
-	rt, e := holdRuntime(t, 1<<20, 1)
+// TestStopWithStalledWriter: with the writer's outbox write stalled, producers never wait: every
+// envelope is queued at once, whatever the queue holds. At the stop the writer's group and every
+// envelope behind it are counted stopped at its cut, the metadata budget returns to 0 and stored plus
+// counted equals offered. The stop stays within its deadline, and an envelope offered after it is
+// counted stopped too (the queue is closed).
+func TestStopWithStalledWriter(t *testing.T) {
+	rt, e := queueRuntime(t, 1)
+	var attempts atomic.Int32
 	rt.obWrite = func(ctx context.Context, _ []outbox.NewEnvelope) (outbox.WriteResult, error) {
+		attempts.Add(1)
 		<-ctx.Done() // a stalled connection
 		return outbox.WriteResult{}, ctx.Err()
 	}
 	safego.Loop(rt.writerCtx, &rt.writerWG, "writer", e.Stats.Panic, rt.writer)
-	const producers, each = 8, 10
+	const producers, each = 8, 200
 	var wg sync.WaitGroup
-	var queued atomic.Int32
+	var queuedN atomic.Int32
+	start := time.Now()
 	for p := 0; p < producers; p++ {
 		wg.Add(1)
 		go func(p int) {
 			defer wg.Done()
 			for i := 0; i < each; i++ {
 				env := outbox.NewEnvelope{Kind: wire.KindExchangeDone, Key: fmt.Sprintf("ex/full-%d-%d/completion", p, i), CreatedAt: time.Now(),
-					Body: json.RawMessage(`{"pad":"` + strings.Repeat("p", 200<<10) + `"}`)}
+					Body: json.RawMessage(`{"pad":"` + strings.Repeat("p", 20<<10) + `"}`)}
 				if rt.write(env, nil, nil, 0, 0) {
-					queued.Add(1)
+					queuedN.Add(1)
 				}
 			}
 		}(p)
 	}
-	waitUntil(t, "producers waiting on the full hold", 2*time.Second, func() bool { return rt.hold.waiting() > 0 })
-	if now, _ := rt.HoldBytes(); now > 1<<20 {
-		t.Fatalf("hold %d over its 1 MiB budget", now)
-	}
-	start := time.Now()
-	rt.StopBy(time.Now().Add(400 * time.Millisecond))
 	wg.Wait()
-	if d := time.Since(start); d > 1500*time.Millisecond {
+	if d := time.Since(start); queuedN.Load() != producers*each || d > 5*time.Second {
+		t.Fatalf("%d of %d envelopes queued in %v with the writer stalled; want every one, without waiting", queuedN.Load(), producers*each, d)
+	}
+	waitUntil(t, "the writer's stalled attempt", 2*time.Second, func() bool { return attempts.Load() == 1 })
+	if used := e.Metadata.Used(); used < int64(producers*each)*20<<10 {
+		t.Fatalf("metadata budget %d for %d queued 20 KiB envelopes", used, producers*each)
+	}
+	stop := time.Now()
+	rt.StopBy(time.Now().Add(400 * time.Millisecond))
+	if d := time.Since(stop); d > 1500*time.Millisecond {
 		t.Fatalf("the stop took %v", d)
 	}
 	if got := e.Stats.Dropped()["stopped"]; got != producers*each {
 		t.Fatalf("stopped %d, want every one of %d envelopes (none was stored)", got, producers*each)
 	}
-	if now, _ := rt.HoldBytes(); now != 0 || rt.hold.waiting() != 0 {
-		t.Fatalf("hold %d with %d waiting after the stop", now, rt.hold.waiting())
+	if now := e.Metadata.Used(); now != 0 || queued(rt) != 0 {
+		t.Fatalf("metadata budget %d, %d queued after the stop", now, queued(rt))
 	}
-}
-
-// TestWriteQueueSlotsBounded: the deeper write channel's slots are a fixed, stated cost.
-func TestWriteQueueSlotsBounded(t *testing.T) {
-	slot := unsafe.Sizeof(writeReq{})
-	if total := slot * WriteQueueEntries; total > 3<<20 {
-		t.Fatalf("write channel slots take %d bytes (%d each), over the stated 3 MiB", total, slot)
+	late := outbox.NewEnvelope{Kind: wire.KindExchangeDone, Key: "ex/late/completion", CreatedAt: time.Now(), Body: json.RawMessage(`{}`)}
+	var released atomic.Bool
+	if rt.write(late, nil, func() { released.Store(true) }, 0, 0) || !released.Load() || e.Stats.Dropped()["stopped"] != producers*each+1 {
+		t.Fatalf("an envelope offered after the stop: released %v, stopped %d", released.Load(), e.Stats.Dropped()["stopped"])
 	}
-	t.Logf("write channel: %d slots of %d bytes = %.2f MiB", WriteQueueEntries, slot, float64(slot*WriteQueueEntries)/(1<<20))
+	if now := e.Metadata.Used(); now != 0 {
+		t.Fatalf("metadata budget %d after the late envelope", now)
+	}
 }
 
 // TestHeldBytesCoversAllocation: for each envelope kind the heap an envelope keeps alive, measured
-// after a GC with the envelopes referenced, is at most its retained-byte estimate (the hold's
+// after a GC with the envelopes referenced, is at most its retained-byte estimate (its budgets'
 // charge before the carried budget is subtracted).
 func TestHeldBytesCoversAllocation(t *testing.T) {
-	rt, e := holdRuntime(t, HoldBytes, 1)
+	rt, e := queueRuntime(t, 1)
 	ms := rt.opts.Masker.Get()
 	kept, hints, _ := func() ([]wire.Header, wire.ArchiveHints, error) {
 		h := http.Header{}
@@ -373,23 +391,24 @@ func nonZero(d map[string]uint64) map[string]uint64 {
 }
 
 func queuedPieceBytes(rt *Runtime) (pieces, n int) {
-	for i := len(rt.writes); i > 0; i-- {
-		r := <-rt.writes
+	rt.q.mu.Lock()
+	defer rt.q.mu.Unlock()
+	for _, r := range rt.q.nodes[rt.q.head:] {
 		for _, p := range r.env.Pieces {
 			n += len(p.Bytes)
 			pieces++
 		}
-		rt.writes <- r
 	}
 	return pieces, n
 }
 
-// TestHoldChargesDecodedBuffers: with the writer held, three deflate speech responses that each
-// decode to 17 MiB are queued through the response builder. What they keep alive, beyond their pool
-// reservations, is at most what the hold charged them, so the hold budget bounds the queued bytes
-// even when the decoder's buffer is far larger than the body it decoded.
-func TestHoldChargesDecodedBuffers(t *testing.T) {
-	rt, e := holdRuntime(t, HoldBytes, 1)
+// TestQueueChargesDecodedBuffers: with the writer held, three deflate speech responses that each
+// decode to 17 MiB are queued through the response builder. Each split outgrew its reservation, so
+// the reservation was topped up from the pool: what the responses keep alive is at most what the pool
+// and the metadata budget charged them, even when the decoder's buffer is far larger than the body it
+// decoded.
+func TestQueueChargesDecodedBuffers(t *testing.T) {
+	rt, e := queueRuntime(t, 1)
 	const n, size = 3, 17 << 20
 	live := liveAfter(func() {
 		for i := 0; i < n; i++ {
@@ -399,14 +418,18 @@ func TestHoldChargesDecodedBuffers(t *testing.T) {
 	if d := nonZero(e.Stats.Dropped()); len(d) != 0 {
 		t.Fatalf("dropped %v, want none", d)
 	}
-	if pieces, b := queuedPieceBytes(rt); len(rt.writes) != n || pieces != n || b != n*size {
-		t.Fatalf("%d queued with %d pieces of %d bytes, want %d of %d bytes", len(rt.writes), pieces, b, n, size)
+	if pieces, b := queuedPieceBytes(rt); queued(rt) != n || pieces != n || b != n*size {
+		t.Fatalf("%d queued with %d pieces of %d bytes, want %d of %d bytes", queued(rt), pieces, b, n, size)
 	}
-	hold, _ := rt.HoldBytes()
+	meta, _ := rt.MetadataBytes()
 	pool := e.Pool.Used()
-	t.Logf("live %.2f MiB, hold %.2f MiB, pool %.2f MiB", float64(live)/(1<<20), float64(hold)/(1<<20), float64(pool)/(1<<20))
-	if hold > HoldBytes || live-pool > hold {
-		t.Fatalf("queued responses keep %d bytes beyond their pool reservations, the hold charged %d (budget %d)", live-pool, hold, int64(HoldBytes))
+	t.Logf("live %.2f MiB, metadata %.2f MiB, pool %.2f MiB", float64(live)/(1<<20), float64(meta)/(1<<20), float64(pool)/(1<<20))
+	if pool < n*size || live > pool+meta {
+		t.Fatalf("queued responses keep %d bytes, the pool charged %d and the metadata budget %d", live, pool, meta)
+	}
+	finishQueued(rt)
+	if e.Pool.Used() != 0 || e.Metadata.Used() != 0 {
+		t.Fatalf("pool %d, metadata %d after the writer finished", e.Pool.Used(), e.Metadata.Used())
 	}
 }
 
@@ -439,12 +462,12 @@ func imageBegin(t *testing.T, e *hooks.Engine, id string, size int) *hooks.Begin
 		ObservedAt: time.Now(), Reserved: need}
 }
 
-// TestHoldChargesDataURLPieces: with the writer held, seven chat begins whose images come from
+// TestQueueChargesDataURLPieces: with the writer held, seven chat begins whose images come from
 // 6 MiB data URLs are queued through the begin builder. A data URL's MIME type is parsed out of the
 // whole decoded URL string, so a queued piece that kept that type uncopied would keep the URL alive
-// too. What the begins keep alive beyond their pool reservations is at most what the hold charged.
-func TestHoldChargesDataURLPieces(t *testing.T) {
-	rt, e := holdRuntime(t, HoldBytes, 1)
+// too. What the begins keep alive is at most what the pool (topped up) and the metadata budget charged.
+func TestQueueChargesDataURLPieces(t *testing.T) {
+	rt, e := queueRuntime(t, 1)
 	const n, size = 7, 6 << 20
 	live := liveAfter(func() {
 		for i := 0; i < n; i++ {
@@ -454,29 +477,34 @@ func TestHoldChargesDataURLPieces(t *testing.T) {
 	if d := nonZero(e.Stats.Dropped()); len(d) != 0 {
 		t.Fatalf("dropped %v, want none", d)
 	}
-	if _, b := queuedPieceBytes(rt); len(rt.writes) != n || b < n*size {
-		t.Fatalf("%d queued with %d piece bytes, want %d with at least %d", len(rt.writes), b, n, n*size)
+	if _, b := queuedPieceBytes(rt); queued(rt) != n || b < n*size {
+		t.Fatalf("%d queued with %d piece bytes, want %d with at least %d", queued(rt), b, n, n*size)
 	}
-	hold, _ := rt.HoldBytes()
+	meta, _ := rt.MetadataBytes()
 	pool := e.Pool.Used()
-	t.Logf("live %.2f MiB, hold %.2f MiB, pool %.2f MiB", float64(live)/(1<<20), float64(hold)/(1<<20), float64(pool)/(1<<20))
-	if hold > HoldBytes || live-pool > hold {
-		t.Fatalf("queued begins keep %d bytes beyond their pool reservations, the hold charged %d (budget %d)", live-pool, hold, int64(HoldBytes))
+	t.Logf("live %.2f MiB, metadata %.2f MiB, pool %.2f MiB", float64(live)/(1<<20), float64(meta)/(1<<20), float64(pool)/(1<<20))
+	if live > pool+meta {
+		t.Fatalf("queued begins keep %d bytes, the pool charged %d and the metadata budget %d", live, pool, meta)
+	}
+	finishQueued(rt)
+	if e.Pool.Used() != 0 || e.Metadata.Used() != 0 {
+		t.Fatalf("pool %d, metadata %d after the writer finished", e.Pool.Used(), e.Metadata.Used())
 	}
 }
 
-// TestHoldSpeechCeiling: at the per-envelope ceiling, a deflate speech response whose decoded
-// body would hold more than HoldEnvelopeMax is written as metadata only (body_budget, never
-// hold_oversize) with what it retains of its reservation handed to the writer; one just under it is queued with its
-// body, and what it keeps alive beyond its reservation stays within its charge.
-func TestHoldSpeechCeiling(t *testing.T) {
-	rt, e := holdRuntime(t, HoldBytes, 1)
+// TestSpeechCeiling: at the per-envelope ceiling, a deflate speech response whose decoded
+// body would keep more than EnvelopeMax beyond its reservation is written as metadata only
+// (body_budget, never hold_oversize) with what it retains of its reservation handed to the writer;
+// one just under it is queued with its body, its reservation topped up from the pool, and what it
+// keeps alive stays within its charge.
+func TestSpeechCeiling(t *testing.T) {
+	rt, e := queueRuntime(t, 1)
 	over := speechResponse(t, e, "speech-over", 30<<20)
 	rt.doResponse(over)
 	if d := e.Stats.Dropped(); d["body_budget"] != 1 || d["hold_oversize"] != 0 {
 		t.Fatalf("dropped %v, want body_budget 1", d)
 	}
-	r := <-rt.writes
+	r := takeWrite(t, rt)
 	var er wire.ExchangeResponse
 	if err := json.Unmarshal(r.env.Body, &er); err != nil || er.Body.Dropped != wire.DroppedBodyBudget || len(r.env.Pieces) != 0 {
 		t.Fatalf("response body dropped %q with %d pieces (%v), want metadata only", er.Body.Dropped, len(r.env.Pieces), err)
@@ -485,8 +513,8 @@ func TestHoldSpeechCeiling(t *testing.T) {
 		t.Fatalf("pool %d, want the metadata envelope's retained %d handed to the writer", kept, retainedBytes(r.env, 0))
 	}
 	rt.finished(r)
-	if now, _ := rt.HoldBytes(); now != 0 || e.Pool.Used() != 0 {
-		t.Fatalf("hold %d, pool %d after the writer finished", now, e.Pool.Used())
+	if now := e.Metadata.Used(); now != 0 || e.Pool.Used() != 0 {
+		t.Fatalf("metadata %d, pool %d after the writer finished", now, e.Pool.Used())
 	}
 
 	const size = 27 << 20
@@ -497,10 +525,57 @@ func TestHoldSpeechCeiling(t *testing.T) {
 	if pieces, b := queuedPieceBytes(rt); pieces != 1 || b != size {
 		t.Fatalf("%d pieces of %d bytes queued, want the %d-byte body", pieces, b, size)
 	}
-	hold, _ := rt.HoldBytes()
+	meta, _ := rt.MetadataBytes()
 	pool := e.Pool.Used()
-	t.Logf("under the ceiling: live %.2f MiB, hold %.2f MiB, pool %.2f MiB", float64(live)/(1<<20), float64(hold)/(1<<20), float64(pool)/(1<<20))
-	if hold > HoldEnvelopeMax || live-pool > hold {
-		t.Fatalf("a queued response keeps %d bytes beyond its reservation, the hold charged %d (ceiling %d)", live-pool, hold, int64(HoldEnvelopeMax))
+	t.Logf("under the ceiling: live %.2f MiB, metadata %.2f MiB, pool %.2f MiB", float64(live)/(1<<20), float64(meta)/(1<<20), float64(pool)/(1<<20))
+	if pool < size || live > pool+meta {
+		t.Fatalf("a queued response keeps %d bytes, the pool charged %d and the metadata budget %d", live, pool, meta)
+	}
+	finishQueued(rt)
+	if e.Pool.Used() != 0 || e.Metadata.Used() != 0 {
+		t.Fatalf("pool %d, metadata %d after the writer finished", e.Pool.Used(), e.Metadata.Used())
+	}
+}
+
+// TestTopUpRefusedShedsBody: a split that outgrew its reservation and cannot be topped up (the pool
+// is at its limit; for a request body, at RequestPoolPermille of it) is shed with its counter and the
+// envelope written as metadata only.
+func TestTopUpRefusedShedsBody(t *testing.T) {
+	plain, _ := json.Marshal(map[string]any{"model": "m", "max_tokens": 1, "messages": []any{map[string]any{"role": "user",
+		"content": strings.Repeat("synthetic compressible text ", (2<<20)/28)}}})
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	zw.Write(plain)
+	zw.Close()
+	h := http.Header{"Content-Type": {"application/json"}, "Content-Encoding": {"gzip"}}
+	need := int64(gz.Len())*hooks.BodyReserveFactor + hooks.HandoffHeaderBytes(h)
+	for _, c := range []struct {
+		name string
+		used int64 // pool bytes taken before the begin's own reservation
+		shed bool
+	}{{"room", 0, false}, {"request_limit", hooks.PoolBytes*hooks.RequestPoolPermille/1000 - need - 1<<20, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			rt, e := queueRuntime(t, 1)
+			if !e.Pool.TryReserve(c.used + need) {
+				t.Fatal("reserve")
+			}
+			rt.doBegin(&hooks.Begin{Req: protocol.BeforeAuth{RequestID: "topup-" + c.name, SourceFormat: "claude", Body: gz.Bytes(), BodyLen: gz.Len(), Headers: h.Clone()},
+				ObservedAt: time.Now(), Reserved: need})
+			r := takeWrite(t, rt)
+			var eb wire.ExchangeBegin
+			if err := json.Unmarshal(r.env.Body, &eb); err != nil {
+				t.Fatal(err)
+			}
+			if shed := eb.Body.Dropped == wire.DroppedBodyBudget; shed != c.shed || e.Stats.Dropped()["body_budget"] != map[bool]uint64{true: 1}[c.shed] {
+				t.Fatalf("body dropped %q, body_budget %d; want shed %v", eb.Body.Dropped, e.Stats.Dropped()["body_budget"], c.shed)
+			}
+			if !c.shed && e.Pool.Used()-c.used < retainedBytes(r.env, 0) {
+				t.Fatalf("pool %d for an envelope that retains %d", e.Pool.Used()-c.used, retainedBytes(r.env, 0))
+			}
+			rt.finished(r)
+			if e.Pool.Used() != c.used || e.Metadata.Used() != 0 {
+				t.Fatalf("pool %d (want %d), metadata %d after the writer finished", e.Pool.Used(), c.used, e.Metadata.Used())
+			}
+		})
 	}
 }

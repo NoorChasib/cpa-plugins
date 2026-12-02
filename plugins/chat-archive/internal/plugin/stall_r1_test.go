@@ -302,7 +302,7 @@ func (r *r1Run) stored() (int, int) {
 // wholeLossR1 is every counter that stands for a whole envelope not stored.
 func (r *r1Run) wholeLossR1() int {
 	d := r.h.Plugin.Engine().Stats.Dropped()
-	return int(d["disk_hard"] + d["stopped"] + d["control_full"] + d["duplicate_key"] + d["encode_error"] + d["hold_oversize"])
+	return int(d["disk_hard"] + d["stopped"] + d["control_full"] + d["duplicate_key"] + d["encode_error"] + d["hold_oversize"] + d["metadata_budget"])
 }
 
 // settleR1 waits until every offered key is stored or counted, exactly.
@@ -405,11 +405,11 @@ func TestStallR1(t *testing.T) {
 			<-released
 			stored, offered := r.settleR1()
 			_, _, rt := r.h.Plugin.Runtime()
-			holdPeak, queuePeak := r1Gauges(rt)
+			metaPeak, queuePeak := r1Gauges(rt)
 			res := r.result(h, 0)
 			live := int64(r.live.Load()) - int64(base)
-			t.Logf("scenario=%s holder=%s stall=%v offered=%d stored=%d dropped=%v hook_max=%v hold_peak_kib=%d queue_peak=%d pool_peak_mib=%.1f pool_at_release_mib=%.1f live_growth_mib=%.1f rule{affected=%d max_wait=%v}",
-				sc.name, sc.holder, stall, offered, stored, res.Dropped, time.Duration(r.hookMax.Load()).Round(time.Microsecond), holdPeak/1024, queuePeak,
+			t.Logf("scenario=%s holder=%s stall=%v offered=%d stored=%d dropped=%v hook_max=%v metadata_peak_kib=%d queue_peak=%d pool_peak_mib=%.1f pool_at_release_mib=%.1f live_growth_mib=%.1f rule{affected=%d max_wait=%v}",
+				sc.name, sc.holder, stall, offered, stored, res.Dropped, time.Duration(r.hookMax.Load()).Round(time.Microsecond), metaPeak/1024, queuePeak,
 				float64(res.PeakPool)/(1<<20), float64(poolAtRelease)/(1<<20), float64(live)/(1<<20), res.Rule.Affected, res.Rule.MaxWait.Round(time.Millisecond))
 			if r.prod != nil {
 				t.Logf("scenario=%s production-shaped load: %s", sc.name, r.prod.summary())
@@ -439,7 +439,7 @@ func TestStallR1(t *testing.T) {
 			if d := time.Duration(r.hookMax.Load()); d > 250*time.Millisecond {
 				t.Fatalf("a hook call took %v", d)
 			}
-			r1CheckMemory(t, rt, holdPeak, queuePeak, live, res.PeakPool)
+			r1CheckMemory(t, rt, metaPeak, queuePeak, live, res.PeakPool)
 		})
 	}
 }

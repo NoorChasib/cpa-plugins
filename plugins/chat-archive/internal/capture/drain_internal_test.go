@@ -29,11 +29,8 @@ func stoppingRuntime(t *testing.T, withWriter bool) (*Runtime, *hooks.Engine, *o
 	rt := &Runtime{opts: Options{Engine: e, Outbox: ob, Workers: 1, Masker: NewMaskerHolder(m, 0, 1<<20)}, prefix: NewPrefixMap()}
 	rt.initContexts()
 	if withWriter {
-		rt.writes = make(chan writeReq, 4)
 		safego.Loop(rt.writerCtx, &rt.writerWG, "writer", e.Stats.Panic, rt.writer)
-	} else {
-		rt.writes = make(chan writeReq) // nobody takes a write
-	}
+	} // else nobody takes a write
 	return rt, e, ob
 }
 
@@ -80,8 +77,8 @@ func TestDrainedBodyStillWritesCompletion(t *testing.T) {
 	}
 }
 
-// TestDrainedBodyCompletionCountedWhenWriterBusy: when the writer does not take the completion by
-// the stop's deadline, the completion is counted dropped.stopped too, so the loss is never silent.
+// TestDrainedBodyCompletionCountedWhenWriterBusy: when the writer does not write the completion by
+// the stop's end, the completion is counted dropped.stopped too, so the loss is never silent.
 func TestDrainedBodyCompletionCountedWhenWriterBusy(t *testing.T) {
 	rt, e, ob := stoppingRuntime(t, false)
 	queueDeferred(t, e, "drain-c2")

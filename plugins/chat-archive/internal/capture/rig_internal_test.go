@@ -75,8 +75,7 @@ func newRig(t *testing.T, o rigOpts) *rig {
 		t.Cleanup(func() { ob.Close() })
 	}
 	m, _ := mask.New(mask.Config{})
-	rt := &Runtime{opts: Options{Engine: e, Outbox: ob, Workers: 1, Masker: NewMaskerHolder(m, 0, 1<<20)}, prefix: NewPrefixMap(),
-		writes: make(chan writeReq, 1024)}
+	rt := &Runtime{opts: Options{Engine: e, Outbox: ob, Workers: 1, Masker: NewMaskerHolder(m, 0, 1<<20)}, prefix: NewPrefixMap()}
 	rt.initContexts()
 	safego.Loop(rt.runCtx, &rt.wg, "worker", e.Stats.Panic, rt.worker)
 	safego.Loop(rt.writerCtx, &rt.writerWG, "writer", e.Stats.Panic, rt.writer)

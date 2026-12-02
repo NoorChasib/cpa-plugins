@@ -134,6 +134,10 @@ func (rt *Runtime) sequencer(ctx context.Context) {
 			rt.retireAcc(rid, a)
 			e.With(rid, false, func(en *hooks.Entry) { en.Truncated = true })
 		}
+		// Completions still held are lost with this goroutine's state (the drain bound passed).
+		for rid := range sq.pend {
+			rt.releasePend(sq, rid)
+		}
 		rt.activeStreams.Store(0)
 	}()
 	tick := time.NewTicker(SweepInterval)
@@ -270,7 +274,7 @@ func (rt *Runtime) sweepAccs(sq *seqState, cutoff time.Time) {
 		}
 		rt.retireAcc(rid, a)
 		delete(sq.accs, rid)
-		delete(sq.pend, rid)
+		rt.releasePend(sq, rid)
 		delete(sq.starts, rid)
 	}
 	for rid, list := range sq.pend {
@@ -282,10 +286,19 @@ func (rt *Runtime) sweepAccs(sq *seqState, cutoff time.Time) {
 			idle = idle && p.d.ObservedAt.Before(cutoff)
 		}
 		if idle {
-			delete(sq.pend, rid)
+			rt.releasePend(sq, rid)
 			delete(sq.starts, rid)
 		}
 	}
+}
+
+// releasePend drops rid's held completions, returning their metadata charge: they are never written.
+func (rt *Runtime) releasePend(sq *seqState, rid string) {
+	for _, p := range sq.pend[rid] {
+		rt.opts.Engine.Metadata.Release(p.d.Charge)
+		p.d.Charge = 0
+	}
+	delete(sq.pend, rid)
 }
 
 func (rt *Runtime) newSegment(a *acc, it hooks.StreamItem) *segment {
@@ -367,26 +380,36 @@ func (rt *Runtime) onStream(sq *seqState, it hooks.StreamItem) {
 func (rt *Runtime) onControl(sq *seqState, c hooks.Control) {
 	e := rt.opts.Engine
 	switch {
+	// An item's metadata charge (from its hook) moves to its envelope, adjusted to the envelope's size
+	// (enqueue). A completion keeps its charge (Done.Charge) while the sequencer or its entry holds it,
+	// until it is written (writeCompletion) or dropped (releasePend, Engine.releaseDeferred).
 	case c.Attempt != nil:
 		if env, err := rt.buildAttempt(c.Attempt); err == nil {
-			rt.write(env, nil, nil, 0, 0)
+			rt.enqueue(env, nil, nil, 0, 0, c.Charge)
+		} else {
+			e.Metadata.Release(c.Charge)
 		}
 	case c.Begin != nil:
 		ms := rt.opts.Masker.Get()
 		kept, hints, _ := headers.FilterRequest(c.Begin.Req.Headers, ms.Masker, rt.opts.HMACKeyID, rt.opts.HMACKey)
 		if env, _, err := rt.buildBegin(c.Begin, splitResult{dropped: c.Begin.MetaOnly}, kept, hints); err == nil {
-			if rt.write(env, nil, nil, 0, 0) {
+			if rt.enqueue(env, nil, nil, 0, 0, c.Charge) {
 				e.NoteWritten(c.Begin.Req.RequestID, true)
 			}
+		} else {
+			e.Metadata.Release(c.Charge)
 		}
 	case c.Response != nil:
 		if env, _, _, err := rt.buildResponse(c.Response, splitResult{dropped: c.Response.MetaOnly}); err == nil {
-			if rt.write(env, nil, nil, 0, 0) {
+			if rt.enqueue(env, nil, nil, 0, 0, c.Charge) {
 				e.NoteWritten(c.Response.RequestID, false)
 			}
+		} else {
+			e.Metadata.Release(c.Charge)
 		}
 	case c.Done != nil:
 		d := c.Done
+		d.Charge = c.Charge
 		rid := d.Req.RequestID
 		if !d.Req.StartedAt.IsZero() {
 			if sn := d.Req.StartedAt.UnixNano(); !slices.Contains(sq.starts[rid], sn) {
@@ -634,14 +657,24 @@ func (rt *Runtime) handOff(rid string, a *acc, s *segment, sr stream.Response) {
 	}
 }
 
+// metaResponse writes a response whose body could not be handed off as metadata only. It is admitted
+// to the metadata budget as a metadata-only response (refused from 75%, metadata_budget).
 func (rt *Runtime) metaResponse(r *hooks.Response, reason string) {
+	e := rt.opts.Engine
 	r.RawLen = int64(len(r.Body))
 	r.Body = nil
 	env, _, _, err := rt.buildResponse(r, splitResult{dropped: reason})
 	if err != nil {
 		return
 	}
-	if rt.write(env, nil, nil, 0, 0) {
-		rt.opts.Engine.NoteWritten(r.RequestID, false)
+	n := heldBytes(env, 0, 0)
+	if n <= EnvelopeMax && !e.ChargeMeta(hooks.MetaResponse, n) {
+		return
+	}
+	if n > EnvelopeMax {
+		n = 0 // enqueue counts it hold_oversize
+	}
+	if rt.enqueue(env, nil, nil, 0, 0, n) {
+		e.NoteWritten(r.RequestID, false)
 	}
 }

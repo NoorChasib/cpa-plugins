@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/capture"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/plugin/plugintest"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
@@ -170,8 +171,9 @@ func TestStallStopAndReconfigureBounded(t *testing.T) {
 	}
 }
 
-// TestStatusShowsWritePath: the status route reports the write channel's length and peak against
-// its depth and the hold budget's bytes and peak against the budget (plugin 0.1.6).
+// TestStatusShowsWritePath: the status route reports the write queue's length and peak and the
+// metadata budget's bytes and peak against the budget (plugin 0.1.7). 0.1.6's queue_entries and hold_*
+// keys are kept and report 0: the queue has no slot limit and the hold budget is gone.
 func TestStatusShowsWritePath(t *testing.T) {
 	h := plugintest.New(t, nil, "")
 	plugintest.WaitFor(t, "the runtime", func() bool { ob, _, _ := h.Plugin.Runtime(); return ob != nil })
@@ -179,10 +181,10 @@ func TestStatusShowsWritePath(t *testing.T) {
 	if !ok {
 		t.Fatal("no write_path on the status route")
 	}
-	if wp["queue_entries"] != float64(capture.WriteQueueEntries) || wp["hold_budget_bytes"] != float64(capture.HoldBytes) {
+	if wp["queue_entries"] != float64(0) || wp["hold_budget_bytes"] != float64(0) || wp["metadata_budget_bytes"] != float64(hooks.MetadataBytes) {
 		t.Fatalf("write_path %v", wp)
 	}
-	for _, k := range []string{"queue", "queue_peak", "hold_bytes", "hold_peak_bytes"} {
+	for _, k := range []string{"queue", "queue_peak", "hold_bytes", "hold_peak_bytes", "metadata_bytes", "metadata_peak_bytes"} {
 		if _, ok := wp[k].(float64); !ok {
 			t.Fatalf("write_path.%s missing: %v", k, wp)
 		}
