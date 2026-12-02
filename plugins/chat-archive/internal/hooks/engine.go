@@ -336,8 +336,14 @@ type Entry struct {
 	ChunksDone  uint64
 	StreamBytes int64 // queued plus assembled bytes of the current stream
 	Truncated   bool
-	HookMicros  [numHooks]uint32
-	Stream      bool
+	// Overflow: the hooks refused a stream event of the current stream (a full stream queue or stream
+	// budget) since its last header-init; OverflowCounted: dropped.stream_overflow already counted
+	// that loss, once, for the response that carried it (the sequencer's handoff), for the response
+	// a completion synthesized (take), or at the next header-init. Both reset at a header-init.
+	Overflow        bool
+	OverflowCounted bool
+	HookMicros      [numHooks]uint32
+	Stream          bool
 
 	// Lifecycle evidence for a RequestID that CPA reuses (an in-place WebSocket failover since
 	// v8.0.76). Hook times are the synchronous CPA hooks' own start times (unix ns), set only in
@@ -948,6 +954,11 @@ type CompletionState struct {
 	// LifecycleInputSeq is the input_seq of the before-auth that provably opened this lifecycle
 	// (>= 1), else 0.
 	LifecycleInputSeq uint32
+	// Overflow: the stream lost events to an overflow that no handed-off response carried (it lost
+	// its header-init or every chunk since the loss), so the completion is preceded by a synthesized
+	// metadata-only response at index OverflowIndex, truncated, counted once as stream_overflow.
+	Overflow      bool
+	OverflowIndex uint32
 }
 
 // SetHeld records how many stream segments the sequencer still holds for rid that no taken
@@ -1011,6 +1022,13 @@ func (e *Engine) take(s *shard, rid string, d *Done, now int64) CompletionState 
 	cs.Key, cs.AltKey, cs.Reused = completionKey(rid, en.FirstHookAt, &en.BareStart, d)
 	cs.LifecycleInputSeq = e.opener(en, d)
 	later := laterLifecycle(en, d)
+	if !later && en.Overflow && !en.OverflowCounted {
+		// No response carried the stream's loss: the completion writes one in its place. A later
+		// lifecycle's loss is left to that lifecycle's completion.
+		cs.Overflow, cs.OverflowIndex = true, en.NextResponse
+		en.NextResponse++
+		en.OverflowCounted = true
+	}
 	if !c.IsZero() {
 		en.TakenEnd = max(en.TakenEnd, c.UnixNano())
 	}
@@ -1101,6 +1119,16 @@ func completionState(en *Entry) CompletionState {
 		}
 	}
 	return cs
+}
+
+// OverflowHandedOff is called by the sequencer, under the entry lock, for a response it hands off: it
+// reports whether the response carries a stream loss not yet counted, and marks it counted.
+func OverflowHandedOff(en *Entry) bool {
+	if en.Overflow && !en.OverflowCounted {
+		en.OverflowCounted = true
+		return true
+	}
+	return false
 }
 
 // ChunkDone counts one queued stream item of rid as processed (or drained, with truncate set) and

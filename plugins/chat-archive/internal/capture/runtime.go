@@ -533,8 +533,15 @@ func (rt *Runtime) topUp(env outbox.NewEnvelope, extra, reserved int64, request 
 }
 
 // writeCompletion queues a completion. Its hook's metadata charge (d.Charge) moves to its envelope,
-// adjusted to the envelope's size.
+// adjusted to the envelope's size. A stream whose overflow no handed-off response carried (cs.Overflow)
+// gets its synthesized response queued first.
 func (rt *Runtime) writeCompletion(d *hooks.Done, cs hooks.CompletionState) {
+	if cs.Overflow {
+		rt.stats().Drop("stream_overflow")
+		if rt.overflowResponse(d, cs.OverflowIndex) {
+			cs.Responses++
+		}
+	}
 	charged := d.Charge
 	d.Charge = 0
 	env, err := rt.buildCompletion(d, cs)
@@ -543,6 +550,27 @@ func (rt *Runtime) writeCompletion(d *hooks.Done, cs hooks.CompletionState) {
 		return
 	}
 	rt.enqueue(env, nil, nil, 0, 0, charged)
+}
+
+// overflowResponse queues the metadata-only response of a stream that lost its header-init or every
+// event since an overflow, so the exchange has a response envelope (its status and timing, marked
+// truncated and body_budget) where 0.1.6 stored none. It is admitted to the metadata budget as a
+// metadata-only response (refused from 75%, metadata_budget). It runs when the completion is written,
+// after every Handoff item of the exchange was queued, so it follows the begin and precedes the
+// completion. It reports whether the response was queued.
+func (rt *Runtime) overflowResponse(d *hooks.Done, index uint32) bool {
+	e := rt.opts.Engine
+	r := &hooks.Response{RequestID: d.Req.RequestID, SourceFormat: d.Req.SourceFormat, Model: d.Req.Model, Index: index,
+		StatusCode: 200, Stream: true, ObservedAt: d.ObservedAt, Meta: d.Req.Meta, Truncated: true}
+	env, _, _, err := rt.buildResponse(r, splitResult{dropped: wire.DroppedBodyBudget})
+	if err != nil {
+		return false
+	}
+	n := heldBytes(env, 0, 0)
+	if n > EnvelopeMax || !e.ChargeMeta(hooks.MetaResponse, n) {
+		return false
+	}
+	return rt.enqueue(env, nil, nil, 0, 0, n)
 }
 
 // ---- writer ----

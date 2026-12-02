@@ -279,8 +279,8 @@ func TestHookLatencyWithEverythingFull(t *testing.T) {
 		t.Fatalf("a hook call took %v with everything full: something waited", worst)
 	}
 	d := e.Stats.Dropped()
-	if d["metadata_budget"] == 0 || d["body_budget"] == 0 || d["usage_queue"] == 0 || d["stream_overflow"] == 0 {
-		t.Fatalf("dropped %v: every kind of loss should be counted", d)
+	if d["metadata_budget"] == 0 || d["body_budget"] == 0 || d["usage_queue"] == 0 || e.Stats.Other()["stream_overflow_chunks"] == 0 {
+		t.Fatalf("dropped %v, refused stream events %d: every kind of loss should be counted", d, e.Stats.Other()["stream_overflow_chunks"])
 	}
 }
 

@@ -355,19 +355,29 @@ func (e *Engine) StreamChunk(raw []byte) []byte {
 	it := StreamItem{RequestID: req.RequestID, SourceFormat: req.SourceFormat, Model: req.Model, ChunkIndex: req.ChunkIndex,
 		Headers: req.ResponseHeaders, At: start, Meta: req.Meta}
 	if req.ChunkIndex == protocol.StreamHeaderInit {
+		lost := false
 		e.With(req.RequestID, true, func(en *Entry) {
 			noteHook(en, start.UnixNano())
 			e.evidence(en, &it)
 			en.ChunksQueued++
 			en.Stream = true
 			en.Truncated = false
+			// The previous stream's overflow that no response carried yet is counted here, once,
+			// since the mark resets for the new stream.
+			lost = en.Overflow && !en.OverflowCounted
+			en.Overflow, en.OverflowCounted = false, false
 		})
+		if lost {
+			e.Stats.Drop("stream_overflow")
+		}
 		select {
 		case e.Stream <- it:
 			e.record(hook, -1, 0, "")
 		default:
-			e.With(req.RequestID, false, func(en *Entry) { en.ChunksQueued--; en.Truncated = true })
-			e.Stats.Drop("stream_overflow")
+			// In metadata capture a stream yields no response, so a lost header-init loses none.
+			full := cfg.Capture == "full"
+			e.With(req.RequestID, false, func(en *Entry) { en.ChunksQueued--; en.Truncated = true; en.Overflow = en.Overflow || full })
+			e.Stats.Count("stream_overflow_chunks", 1)
 		}
 		return OK
 	}
@@ -381,11 +391,11 @@ func (e *Engine) StreamChunk(raw []byte) []byte {
 		e.evidence(en, &it)
 		en.Stream = true
 		if en.Truncated || en.StreamBytes+n > StreamPerStream {
-			en.Truncated = true
+			en.Truncated, en.Overflow = true, true
 			return
 		}
 		if !e.Pool.TryReserveStream(n) {
-			en.Truncated = true
+			en.Truncated, en.Overflow = true, true
 			return
 		}
 		en.StreamBytes += n
@@ -393,13 +403,13 @@ func (e *Engine) StreamChunk(raw []byte) []byte {
 		ok = true
 	})
 	if !ok {
-		e.Stats.Drop("stream_overflow")
+		e.Stats.Count("stream_overflow_chunks", 1)
 		e.record(hook, req.ChunkIndex, req.BodyLen, "stream_overflow")
 		return OK
 	}
 	body, err := protocol.DecodeBase64(sp.Body)
 	if err != nil {
-		e.unqueueChunk(req.RequestID, n)
+		e.unqueueChunk(req.RequestID, n, false)
 		e.Stats.HookError(hook)
 		return OK
 	}
@@ -408,19 +418,22 @@ func (e *Engine) StreamChunk(raw []byte) []byte {
 	case e.Stream <- it:
 		e.record(hook, req.ChunkIndex, len(body), "")
 	default:
-		e.unqueueChunk(req.RequestID, n)
-		e.Stats.Drop("stream_overflow")
+		e.unqueueChunk(req.RequestID, n, true)
+		e.Stats.Count("stream_overflow_chunks", 1)
 		e.record(hook, req.ChunkIndex, len(body), "stream_overflow")
 	}
 	return OK
 }
 
-func (e *Engine) unqueueChunk(rid string, n int64) {
+// unqueueChunk takes back a payload chunk the hook could not queue; overflow marks the stream's loss
+// as an overflow (a full stream queue), not a hook error.
+func (e *Engine) unqueueChunk(rid string, n int64, overflow bool) {
 	e.Pool.ReleaseStream(n)
 	e.With(rid, false, func(en *Entry) {
 		en.StreamBytes -= n
 		en.ChunksQueued--
 		en.Truncated = true
+		en.Overflow = en.Overflow || overflow
 	})
 }
 

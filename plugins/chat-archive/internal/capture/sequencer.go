@@ -620,11 +620,18 @@ func (rt *Runtime) handOff(rid string, a *acc, s *segment, sr stream.Response) {
 		TerminalAt: sr.TerminalAt, TerminalStatus: sr.TerminalStatus, IncompleteReason: sr.IncompleteReason,
 		Chunks: s.chunks, StreamBytes: s.bytes, BootstrapResets: s.resets, Events: sr.Events, Flags: sr.Flags,
 	}
+	overflowed := false
 	e.With(rid, true, func(en *hooks.Entry) {
 		r.Index = en.NextResponse
 		en.NextResponse++
 		r.Truncated = en.Truncated || s.cut
+		overflowed = hooks.OverflowHandedOff(en)
 	})
+	if overflowed {
+		// The first response handed off since the hooks refused a stream event of this stream:
+		// stream_overflow counts it once, whatever happens to its body next.
+		e.Stats.Drop("stream_overflow")
+	}
 	s.cut = false
 	s.chunks, s.bytes, s.firstChunkAt = 0, 0, time.Time{}
 	if CanonFormat(s.format) == canon.FormatOpaque {
