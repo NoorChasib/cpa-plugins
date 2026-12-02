@@ -163,6 +163,14 @@ func metaBody(format string, rawLen int64, dropped string) wire.Body {
 
 // buildBegin builds exchange.begin for b. sr may be empty (metadata only).
 func (rt *Runtime) buildBegin(b *hooks.Begin, sr splitResult, kept []wire.Header, hints wire.ArchiveHints) (outbox.NewEnvelope, *beginCommit, error) {
+	env, _, c, err := rt.buildBeginFB(b, sr, kept, hints, false)
+	return env, c, err
+}
+
+// buildBeginFB is buildBegin that, with fallback set and a body that carries pieces, also returns the
+// begin's fallback for the pop-time shed: the same begin with its body replaced by the metadata-only
+// body (body_budget), no refs, no pieces and no commit data. A fallback that does not encode is nil.
+func (rt *Runtime) buildBeginFB(b *hooks.Begin, sr splitResult, kept []wire.Header, hints wire.ArchiveHints, fallback bool) (outbox.NewEnvelope, *outbox.NewEnvelope, *beginCommit, error) {
 	req := b.Req
 	cls := Classify(req.SourceFormat, req.Meta)
 	callerFP := req.CallerScope
@@ -220,13 +228,20 @@ func (rt *Runtime) buildBegin(b *hooks.Begin, sr splitResult, kept []wire.Header
 	raw, err := finalBody(eb, ms.Masker)
 	if err != nil {
 		rt.stats().Drop("encode_error")
-		return outbox.NewEnvelope{}, nil, err
+		return outbox.NewEnvelope{}, nil, nil, err
 	}
 	key := wire.ExchangeBeginKey(req.RequestID, b.InputSeq)
 	if commit != nil {
 		commit.key = key
 	}
-	return outbox.NewEnvelope{Kind: wire.KindExchangeBegin, Key: key, CreatedAt: b.ObservedAt, ExactRev: ms.Rev, Refs: refs, Body: raw, Pieces: pieces}, commit, nil
+	var fb *outbox.NewEnvelope
+	if fallback && len(pieces) > 0 {
+		eb.Body = metaBody(format, int64(req.BodyLen), wire.DroppedBodyBudget)
+		if fraw, err := finalBody(eb, ms.Masker); err == nil {
+			fb = &outbox.NewEnvelope{Kind: wire.KindExchangeBegin, Key: key, CreatedAt: b.ObservedAt, ExactRev: ms.Rev, Body: fraw}
+		}
+	}
+	return outbox.NewEnvelope{Kind: wire.KindExchangeBegin, Key: key, CreatedAt: b.ObservedAt, ExactRev: ms.Rev, Refs: refs, Body: raw, Pieces: pieces}, fb, commit, nil
 }
 
 type beginCommit struct {
@@ -292,6 +307,14 @@ func nonStreamStatus(format, status string) string {
 
 // buildResponse builds exchange.response for r.
 func (rt *Runtime) buildResponse(r *hooks.Response, sr splitResult) (outbox.NewEnvelope, *respCommit, []canon.MediaURL, error) {
+	env, _, c, urls, err := rt.buildResponseFB(r, sr, false)
+	return env, c, urls, err
+}
+
+// buildResponseFB is buildResponse that, with fallback set and a body that carries pieces, also
+// returns the response's fallback for the pop-time shed, as buildBeginFB does: the same response (its
+// ids and statuses included) with the metadata-only body (body_budget).
+func (rt *Runtime) buildResponseFB(r *hooks.Response, sr splitResult, fallback bool) (outbox.NewEnvelope, *outbox.NewEnvelope, *respCommit, []canon.MediaURL, error) {
 	ms := rt.opts.Masker.Get()
 	er := wire.ExchangeResponse{
 		RequestID: r.RequestID, Index: r.Index, ResponseID: r.ResponseID, PrevResponseID: r.PrevResponseID,
@@ -351,7 +374,7 @@ func (rt *Runtime) buildResponse(r *hooks.Response, sr splitResult) (outbox.NewE
 	raw, err := finalBody(er, ms.Masker)
 	if err != nil {
 		rt.stats().Drop("encode_error")
-		return outbox.NewEnvelope{}, nil, nil, err
+		return outbox.NewEnvelope{}, nil, nil, nil, err
 	}
 	key := wire.ExchangeResponseKey(r.RequestID, r.Index)
 	if commit != nil {
@@ -359,7 +382,14 @@ func (rt *Runtime) buildResponse(r *hooks.Response, sr splitResult) (outbox.NewE
 		commit.key = key
 		commit.index = r.Index
 	}
-	return outbox.NewEnvelope{Kind: wire.KindExchangeResponse, Key: key, CreatedAt: r.ObservedAt, ExactRev: ms.Rev, Refs: refs, Body: raw, Pieces: pieces}, commit, urls, nil
+	var fb *outbox.NewEnvelope
+	if fallback && len(pieces) > 0 {
+		er.Body = metaBody(format, max(int64(len(r.Body)), r.RawLen), wire.DroppedBodyBudget)
+		if fraw, err := finalBody(er, ms.Masker); err == nil {
+			fb = &outbox.NewEnvelope{Kind: wire.KindExchangeResponse, Key: key, CreatedAt: r.ObservedAt, ExactRev: ms.Rev, Body: fraw}
+		}
+	}
+	return outbox.NewEnvelope{Kind: wire.KindExchangeResponse, Key: key, CreatedAt: r.ObservedAt, ExactRev: ms.Rev, Refs: refs, Body: raw, Pieces: pieces}, fb, commit, urls, nil
 }
 
 type respCommit struct {

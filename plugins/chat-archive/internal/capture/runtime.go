@@ -71,6 +71,13 @@ type Runtime struct {
 
 	activeStreams atomic.Int64
 	streamAccum   atomic.Int64
+
+	// The pop-time shed (shed.go): shed is the writer's state, shedding whether its last pop shed,
+	// shedFrom when a stop's shed begins (unix ns, 0 while no stop is under way), swapFn rt.swap.
+	shed     shedState
+	shedding atomic.Bool
+	shedFrom atomic.Int64
+	swapFn   func(*writeReq)
 }
 
 // finished returns a written or dropped envelope's budgets. The writer's compressed copy is made
@@ -120,6 +127,7 @@ func (rt *Runtime) initContexts() {
 	if rt.q == nil {
 		rt.q = newWriteQueue()
 	}
+	rt.swapFn = rt.swap
 }
 
 func (rt *Runtime) setPressure(ps outbox.PressureState) {
@@ -151,6 +159,9 @@ func (rt *Runtime) StopBy(deadline time.Time) {
 		finalBy = deadline
 		bound = min(bound, max(time.Until(deadline), 0))
 	}
+	// The writer writes queued bodies as their metadata-only fallbacks from the stop's last
+	// StopMargin on (shed.go), so the metadata of everything queued is written before the cut.
+	rt.shedFrom.Store(stopShedAt(time.Now(), finalBy).UnixNano())
 	expire := time.AfterFunc(bound, rt.drainStop)
 	defer expire.Stop()
 	cut := time.AfterFunc(max(time.Until(finalBy), 0), rt.cutStop)
@@ -230,6 +241,12 @@ func (rt *Runtime) write(env outbox.NewEnvelope, commit func(bool), release func
 // to it, without a limit, since the record was admitted already. One that keeps more than EnvelopeMax
 // is not written (hold_oversize).
 func (rt *Runtime) enqueue(env outbox.NewEnvelope, commit func(bool), release func(), carried, extra, charged int64) bool {
+	return rt.enqueueReq(env, nil, 0, commit, release, carried, extra, charged)
+}
+
+// enqueueReq is enqueue with a body envelope's fallback (fb, nil for none) whose fbMeta bytes of the
+// metadata budget are already part of charged; the node keeps them on top of what env keeps.
+func (rt *Runtime) enqueueReq(env outbox.NewEnvelope, fb *outbox.NewEnvelope, fbMeta int64, commit func(bool), release func(), carried, extra, charged int64) bool {
 	meta := rt.opts.Engine.Metadata
 	fail := func(name string) bool {
 		rt.stats().Drop(name)
@@ -246,8 +263,8 @@ func (rt *Runtime) enqueue(env outbox.NewEnvelope, commit func(bool), release fu
 	if held > EnvelopeMax {
 		return fail("hold_oversize")
 	}
-	meta.Adjust(held - charged)
-	r := writeReq{env: env, commit: commit, release: release, meta: held, at: time.Now().UnixNano()}
+	meta.Adjust(held + fbMeta - charged)
+	r := writeReq{env: env, commit: commit, release: release, meta: held + fbMeta, at: time.Now().UnixNano(), fb: fb, fbMeta: fbMeta}
 	if !rt.q.push(r) {
 		// The writer exited at a stop: nothing more can be written.
 		rt.stats().Drop("stopped")
@@ -361,7 +378,7 @@ func (rt *Runtime) doBegin(b *hooks.Begin) {
 		e.Stats.Drop("stopped")
 		return
 	}
-	env, commit, err := rt.buildBegin(b, sr, kept, hints)
+	env, fb, commit, err := rt.buildBeginFB(b, sr, kept, hints, true)
 	if err != nil {
 		return
 	}
@@ -376,12 +393,13 @@ func (rt *Runtime) doBegin(b *hooks.Begin) {
 			if env, commit, err = rt.buildBegin(b, splitResult{dropped: wire.DroppedBodyBudget}, kept, hints); err != nil {
 				return
 			}
+			fb = nil
 		}
 	}
 	b.Req.Body, b.Req.Headers = nil, nil
 	reserved = rt.trimKept(reserved, env, commit.bytes())
 	handed = true
-	written = rt.write(env, rt.beginCommitted(commit), rt.poolRelease(reserved), reserved, commit.bytes())
+	written = rt.writeBody(env, fb, hooks.MetaBegin, rt.beginCommitted(commit), rt.poolRelease(reserved), reserved, commit.bytes())
 }
 
 func (rt *Runtime) beginCommitted(c *beginCommit) func(bool) {
@@ -421,7 +439,7 @@ func (rt *Runtime) doResponse(r *hooks.Response) {
 		e.Stats.Drop("stopped")
 		return
 	}
-	env, commit, urls, err := rt.buildResponse(r, sr)
+	env, fb, commit, urls, err := rt.buildResponseFB(r, sr, true)
 	if err != nil {
 		return
 	}
@@ -434,6 +452,7 @@ func (rt *Runtime) doResponse(r *hooks.Response) {
 			if env, commit, urls, err = rt.buildResponse(r, splitResult{dropped: wire.DroppedBodyBudget}); err != nil {
 				return
 			}
+			fb = nil
 		}
 	}
 	// A media URL can be a slice of the decoded body; the copies keep only their own bytes.
@@ -450,7 +469,7 @@ func (rt *Runtime) doResponse(r *hooks.Response) {
 	hdr = nil
 	reserved = rt.trimKept(reserved, env, commit.bytes())
 	handed = true
-	written = rt.write(env, func(inserted bool) {
+	written = rt.writeBody(env, fb, hooks.MetaResponse, func(inserted bool) {
 		if inserted && commit != nil {
 			rt.prefix.ResponseCommitted(commit.beginKey, commit.key, commit.index, commit.ids, commit.execSession, commit.responseID)
 		}
@@ -540,21 +559,38 @@ var (
 )
 
 // writer pops a contiguous prefix of the write queue per transaction (writeGroup), waiting up to
-// groupLinger for a group to fill, and flushes it. At its end it flushes everything still queued, in
-// order and in groups, then returns; flush counts what the stop's cut leaves unwritten.
+// groupLinger for a group to fill, and flushes it. Before each pop it evaluates the shed (shed.go):
+// while a shed condition holds, each body node it pops is swapped for its metadata-only fallback in
+// place. At its end it flushes everything still queued, in order and in groups, then returns; flush
+// counts what the stop's cut leaves unwritten.
 func (rt *Runtime) writer(ctx context.Context) {
 	for {
 		safego.Checkpoint("writer")
 		var g writeGroup
-		full := rt.q.popInto(&g)
+		now := time.Now()
+		full := rt.q.popShed(&g, rt.shedder(now))
 		if len(g.reqs) == 0 {
+			// Idle: wake for a push, the stop, or write_shedding's clear time.
+			var clear <-chan time.Time
+			var ct *time.Timer
+			if d, ok := rt.shedFaultDue(now); ok {
+				ct = time.NewTimer(d)
+				clear = ct.C
+			}
 			select {
 			case <-rt.q.ready:
-				continue
+			case <-clear:
 			case <-ctx.Done():
+				if ct != nil {
+					ct.Stop()
+				}
 				rt.flushQueued()
 				return
 			}
+			if ct != nil {
+				ct.Stop()
+			}
+			continue
 		}
 		if !full {
 			timer := time.NewTimer(groupLinger)
@@ -562,7 +598,7 @@ func (rt *Runtime) writer(ctx context.Context) {
 			for !full {
 				select {
 				case <-rt.q.ready:
-					full = rt.q.popInto(&g)
+					full = rt.q.popShed(&g, rt.shedder(time.Now()))
 				case <-timer.C:
 					break gather
 				case <-ctx.Done():
@@ -579,7 +615,7 @@ func (rt *Runtime) writer(ctx context.Context) {
 func (rt *Runtime) flushQueued() {
 	for {
 		var g writeGroup
-		rt.q.popInto(&g)
+		rt.q.popShed(&g, rt.shedder(time.Now()))
 		if len(g.reqs) == 0 {
 			return
 		}

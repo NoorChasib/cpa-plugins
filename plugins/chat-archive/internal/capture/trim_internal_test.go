@@ -71,8 +71,8 @@ func textResponse(e *hooks.Engine, id string, seed int64, size int) (r *hooks.Re
 
 // TestQueuedBodyKeepsRetainedBytes: with the writer held, a queued begin and a queued response
 // each keep only their envelope's retained bytes in the content pool (well under the 4 x
-// reservation), charge nothing to the metadata budget, and return the rest when the writer finishes
-// them. A begin whose split outgrew its reservation keeps the whole reservation topped up from the
+// reservation), charge the metadata budget only their pre-built fallback's bytes (plugin 0.1.7: the
+// pop-time shed's metadata-only envelope), and return the rest when the writer finishes them. A begin whose split outgrew its reservation keeps the whole reservation topped up from the
 // pool to what it retains.
 func TestQueuedBodyKeepsRetainedBytes(t *testing.T) {
 	rt, e := queueRuntime(t, 1)
@@ -87,8 +87,8 @@ func TestQueuedBodyKeepsRetainedBytes(t *testing.T) {
 		if pool < retained || pool > retained+4096 || pool > need/3 {
 			t.Fatalf("%s: pool %d after the hand-over, want the envelope's retained %d (plus its commit data), reservation %d", kind, pool, retained, need)
 		}
-		if meta != 0 || r.meta != 0 {
-			t.Fatalf("%s: metadata %d (req %d), want 0", kind, meta, r.meta)
+		if r.fb == nil || r.fbMeta != retainedBytes(*r.fb, 0) || meta != r.fbMeta || r.meta != r.fbMeta {
+			t.Fatalf("%s: metadata %d (req %d), want the fallback's %d", kind, meta, r.meta, r.fbMeta)
 		}
 		rt.finished(r)
 		if now, _ := rt.MetadataBytes(); e.Pool.Used() != 0 || now != 0 {
@@ -119,7 +119,7 @@ func TestQueuedBodyKeepsRetainedBytes(t *testing.T) {
 		ObservedAt: time.Now(), Reserved: need})
 	r := takeWrite(t, rt)
 	meta, _ := rt.MetadataBytes()
-	if e.Pool.Used() <= need || e.Pool.Used() < retainedBytes(r.env, 0) || r.meta != 0 || meta != 0 {
+	if e.Pool.Used() <= need || e.Pool.Used() < retainedBytes(r.env, 0) || r.fb == nil || r.meta != r.fbMeta || meta != r.fbMeta {
 		t.Fatalf("over-reservation split: pool %d (reservation %d), metadata %d (req %d), retained %d", e.Pool.Used(), need, meta, r.meta, retainedBytes(r.env, 0))
 	}
 	rt.finished(r)
@@ -289,8 +289,9 @@ func TestTrimmedPoolAdmitsMoreAndStillSheds(t *testing.T) {
 	if len(e.Control) != 1 {
 		t.Fatalf("%d metadata begins on the control queue, want the shed one", len(e.Control))
 	}
-	if c := <-e.Control; c.Charge <= 0 || e.Metadata.Used() != c.Charge {
-		t.Fatalf("the shed begin's metadata charge %d, budget %d", c.Charge, e.Metadata.Used())
+	// The metadata budget holds the shed begin's hook charge and the queued begins' fallbacks.
+	if c := <-e.Control; c.Charge <= 0 || e.Metadata.Used() != c.Charge+queuedFallbackBytes(rt) {
+		t.Fatalf("the shed begin's metadata charge %d, fallbacks %d, budget %d", c.Charge, queuedFallbackBytes(rt), e.Metadata.Used())
 	} else {
 		e.Metadata.Release(c.Charge)
 	}
