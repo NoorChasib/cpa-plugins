@@ -274,7 +274,7 @@ func TestWriteQueueBudgetsReturned(t *testing.T) {
 				if !e.Metadata.TryCharge(hooks.MetaAttempt, 4096) {
 					t.Fatal("charge")
 				}
-				rt.enqueue(env, nil, nil, 0, 0, 4096)
+				rt.enqueue("", env, nil, nil, 0, 0, 4096)
 			}
 		}
 	}
@@ -328,7 +328,7 @@ func TestWriteQueueBudgetsReturned(t *testing.T) {
 		}
 		bad := metaEnv(1)
 		bad.Key = "not a key"
-		if rt.enqueue(bad, nil, rt.poolRelease(100), 100, 0, 100) || e.Stats.Dropped()["encode_error"] != 1 {
+		if rt.enqueue("", bad, nil, rt.poolRelease(100), 100, 0, 100) || e.Stats.Dropped()["encode_error"] != 1 {
 			t.Fatalf("an invalid key was queued (encode_error %d)", e.Stats.Dropped()["encode_error"])
 		}
 		zero(t, e)

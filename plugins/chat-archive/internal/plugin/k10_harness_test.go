@@ -576,15 +576,16 @@ func keyKind(k string) string {
 type k10Order struct {
 	rows      int // stored rows, seq contiguous over all of them
 	exchanges int
-	// respFirst counts exchanges with a response stored before their begin: the interleaving 0.1.6
-	// already allows with two or more workers (a response built while its begin is still being split).
-	// Measured, not failed (design section 7); the completion always comes last.
-	respFirst int
-	example   string
+	// respFirst and attemptFirst count exchanges with a response or an attempt stored before their
+	// begin: the interleaving 0.1.6 allowed (a response built while its begin was still being split, or
+	// a Control record against a worker's begin), which 0.1.7's order gate removes. Both must be 0.
+	respFirst    int
+	attemptFirst int
+	example      string
 }
 
-// checkOrder is C3 on the outbox: seq is contiguous over every stored row, and per exchange the
-// completion follows every begin and response. Responses stored before their begin are counted.
+// checkOrder is C3 on the outbox: seq is contiguous over every stored row, and per exchange its begin
+// precedes its attempts and responses, and its completion follows every begin and response.
 func (r *k10Run) checkOrder() k10Order {
 	r.t.Helper()
 	rows, err := r.db.Query(`SELECT seq, key FROM envelopes ORDER BY seq`)
@@ -592,7 +593,7 @@ func (r *k10Run) checkOrder() k10Order {
 		r.t.Fatal(err)
 	}
 	defer rows.Close()
-	type ex struct{ maxBegin, minResp, maxResp, completion int64 }
+	type ex struct{ maxBegin, minResp, maxResp, minAttempt, completion int64 }
 	byRID := map[string]*ex{}
 	var prev, n int64
 	for rows.Next() {
@@ -611,7 +612,7 @@ func (r *k10Run) checkOrder() k10Order {
 		}
 		x := byRID[parts[1]]
 		if x == nil {
-			x = &ex{minResp: -1}
+			x = &ex{minResp: -1, minAttempt: -1}
 			byRID[parts[1]] = x
 		}
 		switch parts[2] {
@@ -622,6 +623,10 @@ func (r *k10Run) checkOrder() k10Order {
 				x.minResp = seq
 			}
 			x.maxResp = max(x.maxResp, seq)
+		case "attempt":
+			if x.minAttempt < 0 || seq < x.minAttempt {
+				x.minAttempt = seq
+			}
 		case "completion":
 			x.completion = seq
 		}
@@ -636,12 +641,20 @@ func (r *k10Run) checkOrder() k10Order {
 		}
 		if x.minResp >= 0 && x.maxBegin > x.minResp {
 			if o.respFirst++; o.example == "" {
-				o.example = fmt.Sprintf("begin %d after response %d", x.maxBegin, x.minResp)
+				o.example = fmt.Sprintf("exchange %s: begin %d after response %d", rid, x.maxBegin, x.minResp)
+			}
+		}
+		if x.minAttempt >= 0 && x.maxBegin > x.minAttempt {
+			if o.attemptFirst++; o.example == "" {
+				o.example = fmt.Sprintf("exchange %s: begin %d after attempt %d", rid, x.maxBegin, x.minAttempt)
 			}
 		}
 	}
 	if bad > 0 {
 		r.t.Fatalf("C3: %d exchanges with the completion out of order", bad)
+	}
+	if o.respFirst > 0 || o.attemptFirst > 0 {
+		r.t.Fatalf("C3: of %d exchanges, %d stored a response and %d an attempt before their begin (first: %s)", o.exchanges, o.respFirst, o.attemptFirst, o.example)
 	}
 	return o
 }
@@ -808,8 +821,8 @@ func (r *k10Run) finish(name string, stored, offered int, withArchive bool) (arc
 	other := r.h.Plugin.Engine().Stats.Other()
 	enc := fmt.Sprintf("begin_delta=%d begin_keyframe{no_base=%d interval=%d short_prefix=%d dropped=%d}", other["begin_delta"],
 		other["begin_keyframe.no_base"], other["begin_keyframe.interval"], other["begin_keyframe.short_prefix"], other["begin_keyframe.dropped"])
-	r.t.Logf("%s: offered=%d stored=%d counted=%d rows=%d response_before_begin=%d/%d (%s) dropped=%v %s %s %s archived_keyframes=%d archived_deltas=%d exchanges=%d conversations=%d body_mib=%.1f",
-		name, offered, stored, r.k10Counted(), ord.rows, ord.respFirst, ord.exchanges, ord.example, nonZero(r.h.Plugin.Engine().Stats.Dropped()), hooksMsg, memMsg, enc, kf, dl,
+	r.t.Logf("%s: offered=%d stored=%d counted=%d rows=%d response_before_begin=%d/%d attempt_before_begin=%d (%s) dropped=%v %s %s %s archived_keyframes=%d archived_deltas=%d exchanges=%d conversations=%d body_mib=%.1f",
+		name, offered, stored, r.k10Counted(), ord.rows, ord.respFirst, ord.exchanges, ord.attemptFirst, ord.example, nonZero(r.h.Plugin.Engine().Stats.Dropped()), hooksMsg, memMsg, enc, kf, dl,
 		r.exOffered.Load(), r.nConv.Load(), mib(r.bodyBytes.Load()))
 	return arch
 }

@@ -58,6 +58,8 @@ type Runtime struct {
 	prefix *PrefixMap
 	// q is the write queue (queue.go): producers append without waiting, the writer pops.
 	q *writeQueue
+	// gate holds an exchange's other records until its begin is queued (order.go).
+	gate orderGate
 
 	pressure      atomic.Int32
 	pressureByCap atomic.Bool
@@ -194,6 +196,8 @@ func (rt *Runtime) StopBy(deadline time.Time) {
 	rt.wg.Wait()
 	rt.drainStop()
 	rt.drainChannels()
+	// Every begin is queued or dropped by now: what the order gate still holds goes to the writer.
+	rt.releaseHeld()
 	rt.writerEnd()
 	rt.writerWG.Wait()
 	// The writer flushed the queue as it exited; what is left (no writer ran, or it exited by a panic)
@@ -218,6 +222,7 @@ func (rt *Runtime) drainChannels() {
 			e.Stats.Drop("stopped")
 			if w.Begin != nil {
 				e.Pool.Release(w.Begin.Reserved)
+				rt.endBegin(w.Begin.Req.RequestID, nil)
 				for _, d := range e.WorkDone(w.Begin.Req.RequestID, true, false) {
 					rt.completeDeferred(d)
 				}
@@ -232,6 +237,9 @@ func (rt *Runtime) drainChannels() {
 		case c := <-e.Control:
 			e.Stats.Drop("stopped")
 			e.Metadata.Release(c.Charge)
+			if c.Begin != nil {
+				rt.endBegin(c.Begin.Req.RequestID, nil)
+			}
 		case s := <-e.Stream:
 			e.Stats.Drop("stopped")
 			if s.Reserved > 0 {
@@ -250,9 +258,10 @@ func (rt *Runtime) drainChannels() {
 	}
 }
 
-// write hands an envelope to the writer (enqueue) with nothing charged to the metadata budget yet.
+// write hands an envelope of no exchange (a usage record) to the writer (enqueue) with nothing charged
+// to the metadata budget yet.
 func (rt *Runtime) write(env outbox.NewEnvelope, commit func(bool), release func(), carried, extra int64) bool {
-	return rt.enqueue(env, commit, release, carried, extra, 0)
+	return rt.enqueue("", env, commit, release, carried, extra, 0)
 }
 
 // enqueue appends an envelope to the write queue. It never waits. It owns release (nil for envelopes
@@ -261,14 +270,16 @@ func (rt *Runtime) write(env outbox.NewEnvelope, commit func(bool), release func
 // envelope is not queued, else by the writer once it is written or dropped. extra is the commit
 // callback's data. What the envelope keeps beyond carried is its metadata charge: charged is adjusted
 // to it, without a limit, since the record was admitted already. One that keeps more than EnvelopeMax
-// is not written (hold_oversize).
-func (rt *Runtime) enqueue(env outbox.NewEnvelope, commit func(bool), release func(), carried, extra, charged int64) bool {
-	return rt.enqueueReq(env, nil, 0, commit, release, carried, extra, charged)
+// is not written (hold_oversize). rid is the envelope's RequestID ("" for none): an exchange's
+// attempts, responses and completion wait in the order gate while one of its begins is open (order.go);
+// a begin is enqueued inside endBegin.
+func (rt *Runtime) enqueue(rid string, env outbox.NewEnvelope, commit func(bool), release func(), carried, extra, charged int64) bool {
+	return rt.enqueueReq(rid, env, nil, 0, commit, release, carried, extra, charged)
 }
 
 // enqueueReq is enqueue with a body envelope's fallback (fb, nil for none) whose fbMeta bytes of the
 // metadata budget are already part of charged; the node keeps them on top of what env keeps.
-func (rt *Runtime) enqueueReq(env outbox.NewEnvelope, fb *outbox.NewEnvelope, fbMeta int64, commit func(bool), release func(), carried, extra, charged int64) bool {
+func (rt *Runtime) enqueueReq(rid string, env outbox.NewEnvelope, fb *outbox.NewEnvelope, fbMeta int64, commit func(bool), release func(), carried, extra, charged int64) bool {
 	meta := rt.opts.Engine.Metadata
 	fail := func(name string) bool {
 		rt.stats().Drop(name)
@@ -287,7 +298,7 @@ func (rt *Runtime) enqueueReq(env outbox.NewEnvelope, fb *outbox.NewEnvelope, fb
 	}
 	meta.Adjust(held + fbMeta - charged)
 	r := writeReq{env: env, commit: commit, release: release, meta: held + fbMeta, at: time.Now().UnixNano(), fb: fb, fbMeta: fbMeta}
-	if !rt.q.push(r) {
+	if !rt.push(rid, r) {
 		// The writer exited at a stop: nothing more can be written.
 		rt.stats().Drop("stopped")
 		rt.finished(r)
@@ -378,16 +389,21 @@ func (rt *Runtime) trimKept(reserved int64, env outbox.NewEnvelope, extra int64)
 
 func (rt *Runtime) doBegin(b *hooks.Begin) {
 	e := rt.opts.Engine
+	rid := b.Req.RequestID
 	written := false
 	reserved := b.Reserved
 	b.Reserved = 0
 	handed := false // the reservation went to the writer with the envelope
+	ended := false  // the begin ended in the order gate (endBegin)
 	defer func() {
 		if !handed {
 			e.Pool.Release(reserved)
 		}
+		if !ended {
+			rt.endBegin(rid, nil) // not written: the exchange's held records go on without it
+		}
 		b.Req.Body = nil
-		for _, d := range e.WorkDone(b.Req.RequestID, true, written) {
+		for _, d := range e.WorkDone(rid, true, written) {
 			rt.completeDeferred(d)
 		}
 	}()
@@ -420,8 +436,10 @@ func (rt *Runtime) doBegin(b *hooks.Begin) {
 	}
 	b.Req.Body, b.Req.Headers = nil, nil
 	reserved = rt.trimKept(reserved, env, commit.bytes())
-	handed = true
-	written = rt.writeBody(env, fb, hooks.MetaBegin, rt.beginCommitted(commit), rt.poolRelease(reserved), reserved, commit.bytes())
+	handed, ended = true, true
+	written = rt.endBegin(rid, func() bool {
+		return rt.writeBody(rid, env, fb, hooks.MetaBegin, rt.beginCommitted(commit), rt.poolRelease(reserved), reserved, commit.bytes())
+	})
 }
 
 func (rt *Runtime) beginCommitted(c *beginCommit) func(bool) {
@@ -491,7 +509,7 @@ func (rt *Runtime) doResponse(r *hooks.Response) {
 	hdr = nil
 	reserved = rt.trimKept(reserved, env, commit.bytes())
 	handed = true
-	written = rt.writeBody(env, fb, hooks.MetaResponse, func(inserted bool) {
+	written = rt.writeBody(r.RequestID, env, fb, hooks.MetaResponse, func(inserted bool) {
 		if inserted && commit != nil {
 			rt.prefix.ResponseCommitted(commit.beginKey, commit.key, commit.index, commit.ids, commit.execSession, commit.responseID)
 		}
@@ -571,7 +589,7 @@ func (rt *Runtime) writeCompletion(d *hooks.Done, cs hooks.CompletionState) {
 		rt.opts.Engine.Metadata.Release(charged)
 		return
 	}
-	rt.enqueue(env, nil, nil, 0, 0, charged)
+	rt.enqueue(d.Req.RequestID, env, nil, nil, 0, 0, charged)
 }
 
 // overflowResponse queues the metadata-only response of a stream that lost its header-init or every
@@ -592,7 +610,7 @@ func (rt *Runtime) overflowResponse(d *hooks.Done, index uint32) bool {
 	if n > EnvelopeMax || !e.ChargeMeta(hooks.MetaResponse, n) {
 		return false
 	}
-	return rt.enqueue(env, nil, nil, 0, 0, n)
+	return rt.enqueue(d.Req.RequestID, env, nil, nil, 0, 0, n)
 }
 
 // ---- writer ----

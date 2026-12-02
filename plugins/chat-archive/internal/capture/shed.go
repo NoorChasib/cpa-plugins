@@ -104,7 +104,7 @@ func (rt *Runtime) Shedding() bool { return rt.shedding.Load() }
 // are charged to the metadata budget at kind's admission tier; when the budget refuses them the
 // envelope is queued without a fallback (counted fallback_refused): it is then written with its body
 // whatever the shed, since its bytes are inside the content pool already. Returns as write.
-func (rt *Runtime) writeBody(env outbox.NewEnvelope, fb *outbox.NewEnvelope, kind hooks.MetaKind, commit func(bool), release func(), carried, extra int64) bool {
+func (rt *Runtime) writeBody(rid string, env outbox.NewEnvelope, fb *outbox.NewEnvelope, kind hooks.MetaKind, commit func(bool), release func(), carried, extra int64) bool {
 	var n int64
 	if fb != nil {
 		n = retainedBytes(*fb, 0)
@@ -113,5 +113,5 @@ func (rt *Runtime) writeBody(env outbox.NewEnvelope, fb *outbox.NewEnvelope, kin
 			fb, n = nil, 0
 		}
 	}
-	return rt.enqueueReq(env, fb, n, commit, release, carried, extra, n)
+	return rt.enqueueReq(rid, env, fb, n, commit, release, carried, extra, n)
 }

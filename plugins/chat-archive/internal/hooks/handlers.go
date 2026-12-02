@@ -128,12 +128,17 @@ func (e *Engine) BeforeAuth(raw []byte) []byte {
 	}
 	b.Req.Body = body
 	b.Req.BodyLen = len(body)
-	e.With(req.RequestID, false, func(en *Entry) { en.Pending++ })
+	e.With(req.RequestID, false, func(en *Entry) { en.Pending++; en.BeginsOpen++ })
 	select {
 	case e.Handoff <- Work{Begin: b}:
 		e.record(HookBeforeAuth, 0, len(body), "")
 	default:
-		e.With(req.RequestID, false, func(en *Entry) { en.Pending-- })
+		e.With(req.RequestID, false, func(en *Entry) {
+			en.Pending--
+			if en.BeginsOpen > 0 {
+				en.BeginsOpen--
+			}
+		})
 		e.Pool.Release(need)
 		b.Req.Body, b.Reserved = nil, 0
 		e.Stats.Drop("handoff_full")
@@ -144,14 +149,32 @@ func (e *Engine) BeforeAuth(raw []byte) []byte {
 }
 
 // metaBegin queues a metadata-only begin. It is charged to the metadata budget first (begins are
-// refused from 87.5%); a refused begin is reported by its completion as begin_written=false.
+// refused from 87.5%); a refused begin is reported by its completion as begin_written=false. An admitted
+// begin is open (Entry.BeginsOpen) from just before its send until capture queues or drops it; a begin
+// the budget refuses never opens, so it holds none of the exchange's other records.
 func (e *Engine) metaBegin(b *Begin, reason string) {
 	b.MetaOnly = reason
 	if reason == "" {
 		b.MetaOnly = "metadata"
 	}
 	b.Req.Body = nil
-	e.sendControl(Control{Begin: b}, MetaBegin, BeginCharge(b))
+	n := BeginCharge(b)
+	if !e.ChargeMeta(MetaBegin, n) {
+		return
+	}
+	rid := b.Req.RequestID
+	e.With(rid, false, func(en *Entry) { en.BeginsOpen++ })
+	select {
+	case e.Control <- Control{Begin: b, Charge: n}:
+	default:
+		e.With(rid, false, func(en *Entry) {
+			if en.BeginsOpen > 0 {
+				en.BeginsOpen--
+			}
+		})
+		e.Metadata.Release(n)
+		e.Stats.Drop("control_full")
+	}
 }
 
 // sendControl charges a Control item of kind k to the metadata budget and makes its non-blocking
