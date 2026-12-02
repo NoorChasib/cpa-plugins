@@ -41,28 +41,20 @@ func newSvcRig(t *testing.T, workers int) *svcRig {
 	}
 	t.Cleanup(func() { ob.Close() })
 	m, _ := mask.New(mask.Config{})
-	rt := &Runtime{opts: Options{Engine: e, Outbox: ob, Workers: workers, Masker: NewMaskerHolder(m, 0, 1<<20)}, prefix: NewPrefixMap(),
-		writes: make(chan writeReq, 1024)}
+	rt := &Runtime{opts: Options{Engine: e, Outbox: ob, Workers: workers, Masker: NewMaskerHolder(m, 0, 1<<20)}, prefix: NewPrefixMap()}
 	rt.initContexts()
 	s := &svcRig{e: e, rt: rt, stop: make(chan struct{})}
 	s.done.Add(1)
-	go func() {
-		defer s.done.Done()
-		for {
-			select {
-			case w := <-rt.writes:
-				s.mu.Lock()
-				s.outs = append(s.outs, time.Now())
-				s.mu.Unlock()
-				rt.finished(w)
-				if w.commit != nil {
-					w.commit(true)
-				}
-			case <-s.stop:
-				return
-			}
+	pumped := pumpWrites(rt, s.stop, func(w writeReq) {
+		s.mu.Lock()
+		s.outs = append(s.outs, time.Now())
+		s.mu.Unlock()
+		rt.finished(w)
+		if w.commit != nil {
+			w.commit(true)
 		}
-	}()
+	})
+	go func() { defer s.done.Done(); <-pumped }()
 	for i := 0; i < workers; i++ {
 		safego.Loop(rt.runCtx, &rt.wg, "worker", e.Stats.Panic, rt.worker)
 	}

@@ -35,11 +35,19 @@ const (
 	StreamPerStream   = 64 << 20
 	UsageQueueEntries = 16384
 	UsageQueueBytes   = 32 << 20
-	ControlEntries    = 4096
-	HandoffEntries    = 256
-	StreamEntries     = 8192
+	// Queue depths (plugin 0.1.7; 0.1.6 had 4,096, 256 and 8,192). The Control queue is also bounded
+	// by bytes, through the metadata budget (metabudget.go).
+	ControlEntries    = 16384
+	HandoffEntries    = 1024
+	StreamEntries     = 32768
 	IdleAfter         = 2 * time.Hour
 	BodyReserveFactor = 4
+	// UsageExtrasPermille is the usage budget's share, in thousandths, up to which a usage record keeps
+	// its failure body and response headers; a bare record may use all of it.
+	UsageExtrasPermille = 500
+	// RequestPoolPermille is the content pool's share, in thousandths, that request bodies may reserve;
+	// response bodies and stream chunks may use all of it.
+	RequestPoolPermille = 875
 	// TombstoneTTL is how long the numbering of a closed RequestID is kept (its tombstone), so a
 	// lifecycle that CPA starts later under the same RequestID continues it.
 	TombstoneTTL = 10 * time.Minute
@@ -90,6 +98,25 @@ func (p *Pool) TryReserve(n int64) bool {
 	for {
 		u := p.used.Load()
 		if u+n > p.cap {
+			return false
+		}
+		if p.used.CompareAndSwap(u, u+n) {
+			return true
+		}
+	}
+}
+
+// TryReserveRequest takes n bytes for a request body if the pool stays within RequestPoolPermille of
+// its capacity. A request body mostly resends history that the next request carries again; a
+// response body is the only copy of the model's output, so it may use the rest.
+func (p *Pool) TryReserveRequest(n int64) bool {
+	if n < 0 {
+		return false
+	}
+	limit := p.cap * RequestPoolPermille / 1000
+	for {
+		u := p.used.Load()
+		if u+n > limit {
 			return false
 		}
 		if p.used.CompareAndSwap(u, u+n) {
@@ -244,14 +271,21 @@ type Done struct {
 	Req          protocol.Completion
 	ChunksQueued uint64
 	ObservedAt   time.Time
+	// Charge is the metadata-budget bytes the completion holds once the sequencer took it from the
+	// Control queue (its hook's charge): it travels with the completion while the sequencer or the
+	// entry (Deferred) holds it, and moves to its envelope when it is written, or is returned when the
+	// completion is dropped.
+	Charge int64
 }
 
-// Control is one Control item: exactly one field set.
+// Control is one Control item: exactly one field set. Charge is what its hook took from the metadata
+// budget for it; whoever consumes or drops the item owns the charge.
 type Control struct {
 	Begin    *Begin
 	Attempt  *Attempt
 	Done     *Done
 	Response *Response // metadata-only response
+	Charge   int64
 }
 
 // StreamItem is one stream event for the stream goroutine.
@@ -351,9 +385,10 @@ const numShards = 64
 
 // Engine is the hook side of one plugin instance.
 type Engine struct {
-	Stats   *Stats
-	Pool    *Pool
-	Fixture *fixture.Recorder
+	Stats    *Stats
+	Pool     *Pool
+	Metadata *MetaBudget
+	Fixture  *fixture.Recorder
 
 	Handoff chan Work
 	Control chan Control
@@ -383,14 +418,15 @@ type Engine struct {
 // NewEngine creates the engine and its never-closed channels.
 func NewEngine() *Engine {
 	e := &Engine{
-		Stats:   NewStats(),
-		Pool:    NewPool(PoolBytes, StreamTotalBytes),
-		Fixture: &fixture.Recorder{},
-		Handoff: make(chan Work, HandoffEntries),
-		Control: make(chan Control, ControlEntries),
-		Stream:  make(chan StreamItem, StreamEntries),
-		Usage:   make(chan UsageItem, UsageQueueEntries),
-		Now:     time.Now,
+		Stats:    NewStats(),
+		Pool:     NewPool(PoolBytes, StreamTotalBytes),
+		Metadata: NewMetaBudget(MetadataBytes),
+		Fixture:  &fixture.Recorder{},
+		Handoff:  make(chan Work, HandoffEntries),
+		Control:  make(chan Control, ControlEntries),
+		Stream:   make(chan StreamItem, StreamEntries),
+		Usage:    make(chan UsageItem, UsageQueueEntries),
+		Now:      time.Now,
 	}
 	for i := range e.shards {
 		e.shards[i].m = map[string]*Entry{}
@@ -746,8 +782,19 @@ func closedOf(en *Entry, now int64) *closedRID {
 
 // close deletes rid's entry and leaves its tombstone. The caller holds s.mu.
 func (e *Engine) closeEntry(s *shard, rid string, en *Entry, now int64) {
+	e.releaseDeferred(en)
 	delete(s.m, rid)
 	e.putClosed(s, rid, closedOf(en, now))
+}
+
+// releaseDeferred returns the metadata charge of completions an entry still defers when it is
+// dropped: they are never written.
+func (e *Engine) releaseDeferred(en *Entry) {
+	for _, d := range en.Deferred {
+		e.Metadata.Release(d.Charge)
+		d.Charge = 0
+	}
+	en.Deferred = nil
 }
 
 // noteHook records a synchronous hook's start in the entry's lifecycle evidence.
@@ -785,6 +832,9 @@ func (e *Engine) evidence(en *Entry, it *StreamItem) {
 func (e *Engine) Delete(rid string) {
 	s := e.shard(rid)
 	s.mu.Lock()
+	if en := s.m[rid]; en != nil {
+		e.releaseDeferred(en)
+	}
 	delete(s.m, rid)
 	s.mu.Unlock()
 }
@@ -1076,3 +1126,14 @@ func (e *Engine) ChunksProcessed(rid string, queued uint64) bool {
 
 // UsageDequeued returns a usage item's bytes to the usage queue byte bound.
 func (e *Engine) UsageDequeued(n int64) { e.usageBytes.Add(-n) }
+
+// UsageCharge adds n bytes to the usage budget without a limit: what an admitted usage record's
+// envelope keeps beyond its hook's charge, so a queued record's bytes stay in its own class.
+func (e *Engine) UsageCharge(n int64) {
+	if n > 0 {
+		e.usageBytes.Add(n)
+	}
+}
+
+// UsageBytes returns the usage budget's bytes now.
+func (e *Engine) UsageBytes() int64 { return e.usageBytes.Load() }

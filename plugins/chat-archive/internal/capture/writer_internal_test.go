@@ -42,8 +42,7 @@ func writerRuntime(t *testing.T, write func(ctx context.Context, envs []outbox.N
 	}
 	t.Cleanup(func() { ob.Close() })
 	m, _ := mask.New(mask.Config{})
-	rt := &Runtime{opts: Options{Engine: e, Outbox: ob, Workers: 1, Masker: NewMaskerHolder(m, 0, 1<<20)}, prefix: NewPrefixMap(),
-		writes: make(chan writeReq, WriteQueueEntries)}
+	rt := &Runtime{opts: Options{Engine: e, Outbox: ob, Workers: 1, Masker: NewMaskerHolder(m, 0, 1<<20)}, prefix: NewPrefixMap()}
 	rt.initContexts()
 	rt.obWrite = func(ctx context.Context, envs []outbox.NewEnvelope) (outbox.WriteResult, error) {
 		return write(ctx, envs, ob.Write)

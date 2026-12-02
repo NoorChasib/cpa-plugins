@@ -179,10 +179,10 @@ func TestStallR1PoolSustain(t *testing.T) {
 			release()
 			stored, offered := r.settleR1()
 			_, _, rt := r.h.Plugin.Runtime()
-			holdPeak, queuePeak := r1Gauges(rt)
+			metaPeak, queuePeak := r1Gauges(rt)
 			res := r.result(h, 0)
-			t.Logf("rate_mib_per_min=%.1f stall_sustained=%v ended_by=%s pool_at_end_mib=%.1f pool_peak_mib=%.1f hold_peak_kib=%d queue_peak=%d offered=%d stored=%d dropped=%v %s",
-				rate, sustained.Round(100*time.Millisecond), reason, float64(poolAtShed)/(1<<20), float64(res.PeakPool)/(1<<20), holdPeak/1024, queuePeak,
+			t.Logf("rate_mib_per_min=%.1f stall_sustained=%v ended_by=%s pool_at_end_mib=%.1f pool_peak_mib=%.1f metadata_peak_kib=%d queue_peak=%d offered=%d stored=%d dropped=%v %s",
+				rate, sustained.Round(100*time.Millisecond), reason, float64(poolAtShed)/(1<<20), float64(res.PeakPool)/(1<<20), metaPeak/1024, queuePeak,
 				offered, stored, res.Dropped, load.summary())
 			if stored != offered {
 				t.Fatalf("lost %d of %d envelopes (whole envelopes, not shed bodies), dropped %v", offered-stored, offered, res.Dropped)

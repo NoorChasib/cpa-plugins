@@ -95,7 +95,7 @@ func TestStopDrainCountsQueuedChunksEach(t *testing.T) {
 	r.streams = nil
 	r.beginsWritten(rid)
 	before := r.e.Stats.Dropped()["stopped"]
-	r.rt.drainChannels(time.Now())
+	r.rt.drainChannels()
 	if got := r.e.Stats.Dropped()["stopped"] - before; got != uint64(n) || n < 4 {
 		t.Fatalf("drained %d stream items of one response, counted stopped %d", n, got)
 	}

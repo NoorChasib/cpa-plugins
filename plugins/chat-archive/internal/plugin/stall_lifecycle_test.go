@@ -56,7 +56,9 @@ func steadyPool(t *testing.T, r *stallRun) int64 {
 // two are never added); and a stream response, once its terminal event arrives, at what its
 // envelope retains, with its chunk reservation returned. The stream's decoded headers are charged
 // once, from its first response's handoff until its completion retires the stream: after the
-// release only that charge is left, and the completion returns it.
+// release only that charge is left, and the completion returns it. A small request body's envelope
+// retains more than its 4 × reservation, which is topped up from the pool to what the envelope
+// retains (plugin 0.1.7; 0.1.6 charged the rest to its hold budget).
 func TestStallHarnessPoolChargesEveryBodyClass(t *testing.T) {
 	r := newStallRun(t)
 	e := r.h.Plugin.Engine()
@@ -82,6 +84,10 @@ func TestStallHarnessPoolChargesEveryBodyClass(t *testing.T) {
 	open := []byte(`{"type":"response.create","input":"synthetic"}`)
 	r.hook(protocol.MethodRequestInterceptBefore, plugintest.BeforeAuth("pool-ws", "openai-response", open, nil, ws))
 	r.hook(protocol.MethodRequestInterceptAfter, plugintest.AfterAuth("pool-ws"))
+	openBegin := steadyPool(t, r) - base - nonStream
+	if lo := 4 * b64Len(len(open)); openBegin < lo || openBegin > lo+8192 {
+		t.Fatalf("a small begin charged %d bytes, want its 4 × reservation %d topped up to what its envelope retains", openBegin, lo)
+	}
 	r.hook(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk("pool-ws", "openai-response", -1, nil, ws))
 	events := wsTurn("resp_pool", "", "pool-ws "+text)
 	var chunkBytes int64
@@ -89,12 +95,12 @@ func TestStallHarnessPoolChargesEveryBodyClass(t *testing.T) {
 		r.hook(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk("pool-ws", "openai-response", i, c, ws))
 		chunkBytes += b64Len(len(c))
 	}
-	openStream := steadyPool(t, r) - base - nonStream - 4*b64Len(len(open))
+	openStream := steadyPool(t, r) - base - nonStream - openBegin
 	if s := e.Pool.StreamUsed(); s != chunkBytes || openStream != chunkBytes {
 		t.Fatalf("open stream: stream part %d, pool delta %d, want both = chunk bytes %d (the stream part is inside Pool.Used)", s, openStream, chunkBytes)
 	}
 	r.hook(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk("pool-ws", "openai-response", 2, events[2], ws))
-	ended := steadyPool(t, r) - base - nonStream - 4*b64Len(len(open))
+	ended := steadyPool(t, r) - base - nonStream - openBegin
 	if s := e.Pool.StreamUsed(); s != 0 || ended < int64(len(text)) || ended > int64(len(text)+len(text)/8+4096) {
 		t.Fatalf("ended stream: stream part %d (want 0), pool delta %d (want what the response envelope retains, %d to %d)",
 			s, ended, len(text), len(text)+len(text)/8+4096)

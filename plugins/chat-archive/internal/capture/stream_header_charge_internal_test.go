@@ -21,12 +21,11 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/safego"
 )
 
-// streamHeaderRig is a runtime with no worker and no writer goroutine and an unbuffered write channel:
-// a worker the test starts waits in rt.write until the test takes its envelope.
+// streamHeaderRig is a runtime with no worker and no writer goroutine: a worker the test starts
+// queues its envelope, which stays queued (with its budgets) until the test takes it.
 func streamHeaderRig(t *testing.T) (*Runtime, *hooks.Engine) {
 	t.Helper()
-	rt, e := holdRuntime(t, HoldBytes, 1)
-	rt.writes = make(chan writeReq)
+	rt, e := queueRuntime(t, 1)
 	e.SetConfig(&hooks.Config{Configured: true, Capture: "full", MaxRPC: protocol.MaxRPCDefault})
 	e.Start()
 	return rt, e
@@ -89,7 +88,8 @@ func handedOff(t *testing.T, e *hooks.Engine, hb int64) (rs [2]*hooks.Response, 
 }
 
 // blockedWorkers runs a worker for each response and waits until both trimmed their reservations and
-// wait in rt.write. The headers must still be charged: the segment holds the same map.
+// queued their envelopes, which the stalled writer does not take. The headers must still be charged:
+// the segment holds the same map.
 func blockedWorkers(t *testing.T, rt *Runtime, e *hooks.Engine, rs [2]*hooks.Response, bodies, hb int64) (done chan struct{}, blocked int64) {
 	t.Helper()
 	done = make(chan struct{}, 2)
@@ -99,7 +99,7 @@ func blockedWorkers(t *testing.T, rt *Runtime, e *hooks.Engine, rs [2]*hooks.Res
 	waitUntil(t, "both reservations trimmed", 10*time.Second, func() bool { return e.Pool.Used() < hb+bodies/2 })
 	blocked = e.Pool.Used()
 	if blocked < hb {
-		t.Fatalf("pool %d with both workers waiting in rt.write, below the header charge %d the open segment still holds", blocked, hb)
+		t.Fatalf("pool %d with both envelopes queued, below the header charge %d the open segment still holds", blocked, hb)
 	}
 	return done, blocked
 }
@@ -112,23 +112,12 @@ func freedWithin(freed *atomic.Int32, want int32, d time.Duration) int32 {
 	return freed.Load()
 }
 
-// releaseWorkers takes every envelope the workers (and a deferred completion) offer until both
-// workers returned, then checks that the pool and the hold are back at 0.
+// releaseWorkers takes every envelope the workers (and a deferred completion) queued until both
+// workers returned, then checks that the pool and the metadata budget are back at 0.
 func releaseWorkers(t *testing.T, rt *Runtime, e *hooks.Engine, done chan struct{}) {
 	t.Helper()
 	stop := make(chan struct{})
-	pumped := make(chan struct{})
-	go func() {
-		defer close(pumped)
-		for {
-			select {
-			case w := <-rt.writes:
-				rt.finished(w)
-			case <-stop:
-				return
-			}
-		}
-	}()
+	pumped := pumpWrites(rt, stop, rt.finished)
 	for range 2 {
 		<-done
 	}
@@ -139,7 +128,7 @@ func releaseWorkers(t *testing.T, rt *Runtime, e *hooks.Engine, done chan struct
 }
 
 // TestStreamHeaderChargeHeldUntilSegmentRetired: the writer is stalled with two trimmed responses of
-// one segment waiting in rt.write. The segment's 16 MiB of header values stay charged while it waits
+// one segment queued. The segment's 16 MiB of header values stay charged while it waits
 // for its completion, and are returned exactly once when the segment is retired (completion, stop,
 // stream goroutine exit) or, when the responses are still queued, when the stop drains them.
 func TestStreamHeaderChargeHeldUntilSegmentRetired(t *testing.T) {
@@ -184,7 +173,7 @@ func TestStreamHeaderChargeHeldUntilSegmentRetired(t *testing.T) {
 		done, blocked := blockedWorkers(t, rt, e, rs, bodies, hb)
 		rs = [2]*hooks.Response{}
 		rt.finishStreams(sq) // a stop's drain writes the open segment and retires it
-		rt.drainChannels(time.Now())
+		rt.drainChannels()
 		settle(t, &freed, e, blocked-hb, "the stop retired the segment")
 		releaseWorkers(t, rt, e, done)
 	})
@@ -201,22 +190,15 @@ func TestStreamHeaderChargeHeldUntilSegmentRetired(t *testing.T) {
 			t.Fatalf("%d header values freed while queued responses still hold them", got)
 		}
 		first := (<-e.Handoff).Response
-		pumped := make(chan struct{})
-		go func() {
-			defer close(pumped)
-			select {
-			case w := <-rt.writes:
-				rt.finished(w)
-			case <-rt.drainCtx.Done():
-			}
-		}()
-		rt.doResponse(first)
-		<-pumped
+		rt.doResponse(first) // past the drain bound its split is cut (stopped): nothing may be queued
+		if r, ok := popOne(rt); ok {
+			rt.finished(r)
+		}
 		first = nil
 		if used := e.Pool.Used(); used < hb {
 			t.Fatalf("pool %d after the first queued response finished, below the header charge %d the second still holds", used, hb)
 		}
-		rt.drainChannels(time.Now())
+		rt.drainChannels()
 		settle(t, freed, e, 0, "the drain returned the last queued response")
 		balanced(t, rt, e)
 	}

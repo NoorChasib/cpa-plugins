@@ -11,13 +11,13 @@ import (
 	"testing"
 )
 
-// TestBurstOverHandoffShedsBodies: Handoff holds 256 entries. A burst of 300 small body-bearing
-// before-auth calls, which fits W's 400-envelope burst and its byte terms, sheds the bodies of the
-// 44 that find Handoff full while no worker has dequeued yet (handoff_full). Their envelopes are
-// kept as metadata-only begins on Control, and their pool reservations are returned.
+// TestBurstOverHandoffShedsBodies: Handoff holds HandoffEntries (256 in 0.1.5 and 0.1.6, 1,024 since
+// 0.1.7). A burst of 44 more small body-bearing before-auth calls sheds the bodies of the 44 that find
+// Handoff full while no worker has dequeued yet (handoff_full). Their envelopes are kept as
+// metadata-only begins on Control, and their pool reservations are returned.
 func TestBurstOverHandoffShedsBodies(t *testing.T) {
 	e := running(t, "full")
-	const burst = 300
+	const burst = HandoffEntries + 44
 	for i := 0; i < burst; i++ {
 		e.BeforeAuth(rpc(map[string]any{"RequestID": fmt.Sprintf("burst-%d", i), "SourceFormat": "claude",
 			"Body": []byte(`{"synthetic":` + fmt.Sprint(i) + `}`)}))

@@ -38,7 +38,7 @@ func TestBrotliWindowAtFullPoolCounted(t *testing.T) {
 		dropped string
 	}{{"empty_pool", 0, ""}, {"full_pool", hooks.PoolBytes - 40<<20, wire.DroppedBodyBudget}} {
 		t.Run(c.name, func(t *testing.T) {
-			rt, e := holdRuntime(t, HoldBytes, 1)
+			rt, e := queueRuntime(t, 1)
 			if c.used > 0 && !e.Pool.TryReserve(c.used) {
 				t.Fatal("pre-reserve")
 			}
@@ -47,7 +47,7 @@ func TestBrotliWindowAtFullPoolCounted(t *testing.T) {
 			r := &hooks.Response{RequestID: "br-1", SourceFormat: "claude", StatusCode: 200, Body: body, ContentType: "application/json",
 				ContentEncoding: "br", ObservedAt: time.Now(), Reserved: need}
 			rt.doResponse(r)
-			got := <-rt.writes
+			got := takeWrite(t, rt)
 			var er wire.ExchangeResponse
 			if err := json.Unmarshal(got.env.Body, &er); err != nil {
 				t.Fatal(err)
@@ -63,13 +63,17 @@ func TestBrotliWindowAtFullPoolCounted(t *testing.T) {
 	}
 }
 
-// TestHoldFullShedsUpstreamCounted: with the writer stalled and a small hold budget full of
-// metadata-only begins (each keeps a 10 KiB model name that no other budget charges), the stream
-// goroutine blocks in rt.write, the Control queue fills, and later begins are counted control_full
-// at the hooks. When the writer resumes, every queued begin is written: written plus counted equals
-// offered, and the hold never passed its budget.
-func TestHoldFullShedsUpstreamCounted(t *testing.T) {
-	rt, e := holdRuntime(t, 2<<20, 1)
+// TestMetadataFullShedsUpstreamCounted: with the writer stalled and a small metadata budget full of
+// metadata-only begins (each keeps a 10 KiB model name), nothing waits: the sequencer queues every
+// admitted begin, and the begins past the budget's 87.5% tier are refused at the hook and counted
+// metadata_budget (and metadata_budget.begin). When the writer resumes, every queued begin is written:
+// written plus counted equals offered, and the budget never passed its capacity by more than one
+// begin's estimate error. (0.1.6's hold budget blocked the sequencer here and the hooks counted
+// control_full.)
+func TestMetadataFullShedsUpstreamCounted(t *testing.T) {
+	rt, e := queueRuntime(t, 1)
+	const capBytes = 2 << 20
+	e.Metadata = hooks.NewMetaBudget(capBytes)
 	gate := make(chan struct{})
 	var blocked atomic.Bool
 	rt.obWrite = func(ctx context.Context, envs []outbox.NewEnvelope) (outbox.WriteResult, error) {
@@ -83,18 +87,19 @@ func TestHoldFullShedsUpstreamCounted(t *testing.T) {
 	safego.Loop(rt.seqCtx, &rt.seqWG, "stream", e.Stats.Panic, rt.sequencer)
 	safego.Loop(rt.writerCtx, &rt.writerWG, "writer", e.Stats.Panic, rt.writer)
 	t.Cleanup(func() { rt.StopBy(time.Now().Add(2 * time.Second)) })
-	n := hooks.ControlEntries + 600
+	n := 1000
 	model := strings.Repeat("m", 10<<10)
 	for i := 0; i < n; i++ {
 		e.BeforeAuth(rpcJSON(map[string]any{"RequestID": fmt.Sprintf("full-%d", i), "SourceFormat": "claude", "Model": model}))
 	}
 	waitUntil(t, "the writer stalled", 2*time.Second, blocked.Load)
-	if now, peak := rt.HoldBytes(); now > 2<<20 || peak > 2<<20 {
-		t.Fatalf("hold %d (peak %d) over its 2 MiB budget", now, peak)
+	waitUntil(t, "the control queue drained", 10*time.Second, func() bool { return len(e.Control) == 0 })
+	lost := int(e.Stats.Dropped()["metadata_budget"])
+	if now, peak := rt.MetadataBytes(); peak > capBytes+16<<10 || now > peak {
+		t.Fatalf("metadata budget %d (peak %d) over its %d bytes", now, peak, capBytes)
 	}
-	lost := int(e.Stats.Dropped()["control_full"])
-	if lost == 0 {
-		t.Fatal("no begin was counted with the writer stalled and the hold full")
+	if lost == 0 || int(e.Stats.Other()["metadata_budget.begin"]) != lost || e.Stats.Dropped()["control_full"] != 0 {
+		t.Fatalf("metadata_budget %d, by kind %v, control_full %d: want begins refused by the budget only", lost, e.Stats.Other(), e.Stats.Dropped()["control_full"])
 	}
 	close(gate)
 	ob := rt.opts.Outbox
@@ -108,10 +113,12 @@ func TestHoldFullShedsUpstreamCounted(t *testing.T) {
 		}
 		return begins+lost == n
 	})
-	if d := e.Stats.Dropped(); d["disk_hard"] != 0 || d["stopped"] != 0 || d["hold_oversize"] != 0 || int(d["control_full"]) != lost {
+	if d := nonZero(e.Stats.Dropped()); len(d) != 1 || int(d["metadata_budget"]) != lost {
 		t.Fatalf("dropped %v", d)
 	}
-	t.Logf("offered %d metadata begins: written %d, control_full %d", n, begins, lost)
+	waitUntil(t, "the metadata budget returned", 5*time.Second, func() bool { return e.Metadata.Used() == 0 })
+	_, peak := rt.MetadataBytes()
+	t.Logf("offered %d metadata begins: written %d, metadata_budget %d, budget peak %d of %d", n, begins, lost, peak, capBytes)
 }
 
 func rpcJSON(v map[string]any) []byte {
