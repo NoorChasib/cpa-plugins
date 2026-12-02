@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
-VERSION ?= 0.1.6
+VERSION ?= 0.1.7
 DIST ?= dist
 GO ?= go
 PYTHON ?= python3
