@@ -71,7 +71,7 @@ func queueBody(t *testing.T, rt *Runtime, env outbox.NewEnvelope, fb *outbox.New
 	if !rt.opts.Engine.Pool.TryReserve(n) {
 		t.Fatal("pool refused a test body")
 	}
-	if !rt.writeBody(env, fb, kind, commit, rt.poolRelease(n), n, 0) {
+	if !rt.writeBody("", env, fb, kind, commit, rt.poolRelease(n), n, 0) {
 		t.Fatalf("%s not queued", env.Key)
 	}
 }

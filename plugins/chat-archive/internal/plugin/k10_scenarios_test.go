@@ -709,8 +709,8 @@ func k10S8(t *testing.T) {
 			counted := r.k10Counted()
 			dropped := nonZero(e.Stats.Dropped())
 			ord := r.checkOrder()
-			t.Logf("S8 %s %s: stop=%v budget=%v head_age_at_stop=%v offered=%d stored=%d counted=%d missing=%v rows=%d response_before_begin=%d/%d dropped=%v carry_rows=%d %s %s",
-				c.base, c.op, took.Round(time.Millisecond), budget, backlog.Round(time.Millisecond), offered, stored, counted, r.missing(), ord.rows, ord.respFirst, ord.exchanges,
+			t.Logf("S8 %s %s: stop=%v budget=%v head_age_at_stop=%v offered=%d stored=%d counted=%d missing=%v rows=%d response_before_begin=%d/%d attempt_before_begin=%d dropped=%v carry_rows=%d %s %s",
+				c.base, c.op, took.Round(time.Millisecond), budget, backlog.Round(time.Millisecond), offered, stored, counted, r.missing(), ord.rows, ord.respFirst, ord.exchanges, ord.attemptFirst,
 				dropped, carried.Load(), r.checkHooks(), r.checkMemory())
 			if limit := budget + plugin.StopCloseMargin + time.Second; took > limit {
 				t.Fatalf("S8: the %s took %v, over %v", c.op, took, limit)

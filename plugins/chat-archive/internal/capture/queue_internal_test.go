@@ -123,7 +123,7 @@ func TestWriteOverCeilingCounted(t *testing.T) {
 	if !e.Metadata.TryCharge(hooks.MetaBegin, 4096) {
 		t.Fatal("charge")
 	}
-	if rt.enqueue(env, nil, func() { released.Store(true) }, 1<<20, 0, 4096) {
+	if rt.enqueue("", env, nil, func() { released.Store(true) }, 1<<20, 0, 4096) {
 		t.Fatal("an envelope over the ceiling was queued")
 	}
 	if e.Stats.Dropped()["hold_oversize"] != 1 || !released.Load() || queued(rt) != 0 {

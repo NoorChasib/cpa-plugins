@@ -349,10 +349,14 @@ type Entry struct {
 	NextOrdinal    uint32
 	NextResponse   uint32
 	Pending        int32 // Handoff items not yet finished by a worker
-	BeginWritten   bool
-	Responses      uint32
-	Deferred       []*Done // completions waiting for Pending to reach 0
-	ChunksQueued   uint64  // stream items the hooks queued (header-inits included)
+	// BeginsOpen counts the begins admitted to a hook queue (Handoff or Control) that capture has
+	// not yet queued for the writer or dropped (BeginQueued). Capture holds the RequestID's other
+	// records while it is non-zero, so a begin is always queued before them (the order gate).
+	BeginsOpen   uint32
+	BeginWritten bool
+	Responses    uint32
+	Deferred     []*Done // completions waiting for Pending to reach 0
+	ChunksQueued uint64  // stream items the hooks queued (header-inits included)
 	// ChunksDone counts the queued stream items the stream goroutine processed or a stop drained.
 	// It lives here, not in the stream goroutine's accumulator, so it survives a runtime restart
 	// or a stream-goroutine panic restart: a completion waits for ChunksDone to reach its
@@ -954,6 +958,34 @@ func (e *Engine) WorkDone(rid string, begin, written bool) []*Done {
 	})
 	sort.SliceStable(d, func(i, j int) bool { return d[i].Req.StartedAt.Before(d[j].Req.StartedAt) })
 	return d
+}
+
+// BeginsOpen returns how many of rid's admitted begins capture has not yet queued for the writer or
+// dropped (0 for a RequestID with no live entry).
+func (e *Engine) BeginsOpen(rid string) uint32 {
+	s := e.shard(rid)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if en := s.m[rid]; en != nil {
+		return en.BeginsOpen
+	}
+	return 0
+}
+
+// BeginQueued ends one of rid's open begins: capture queued it for the writer, or dropped it after its
+// hook admitted it. It returns how many are still open.
+func (e *Engine) BeginQueued(rid string) uint32 {
+	s := e.shard(rid)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	en := s.m[rid]
+	if en == nil {
+		return 0
+	}
+	if en.BeginsOpen > 0 {
+		en.BeginsOpen--
+	}
+	return en.BeginsOpen
 }
 
 // NoteWritten records a begin or response written outside the Handoff path (metadata-only).

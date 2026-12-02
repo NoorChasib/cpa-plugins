@@ -160,6 +160,7 @@ func (rt *Runtime) sequencer(ctx context.Context) {
 				rt.evalPending(sq, rid, false)
 			}
 			rt.sweepAccs(sq, e.Now().Add(-hooks.IdleAfter))
+			rt.releaseClosed()
 		}
 		rt.activeStreams.Store(int64(len(sq.accs)))
 	}
@@ -388,23 +389,27 @@ func (rt *Runtime) onControl(sq *seqState, c hooks.Control) {
 	// until it is written (writeCompletion) or dropped (releasePend, Engine.releaseDeferred).
 	case c.Attempt != nil:
 		if env, err := rt.buildAttempt(c.Attempt); err == nil {
-			rt.enqueue(env, nil, nil, 0, 0, c.Charge)
+			rt.enqueue(c.Attempt.Req.RequestID, env, nil, nil, 0, 0, c.Charge)
 		} else {
 			e.Metadata.Release(c.Charge)
 		}
 	case c.Begin != nil:
-		ms := rt.opts.Masker.Get()
-		kept, hints, _ := headers.FilterRequest(c.Begin.Req.Headers, ms.Masker, rt.opts.HMACKeyID, rt.opts.HMACKey)
-		if env, _, err := rt.buildBegin(c.Begin, splitResult{dropped: c.Begin.MetaOnly}, kept, hints); err == nil {
-			if rt.enqueue(env, nil, nil, 0, 0, c.Charge) {
-				e.NoteWritten(c.Begin.Req.RequestID, true)
+		rid := c.Begin.Req.RequestID
+		if rt.endBegin(rid, func() bool {
+			ms := rt.opts.Masker.Get()
+			kept, hints, _ := headers.FilterRequest(c.Begin.Req.Headers, ms.Masker, rt.opts.HMACKeyID, rt.opts.HMACKey)
+			env, _, err := rt.buildBegin(c.Begin, splitResult{dropped: c.Begin.MetaOnly}, kept, hints)
+			if err != nil {
+				e.Metadata.Release(c.Charge)
+				return false
 			}
-		} else {
-			e.Metadata.Release(c.Charge)
+			return rt.enqueue(rid, env, nil, nil, 0, 0, c.Charge)
+		}) {
+			e.NoteWritten(rid, true)
 		}
 	case c.Response != nil:
 		if env, _, _, err := rt.buildResponse(c.Response, splitResult{dropped: c.Response.MetaOnly}); err == nil {
-			if rt.enqueue(env, nil, nil, 0, 0, c.Charge) {
+			if rt.enqueue(c.Response.RequestID, env, nil, nil, 0, 0, c.Charge) {
 				e.NoteWritten(c.Response.RequestID, false)
 			}
 		} else {
@@ -684,7 +689,7 @@ func (rt *Runtime) metaResponse(r *hooks.Response, reason string) {
 	if n > EnvelopeMax {
 		n = 0 // enqueue counts it hold_oversize
 	}
-	if rt.enqueue(env, nil, nil, 0, 0, n) {
+	if rt.enqueue(r.RequestID, env, nil, nil, 0, 0, n) {
 		e.NoteWritten(r.RequestID, false)
 	}
 }
