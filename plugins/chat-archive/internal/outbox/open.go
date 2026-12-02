@@ -169,6 +169,12 @@ func prepare(path string) (*os.File, error) {
 	return lock, nil
 }
 
+// WriteCacheKiB is the write connection's page cache (SQLite's default is 2 MiB). A group of
+// full-history begins dirties more pages than 2 MiB holds, so SQLite spilled them to the WAL
+// mid-transaction and read them back. The cache lives in SQLite's allocator, outside the Go memory
+// limit. The DSN applies it to every connection the pool opens, not only the first.
+const WriteCacheKiB = 32 << 10
+
 func dsn(path string, read bool) string {
 	u := url.URL{Scheme: "file", Path: path}
 	q := url.Values{"mode": {"rw"}, "_busy_timeout": {"100"}, "_foreign_keys": {"on"}, "_synchronous": {"FULL"}}
@@ -176,6 +182,7 @@ func dsn(path string, read bool) string {
 		q.Set("_query_only", "true")
 	} else {
 		q.Set("_stmt_cache_size", "32")
+		q.Set("_cache_size", strconv.Itoa(-WriteCacheKiB)) // negative: KiB, not pages
 	}
 	u.RawQuery = q.Encode()
 	return u.String()

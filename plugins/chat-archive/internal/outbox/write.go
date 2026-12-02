@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -85,7 +86,8 @@ func (o *Outbox) compress(b []byte) ([]byte, int) {
 // Write queues envs in one transaction. Each envelope is inserted with INSERT … ON CONFLICT(key)
 // DO NOTHING against the partial unique index; seq comes from next_seq only for inserted rows, so a
 // skipped duplicate never leaves a gap. Pieces and refs are written only for inserted
-// envelopes; pieces over BlobThreshold go to fsynced blob files before the commit.
+// envelopes; pieces over BlobThreshold go to fsynced blob files before the commit. Each distinct
+// piece is resolved once per Write, however many envelopes carry it.
 func (o *Outbox) Write(ctx context.Context, envs []NewEnvelope) (WriteResult, error) {
 	var res WriteResult
 	if o.closed.Load() {
@@ -105,6 +107,7 @@ func (o *Outbox) Write(ctx context.Context, envs []NewEnvelope) (WriteResult, er
 	next := meta.NextSeq
 	var blobAdded int64
 	var newBlobs []string
+	seen := make(map[wire.Hash]struct{})
 	defer func() {
 		if err != nil {
 			for _, p := range newBlobs {
@@ -133,7 +136,7 @@ func (o *Outbox) Write(ctx context.Context, envs []NewEnvelope) (WriteResult, er
 		}
 		var added int64
 		var paths []string
-		added, paths, err = o.putPieces(ctx, tx, e.Pieces, now)
+		added, paths, err = o.putPieces(ctx, tx, e.Pieces, now, seen)
 		newBlobs = append(newBlobs, paths...)
 		if err != nil {
 			return res, err
@@ -167,18 +170,50 @@ func putRefs(ctx context.Context, tx *sql.Tx, seq uint64, refs []wire.Hash) erro
 	return nil
 }
 
-// putPieces inserts pieces not yet stored and refreshes last_ref_at of the others. It returns the
-// blob bytes added and the paths of blob files it created.
-func (o *Outbox) putPieces(ctx context.Context, tx *sql.Tx, pieces []canon.Piece, now int64) (int64, []string, error) {
+// RefRefresh is how stale a stored piece's last_ref_at must be before a write that carries the
+// piece again refreshes it. Rewriting last_ref_at on every reference rewrote every page of a
+// conversation's stored history for each full-history begin; refreshing at most hourly keeps those
+// pages clean. It is safe because a piece an envelope references is protected from GC and eviction
+// by its envelope_refs row, whatever its last_ref_at, and GC runs on the same single write
+// connection, so it never interleaves with a Write. The only effect is that an unreferenced piece
+// can be collected up to refRefresh earlier in the 24 to 720 h replay window.
+//
+// Test seam: 0 restores 0.1.6's writer, which rewrites last_ref_at on every reference and resolves
+// every occurrence of a piece, so the throughput gate can measure both in one run.
+var refRefresh = time.Hour
+
+// putPieces inserts pieces not yet stored and refreshes last_ref_at of stored pieces older than
+// refRefresh. seen holds the hashes this transaction already resolved; it is updated. It returns
+// the blob bytes added and the paths of blob files it created.
+func (o *Outbox) putPieces(ctx context.Context, tx *sql.Tx, pieces []canon.Piece, now int64, seen map[wire.Hash]struct{}) (int64, []string, error) {
 	var added int64
 	var paths []string
+	legacy := refRefresh <= 0
+	stale := now - int64(refRefresh)
+	if legacy {
+		stale = math.MaxInt64
+	}
 	for _, p := range pieces {
-		r, err := tx.ExecContext(ctx, "UPDATE pieces SET last_ref_at=? WHERE hash=?", now, p.Hash[:])
+		if !legacy {
+			if _, ok := seen[p.Hash]; ok {
+				continue
+			}
+			seen[p.Hash] = struct{}{}
+		}
+		r, err := tx.ExecContext(ctx, "UPDATE pieces SET last_ref_at=? WHERE hash=? AND last_ref_at<?", now, p.Hash[:], stale)
 		if err != nil {
 			return added, paths, err
 		}
 		if n, _ := r.RowsAffected(); n == 1 {
 			continue
+		}
+		// No row changed: the piece is either stored and fresh, or absent.
+		var one int
+		switch err := tx.QueryRowContext(ctx, "SELECT 1 FROM pieces WHERE hash=?", p.Hash[:]).Scan(&one); {
+		case err == nil:
+			continue
+		case !errors.Is(err, sql.ErrNoRows):
+			return added, paths, err
 		}
 		stored, codec := o.compress(p.Bytes)
 		var inline []byte
@@ -648,7 +683,7 @@ func (o *Outbox) Requeue(ctx context.Context, oldSeq uint64, e NewEnvelope) (uin
 VALUES(?,?,?,?,0,0,0,?,?,?)`, seq, string(e.Kind), e.Key, e.CreatedAt.UTC().UnixNano(), stored, len(body), len(stored)); err != nil {
 		return 0, err
 	}
-	added, paths, err := o.putPieces(ctx, tx, e.Pieces, now)
+	added, paths, err := o.putPieces(ctx, tx, e.Pieces, now, make(map[wire.Hash]struct{}))
 	if err != nil {
 		for _, p := range paths {
 			_ = os.Remove(p)
