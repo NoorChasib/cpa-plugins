@@ -1,0 +1,217 @@
+package capture
+
+// stream_overflow per response (plugin 0.1.7). The hooks count each refused stream event as the
+// status counter stream_overflow_chunks and mark the stream; dropped.stream_overflow counts the
+// stream's loss once: with the first response handed off after it, with a synthesized metadata-only
+// response when no response carried it, or at the next header-init. The rig runs the real hooks and
+// feeds the sequencer in the test's order; a full stream queue is a Stream channel with no room.
+// Every value is synthetic.
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
+)
+
+// refused runs fn with the stream queue full: every stream event its hooks send is refused.
+func (r *rig) refused(fn func()) {
+	full := r.e.Stream
+	r.e.Stream = make(chan hooks.StreamItem) // no reader, no room
+	defer func() { r.e.Stream = full }()
+	fn()
+}
+
+// overflowCounts returns dropped.stream_overflow and stream_overflow_chunks.
+func (r *rig) overflowCounts() (responses, chunks uint64) {
+	return r.e.Stats.Dropped()["stream_overflow"], r.counter("stream_overflow_chunks")
+}
+
+// seqOrder requires keys stored in this seq order.
+func (r *rig) seqOrder(keys ...string) {
+	r.t.Helper()
+	all := pendingKeys(r.t, r.ob)
+	last := -1
+	for _, k := range keys {
+		i := slices.Index(all, k)
+		if i <= last {
+			r.t.Fatalf("%s at seq position %d, after %d; stored %v", k, i, last, all)
+		}
+		last = i
+	}
+}
+
+// TestStreamOverflowPerResponseHTTP: an HTTP stream that loses its later events stores its partial
+// response, truncated, and counts stream_overflow once however many events were refused; one that
+// loses its header-init and every event gets a synthesized metadata-only response (truncated,
+// body_budget) between its begin and its completion, counted once.
+func TestStreamOverflowPerResponseHTTP(t *testing.T) {
+	t.Run("partial", func(t *testing.T) {
+		r := newRig(t, rigOpts{})
+		const id = "ov-http-1"
+		s := r.clk.step()
+		r.ba(id, "turn")
+		r.aa(id)
+		r.chunk(id, -1, "")
+		r.chunk(id, 0, evCreated("resp_ov1"))
+		r.chunk(id, 1, evItem("kept"))
+		r.refused(func() { r.chunk(id, 2, evItem("lost")) })
+		r.chunk(id, 3, evItem("lost too")) // refused: the stream is truncated
+		r.chunk(id, 4, evDone("resp_ov1"))
+		r.complete(id, "succeeded", s, r.clk.step())
+		r.feedAttempts()
+		r.feedStreams()
+		r.feedDone(s)
+		done := wire.ExchangeCompletionKey(id)
+		g := r.waitKeys(wire.ExchangeResponseKey(id, 0), done)
+		if resp, chunks := r.overflowCounts(); resp != 1 || chunks != 3 {
+			t.Fatalf("stream_overflow %d (want 1), stream_overflow_chunks %d (want 3)", resp, chunks)
+		}
+		x := g.resp[wire.ExchangeResponseKey(id, 0)]
+		if !x.Truncated || x.ResponseID != "resp_ov1" || len(g.resp) != 1 || g.comp[done].Responses != 1 {
+			t.Fatalf("response %+v, responses stored %d, completion responses %d", x, len(g.resp), g.comp[done].Responses)
+		}
+		r.seqOrder(wire.ExchangeBeginKey(id, 0), wire.ExchangeResponseKey(id, 0), done)
+		r.noDuplicates()
+	})
+	t.Run("lost_everything", func(t *testing.T) {
+		r := newRig(t, rigOpts{})
+		const id = "ov-http-2"
+		s := r.clk.step()
+		r.ba(id, "turn")
+		r.aa(id)
+		r.refused(func() { r.chunk(id, -1, "") })
+		r.chunk(id, 0, evCreated("resp_ov2"))
+		r.chunk(id, 1, evDone("resp_ov2"))
+		r.complete(id, "succeeded", s, r.clk.step())
+		if len(r.streams) != 0 {
+			t.Fatalf("%d stream items queued after a lost header-init", len(r.streams))
+		}
+		r.feedAttempts()
+		r.feedDone(s)
+		done := wire.ExchangeCompletionKey(id)
+		g := r.waitKeys(wire.ExchangeResponseKey(id, 0), done)
+		if resp, chunks := r.overflowCounts(); resp != 1 || chunks != 3 {
+			t.Fatalf("stream_overflow %d (want 1), stream_overflow_chunks %d (want 3)", resp, chunks)
+		}
+		x := g.resp[wire.ExchangeResponseKey(id, 0)]
+		if !x.Truncated || !x.Stream || x.Body.Dropped != wire.DroppedBodyBudget || len(g.resp) != 1 || g.comp[done].Responses != 1 {
+			t.Fatalf("synthesized response %+v, responses stored %d, completion responses %d", x, len(g.resp), g.comp[done].Responses)
+		}
+		r.seqOrder(wire.ExchangeBeginKey(id, 0), wire.ExchangeResponseKey(id, 0), done)
+		r.settled()
+		if r.e.Metadata.Used() != 0 {
+			t.Fatalf("metadata budget %d after settling", r.e.Metadata.Used())
+		}
+	})
+}
+
+// TestStreamOverflowPerResponseDuplex: a duplex RequestID's turns share one stream. A loss in its
+// second turn counts once and marks only the response that carried it; the first turn's response,
+// handed off before the loss, stays whole. When the loss took the whole second turn and every turn
+// after it, the lifecycle gets one synthesized response, not one per lost turn.
+func TestStreamOverflowPerResponseDuplex(t *testing.T) {
+	turn1 := func(r *rig, id string) time.Time {
+		s := r.clk.step()
+		r.ba(id, "turn")
+		r.aa(id)
+		r.chunk(id, -1, "")
+		r.chunk(id, 0, evCreated("resp_d1"))
+		r.chunk(id, 1, evItem("first"))
+		r.chunk(id, 2, evDone("resp_d1"))
+		r.feedAttempts()
+		r.feedStreams()
+		return s
+	}
+	t.Run("partial_second_turn", func(t *testing.T) {
+		r := newRig(t, rigOpts{})
+		const id = "ov-duplex-1"
+		s := turn1(r, id)
+		r.chunk(id, 3, evCreated("resp_d2"))
+		r.refused(func() { r.chunk(id, 4, evItem("lost")) })
+		r.chunk(id, 5, evDone("resp_d2"))
+		r.chunk(id, 6, evCreated("resp_d3"))
+		r.chunk(id, 7, evDone("resp_d3"))
+		r.complete(id, "succeeded", s, r.clk.step())
+		r.feedStreams()
+		r.feedDone(s)
+		done := wire.ExchangeCompletionKey(id)
+		g := r.waitKeys(wire.ExchangeResponseKey(id, 0), wire.ExchangeResponseKey(id, 1), done)
+		if resp, chunks := r.overflowCounts(); resp != 1 || chunks != 4 {
+			t.Fatalf("stream_overflow %d (want 1), stream_overflow_chunks %d (want 4)", resp, chunks)
+		}
+		first, second := g.resp[wire.ExchangeResponseKey(id, 0)], g.resp[wire.ExchangeResponseKey(id, 1)]
+		if first.Truncated || first.ResponseID != "resp_d1" || !second.Truncated || second.ResponseID != "resp_d2" {
+			t.Fatalf("first %+v, second %+v", first, second)
+		}
+		if len(g.resp) != 2 || g.comp[done].Responses != 2 {
+			t.Fatalf("responses stored %d, completion responses %d", len(g.resp), g.comp[done].Responses)
+		}
+		r.seqOrder(wire.ExchangeBeginKey(id, 0), wire.ExchangeResponseKey(id, 1), done)
+	})
+	t.Run("lost_turns_after_first", func(t *testing.T) {
+		r := newRig(t, rigOpts{})
+		const id = "ov-duplex-2"
+		s := turn1(r, id)
+		r.refused(func() { r.chunk(id, 3, evCreated("resp_d2")) })
+		r.chunk(id, 4, evDone("resp_d2"))
+		r.chunk(id, 5, evCreated("resp_d3"))
+		r.chunk(id, 6, evDone("resp_d3"))
+		r.complete(id, "succeeded", s, r.clk.step())
+		r.feedStreams()
+		r.feedDone(s)
+		done := wire.ExchangeCompletionKey(id)
+		g := r.waitKeys(wire.ExchangeResponseKey(id, 0), wire.ExchangeResponseKey(id, 1), done)
+		if resp, chunks := r.overflowCounts(); resp != 1 || chunks != 4 {
+			t.Fatalf("stream_overflow %d (want 1), stream_overflow_chunks %d (want 4)", resp, chunks)
+		}
+		first, synth := g.resp[wire.ExchangeResponseKey(id, 0)], g.resp[wire.ExchangeResponseKey(id, 1)]
+		if first.Truncated || first.ResponseID != "resp_d1" || !synth.Truncated || synth.Body.Dropped != wire.DroppedBodyBudget || synth.ResponseID != "" {
+			t.Fatalf("first %+v, synthesized %+v", first, synth)
+		}
+		if len(g.resp) != 2 || g.comp[done].Responses != 2 {
+			t.Fatalf("responses stored %d, completion responses %d", len(g.resp), g.comp[done].Responses)
+		}
+		r.seqOrder(wire.ExchangeBeginKey(id, 0), wire.ExchangeResponseKey(id, 0), wire.ExchangeResponseKey(id, 1), done)
+	})
+}
+
+// TestStreamOverflowResetAtHeaderInit: the overflow mark resets at the next header-init. A bootstrap
+// retry after its first attempt lost an event counts that loss once, at the header-init, and the
+// retry's own response is whole: not truncated, counted no further, and no synthesized response.
+func TestStreamOverflowResetAtHeaderInit(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	const id = "ov-reset"
+	s := r.clk.step()
+	r.ba(id, "turn")
+	r.aa(id)
+	r.chunk(id, -1, "")
+	r.refused(func() { r.chunk(id, 0, evCreated("resp_try1")) })
+	var overflow, truncated bool
+	r.e.With(id, false, func(en *hooks.Entry) { overflow, truncated = en.Overflow, en.Truncated })
+	if resp, _ := r.overflowCounts(); !overflow || !truncated || resp != 0 {
+		t.Fatalf("after the loss: overflow %v truncated %v stream_overflow %d", overflow, truncated, resp)
+	}
+	r.chunk(id, -1, "") // the retry's header-init
+	r.e.With(id, false, func(en *hooks.Entry) { overflow, truncated = en.Overflow, en.Truncated })
+	if resp, chunks := r.overflowCounts(); overflow || truncated || resp != 1 || chunks != 1 {
+		t.Fatalf("after the header-init: overflow %v truncated %v stream_overflow %d chunks %d", overflow, truncated, resp, chunks)
+	}
+	r.chunk(id, 0, evCreated("resp_try2"))
+	r.chunk(id, 1, evItem("retry"))
+	r.chunk(id, 2, evDone("resp_try2"))
+	r.complete(id, "succeeded", s, r.clk.step())
+	r.feedAttempts()
+	r.feedStreams()
+	r.feedDone(s)
+	done := wire.ExchangeCompletionKey(id)
+	g := r.waitKeys(wire.ExchangeResponseKey(id, 0), done)
+	if x := g.resp[wire.ExchangeResponseKey(id, 0)]; x.Truncated || x.ResponseID != "resp_try2" || len(g.resp) != 1 || g.comp[done].Responses != 1 {
+		t.Fatalf("retry response %+v, responses stored %d, completion responses %d", x, len(g.resp), g.comp[done].Responses)
+	}
+	if resp, _ := r.overflowCounts(); resp != 1 {
+		t.Fatalf("stream_overflow %d after the retry, want 1", resp)
+	}
+}
