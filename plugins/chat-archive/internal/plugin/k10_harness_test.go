@@ -85,6 +85,7 @@ type k10Run struct {
 	bodyBytes atomic.Int64     // session request-body bytes offered
 	chunks    sync.Map         // rid -> chunk calls offered (stream exchanges)
 	base      uint64           // live heap at the start of the measured window
+	archive0  int64            // the in-process fake archive's retained bytes then
 }
 
 // newK10 sets the seams and starts the plugin.
@@ -716,10 +717,11 @@ func (r *k10Run) markers(arch map[string]archivedBody) (bodyBudget, truncated in
 	return bodyBudget, truncated
 }
 
-// k10Memory is C4: the pool's peak within its capacity, the metadata and usage budgets' peaks within
+// checkMemory is C4: the pool's peak within its capacity, the metadata and usage budgets' peaks within
 // theirs (forced adjustments of records already admitted may pass a budget by their estimate error;
 // the overshoot is logged and bounded at 1%), and the live heap's growth since the window began
-// within the budgets' peaks plus r1Slack.
+// within the budgets' peaks plus r1Slack, plus what the in-process fake archive retained of the uploads
+// meanwhile (it only grows, so its size at the end bounds its size at the heap's peak).
 func (r *k10Run) checkMemory() string {
 	r.t.Helper()
 	e := r.h.Plugin.Engine()
@@ -727,16 +729,17 @@ func (r *k10Run) checkMemory() string {
 	metaPeak, queuePeak := r1Gauges(rt)
 	poolPeak, usagePeak := e.Pool.Peak(), r.usagePeak.Load()
 	live := int64(r.live.Load()) - int64(r.base)
-	msg := fmt.Sprintf("pool_peak=%.2f/%.2f MiB metadata_peak=%.2f/%.2f MiB usage_peak=%.2f/%.2f MiB queue_peak=%d live_growth=%.1f MiB",
-		mib(poolPeak), mib(e.Pool.Cap()), mib(metaPeak), mib(e.Metadata.Cap()), mib(usagePeak), mib(e.UsageCap()), queuePeak, mib(live))
+	archived := r.h.Srv.RetainedBytes() - r.archive0
+	msg := fmt.Sprintf("pool_peak=%.2f/%.2f MiB metadata_peak=%.2f/%.2f MiB usage_peak=%.2f/%.2f MiB queue_peak=%d live_growth=%.1f MiB fake_archive_growth=%.1f MiB",
+		mib(poolPeak), mib(e.Pool.Cap()), mib(metaPeak), mib(e.Metadata.Cap()), mib(usagePeak), mib(e.UsageCap()), queuePeak, mib(live), mib(archived))
 	if poolPeak > e.Pool.Cap() {
 		r.t.Fatalf("C4: %s: the pool passed its capacity", msg)
 	}
 	if metaPeak > e.Metadata.Cap()+e.Metadata.Cap()/100 || usagePeak > e.UsageCap()+e.UsageCap()/100 {
 		r.t.Fatalf("C4: %s: a budget passed its capacity by more than 1%%", msg)
 	}
-	if bound := poolPeak + usagePeak + metaPeak + r1Slack; live > bound {
-		r.t.Fatalf("C4: %s: the live heap grew past the budgets' peaks plus %d MiB", msg, r1Slack>>20)
+	if bound := poolPeak + usagePeak + metaPeak + r1Slack + archived; live > bound {
+		r.t.Fatalf("C4: %s: the live heap grew past the budgets' peaks plus %d MiB and the fake archive's growth", msg, r1Slack>>20)
 	}
 	return msg
 }
@@ -777,6 +780,9 @@ func (r *k10Run) checkHooks() string {
 	r.t.Helper()
 	maxd := time.Duration(r.hookMax.Load())
 	msg := fmt.Sprintf("hook_p50<=%v hook_p99<=%v hook_max=%v", r.hookQuantile(0.5), r.hookQuantile(0.99), maxd.Round(time.Microsecond))
+	if r.hookQuantile(1) == 0 { // only the 0.1.6 drivers ran (S1): they record the maximum only
+		msg = fmt.Sprintf("hook_p50=n/a hook_p99=n/a hook_max=%v", maxd.Round(time.Microsecond))
+	}
 	if n := r.hookStack.Load(); n > 0 {
 		r.t.Fatalf("C1: %d hook goroutines sampled inside the write path, first: %v", n, r.stackWhat.Load())
 	}
@@ -811,6 +817,7 @@ func (r *k10Run) finish(name string, stored, offered int, withArchive bool) (arc
 // startWindow marks the start of the measured window: the live heap's base and its peak.
 func (r *k10Run) startWindow() {
 	runtime.GC()
+	r.archive0 = r.h.Srv.RetainedBytes()
 	r.base = liveHeap()
 	r.live.Store(0)
 	r.inStall.Store(true)

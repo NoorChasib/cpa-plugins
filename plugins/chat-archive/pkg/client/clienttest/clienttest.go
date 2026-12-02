@@ -424,6 +424,27 @@ func (s *Server) RequestBodies() [][]byte {
 	return out
 }
 
+// RetainedBytes returns how many bytes of what it received the fake holds in memory: request bodies,
+// envelope records and pieces. A test that runs the fake in its own process subtracts it from heap
+// measurements.
+func (s *Server) RetainedBytes() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var n int64
+	for _, b := range s.bodies {
+		n += int64(cap(b))
+	}
+	for _, src := range s.sources {
+		for _, e := range src.envelopes {
+			n += int64(cap(e.Raw) + cap(e.Envelope.Body) + len(e.Envelope.Key) + 32*cap(e.Envelope.Refs))
+		}
+	}
+	for _, p := range s.pieces {
+		n += int64(cap(p.raw))
+	}
+	return n
+}
+
 // ---- HTTP ----
 
 // routeOf names a request the way FailNext does: method, space, path, with the {sha256} and
