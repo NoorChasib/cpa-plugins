@@ -297,3 +297,66 @@ func TestRecoveredRefusedForGood(t *testing.T) {
 		t.Fatalf("recovered_refused = %d", got)
 	}
 }
+
+func setDropSaveEvery(t *testing.T, d time.Duration) {
+	old := DropSaveEvery
+	DropSaveEvery = d
+	t.Cleanup(func() { DropSaveEvery = old })
+}
+
+// TestDropSavesLimitedWhileDropsContinue: the first drop is saved DropSaveGap after it, and while drops
+// continue the drop-save loop writes at most once per DropSaveEvery, each write carrying the counters
+// at that time. The last drop of a storm is saved once DropSaveEvery has passed since the last write.
+// (0.1.6 wrote every DropSaveGap: one fsynced commit per 100 ms on the writer's connection.)
+func TestDropSavesLimitedWhileDropsContinue(t *testing.T) {
+	setHeartbeatEvery(t, time.Hour) // one heartbeat at start (no drops: no save), then none
+	setDropSaveGap(t, 5*time.Millisecond)
+	const every = 400 * time.Millisecond
+	setDropSaveEvery(t, every)
+	srv := clienttest.NewServer(clienttest.Options{})
+	t.Cleanup(srv.Close)
+	src, token := srv.AddSource("cpa-plugin", "test")
+	b := startBoot(t, srv, token, filepath.Join(t.TempDir(), "d"), bootA)
+	waitFor(t, "heartbeat", func() bool { return len(heartbeatsOf(srv, src, bootA)) == 1 })
+	saves := func() uint64 { return b.stats.Other()["drop_saves"] }
+	saved := func() uint64 {
+		recs, _ := b.ob.BootCounters(context.Background())
+		if len(recs) != 1 {
+			return 0
+		}
+		return recs[0].Dropped["parse_error"]
+	}
+
+	start := time.Now()
+	b.stats.Drop("parse_error")
+	waitFor(t, "the first drop saved", func() bool { return saved() == 1 })
+	if d := time.Since(start); d >= every {
+		t.Fatalf("the first drop was saved after %v, not within DropSaveGap", d)
+	}
+	if saves() != 1 {
+		t.Fatalf("drop_saves = %d after the first drop", saves())
+	}
+
+	const storm = 2 * time.Second
+	stormStart := time.Now()
+	n := uint64(1)
+	for time.Since(stormStart) < storm {
+		b.stats.Drop("parse_error")
+		n++
+		time.Sleep(2 * time.Millisecond)
+	}
+	elapsed := time.Since(start)
+	// The loop's writes are at least DropSaveEvery apart, so a span of elapsed holds at most
+	// elapsed/every of them after the first.
+	limit := 1 + uint64(elapsed/every)
+	if s := saves(); s > limit || s < 2 {
+		t.Fatalf("%d saves in %v of continuous drops, want at least 2 and at most %d", s, elapsed, limit)
+	}
+	if got := saved(); got < 2 {
+		t.Fatalf("no save during the storm: saved %d of %d drops", got, n)
+	}
+	waitFor(t, "the storm's last drop saved", func() bool { return saved() == n })
+	if s := saves(); s > 2+uint64(time.Since(start)/every) {
+		t.Fatalf("%d saves in %v", s, time.Since(start))
+	}
+}
