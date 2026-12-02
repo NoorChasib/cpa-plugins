@@ -144,6 +144,9 @@ func (rt *Runtime) sequencer(ctx context.Context) {
 	defer tick.Stop()
 	for {
 		safego.Checkpoint("stream")
+		if rt.seqPause != nil {
+			rt.seqPause(ctx)
+		}
 		select {
 		case <-ctx.Done():
 			rt.finishStreams(sq)
