@@ -1,0 +1,359 @@
+package capture
+
+// The pop-time shed (plugin 0.1.7): pre-built metadata-only fallbacks with no commit callback, the
+// swap at pop under metadata pressure or in a stop's last seconds, and write_shedding. The outbox
+// write is replaced by a recording one where the test needs no disk. Every value is synthetic.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/canon"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/headers"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
+)
+
+// fallbackOf is a body envelope's synthetic fallback: the same key and kind, metadata only.
+func fallbackOf(env outbox.NewEnvelope) *outbox.NewEnvelope {
+	return &outbox.NewEnvelope{Kind: env.Kind, Key: env.Key, CreatedAt: env.CreatedAt,
+		Body: json.RawMessage(`{"body":{"dropped":"body_budget"},"key":"` + env.Key + `"}`)}
+}
+
+// queuedFallbackBytes is the metadata charge of the fallbacks of every queued envelope.
+func queuedFallbackBytes(rt *Runtime) int64 {
+	rt.q.mu.Lock()
+	defer rt.q.mu.Unlock()
+	var n int64
+	for _, r := range rt.q.nodes[rt.q.head:] {
+		n += r.fbMeta
+	}
+	return n
+}
+
+// commits records the commit callbacks a test's envelopes receive.
+type commits struct {
+	mu   sync.Mutex
+	seen map[string]bool // key -> inserted
+}
+
+func (c *commits) fn(key string) func(bool) {
+	return func(inserted bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.seen == nil {
+			c.seen = map[string]bool{}
+		}
+		c.seen[key] = inserted
+	}
+}
+
+func (c *commits) get(key string) (inserted, called bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	inserted, called = c.seen[key]
+	return inserted, called
+}
+
+// queueBody queues a body envelope as a worker does: its retained bytes reserved in the pool and
+// carried, with fb as its fallback (charged at kind's tier).
+func queueBody(t *testing.T, rt *Runtime, env outbox.NewEnvelope, fb *outbox.NewEnvelope, kind hooks.MetaKind, commit func(bool)) {
+	t.Helper()
+	n := retainedBytes(env, 0)
+	if !rt.opts.Engine.Pool.TryReserve(n) {
+		t.Fatal("pool refused a test body")
+	}
+	if !rt.writeBody(env, fb, kind, commit, rt.poolRelease(n), n, 0) {
+		t.Fatalf("%s not queued", env.Key)
+	}
+}
+
+// TestShedSwapKeepsOrder: behind a held write, metadata envelopes and body envelopes are queued; the
+// metadata budget is then put at 80%, so the shed holds. Every envelope is written once, in enqueue
+// order. Each body with a fallback is written as that fallback (no pieces, the fallback's bytes), its
+// pool bytes returned, its commit callback never called, dropped.write_shed counting it, and
+// write_shedding raised. A response body whose fallback the 75% tier refused was queued without one
+// (fallback_refused) and is written with its body. Every budget returns to what the test holds.
+func TestShedSwapKeepsOrder(t *testing.T) {
+	rec := newGroupRecorder()
+	rt, e := recordingRuntime(t, rec)
+	cs := &commits{}
+	want := []string{"ex/q-00000/completion"}
+	if !queueEnv(rt, metaEnv(0)) {
+		t.Fatal("first envelope not queued")
+	}
+	waitUntil(t, "the writer holding the first group", 5*time.Second, func() bool { return rec.calls.Load() == 1 })
+	hold := e.Metadata.Cap() * 8 / 10
+	e.Metadata.Adjust(hold)
+	type body struct {
+		env  outbox.NewEnvelope
+		kind hooks.MetaKind
+	}
+	var bodies []body
+	for i := 1; i <= 6; i++ {
+		if i%2 == 1 {
+			env := pieceEnv(i, 4096)
+			kind := hooks.MetaBegin
+			if i == 5 {
+				kind = hooks.MetaResponse // refused at 80%: queued without a fallback
+			}
+			queueBody(t, rt, env, fallbackOf(env), kind, cs.fn(env.Key))
+			bodies = append(bodies, body{env, kind})
+			want = append(want, env.Key)
+		} else {
+			queueEnv(rt, metaEnv(i))
+			want = append(want, metaEnv(i).Key)
+		}
+	}
+	if n := e.Stats.Other()["fallback_refused"]; n != 1 {
+		t.Fatalf("fallback_refused = %d, want 1", n)
+	}
+	close(rec.gate)
+	waitUntil(t, "every envelope written", 5*time.Second, func() bool { k, _ := rec.written(); return len(k) == len(want) })
+	keys, groups := rec.written()
+	if !slices.Equal(keys, want) {
+		t.Fatalf("written %v, want %v", keys, want)
+	}
+	byKey := map[string]outbox.NewEnvelope{}
+	for _, g := range groups {
+		for _, env := range g {
+			byKey[env.Key] = env
+		}
+	}
+	for _, b := range bodies {
+		got := byKey[b.env.Key]
+		ins, called := cs.get(b.env.Key)
+		if b.kind == hooks.MetaResponse {
+			if len(got.Pieces) != 1 || !ins {
+				t.Fatalf("%s without a fallback: pieces %d, committed %v", b.env.Key, len(got.Pieces), ins)
+			}
+			continue
+		}
+		if len(got.Pieces) != 0 || len(got.Refs) != 0 || string(got.Body) != string(fallbackOf(b.env).Body) {
+			t.Fatalf("%s not written as its fallback: pieces %d body %s", b.env.Key, len(got.Pieces), got.Body)
+		}
+		if called {
+			t.Fatalf("%s: a shed body's commit callback ran (inserted %v)", b.env.Key, ins)
+		}
+	}
+	if n := e.Stats.Dropped()["write_shed"]; n != 2 {
+		t.Fatalf("write_shed = %d, want 2", n)
+	}
+	if !e.Stats.HasFault("write_shedding") || !rt.Shedding() {
+		t.Fatalf("write_shedding %v, shedding %v", e.Stats.HasFault("write_shedding"), rt.Shedding())
+	}
+	waitUntil(t, "budgets returned", 5*time.Second, func() bool { return e.Pool.Used() == 0 && e.Metadata.Used() == hold })
+	e.Metadata.Release(hold)
+}
+
+// TestShedHysteresisAndFault: the metadata condition starts at 50% and holds until the budget falls
+// below 37.5%; a stop's shed starts StopMargin before its deadline, or half-way for a short stop.
+// write_shedding clears ShedFaultHold after the last swap, also while the writer is idle.
+func TestShedHysteresisAndFault(t *testing.T) {
+	rt, e := queueRuntime(t, 1)
+	e.Metadata = hooks.NewMetaBudget(1000)
+	now := time.Now()
+	for _, c := range []struct {
+		used int64
+		on   bool
+	}{{499, false}, {500, true}, {400, true}, {375, true}, {374, false}, {499, false}, {600, true}} {
+		e.Metadata.Adjust(c.used - e.Metadata.Used())
+		if on := rt.shedder(now) != nil; on != c.on {
+			t.Fatalf("metadata %d/1000: shed %v, want %v", c.used, on, c.on)
+		}
+	}
+	e.Metadata.Release(e.Metadata.Used())
+	if rt.shedder(now) != nil {
+		t.Fatal("shed with an empty budget")
+	}
+	for _, c := range []struct{ left, at time.Duration }{{25 * time.Second, 15 * time.Second}, {20 * time.Second, 10 * time.Second},
+		{6 * time.Second, 3 * time.Second}, {0, 0}} {
+		if got := stopShedAt(now, now.Add(c.left)).Sub(now); got != c.at {
+			t.Fatalf("stop with %v left sheds from %v, want %v", c.left, got, c.at)
+		}
+	}
+	rt.shedFrom.Store(now.UnixNano())
+	if rt.shedder(now) == nil || rt.shedder(now.Add(-time.Nanosecond)) != nil {
+		t.Fatal("the stop's shed does not start at its time")
+	}
+	rt.shedFrom.Store(0)
+
+	old := ShedFaultHold
+	ShedFaultHold = 100 * time.Millisecond
+	t.Cleanup(func() { ShedFaultHold = old })
+	rec := newGroupRecorder()
+	close(rec.gate)
+	wr, we := recordingRuntime(t, rec)
+	wr.shedFrom.Store(time.Now().UnixNano()) // as in a stop's last seconds
+	env := pieceEnv(1, 1024)
+	queueBody(t, wr, env, fallbackOf(env), hooks.MetaBegin, nil)
+	waitUntil(t, "the body written", 5*time.Second, func() bool { k, _ := rec.written(); return len(k) == 1 })
+	if !we.Stats.HasFault("write_shedding") || we.Stats.Dropped()["write_shed"] != 1 {
+		t.Fatalf("after a swap: write_shedding %v, write_shed %d", we.Stats.HasFault("write_shedding"), we.Stats.Dropped()["write_shed"])
+	}
+	wr.shedFrom.Store(0)
+	waitUntil(t, "write_shedding cleared by the idle writer", 5*time.Second, func() bool { return !we.Stats.HasFault("write_shedding") })
+}
+
+// TestShedBeginNeverPrefixBase: a begin whose body was shed at pop is stored metadata only and never
+// recorded in the prefix map, so even once the archive acked it, the conversation's next begin is a
+// keyframe with no base. A begin written with its body becomes the base of the one after it.
+func TestShedBeginNeverPrefixBase(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	e := r.e
+	hold := e.Metadata.Cap() * 6 / 10
+	e.Metadata.Adjust(hold) // the shed holds
+	k1 := wire.ExchangeBeginKey("rid-shed-1", 0)
+	r.ba("rid-shed-1", "turn")
+	g := r.waitKeys(k1)
+	if b := g.begin[k1]; b.Body.Dropped != wire.DroppedBodyBudget || b.Body.Base != nil || len(g.env[k1].Refs) != 0 {
+		t.Fatalf("shed begin: dropped %q base %v refs %d", b.Body.Dropped, b.Body.Base, len(g.env[k1].Refs))
+	}
+	if e.Stats.Dropped()["write_shed"] != 1 {
+		t.Fatalf("write_shed = %d", e.Stats.Dropped()["write_shed"])
+	}
+	e.Metadata.Release(hold) // below 37.5%: the shed ends at the next pop
+	r.rt.prefix.Acked(k1)
+	r.rt.prefix.mu.Lock()
+	_, recorded := r.rt.prefix.byBegin[k1]
+	r.rt.prefix.mu.Unlock()
+	if recorded {
+		t.Fatal("the shed begin is in the prefix map")
+	}
+	k2 := wire.ExchangeBeginKey("rid-shed-2", 0)
+	r.ba("rid-shed-2", "turn")
+	g = r.waitKeys(k2)
+	if b := g.begin[k2]; b.Body.Dropped != "" || b.Body.Base != nil || len(g.env[k2].Refs) == 0 {
+		t.Fatalf("begin after the shed one: dropped %q base %v refs %d", b.Body.Dropped, b.Body.Base, len(g.env[k2].Refs))
+	}
+	waitUntil(t, "the second begin recorded", 5*time.Second, func() bool {
+		r.rt.prefix.mu.Lock()
+		defer r.rt.prefix.mu.Unlock()
+		return r.rt.prefix.byBegin[k2] != nil
+	})
+	r.rt.prefix.Acked(k2)
+	k3 := wire.ExchangeBeginKey("rid-shed-3", 0)
+	r.ba("rid-shed-3", "turn")
+	g = r.waitKeys(k3)
+	if b := g.begin[k3].Body.Base; b == nil || b.Key != k2 {
+		t.Fatalf("third begin's base %+v, want the second begin", b)
+	}
+	for _, k := range []string{k2, k3} {
+		if b := g.begin[k].Body.Base; b != nil && b.Key == k1 {
+			t.Fatalf("%s names the shed begin as its base", k)
+		}
+	}
+}
+
+// TestStopWritesMetadataFirst: with the writer held in a write and bodies and metadata queued behind
+// it, a stop whose shed point passes before the write returns writes every queued envelope, in order,
+// each body as its fallback, before the deadline; a stop that frees the writer before its shed point
+// writes the bodies whole.
+func TestStopWritesMetadataFirst(t *testing.T) {
+	for _, late := range []bool{true, false} {
+		t.Run(fmt.Sprintf("released_after_shed_point_%v", late), func(t *testing.T) {
+			rec := newGroupRecorder()
+			rt, e := recordingRuntime(t, rec)
+			want := []string{metaEnv(0).Key}
+			queueEnv(rt, metaEnv(0))
+			waitUntil(t, "the writer holding the first group", 5*time.Second, func() bool { return rec.calls.Load() == 1 })
+			for i := 1; i <= 40; i++ {
+				if i%2 == 1 {
+					env := pieceEnv(i, 2048)
+					queueBody(t, rt, env, fallbackOf(env), hooks.MetaBegin, nil)
+					want = append(want, env.Key)
+				} else {
+					queueEnv(rt, metaEnv(i))
+					want = append(want, metaEnv(i).Key)
+				}
+			}
+			start := time.Now()
+			deadline := start.Add(4 * time.Second) // the shed starts 2 s in
+			release := 200 * time.Millisecond
+			if late {
+				release = 2500 * time.Millisecond
+			}
+			time.AfterFunc(release, func() { close(rec.gate) })
+			rt.StopBy(deadline)
+			if d := time.Since(start); d > 4*time.Second+500*time.Millisecond {
+				t.Fatalf("StopBy took %v", d)
+			}
+			keys, groups := rec.written()
+			if !slices.Equal(keys, want) {
+				t.Fatalf("written %d envelopes %v, want %d in order", len(keys), keys, len(want))
+			}
+			pieces := 0
+			for _, g := range groups {
+				for _, env := range g {
+					pieces += len(env.Pieces)
+				}
+			}
+			shed := e.Stats.Dropped()["write_shed"]
+			if late && (shed != 20 || pieces != 0) || !late && (shed != 0 || pieces != 20) {
+				t.Fatalf("write_shed %d, pieces written %d", shed, pieces)
+			}
+			if d := e.Stats.Dropped()["stopped"]; d != 0 {
+				t.Fatalf("stopped = %d", d)
+			}
+			if e.Pool.Used() != 0 || e.Metadata.Used() != 0 {
+				t.Fatalf("budgets left: pool %d metadata %d", e.Pool.Used(), e.Metadata.Used())
+			}
+		})
+	}
+}
+
+// TestFallbackIsTheEnvelopeMetadataOnly: a body begin's and a non-stream response's fallbacks are the
+// same envelopes (key, kind, every metadata field, the response id read from the body included) with
+// the metadata-only body marked body_budget, no refs and no pieces. An envelope without pieces gets no
+// fallback.
+func TestFallbackIsTheEnvelopeMetadataOnly(t *testing.T) {
+	rt, _ := queueRuntime(t, 1)
+	ms := rt.opts.Masker.Get()
+	h := http.Header{"X-Synthetic": {"value"}}
+	kept, hints, _ := headers.FilterRequest(h, ms.Masker, rt.opts.HMACKeyID, rt.opts.HMACKey)
+	body := []byte(`{"model":"m","max_tokens":1,"messages":[{"role":"user","content":"synthetic question"}]}`)
+	b := &hooks.Begin{Req: protocol.BeforeAuth{RequestID: "fb-1", SourceFormat: "claude", Body: body, BodyLen: len(body), Headers: h}, InputSeq: 1, ObservedAt: time.Now()}
+	sr, err := rt.split(context.Background(), canon.Input{Format: CanonFormat("claude"), Body: body, ContentType: "application/json"}, int64(len(body))*4, false)
+	if err != nil || sr.sp == nil {
+		t.Fatal(err, sr.dropped)
+	}
+	env, fb, _, err := rt.buildBeginFB(b, sr, kept, hints, true)
+	if err != nil || fb == nil || len(env.Pieces) == 0 {
+		t.Fatalf("begin: err %v fallback %v pieces %d", err, fb != nil, len(env.Pieces))
+	}
+	var full, meta wire.ExchangeBegin
+	json.Unmarshal(env.Body, &full)
+	json.Unmarshal(fb.Body, &meta)
+	if fb.Key != env.Key || fb.Kind != env.Kind || len(fb.Refs)+len(fb.Pieces) != 0 || meta.Body.Dropped != wire.DroppedBodyBudget ||
+		meta.Body.RawLen != int64(len(body)) || meta.RequestID != full.RequestID || len(meta.Headers) != len(full.Headers) || meta.Kind != full.Kind {
+		t.Fatalf("begin fallback %+v of %+v", meta, full)
+	}
+	if _, fb2, _, _ := rt.buildBeginFB(b, splitResult{dropped: "metadata"}, kept, hints, true); fb2 != nil {
+		t.Fatal("a metadata-only begin got a fallback")
+	}
+	rbody := []byte(`{"id":"resp_fb","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"synthetic answer"}]}]}`)
+	r := &hooks.Response{RequestID: "fb-1", SourceFormat: "openai-response", StatusCode: 200, Body: rbody, ContentType: "application/json", ObservedAt: time.Now()}
+	rsr, err := rt.split(context.Background(), canon.Input{Format: CanonFormat("openai-response"), Body: rbody, ContentType: "application/json"}, int64(len(rbody))*4, true)
+	if err != nil || rsr.sp == nil {
+		t.Fatal(err, rsr.dropped)
+	}
+	renv, rfb, _, _, err := rt.buildResponseFB(r, rsr, true)
+	if err != nil || rfb == nil || len(renv.Pieces) == 0 {
+		t.Fatalf("response: err %v fallback %v pieces %d", err, rfb != nil, len(renv.Pieces))
+	}
+	var rfull, rmeta wire.ExchangeResponse
+	json.Unmarshal(renv.Body, &rfull)
+	json.Unmarshal(rfb.Body, &rmeta)
+	if rfb.Key != renv.Key || len(rfb.Refs)+len(rfb.Pieces) != 0 || rmeta.Body.Dropped != wire.DroppedBodyBudget || rmeta.ResponseID != "resp_fb" ||
+		rmeta.ResponseID != rfull.ResponseID || rmeta.TerminalStatus != rfull.TerminalStatus || rmeta.Body.RawLen != int64(len(rbody)) {
+		t.Fatalf("response fallback %+v of %+v", rmeta, rfull)
+	}
+}

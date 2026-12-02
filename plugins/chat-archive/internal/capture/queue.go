@@ -62,12 +62,19 @@ func heldBytes(env outbox.NewEnvelope, extra, carried int64) int64 {
 // The writer returns both after the outbox transaction that wrote the envelope returned, or when it
 // drops the envelope, so a queued envelope's bytes stay inside the budgets until they are on disk.
 // at is the enqueue time (unix ns).
+//
+// fb is a body envelope's fallback: the same envelope built metadata only (body.dropped body_budget),
+// with no commit callback, so a begin written as its fallback never becomes a prefix base. fbMeta is
+// the fallback's share of meta. The writer swaps a node for its fallback in place when it pops it
+// while the shed holds (shed.go).
 type writeReq struct {
 	env     outbox.NewEnvelope
 	commit  func(inserted bool)
 	release func()
 	meta    int64
 	at      int64
+	fb      *outbox.NewEnvelope
+	fbMeta  int64
 }
 
 // writeQueue is the FIFO of queued envelopes. Pushes never wait; one consumer (the writer) pops.
@@ -161,10 +168,17 @@ func (g *writeGroup) add(r writeReq) {
 
 // popInto moves the queue's head into g while g accepts it: a contiguous prefix of the FIFO. It
 // reports whether the group is closed, full or stopped by a head it cannot take.
-func (q *writeQueue) popInto(g *writeGroup) (closed bool) {
+func (q *writeQueue) popInto(g *writeGroup) (closed bool) { return q.popShed(g, nil) }
+
+// popShed is popInto that, when swap is not nil, first swaps each node it reaches that has a fallback
+// for that fallback, in place: the node keeps its place in the FIFO whether or not g then takes it.
+func (q *writeQueue) popShed(g *writeGroup, swap func(*writeReq)) (closed bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for q.head < len(q.nodes) {
+		if swap != nil && q.nodes[q.head].fb != nil {
+			swap(&q.nodes[q.head])
+		}
 		r := q.nodes[q.head]
 		if !g.accepts(r) {
 			closed = true
