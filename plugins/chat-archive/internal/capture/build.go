@@ -211,6 +211,11 @@ func (rt *Runtime) buildBeginFB(b *hooks.Begin, sr splitResult, kept []wire.Head
 		}
 		dropped := rt.stats().DroppedTotal()
 		d := rt.prefix.Choose(ckey, ids, req.Meta.ExecutionSessionID, prev, dropped)
+		if d.Keyframe == "" {
+			rt.stats().Count("begin_delta", 1)
+		} else {
+			rt.stats().Count("begin_keyframe."+d.Keyframe, 1)
+		}
 		body := sp.Body()
 		body.Base = d.Base
 		body.Items = sp.Items[d.From:]
