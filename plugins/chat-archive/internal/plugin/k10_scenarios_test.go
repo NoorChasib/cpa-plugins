@@ -455,10 +455,10 @@ func (r *k10Run) holdMaintenance() (*diskstall.Handle, func()) {
 // ---- S6: the metadata reserve fills ----
 
 // k10S6: the commit held until the metadata reserve fills under P-Flood (the pool and the metadata
-// budget scaled 256 times in CI, so 256 KiB of metadata; the usage budget stays production's). Nothing is refused below 75%; the tiers refuse in order (attempts and
-// metadata-only responses, then begins, then completions), so completions lose nothing while the lower
-// tiers lose; usage loses nothing (its own budget is not full); the refusal counters by kind equal the
-// missing keys by kind.
+// budget scaled 256 times in CI, so 256 KiB of metadata; the usage budget stays production's). No kind
+// is refused below its tier; the tiers refuse in order (attempts and metadata-only responses, then
+// begins, then completions), so completions lose nothing while the lower tiers lose; usage loses
+// nothing (its own budget is not full); the refusal counters by kind equal the missing keys by kind.
 func k10S6(t *testing.T) {
 	k10Race(t, true)
 	k := k10Scale(t, 256)
@@ -475,15 +475,12 @@ func k10S6(t *testing.T) {
 	r.drive(d, limit)
 	kinds := []string{"attempt", "response", "begin", "completion"}
 	first := map[string]time.Duration{}
-	var peakAtFirst int64 = -1
+	peakAt := map[string]int64{} // the budget's peak when each kind was first refused
 	for time.Since(start) < limit {
 		other := e.Stats.Other()
 		for _, kind := range kinds {
 			if _, ok := first[kind]; !ok && other["metadata_budget."+kind] > 0 {
-				first[kind] = time.Since(start)
-				if peakAtFirst < 0 {
-					peakAtFirst = e.Metadata.Peak()
-				}
+				first[kind], peakAt[kind] = time.Since(start), e.Metadata.Peak()
 			}
 		}
 		if c, ok := first["completion"]; ok && time.Since(start) > c+time.Second {
@@ -499,34 +496,32 @@ func k10S6(t *testing.T) {
 	r.finish(fmt.Sprintf("S6 scale=%g", k), stored, offered, true)
 	dropped, other := e.Stats.Dropped(), e.Stats.Other()
 	miss := r.missing()
-	t.Logf("S6: first refusal by kind %v at metadata peak %d of %d (%.1f%%); refused %v; missing %v", first, peakAtFirst, e.Metadata.Cap(),
-		100*float64(peakAtFirst)/float64(e.Metadata.Cap()), map[string]uint64{"attempt": other["metadata_budget.attempt"], "response": other["metadata_budget.response"],
-			"begin": other["metadata_budget.begin"], "completion": other["metadata_budget.completion"]}, miss)
+	t.Logf("S6: first refusal by kind %v at metadata peaks %v of %d; refused %v; missing %v", first, peakAt, e.Metadata.Cap(), refusedByKind(e), miss)
 	c, ok := first["completion"]
 	if !ok {
 		t.Fatalf("S6: the reserve never filled to the completions' tier in %v (refusals %v)", limit, first)
 	}
-	if peakAtFirst < e.Metadata.Cap()*hooks.MetadataTiers[hooks.MetaAttempt]/1000-32<<10 {
-		t.Fatalf("S6: the first refusal came at a peak of %d, below 75%% of %d", peakAtFirst, e.Metadata.Cap())
-	}
-	lower := time.Duration(-1)
-	for _, kind := range []string{"attempt", "response", "begin"} {
-		if f, ok := first[kind]; ok && (lower < 0 || f < lower) {
-			lower = f
+	// A refusal means the charge did not fit under the kind's tier, so the peak then was within one
+	// record's charge of it (32 KiB covers the largest metadata record the drivers offer).
+	for kind, peak := range peakAt {
+		tier := hooks.MetadataTiers[map[string]hooks.MetaKind{"attempt": hooks.MetaAttempt, "response": hooks.MetaResponse,
+			"begin": hooks.MetaBegin, "completion": hooks.MetaCompletion}[kind]]
+		if peak < e.Metadata.Cap()*tier/1000-32<<10 {
+			t.Fatalf("S6: %s first refused at a peak of %d, below its tier (%d per mille of %d)", kind, peak, tier, e.Metadata.Cap())
 		}
 	}
-	if lower < 0 || lower >= c {
-		t.Fatalf("S6: completions were refused (at %v) before any lower tier (%v)", c, first)
+	// Tiers refuse in order: the 75% tier (attempts and metadata-only responses, whichever is offered
+	// first) before begins (87.5%), begins before completions (100%), so completions lose nothing while
+	// the lower tiers lose.
+	low := time.Duration(-1)
+	for _, kind := range []string{"attempt", "response"} {
+		if f, ok := first[kind]; ok && (low < 0 || f < low) {
+			low = f
+		}
 	}
-	if b, ok := first["begin"]; ok {
-		for _, kind := range []string{"attempt", "response"} {
-			if f, ok := first[kind]; ok && f > b+50*time.Millisecond {
-				t.Fatalf("S6: %s refused first at %v, after begins at %v", kind, f, b)
-			}
-		}
-		if b > c+50*time.Millisecond {
-			t.Fatalf("S6: begins refused first at %v, after completions at %v", b, c)
-		}
+	b, hasBegin := first["begin"]
+	if low < 0 || low >= c || hasBegin && (low > b || b >= c) {
+		t.Fatalf("S6: tiers refused out of order: %v", first)
 	}
 	if dropped["usage_queue"] != 0 || miss["usage"] != 0 {
 		t.Fatalf("S6: usage lost %d records (usage_queue %d) with its budget at %d of %d", miss["usage"], dropped["usage_queue"], r.usagePeak.Load(), e.UsageCap())

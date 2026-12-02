@@ -165,6 +165,22 @@ func TestPieceRoute(t *testing.T) {
 	}
 }
 
+// TestRetainedBytes: what the fake keeps of a piece PUT (the decompressed request body and the piece)
+// counts in RetainedBytes, which an in-process heap measurement subtracts.
+func TestRetainedBytes(t *testing.T) {
+	f := newFake(t)
+	before := f.srv.RetainedBytes()
+	raw := bytes.Repeat([]byte("synthetic retained piece "), 1024)
+	h := wire.Hash(sha256.Sum256(raw))
+	resp, _ := f.do(http.MethodPut, wire.PathPiecePrefix+h.String(), f.token, zst(t, raw), map[string]string{"Content-Encoding": "zstd", wire.HeaderPieceKind: "text"})
+	if resp.StatusCode != 201 {
+		t.Fatalf("put: %d", resp.StatusCode)
+	}
+	if got := f.srv.RetainedBytes() - before; got < int64(2*len(raw)) {
+		t.Fatalf("retained %d more bytes after a %d-byte piece, want at least the body and the piece", got, len(raw))
+	}
+}
+
 // TestSetLimits: SetLimits changes, mid-test, the limits sources/self returns and the piece limit PUT
 // enforces; the zero value restores wire.DefaultLimits.
 func TestSetLimits(t *testing.T) {
