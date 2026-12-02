@@ -49,9 +49,10 @@ var (
 
 // MetaBudget is a lock-free byte budget with an admission limit per kind.
 type MetaBudget struct {
-	cap        int64
-	limit      [numMetaKinds]int64
-	used, peak atomic.Int64
+	cap   int64
+	limit [numMetaKinds]int64
+	used  atomic.Int64
+	peak  Peak
 }
 
 // NewMetaBudget returns an empty budget of capBytes with MetadataTiers' limits.
@@ -74,7 +75,7 @@ func (b *MetaBudget) TryCharge(k MetaKind, n int64) bool {
 			return false
 		}
 		if b.used.CompareAndSwap(u, u+n) {
-			b.notePeak(u + n)
+			b.peak.Observe(u + n)
 			return true
 		}
 	}
@@ -84,7 +85,7 @@ func (b *MetaBudget) TryCharge(k MetaKind, n int64) bool {
 // built size, or a record that was admitted elsewhere.
 func (b *MetaBudget) Adjust(n int64) {
 	if n != 0 {
-		b.notePeak(b.used.Add(n))
+		b.peak.Observe(b.used.Add(n))
 	}
 }
 
@@ -95,19 +96,12 @@ func (b *MetaBudget) Release(n int64) {
 	}
 }
 
-func (b *MetaBudget) notePeak(v int64) {
-	for {
-		p := b.peak.Load()
-		if v <= p || b.peak.CompareAndSwap(p, v) {
-			return
-		}
-	}
-}
-
-// Used, Peak and Cap report the budget's bytes now, at its peak and its capacity.
-func (b *MetaBudget) Used() int64 { return b.used.Load() }
-func (b *MetaBudget) Peak() int64 { return b.peak.Load() }
-func (b *MetaBudget) Cap() int64  { return b.cap }
+// Used, Peak and Cap report the budget's bytes now, at its peak and its capacity. WindowPeak is the
+// peak since its last call (Peak.TakeWindow), for heartbeats.
+func (b *MetaBudget) Used() int64       { return b.used.Load() }
+func (b *MetaBudget) Peak() int64       { return b.peak.Max() }
+func (b *MetaBudget) Cap() int64        { return b.cap }
+func (b *MetaBudget) WindowPeak() int64 { return b.peak.TakeWindow(b.used.Load()) }
 
 // ChargeMeta takes n bytes of kind k from the metadata budget, or counts the refusal
 // (dropped.metadata_budget and metadata_budget.<kind>) and reports false.

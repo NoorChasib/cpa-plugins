@@ -94,6 +94,9 @@ type runtimeState struct {
 	wg       sync.WaitGroup
 	localFPs [][32]byte
 	exactRev atomic.Uint32
+	// maintDeferSince is when routine maintenance began waiting for the write queue (unix ns; 0: it
+	// is not waiting), for status and heartbeats.
+	maintDeferSince atomic.Int64
 }
 
 // New returns a plugin instance. It captures the working directory only: init must not create

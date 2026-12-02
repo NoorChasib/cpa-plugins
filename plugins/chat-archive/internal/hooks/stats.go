@@ -59,12 +59,15 @@ var DroppedNames = []string{"body_budget", "handoff_full", "control_full", "usag
 // base was built (dropped).
 //
 // drop_saves counts writes of this boot's dropped counters to the outbox (the uploader's drop-save
-// loop and the save before each heartbeat).
+// loop and the save before each heartbeat). maintain_deferred counts routine maintenance passes skipped
+// because the write queue was behind; maintain_forced the passes run anyway once the deferral had
+// lasted its cap.
 var OtherNames = []string{"state_evicted", "ignored_model_list", "recovered_refused", "reused_request_id", "lifecycle_unverified",
 	"numbering_evicted", "segments_parked", "ownership_held", "segments_uncertain", "completion_rekeyed.outbox",
 	"completion_rekeyed.archive", "metadata_budget.attempt", "metadata_budget.response", "metadata_budget.begin",
 	"metadata_budget.completion", "stream_overflow_chunks", "fallback_refused", "begin_delta", "begin_keyframe.no_base",
-	"begin_keyframe.interval", "begin_keyframe.short_prefix", "begin_keyframe.dropped", "drop_saves"}
+	"begin_keyframe.interval", "begin_keyframe.short_prefix", "begin_keyframe.dropped", "drop_saves", "maintain_deferred",
+	"maintain_forced"}
 
 // Stats holds every counter the plugin reports. Counters are cumulative for the plugin instance
 // (one boot_id). Hook-side updates are atomics only, plus, for a drop, a non-blocking send on a
