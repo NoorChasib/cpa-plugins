@@ -101,12 +101,22 @@ func ConvKey(callerFP, sourceFormat, execSession string, h http.Header, ids []wi
 	return out
 }
 
-// Delta is a chosen encoding for one begin.
+// Delta is a chosen encoding for one begin. Keyframe is why a begin with no Base carries its whole
+// history (one of the Keyframe* reasons); it is empty for a delta.
 type Delta struct {
 	Base     *wire.Base
 	From     int         // index into the split's items where the envelope's Items start
 	Expanded []wire.Hash // all N item ids after expansion (ListSHA input, the new S)
+	Keyframe string
 }
+
+// Keyframe reasons (Delta.Keyframe), counted as begin_keyframe.<reason>.
+const (
+	KeyframeNoBase      = "no_base"      // no committed and acked exchange of the conversation to build on
+	KeyframeInterval    = "interval"     // every prefixKeyframe-th begin of a conversation
+	KeyframeShortPrefix = "short_prefix" // the longest shared prefix covers under half of the items
+	KeyframeDropped     = "dropped"      // a dropped.* counter changed since the base was built
+)
 
 func respKey(execSession, responseID string) string { return execSession + "\x00" + responseID }
 
@@ -130,9 +140,12 @@ func (p *PrefixMap) Choose(key wire.Hash, ids []wire.Hash, execSession, prevResp
 			return Delta{Base: &wire.Base{Key: r.beginKey, Resp: r.resp, Kept: uint32(len(r.ids))}, From: 0, Expanded: exp}
 		}
 	}
-	full := Delta{Expanded: ids}
-	if keyframe || c == nil {
-		return full
+	full := func(reason string) Delta { return Delta{Expanded: ids, Keyframe: reason} }
+	if c == nil {
+		return full(KeyframeNoBase)
+	}
+	if keyframe {
+		return full(KeyframeInterval)
 	}
 	var best *exRec
 	bestK := 0
@@ -144,14 +157,29 @@ func (p *PrefixMap) Choose(key wire.Hash, ids []wire.Hash, execSession, prevResp
 			best, bestK = r, k
 		}
 	}
-	if best == nil || bestK == 0 || bestK*2 < len(ids) || best.droppedAt != droppedTotal {
-		return full
+	switch {
+	case best == nil && !c.anyAcked():
+		return full(KeyframeNoBase)
+	case best == nil || bestK*2 < len(ids):
+		return full(KeyframeShortPrefix)
+	case best.droppedAt != droppedTotal:
+		return full(KeyframeDropped)
 	}
 	resp := int32(-1)
 	if best.respAcked {
 		resp = best.resp
 	}
 	return Delta{Base: &wire.Base{Key: best.beginKey, Resp: resp, Kept: uint32(bestK)}, From: bestK, Expanded: ids}
+}
+
+// anyAcked reports whether one of the conversation's exchanges was acked (a possible base).
+func (c *conv) anyAcked() bool {
+	for _, r := range c.recs {
+		if r.acked {
+			return true
+		}
+	}
+	return false
 }
 
 // Committed records a begin the outbox committed, with its expanded input ids.
