@@ -526,8 +526,8 @@ func (e *Engine) UsageHook(raw []byte) []byte {
 	// a full usage channel drops the record and counts it once more. Every step charges the metadata the record keeps
 	// (usageMetaBytes), whose fields have no cap of their own.
 	meta := usageMetaBytes(&rec)
-	extras := int64(UsageQueueBytes) * UsageExtrasPermille / 1000
-	limit := int64(UsageQueueBytes)
+	extras := e.usageCap * UsageExtrasPermille / 1000
+	limit := e.usageCap
 	if rec.FailureBody != "" || rec.ResponseHeaders != nil {
 		limit = extras
 	}
@@ -537,7 +537,7 @@ func (e *Engine) UsageHook(raw []byte) []byte {
 		rec.FailureBody = ""
 		if size = headerBytes(rec.ResponseHeaders) + meta; rec.ResponseHeaders == nil || !e.reserveUsage(size, extras) {
 			rec.ResponseHeaders = nil
-			if size = meta; !e.reserveUsage(size, UsageQueueBytes) {
+			if size = meta; !e.reserveUsage(size, e.usageCap) {
 				return OK
 			}
 		}
@@ -551,7 +551,7 @@ func (e *Engine) UsageHook(raw []byte) []byte {
 	return OK
 }
 
-// reserveUsage adds n to the usage queue's bytes when the total stays within limit (at most UsageQueueBytes), and
+// reserveUsage adds n to the usage queue's bytes when the total stays within limit (at most the usage budget), and
 // reports whether it did.
 func (e *Engine) reserveUsage(n, limit int64) bool {
 	for {

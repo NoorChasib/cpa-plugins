@@ -57,6 +57,23 @@ const (
 	maxMarks = 5
 )
 
+// Sizes are the byte budgets and queue depths NewEngine gives an engine: the constants above
+// (DefaultSizes). EngineSizes is a test override, read when an engine is created; the stall harness
+// scales the budgets down so a short run fills them as a long one would. Production never changes it.
+type Sizes struct {
+	PoolBytes, StreamTotalBytes, UsageBytes                     int64
+	StreamEntries, ControlEntries, HandoffEntries, UsageEntries int
+}
+
+// DefaultSizes returns the production budgets and depths.
+func DefaultSizes() Sizes {
+	return Sizes{PoolBytes: PoolBytes, StreamTotalBytes: StreamTotalBytes, UsageBytes: UsageQueueBytes,
+		StreamEntries: StreamEntries, ControlEntries: ControlEntries, HandoffEntries: HandoffEntries, UsageEntries: UsageQueueEntries}
+}
+
+// EngineSizes is what NewEngine uses.
+var EngineSizes = DefaultSizes()
+
 // Config is what hooks read on every call; it is swapped atomically by configure.
 type Config struct {
 	Configured bool
@@ -409,6 +426,7 @@ type Engine struct {
 	Usage   chan UsageItem
 
 	usageBytes atomic.Int64
+	usageCap   int64 // the usage budget (Sizes.UsageBytes)
 	state      atomic.Int32
 	inflight   atomic.Int64
 	cfg        atomic.Pointer[Config]
@@ -430,16 +448,18 @@ type Engine struct {
 
 // NewEngine creates the engine and its never-closed channels.
 func NewEngine() *Engine {
+	sz := EngineSizes
 	e := &Engine{
 		Stats:    NewStats(),
-		Pool:     NewPool(PoolBytes, StreamTotalBytes),
+		Pool:     NewPool(sz.PoolBytes, sz.StreamTotalBytes),
 		Metadata: NewMetaBudget(MetadataBytes),
 		Fixture:  &fixture.Recorder{},
-		Handoff:  make(chan Work, HandoffEntries),
-		Control:  make(chan Control, ControlEntries),
-		Stream:   make(chan StreamItem, StreamEntries),
-		Usage:    make(chan UsageItem, UsageQueueEntries),
+		Handoff:  make(chan Work, sz.HandoffEntries),
+		Control:  make(chan Control, sz.ControlEntries),
+		Stream:   make(chan StreamItem, sz.StreamEntries),
+		Usage:    make(chan UsageItem, sz.UsageEntries),
 		Now:      time.Now,
+		usageCap: sz.UsageBytes,
 	}
 	for i := range e.shards {
 		e.shards[i].m = map[string]*Entry{}
@@ -1172,3 +1192,6 @@ func (e *Engine) UsageCharge(n int64) {
 
 // UsageBytes returns the usage budget's bytes now.
 func (e *Engine) UsageBytes() int64 { return e.usageBytes.Load() }
+
+// UsageCap returns the usage budget.
+func (e *Engine) UsageCap() int64 { return e.usageCap }

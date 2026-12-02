@@ -20,6 +20,18 @@ import (
 // Drain bounds: a stop waits at most this long for the workers.
 var DrainTimeout = 10 * time.Second
 
+// WriteFunc is one outbox write attempt (Outbox.Write).
+type WriteFunc func(context.Context, []outbox.NewEnvelope) (outbox.WriteResult, error)
+
+// Test seams, read when a runtime starts; production leaves both nil. WriteSeam wraps the runtime's
+// outbox write (the stall harness's writer throttle). SequencerPause is called by the stream
+// goroutine before it takes each item, so a test can hold it (CPU starvation); it must return once
+// its context is done, so a stop is never held by it.
+var (
+	WriteSeam      func(next WriteFunc) WriteFunc
+	SequencerPause func(ctx context.Context)
+)
+
 // MediaSink receives media URLs for the archive's media fetch (memory only, never written).
 type MediaSink interface {
 	Enqueue(wire.MediaFetch) bool
@@ -66,8 +78,10 @@ type Runtime struct {
 	// never gives up on a stalled or failing disk, and StopBy cancels it at the stop's deadline.
 	cut     context.Context
 	cutStop context.CancelFunc
-	// obWrite is the outbox write (Outbox.Write unless a test replaces it).
-	obWrite func(context.Context, []outbox.NewEnvelope) (outbox.WriteResult, error)
+	// obWrite is the outbox write (Outbox.Write unless a test replaces it or WriteSeam wraps it).
+	obWrite WriteFunc
+	// seqPause is SequencerPause as the runtime started.
+	seqPause func(ctx context.Context)
 
 	activeStreams atomic.Int64
 	streamAccum   atomic.Int64
@@ -108,7 +122,10 @@ func Start(opts Options) *Runtime {
 	if opts.Prefix == nil {
 		opts.Prefix = NewPrefixMap()
 	}
-	rt := &Runtime{opts: opts, prefix: opts.Prefix}
+	rt := &Runtime{opts: opts, prefix: opts.Prefix, seqPause: SequencerPause}
+	if WriteSeam != nil {
+		rt.obWrite = WriteSeam(opts.Outbox.Write)
+	}
 	rt.initContexts()
 	rec := opts.Engine.Stats.Panic
 	ps := opts.Outbox.Pressure()
