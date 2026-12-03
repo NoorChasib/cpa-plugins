@@ -778,16 +778,60 @@ def scan_logs_mgmt(run, c):
         ("; CPA's own upstream-error logging (also without the plugin): " + ",".join(sorted(set(own)))) if own else "")
 
 
+class Switch:
+    """What reload_to_new_version saw: seconds until the new version served, and the longest run of
+    non-200 status answers while CPA swapped instances."""
+
+    def __init__(self, seconds, gap_polls, gap_seconds):
+        self.seconds, self.gap_polls, self.gap_seconds = seconds, gap_polls, gap_seconds
+
+    def __str__(self):
+        gap = "no status gap" if not self.gap_polls else "longest status gap %d poll(s), %.0f ms" % (self.gap_polls, self.gap_seconds * 1000)
+        return "new version serving after %.1f s, %s" % (self.seconds, gap)
+
+
 def reload_to_new_version(run):
     """Install the reload library (a new version file) and make CPA re-apply plugins: it quiesces the old
-    instance, then loads a new instance on the same outbox. Returns the seconds until the new one serves."""
+    instance, then loads a new instance on the same outbox.
+
+    While CPA swaps instances it removes the plugin's management routes and registers the new instance's
+    afterwards, so a status poll in that moment gets CPA's 404. Only during this wait is a non-200 from
+    the status route "not yet"; 401/403 still fail at once (no retried auth failures), and the 60 s
+    bound still fails a route that never comes back. Every other status read stays strict."""
     start = time.monotonic()
     shutil.copy2(run.args.reload_library, run.dir / "plugins" / "chat-archive-v9.9.9.so")
     cfg = json.loads((run.dir / "config.yaml").read_text())
     cfg["routing"]["retry"]["max-retry-interval"] = 1  # any saved change makes CPA re-apply plugins
     (run.dir / "config.yaml").write_text(json.dumps(cfg))
-    H.wait_until(lambda: run.status().get("version") == "9.9.9", 60, "new version registered")
-    return time.monotonic() - start
+    gap = {"polls": 0, "since": None, "longest_polls": 0, "longest_seconds": 0.0}
+
+    def close_gap(now):
+        if gap["since"] is not None:
+            gap["longest_seconds"] = max(gap["longest_seconds"], now - gap["since"])
+            gap["longest_polls"] = max(gap["longest_polls"], gap["polls"])
+        gap["polls"], gap["since"] = 0, None
+
+    def serving():
+        code, _, raw = H.request(run.base, H.STATUS, key=run.c.management_key, timeout=20)
+        now = time.monotonic()
+        run.mgmt_outputs.append(raw)
+        H.check(code not in (401, 403), "status during reload", code)
+        if code != 200:
+            gap["polls"] += 1
+            if gap["since"] is None:
+                gap["since"] = now
+            return False
+        close_gap(now)
+        return json.loads(raw).get("version") == "9.9.9"
+
+    try:
+        H.wait_until(serving, 60, "new version registered")
+    except H.Failure as error:
+        close_gap(time.monotonic())
+        if not str(error).startswith("timeout") or not gap["longest_polls"]:
+            raise
+        raise H.Failure("%s; longest status gap %d poll(s), %.1f s" % (error, gap["longest_polls"], gap["longest_seconds"])) from None
+    return Switch(time.monotonic() - start, gap["longest_polls"], gap["longest_seconds"])
 
 
 def check_new_instance_drops(run):
@@ -836,7 +880,7 @@ def reload_case(run):
     comps = [c["body"] for c in view.of("exchange.completion", rid)]
     H.check(len(comps) == 1 and comps[0]["outcome"] == "succeeded" and comps[0]["responses"] == 2 and comps[0]["begin_written"] is True,
             "held stream completion", [(c["outcome"], c["responses"], c["begin_written"]) for c in comps])
-    return ("stream finished across the reload (new version serving after %.1f s); response 0 partial plugin_stopped (old), "
+    return ("stream finished across the reload (%s); response 0 partial plugin_stopped (old), "
             "response 1 %s truncated=%s (new), completion responses=2 begin_written; dropped.duplicate_key=0, no key twice"
             % (switch, tail.get("terminal_status"), tail.get("truncated")))
 
@@ -871,7 +915,7 @@ def reload_websocket_case(run, model):
     comps = [c["body"] for c in view.of("exchange.completion", rid)]
     H.check(len(comps) == 1 and comps[0]["outcome"] == "succeeded" and comps[0]["responses"] == 2 and comps[0]["begin_written"] is True,
             "socket completion", [(c["outcome"], c["responses"], c["begin_written"]) for c in comps])
-    return ("turn 0 on the old instance, turn 1 on 9.9.9 (serving after %.1f s): input_seq [0, 1], response index [0, 1] "
+    return ("turn 0 on the old instance, turn 1 on 9.9.9 (%s): input_seq [0, 1], response index [0, 1] "
             "(turn 1 truncated=%s), ordinals [1, 2], one completion responses=2; dropped.duplicate_key=0, no key twice"
             % (switch, responses[1].get("truncated")))
 
