@@ -273,8 +273,13 @@ func (rt *Runtime) retireAcc(rid string, a *acc) {
 
 // sweepAccs drops accumulators idle since before cutoff, with their pending completions. A segment
 // a completion kept for another lifecycle whose completion never came is written as a partial
-// response first, not dropped.
+// response first, not dropped. A completion dropped here is never written: each is counted stopped,
+// as at a stop that ends the stream goroutine while it still holds completions.
 func (rt *Runtime) sweepAccs(sq *seqState, cutoff time.Time) {
+	drop := func(rid string) {
+		rt.opts.Engine.Stats.DropN("stopped", uint64(len(sq.pend[rid])))
+		rt.releasePend(sq, rid)
+	}
 	for rid, a := range sq.accs {
 		if !a.touched.Before(cutoff) {
 			continue
@@ -287,7 +292,7 @@ func (rt *Runtime) sweepAccs(sq *seqState, cutoff time.Time) {
 		}
 		rt.retireAcc(rid, a)
 		delete(sq.accs, rid)
-		rt.releasePend(sq, rid)
+		drop(rid)
 		delete(sq.starts, rid)
 	}
 	for rid, list := range sq.pend {
@@ -299,7 +304,7 @@ func (rt *Runtime) sweepAccs(sq *seqState, cutoff time.Time) {
 			idle = idle && p.d.ObservedAt.Before(cutoff)
 		}
 		if idle {
-			rt.releasePend(sq, rid)
+			drop(rid)
 			delete(sq.starts, rid)
 		}
 	}

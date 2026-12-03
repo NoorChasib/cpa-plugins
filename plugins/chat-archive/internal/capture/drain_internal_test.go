@@ -120,3 +120,43 @@ func TestStopCountsHeldCompletions(t *testing.T) {
 		t.Fatalf("metadata %d after the stop", e.Metadata.Used())
 	}
 }
+
+// TestIdleSweepCountsDroppedCompletions: the idle sweep drops the completions held for a RequestID
+// whose accumulator went idle, and those held with no accumulator once every one of them is idle.
+// Each is never written, so each is counted stopped, as at a stop, and its metadata charge returned.
+// A RequestID with a completion observed after the cutoff keeps its completions, uncounted.
+func TestIdleSweepCountsDroppedCompletions(t *testing.T) {
+	rt, e := queueRuntime(t, 1)
+	now := time.Now()
+	cutoff := now.Add(-hooks.IdleAfter)
+	old := cutoff.Add(-time.Minute)
+	sq := newSeqState()
+	hold := func(rid string, at time.Time) {
+		d := &hooks.Done{Req: protocol.Completion{RequestID: rid, Outcome: "succeeded"}, ObservedAt: at}
+		d.Charge = hooks.DoneCharge(d)
+		if !e.Metadata.TryCharge(hooks.MetaCompletion, d.Charge) {
+			t.Fatal("metadata")
+		}
+		sq.pend[rid] = append(sq.pend[rid], &pendDone{d: d})
+	}
+	sq.accs["idle-acc"] = &acc{touched: old} // an idle accumulator with one held completion
+	hold("idle-acc", now)
+	hold("idle-pend", old) // no accumulator, both completions idle
+	hold("idle-pend", old)
+	hold("live-pend", old) // no accumulator, one completion still recent
+	hold("live-pend", now)
+	rt.sweepAccs(sq, cutoff)
+	if s := e.Stats.Dropped()["stopped"]; s != 3 {
+		t.Fatalf("dropped.stopped = %d, want 3 (the idle-swept completions)", s)
+	}
+	if len(sq.pend) != 1 || len(sq.pend["live-pend"]) != 2 || len(sq.accs) != 0 {
+		t.Fatalf("after the sweep: pend %v, accs %v", sq.pend, sq.accs)
+	}
+	var kept int64
+	for _, p := range sq.pend["live-pend"] {
+		kept += p.d.Charge
+	}
+	if e.Metadata.Used() != kept {
+		t.Fatalf("metadata %d after the sweep, want %d (the kept completions)", e.Metadata.Used(), kept)
+	}
+}
