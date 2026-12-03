@@ -579,3 +579,75 @@ func TestTopUpRefusedShedsBody(t *testing.T) {
 		})
 	}
 }
+
+// TestTopUpRefusedKeepsFallbackFields: a body whose split succeeds but whose top-up is refused is
+// written as its pre-built fallback, which keeps what the split read from the body:
+//   - begin: a WebSocket begin's input type, with the pool at its request limit;
+//   - response: a non-stream response's id, previous id and incomplete status, from a compressed body
+//     whose envelope would pass EnvelopeMax.
+//
+// (Before, the record was rebuilt from an empty split: the fields were lost, and a compressed body's
+// status read as completed.)
+func TestTopUpRefusedKeepsFallbackFields(t *testing.T) {
+	gzipped := func(v any) []byte {
+		plain, _ := json.Marshal(v)
+		var gz bytes.Buffer
+		zw := gzip.NewWriter(&gz)
+		zw.Write(plain)
+		zw.Close()
+		return gz.Bytes()
+	}
+	t.Run("begin", func(t *testing.T) {
+		rt, e := queueRuntime(t, 1)
+		body := gzipped(map[string]any{"type": "response.create", "model": "m", "input": strings.Repeat("synthetic compressible text ", (2<<20)/28)})
+		h := http.Header{"Content-Type": {"application/json"}, "Content-Encoding": {"gzip"}}
+		b := &hooks.Begin{Req: protocol.BeforeAuth{RequestID: "topup-ws", SourceFormat: "openai-response", Body: body, BodyLen: len(body), Headers: h,
+			Meta: protocol.Meta{RequestPath: "/v1/responses", ExecutionSessionID: "ws-synthetic"}}, ObservedAt: time.Now()}
+		need := int64(len(body))*hooks.BodyReserveFactor + hooks.BeginCharge(b)
+		used := hooks.PoolBytes*hooks.RequestPoolPermille/1000 - need - 1<<20
+		if !e.Pool.TryReserve(used + need) {
+			t.Fatal("reserve")
+		}
+		b.Reserved = need
+		rt.doBegin(b)
+		r := takeWrite(t, rt)
+		var eb wire.ExchangeBegin
+		if err := json.Unmarshal(r.env.Body, &eb); err != nil {
+			t.Fatal(err)
+		}
+		if eb.Body.Dropped != wire.DroppedBodyBudget || e.Stats.Dropped()["body_budget"] != 1 || eb.InputType != "response.create" {
+			t.Fatalf("body dropped %q, body_budget %d, input_type %q", eb.Body.Dropped, e.Stats.Dropped()["body_budget"], eb.InputType)
+		}
+		rt.finished(r)
+		if e.Pool.Used() != used || e.Metadata.Used() != 0 {
+			t.Fatalf("pool %d (want %d), metadata %d after the writer finished", e.Pool.Used(), used, e.Metadata.Used())
+		}
+	})
+	t.Run("response", func(t *testing.T) {
+		rt, e := queueRuntime(t, 1)
+		body := gzipped(map[string]any{"id": "resp_topup", "object": "response", "previous_response_id": "resp_prev", "status": "incomplete",
+			"output": []any{map[string]any{"type": "message", "role": "assistant", "content": []any{map[string]any{"type": "output_text",
+				"text": strings.Repeat("synthetic compressible text ", (31<<20)/28)}}}}})
+		r := &hooks.Response{RequestID: "topup-resp", SourceFormat: "openai-response", Model: "model-x", StatusCode: 200, Body: body,
+			ContentType: "application/json", ContentEncoding: "gzip", ObservedAt: time.Now()}
+		need := int64(len(body))*hooks.BodyReserveFactor + hooks.ResponseCharge(r)
+		if !e.Pool.TryReserve(need) {
+			t.Fatal("reserve")
+		}
+		r.Reserved = need
+		rt.doResponse(r)
+		w := takeWrite(t, rt)
+		var er wire.ExchangeResponse
+		if err := json.Unmarshal(w.env.Body, &er); err != nil {
+			t.Fatal(err)
+		}
+		if er.Body.Dropped != wire.DroppedBodyBudget || e.Stats.Dropped()["body_budget"] != 1 {
+			t.Fatalf("body dropped %q, body_budget %d: the top-up was not refused", er.Body.Dropped, e.Stats.Dropped()["body_budget"])
+		}
+		if er.ResponseID != "resp_topup" || er.PrevResponseID != "resp_prev" || er.TerminalStatus != "incomplete" {
+			t.Fatalf("response id %q, previous %q, status %q", er.ResponseID, er.PrevResponseID, er.TerminalStatus)
+		}
+		rt.finished(w)
+		balanced(t, rt, e)
+	})
+}

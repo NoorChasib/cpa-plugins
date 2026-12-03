@@ -456,8 +456,12 @@ func (rt *Runtime) doBegin(b *hooks.Begin) {
 			// Its split outgrew its reservation by more than one envelope may keep (a highly
 			// compressed body, say), or the pool cannot cover the rest: the body is shed and the
 			// begin written as metadata only.
+			// The pre-built fallback is that record, with what the split read from the body (its
+			// input type); it is rebuilt only when there is none.
 			e.Stats.Drop("body_budget")
-			if env, commit, err = rt.buildBegin(b, splitResult{dropped: wire.DroppedBodyBudget}, kept, hints); err != nil {
+			if fb != nil {
+				env, commit = *fb, nil
+			} else if env, commit, err = rt.buildBegin(b, splitResult{dropped: wire.DroppedBodyBudget}, kept, hints); err != nil {
 				return
 			}
 			fb = nil
@@ -516,9 +520,12 @@ func (rt *Runtime) doResponse(r *hooks.Response) {
 		if rr, ok := rt.topUp(env, commit.bytes(), reserved, false); ok {
 			reserved = rr
 		} else {
-			// As in doBegin: the body is shed and the response written as metadata only.
+			// As in doBegin: the body is shed and the response written as metadata only, its
+			// pre-built fallback keeping the response IDs and status the split read.
 			e.Stats.Drop("body_budget")
-			if env, commit, urls, err = rt.buildResponse(r, splitResult{dropped: wire.DroppedBodyBudget}); err != nil {
+			if fb != nil {
+				env, commit, urls = *fb, nil, nil
+			} else if env, commit, urls, err = rt.buildResponse(r, splitResult{dropped: wire.DroppedBodyBudget}); err != nil {
 				return
 			}
 			fb = nil
