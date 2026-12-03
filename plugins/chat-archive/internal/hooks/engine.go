@@ -854,8 +854,11 @@ func (e *Engine) closeEntry(s *shard, rid string, en *Entry, now int64) {
 }
 
 // releaseDeferred returns the metadata charge of completions an entry still defers when it is
-// dropped: they are never written.
+// dropped (the idle sweep): they are never written, so each is counted stopped.
 func (e *Engine) releaseDeferred(en *Entry) {
+	if n := len(en.Deferred); n > 0 {
+		e.Stats.DropN("stopped", uint64(n))
+	}
 	for _, d := range en.Deferred {
 		e.Metadata.Release(d.Charge)
 		d.Charge = 0
