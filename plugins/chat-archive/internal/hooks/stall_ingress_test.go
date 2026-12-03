@@ -1,8 +1,8 @@
 package hooks
 
 // K10 harness pins for design revision 4 (W's ingress terms): what plugin 0.1.5's admission does
-// with a burst that W's envelope and byte terms allow, and which queued stream state no budget
-// charges. Both pin current behaviour; every value is synthetic.
+// with a burst that W's envelope and byte terms allow, and how the queued header-init's decoded
+// headers are charged (none before 0.1.7). Both pin current behaviour; every value is synthetic.
 
 import (
 	"fmt"
@@ -44,11 +44,12 @@ func TestBurstOverHandoffShedsBodies(t *testing.T) {
 	}
 }
 
-// TestHeaderInitHeadersUncharged: a stream header-init may be as large as max-rpc-mib (it carries
-// two request copies), and its decoded response headers stay on the Stream queue item, and then in
-// the stream goroutine's segment, without any charge to the content pool, the stream sub-budget or
-// the usage budget. W's byte sum therefore does not bound them.
-func TestHeaderInitHeadersUncharged(t *testing.T) {
+// TestHeaderInitHeadersCharged: a stream header-init may be as large as max-rpc-mib (it carries
+// two request copies), and its decoded response headers stay on the Stream queue item. Since 0.1.7
+// the hook charges them, with the item's strings and Metadata, to the stream sub-budget
+// (StreamItem.Charge), so W's byte sum bounds the queue; the sequencer returns the charge when it
+// takes the item.
+func TestHeaderInitHeadersCharged(t *testing.T) {
 	e := running(t, "full")
 	h := http.Header{}
 	val := strings.Repeat("h", 4<<10)
@@ -60,17 +61,10 @@ func TestHeaderInitHeadersUncharged(t *testing.T) {
 		t.Fatalf("header-init not queued: %d items", len(e.Stream))
 	}
 	it := <-e.Stream
-	var n int
-	for k, vs := range it.Headers {
-		n += len(k)
-		for _, v := range vs {
-			n += len(v)
-		}
+	if it.Charge < 1<<20 || it.Charge != StreamItemCharge(&it) {
+		t.Fatalf("the queued header-init is charged %d; want its headers and fields, %d", it.Charge, StreamItemCharge(&it))
 	}
-	if n < 1<<20 {
-		t.Fatalf("the queued header-init kept %d header bytes; want at least 1 MiB", n)
-	}
-	if e.Pool.Used() != 0 || e.Pool.StreamUsed() != 0 || e.usageBytes.Load() != 0 {
-		t.Fatalf("a header-init was charged: pool %d stream %d usage %d", e.Pool.Used(), e.Pool.StreamUsed(), e.usageBytes.Load())
+	if e.Pool.StreamUsed() != it.Charge || e.Pool.Used() != it.Charge || e.usageBytes.Load() != 0 {
+		t.Fatalf("header-init charge %d: pool %d stream %d usage %d", it.Charge, e.Pool.Used(), e.Pool.StreamUsed(), e.usageBytes.Load())
 	}
 }

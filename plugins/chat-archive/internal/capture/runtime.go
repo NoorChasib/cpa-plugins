@@ -242,6 +242,7 @@ func (rt *Runtime) drainChannels() {
 			}
 		case s := <-e.Stream:
 			e.Stats.Drop("stopped")
+			e.Pool.ReleaseStream(s.Charge)
 			if s.Reserved > 0 {
 				e.Pool.ReleaseStream(s.Reserved)
 				e.With(s.RequestID, false, func(en *hooks.Entry) { en.StreamBytes -= s.Reserved })

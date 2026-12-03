@@ -339,6 +339,10 @@ func sameLifecycle(h hooks.StreamItem, s *segment) bool {
 
 func (rt *Runtime) onStream(sq *seqState, it hooks.StreamItem) {
 	e := rt.opts.Engine
+	// The item is off the queue: the charge for its decoded fields goes back. A segment it opens
+	// keeps its strings and Metadata, one copy per segment; the header-init's headers are charged
+	// again at the segment's first handoff.
+	e.Pool.ReleaseStream(it.Charge)
 	pos, _ := e.ChunkDone(it.RequestID, false)
 	a := sq.accs[it.RequestID]
 	if a == nil {
