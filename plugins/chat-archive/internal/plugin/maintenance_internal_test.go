@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -35,5 +36,31 @@ func TestMaintainDeferral(t *testing.T) {
 		if run != s.run || forced != s.forced {
 			t.Fatalf("at %v head age %v: run %v forced %v, want %v %v", s.at, s.age, run, forced, s.run, s.forced)
 		}
+	}
+}
+
+// TestMaintainPassesBounded (Sol review round 1): with Maintain always reporting more work, a forced
+// run (the deferral's cap) makes one pass, not 16; a routine run stops before a further pass once the
+// write queue is behind again, and otherwise stops at 16.
+func TestMaintainPassesBounded(t *testing.T) {
+	calls := 0
+	more := func(context.Context) (bool, error) { calls++; return true, nil }
+	never := func() bool { return false }
+	if n := maintainPasses(context.Background(), true, never, more); n != 1 || calls != 1 {
+		t.Fatalf("forced run: %d passes (%d calls), want 1", n, calls)
+	}
+	calls = 0
+	if n := maintainPasses(context.Background(), false, never, more); n != 16 || calls != 16 {
+		t.Fatalf("routine run with the queue current: %d passes, want 16", n)
+	}
+	calls = 0
+	behind := func() bool { return calls >= 3 } // the queue falls behind during the third pass
+	if n := maintainPasses(context.Background(), false, behind, more); n != 3 || calls != 3 {
+		t.Fatalf("routine run with the queue falling behind: %d passes, want 3", n)
+	}
+	calls = 0
+	done := func(context.Context) (bool, error) { calls++; return calls < 2, nil }
+	if n := maintainPasses(context.Background(), false, never, done); n != 2 {
+		t.Fatalf("routine run until no more work: %d passes, want 2", n)
 	}
 }

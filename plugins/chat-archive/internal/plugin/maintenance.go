@@ -126,13 +126,9 @@ func (p *Plugin) gc(ctx context.Context, rs *runtimeState, d *maintDefer) {
 	case forced:
 		p.engine.Stats.Count("maintain_forced", 1)
 	}
-	for i := 0; run && i < 16; i++ {
-		gctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		more, err := rs.ob.Maintain(gctx)
-		cancel()
-		if err != nil || !more {
-			break
-		}
+	if run {
+		behind := func() bool { return rs.capture.HeadAge(time.Now()) > MaintainDeferAge }
+		maintainPasses(ctx, forced, behind, rs.ob.Maintain)
 	}
 	ps := rs.capture.RefreshPressure()
 	if ps.Level >= outbox.PressureEvict {
@@ -142,6 +138,23 @@ func (p *Plugin) gc(ctx context.Context, rs *runtimeState, d *maintDefer) {
 		rs.capture.RefreshPressure()
 	}
 	p.engine.Sweep(p.engine.Now().Add(-hooks.IdleAfter))
+}
+
+// maintainPasses runs Maintain while it reports more work, at most 16 passes, and returns how many
+// it ran. A forced run (the deferral's cap) is one pass; a routine run stops before a further pass
+// once the write queue is behind again.
+func maintainPasses(ctx context.Context, forced bool, behind func() bool, maintain func(context.Context) (bool, error)) int {
+	n := 0
+	for n < 16 && (n == 0 || !forced && !behind()) {
+		gctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		more, err := maintain(gctx)
+		cancel()
+		n++
+		if err != nil || !more {
+			break
+		}
+	}
+	return n
 }
 
 // runJob advances the current requeue job by one bounded chunk.
