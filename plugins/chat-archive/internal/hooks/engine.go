@@ -1171,8 +1171,9 @@ func (e *Engine) take(s *shard, rid string, d *Done, now int64) CompletionState 
 	if !c.IsZero() {
 		en.TakenEnd = max(en.TakenEnd, c.UnixNano())
 	}
-	if later || en.Held > 0 {
-		// Keep the entry for the later lifecycle; the body counters are per lifecycle.
+	if later || en.Held > 0 || len(en.Losses) > 0 {
+		// Keep the entry for the later lifecycle, or for the segments or stream losses of another
+		// lifecycle whose completion has yet to claim them; the body counters are per lifecycle.
 		en.BeginWritten, en.Responses, en.HookMicros = false, 0, [numHooks]uint32{}
 		if !c.IsZero() {
 			cut := c.UnixNano()
@@ -1260,10 +1261,44 @@ func completionState(en *Entry) CompletionState {
 	return cs
 }
 
-// takeLosses removes the stream losses that belong to d's lifecycle and reports whether there were
-// any: those whose refused event started by d's CompletedAt (no hook of d's lifecycle starts after
-// it, F1), or, with no CompletedAt, every loss unless a later lifecycle is active. A later
-// lifecycle's loss is left to its own response or completion.
+// lossOf reports whether loss l can be d's: its refused event started by d's CompletedAt (no hook
+// of d's lifecycle starts after it, F1) and not before d's StartedAt (every hook of d's lifecycle
+// starts after it, F6). A bound d lacks does not limit.
+func lossOf(l StreamLoss, d *Done) bool {
+	if c := d.Req.CompletedAt; !c.IsZero() && l.At > c.UnixNano() {
+		return false
+	}
+	if st := d.Req.StartedAt; !st.IsZero() && l.At < st.UnixNano() {
+		return false
+	}
+	return true
+}
+
+// ownsLoss reports whether takeLosses would take a loss for d.
+func ownsLoss(en *Entry, d *Done, later bool) bool {
+	if d.Req.CompletedAt.IsZero() && later {
+		return false
+	}
+	for _, l := range en.Losses {
+		if lossOf(l, d) {
+			return true
+		}
+	}
+	return false
+}
+
+// LossPending reports whether d's completion, taken now, would take a stream loss that no handed-off
+// response carried (and so be preceded by a synthesized truncated response).
+func (e *Engine) LossPending(d *Done) bool {
+	owns := false
+	e.With(d.Req.RequestID, false, func(en *Entry) { owns = ownsLoss(en, d, laterLifecycle(en, d)) })
+	return owns
+}
+
+// takeLosses removes the stream losses that belong to d's lifecycle (lossOf) and reports whether
+// there were any; with no CompletedAt and a later lifecycle active it takes none. Another
+// lifecycle's loss (an earlier one whose completion comes after d's, or a later one) is left to its
+// own response or completion.
 func takeLosses(en *Entry, d *Done, later bool) bool {
 	c := d.Req.CompletedAt
 	if len(en.Losses) == 0 || c.IsZero() && later {
@@ -1271,7 +1306,7 @@ func takeLosses(en *Entry, d *Done, later bool) bool {
 	}
 	kept := en.Losses[:0]
 	for _, l := range en.Losses {
-		if !c.IsZero() && l.At > c.UnixNano() {
+		if !lossOf(l, d) {
 			kept = append(kept, l)
 		}
 	}
