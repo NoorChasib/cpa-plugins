@@ -3,6 +3,7 @@ package capture
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -163,5 +164,34 @@ func TestIdleSweepCountsDroppedCompletions(t *testing.T) {
 	}
 	if e.Metadata.Used() != kept {
 		t.Fatalf("metadata %d after the sweep, want %d (the kept completions)", e.Metadata.Used(), kept)
+	}
+}
+
+// TestWorkerStopsBeforeQueuedUsage: once the runtime stopped and its drain bound passed, a worker
+// builds none of the usage records still queued: it leaves them to the stop's drain, which counts each
+// stopped and returns its bytes. (Before, the worker's usage-first receive built every queued record
+// before it saw the stop.)
+func TestWorkerStopsBeforeQueuedUsage(t *testing.T) {
+	rt, e, _ := stoppingRuntime(t, false)
+	e.SetConfig(&hooks.Config{Configured: true, Capture: "full", MaxRPC: 1 << 20})
+	e.Start()
+	const n = 50
+	for i := 0; i < n; i++ {
+		raw, _ := json.Marshal(map[string]any{"RequestID": fmt.Sprintf("ws-u-%d", i), "Provider": "claude",
+			"Model": "model-x", "RequestedAt": time.Now().UTC(), "Failure": map[string]any{}})
+		e.UsageHook(raw)
+	}
+	if len(e.Usage) != n {
+		t.Fatalf("%d usage records queued, want %d", len(e.Usage), n)
+	}
+	rt.runCancel()
+	rt.drainStop()
+	rt.worker(rt.runCtx)
+	if len(e.Usage) != n || queued(rt) != 0 {
+		t.Fatalf("after the stopped worker: %d records left on the queue, %d envelopes built", len(e.Usage), queued(rt))
+	}
+	rt.drainChannels()
+	if s := e.Stats.Dropped()["stopped"]; s != n || e.UsageBytes() != 0 {
+		t.Fatalf("stopped %d (want %d), usage budget %d", s, n, e.UsageBytes())
 	}
 }
