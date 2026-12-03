@@ -18,8 +18,14 @@ def answers(seq):
     it = iter(seq)
 
     def request(base, path, key=None, timeout=60, **_):
-        code, version = next(it)
-        body = json.dumps({"version": version}).encode() if code == 200 else b"404 page not found"
+        item = next(it)
+        code, version = item[0], item[1]
+        if len(item) > 2:
+            body = item[2]
+        elif code == 200:
+            body = json.dumps({"version": version}).encode()
+        else:
+            body = b""
         return code, {}, body
     return request
 
@@ -66,9 +72,24 @@ class ReloadWaitTests(unittest.TestCase):
         with self.assertRaisesRegex(H.Failure, "status during reload 401"):
             self.wait([(404, None), (401, None)] + [(200, "9.9.9")])
 
-    def test_route_that_never_returns_times_out(self):
-        with self.assertRaisesRegex(H.Failure, "timeout waiting for new version registered; longest status gap"):
+    def test_plain_text_no_route_is_not_yet(self):
+        switch = self.wait([(404, None, b"404 page not found"), (200, "9.9.9")])
+        self.assertEqual(switch.gap_polls, 1)
+
+    def test_other_errors_are_fatal(self):
+        for code, body in ((500, b'{"error":"encoding_failed"}'), (502, b"plugin management handler failed"),
+                           (404, b'{"error":"not_found"}'), (503, b"")):
+            with self.subTest(code=code, body=body):
+                with self.assertRaisesRegex(H.Failure, "status during reload %d" % code):
+                    self.wait([(200, "0.1.7"), (code, None, body), (200, "9.9.9")])
+
+    def test_long_route_gap_fails(self):
+        with self.assertRaisesRegex(H.Failure, "status route gap during reload longer than 5 s"):
             self.wait([(404, None)] * 1000, step=0.5)
+
+    def test_new_version_that_never_serves_times_out(self):
+        with self.assertRaisesRegex(H.Failure, "timeout waiting for new version registered"):
+            self.wait([(200, "0.1.7")] * 1000, step=0.5)
 
 
 if __name__ == "__main__":

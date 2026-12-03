@@ -790,14 +790,31 @@ class Switch:
         return "new version serving after %.1f s, %s" % (self.seconds, gap)
 
 
+# CPA's route gap while it swaps plugin instances lasts milliseconds; a longer one is a failure.
+RELOAD_GAP_LIMIT = 5
+
+
+def cpa_no_route(code, raw):
+    """CPA's own answer for a management path with no registered route: 404 with an empty or plain-text
+    body. The plugin's own 404 is JSON ({"error": "not_found"}) and is not this."""
+    if code != 404:
+        return False
+    try:
+        json.loads(raw)
+    except ValueError:
+        return True
+    return False
+
+
 def reload_to_new_version(run):
     """Install the reload library (a new version file) and make CPA re-apply plugins: it quiesces the old
     instance, then loads a new instance on the same outbox.
 
     While CPA swaps instances it removes the plugin's management routes and registers the new instance's
-    afterwards, so a status poll in that moment gets CPA's 404. Only during this wait is a non-200 from
-    the status route "not yet"; 401/403 still fail at once (no retried auth failures), and the 60 s
-    bound still fails a route that never comes back. Every other status read stays strict."""
+    afterwards, so a status poll in that moment gets CPA's own no-route 404 (no JSON body). Only that
+    answer is "not yet", and only for RELOAD_GAP_LIMIT seconds at a stretch; every other non-200,
+    including the plugin's own JSON 404 and any 401/403 (never retried), fails at once, and the 60 s
+    bound still fails a new version that never serves. Every other status read stays strict."""
     start = time.monotonic()
     shutil.copy2(run.args.reload_library, run.dir / "plugins" / "chat-archive-v9.9.9.so")
     cfg = json.loads((run.dir / "config.yaml").read_text())
@@ -815,11 +832,13 @@ def reload_to_new_version(run):
         code, _, raw = H.request(run.base, H.STATUS, key=run.c.management_key, timeout=20)
         now = time.monotonic()
         run.mgmt_outputs.append(raw)
-        H.check(code not in (401, 403), "status during reload", code)
+        H.check(code == 200 or cpa_no_route(code, raw), "status during reload", code)
         if code != 200:
             gap["polls"] += 1
             if gap["since"] is None:
                 gap["since"] = now
+            H.check(now - gap["since"] <= RELOAD_GAP_LIMIT, "status route gap during reload longer than %d s" % RELOAD_GAP_LIMIT,
+                    gap["polls"])
             return False
         close_gap(now)
         return json.loads(raw).get("version") == "9.9.9"
