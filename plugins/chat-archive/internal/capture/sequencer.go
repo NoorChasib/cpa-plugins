@@ -581,6 +581,7 @@ func (rt *Runtime) flushDone(sq *seqState, rid string, d *hooks.Done, cl claim) 
 	case "canceled":
 		status = stream.StatusCanceled
 	}
+	delivered := false
 	if n := len(cl.cands); n > 0 {
 		if !cl.certain {
 			e.Stats.Count("segments_uncertain", 1)
@@ -588,14 +589,7 @@ func (rt *Runtime) flushDone(sq *seqState, rid string, d *hooks.Done, cl claim) 
 		// Candidates are written newest first; with cl.release the older ones are dropped.
 		newest := cl.cands[n-1]
 		open := rt.flushSeg(rid, a, newest, status, d.ObservedAt)
-		if d.Req.Outcome == "canceled" && len(open) == 0 && newest.ended {
-			// Every response this stream carried had ended before the cancel. CPA v8.0.60 cancels
-			// a Responses WebSocket turn when the client closes the socket after the turn's last
-			// event but before CPA reads the upstream close (and always for a duplex RequestID,
-			// which ends only with the socket); it does not track WebSocket delivery. Record what
-			// CPA reports for an HTTP Responses stream whose delivery was acknowledged.
-			d.Req.Outcome, d.Req.StatusCode, d.Req.Error = "succeeded", http.StatusOK, ""
-		}
+		delivered = d.Req.Outcome == "canceled" && len(open) == 0 && newest.ended
 		for _, r := range open {
 			rt.handOff(rid, a, newest, r)
 		}
@@ -619,6 +613,16 @@ func (rt *Runtime) flushDone(sq *seqState, rid string, d *hooks.Done, cl claim) 
 		}
 	}
 	e.SetHeld(rid, uint32(held))
+	if delivered && !e.LossPending(d) {
+		// Every response this stream carried had ended before the cancel, and no overflow hid a
+		// later one. CPA v8.0.60 cancels a Responses WebSocket turn when the client closes the
+		// socket after the turn's last event but before CPA reads the upstream close (and always
+		// for a duplex RequestID, which ends only with the socket); it does not track WebSocket
+		// delivery. Record what CPA reports for an HTTP Responses stream whose delivery was
+		// acknowledged. A loss the completion takes means a turn after the last one seen was lost,
+		// so the cancel stands.
+		d.Req.Outcome, d.Req.StatusCode, d.Req.Error = "succeeded", http.StatusOK, ""
+	}
 	if cs, ready := e.TakeCompletion(d); ready {
 		rt.writeCompletion(d, cs)
 	}

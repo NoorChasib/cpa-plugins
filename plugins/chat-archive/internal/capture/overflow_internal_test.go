@@ -290,3 +290,126 @@ func TestStreamOverflowSpansTheLoss(t *testing.T) {
 		r.noDuplicates()
 	})
 }
+
+// TestStreamOverflowCanceledHiddenTurn: the canceled variant of delayed_terminal. The newest segment
+// ended before the cancel, which alone reads as a delivered WebSocket turn (rewritten to succeeded,
+// 200), but the overflow hid the turn after it: the completion takes that loss, so its cancel stands
+// (canceled, its own status code) and the lost turn gets the synthesized response. (Before, the
+// completion was rewritten to succeeded with 200 and still carried the synthesized truncated response.)
+func TestStreamOverflowCanceledHiddenTurn(t *testing.T) {
+	run := func(t *testing.T, hidden bool) wire.ExchangeCompletion {
+		r := newRig(t, rigOpts{})
+		const id = "ov-cancel"
+		s := r.clk.step()
+		r.ba(id, "turn")
+		r.aa(id)
+		r.chunk(id, -1, "")
+		r.chunk(id, 0, evCreated("resp_c1"))
+		r.chunk(id, 1, evItem("first"))
+		r.chunk(id, 2, evDone("resp_c1"))
+		if hidden {
+			r.refused(func() { r.chunk(id, 3, evCreated("resp_c2")) })
+			r.chunk(id, 4, evDone("resp_c2"))
+		}
+		r.complete(id, "canceled", s, r.clk.step())
+		r.feedAttempts()
+		r.feedStreams()
+		r.feedDone(s)
+		done := wire.ExchangeCompletionKey(id)
+		want := []string{wire.ExchangeResponseKey(id, 0), done}
+		if hidden {
+			want = append(want, wire.ExchangeResponseKey(id, 1))
+		}
+		g := r.waitKeys(want...)
+		if first := g.resp[wire.ExchangeResponseKey(id, 0)]; first.Truncated || first.ResponseID != "resp_c1" {
+			t.Fatalf("first %+v", first)
+		}
+		if hidden {
+			if synth := g.resp[wire.ExchangeResponseKey(id, 1)]; !synth.Truncated || synth.Body.Dropped != wire.DroppedBodyBudget {
+				t.Fatalf("synthesized %+v", synth)
+			}
+		}
+		return g.comp[done]
+	}
+	t.Run("hidden_turn", func(t *testing.T) {
+		if c := run(t, true); c.Outcome != "canceled" || c.StatusCode == 200 || c.Responses != 2 {
+			t.Fatalf("completion outcome %q status %d responses %d; want canceled, not 200, 2", c.Outcome, c.StatusCode, c.Responses)
+		}
+	})
+	t.Run("delivered", func(t *testing.T) {
+		// Control: with no loss the delivered turn's cancel is still recorded as CPA's success.
+		if c := run(t, false); c.Outcome != "succeeded" || c.StatusCode != 200 || c.Responses != 1 {
+			t.Fatalf("completion outcome %q status %d responses %d; want succeeded, 200, 1", c.Outcome, c.StatusCode, c.Responses)
+		}
+	})
+}
+
+// TestStreamOverflowRetryCompletesFirst: a reused RequestID's first lifecycle loses its header-init
+// (and so every event); the retry streams whole and its completion is processed first. The retry's
+// completion leaves the first lifecycle's loss alone (it was refused before the retry started) and
+// keeps the entry for it, though the first lifecycle holds no segment; the first lifecycle's
+// completion then takes it with a synthesized response. (Before, the retry's completion took the loss
+// because it predates the retry's CompletedAt, so the retry got the synthesized response, the entry
+// closed and the first lifecycle got none.)
+func TestStreamOverflowRetryCompletesFirst(t *testing.T) {
+	r := newRig(t, rigOpts{})
+	s1 := r.clk.step()
+	r.ba(rid, "turn")
+	r.aa(rid)
+	r.refused(func() { r.chunk(rid, -1, "") })
+	r.chunk(rid, 0, evCreated("resp_l1")) // refused: the stream lost its header-init
+	c1 := r.clk.step()
+	s2 := r.l2Start()
+	r.l2End()
+	r.complete(rid, "failed", s1, c1)
+	r.complete(rid, "succeeded", s2, r.clk.step())
+	r.feedAttempts()
+	r.feedStreams()
+	// The retry's response is written and its worker done, so the retry's completion is taken at
+	// once, before the first lifecycle's (deferred completions are taken in started_at order).
+	r.waitFor("the retry's response", func(g got) bool { return len(g.respByID("resp_l2")) == 1 })
+	for end := time.Now().Add(5 * time.Second); ; {
+		var pending int32
+		r.e.With(rid, false, func(en *hooks.Entry) { pending = en.Pending })
+		if pending == 0 {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("%d handoff items still pending", pending)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	r.feedDone(s2)
+	if _, ok := r.read().comp[wire.ExchangeCompletionKeyAt(rid, s2)]; !ok {
+		r.waitFor("the retry's completion", func(g got) bool { _, ok := g.comp[wire.ExchangeCompletionKeyAt(rid, s2)]; return ok })
+	}
+	r.feedDone(s1)
+	bare, at2 := wire.ExchangeCompletionKey(rid), wire.ExchangeCompletionKeyAt(rid, s2)
+	g := r.waitFor("both completions", func(g got) bool {
+		_, b := g.comp[bare]
+		_, a := g.comp[at2]
+		return b && a
+	})
+	if resp, _ := r.overflowCounts(); resp != 1 {
+		t.Fatalf("stream_overflow %d, want 1", resp)
+	}
+	if c := g.comp[at2]; c.Responses != 1 {
+		t.Fatalf("retry's completion counts %d responses, want its own 1", c.Responses)
+	}
+	if c := g.comp[bare]; c.Responses != 1 {
+		t.Fatalf("first lifecycle's completion counts %d responses, want the synthesized 1", c.Responses)
+	}
+	var synth, whole int
+	for _, x := range g.resp {
+		switch {
+		case x.ResponseID == "resp_l2" && !x.Truncated:
+			whole++
+		case x.ResponseID == "" && x.Truncated && x.Body.Dropped == wire.DroppedBodyBudget:
+			synth++
+		}
+	}
+	if whole != 1 || synth != 1 || len(g.resp) != 2 {
+		t.Fatalf("retry's whole response %d, synthesized %d, stored %v", whole, synth, g.keys)
+	}
+	r.noDuplicates()
+}
