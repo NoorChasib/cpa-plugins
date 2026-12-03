@@ -506,8 +506,9 @@ func (p *Plugin) applyExact(rs *runtimeState, set wire.ExactSet) {
 // Then, still capturing, the uploader and media sender stop within their deadline (the final
 // heartbeat goes out) and the background loops are cancelled. Only then does admission close; the
 // capture runtime processes what the hooks queued, writes each stream still open as a partial
-// response, and flushes the writer. The dropped counters are saved (drops counted after the final
-// heartbeat are reported by the next boot), and, with drain set, so are the open requests'
+// response, and flushes the writer. Without drain, stream losses no completion took are counted.
+// The dropped counters are saved (drops counted after the final heartbeat are reported by the next
+// boot), and, with drain set, so are the open requests'
 // numbering, which the next instance on this outbox adopts so that the rest of each exchange gets
 // new keys. Then the status snapshot is refreshed, by the deadline, and the outbox is closed, by
 // StopCloseMargin after it, so the whole stop returns by then. Shutdown does not drain: CPA has already detached the
@@ -533,6 +534,12 @@ func (p *Plugin) stopRuntime(drain bool) {
 	rs.wg.Wait()
 	p.engine.BeginStop()
 	rs.capture.StopBy(captureBy)
+	if !drain {
+		// Capture ends here (shutdown, or capture turned off): a stream loss no response or
+		// completion took (a lost header-init whose completion never came) is counted now, so the
+		// saved counters include it.
+		p.engine.CountLosses()
+	}
 	sctx, cancel := context.WithDeadline(context.Background(), minTime(time.Now().Add(FinalSaveTimeout), deadline))
 	_ = rs.up.SaveDrops(sctx)
 	if drain {
