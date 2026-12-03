@@ -450,3 +450,76 @@ func TestShedFaultClearedAtRestart(t *testing.T) {
 		t.Fatalf("after the restart: write_shedding %v, write_shed %d", e.Stats.HasFault("write_shedding"), e.Stats.Dropped()["write_shed"])
 	}
 }
+
+// TestStopPastDeadlineCountsBodiesStoppedOnly: the writer is held in a write past a stop's deadline,
+// with bodies (with fallbacks) and metadata queued behind it. Nothing is written: every envelope is
+// counted dropped.stopped once, and no body is also counted write_shed, since nothing is swapped after
+// the stop's cut. Every budget returns to 0. (Before, the writer still swapped each queued body after
+// the cut, so each counted both write_shed and stopped.)
+func TestStopPastDeadlineCountsBodiesStoppedOnly(t *testing.T) {
+	rec := newGroupRecorder()
+	rt, e := recordingRuntime(t, rec)
+	queueEnv(rt, metaEnv(0))
+	waitUntil(t, "the writer holding the first group", 5*time.Second, func() bool { return rec.calls.Load() == 1 })
+	const bodies, metas = 10, 10
+	for i := 1; i <= bodies+metas; i++ {
+		if i%2 == 1 {
+			env := pieceEnv(i, 2048)
+			queueBody(t, rt, env, fallbackOf(env), hooks.MetaBegin, nil)
+		} else {
+			queueEnv(rt, metaEnv(i))
+		}
+	}
+	rt.StopBy(time.Now().Add(time.Second)) // the held write never returns before the deadline
+	if keys, _ := rec.written(); len(keys) != 0 {
+		t.Fatalf("written %v after the deadline", keys)
+	}
+	d := e.Stats.Dropped()
+	if d["write_shed"] != 0 || d["stopped"] != 1+bodies+metas {
+		t.Fatalf("write_shed %d (want 0), stopped %d (want %d)", d["write_shed"], d["stopped"], 1+bodies+metas)
+	}
+	if e.Pool.Used() != 0 || e.Metadata.Used() != 0 {
+		t.Fatalf("budgets left: pool %d metadata %d", e.Pool.Used(), e.Metadata.Used())
+	}
+}
+
+// TestPopShedLeavesBodyAfterFullGroup: under the shed, the writer pops a group of metadata envelopes
+// that fills it; the body queued next is not swapped, since the group cannot take it. That group's
+// commit takes the metadata budget below the shed's off point, so the next pop takes the body whole,
+// with its pieces and its commit. (Before, the body was swapped for its fallback while still queued,
+// counted write_shed, and written metadata only although the shed had ended.)
+func TestPopShedLeavesBodyAfterFullGroup(t *testing.T) {
+	old := groupMetaEnvelopes
+	groupMetaEnvelopes = 2
+	t.Cleanup(func() { groupMetaEnvelopes = old })
+	rt, e := queueRuntime(t, 1)
+	queueEnv(rt, metaEnv(0))
+	queueEnv(rt, metaEnv(1))
+	env := pieceEnv(2, 4096)
+	cs := &commits{}
+	queueBody(t, rt, env, fallbackOf(env), hooks.MetaBegin, cs.fn(env.Key))
+	hold := e.Metadata.Cap() * 8 / 10
+	e.Metadata.Adjust(hold) // the shed holds
+	var g writeGroup
+	rt.q.popShed(&g, rt.shedder(time.Now()))
+	if len(g.reqs) != 2 || e.Stats.Dropped()["write_shed"] != 0 {
+		t.Fatalf("first group %d envelopes, write_shed %d: the body after the full group was swapped", len(g.reqs), e.Stats.Dropped()["write_shed"])
+	}
+	for _, r := range g.reqs {
+		rt.finished(r)
+	}
+	e.Metadata.Adjust(-hold) // the group's commit, and the pressure behind it, cleared
+	var g2 writeGroup
+	rt.q.popShed(&g2, rt.shedder(time.Now()))
+	if len(g2.reqs) != 1 || len(g2.reqs[0].env.Pieces) != 1 || g2.reqs[0].commit == nil || e.Stats.Dropped()["write_shed"] != 0 {
+		t.Fatalf("second group %d envelopes, write_shed %d: the body was not taken whole", len(g2.reqs), e.Stats.Dropped()["write_shed"])
+	}
+	g2.reqs[0].commit(true)
+	rt.finished(g2.reqs[0])
+	if inserted, called := cs.get(env.Key); !inserted || !called {
+		t.Fatal("the body's commit callback did not run")
+	}
+	if e.Pool.Used() != 0 || e.Metadata.Used() != 0 {
+		t.Fatalf("budgets left: pool %d metadata %d", e.Pool.Used(), e.Metadata.Used())
+	}
+}

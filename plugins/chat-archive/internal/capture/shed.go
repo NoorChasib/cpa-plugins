@@ -63,7 +63,8 @@ func (rt *Runtime) shedder(now time.Time) func(*writeReq) {
 		st.faultUp = false
 		rt.stats().SetFault("write_shedding", false)
 	}
-	if !active {
+	if !active || rt.cut.Err() != nil {
+		// Past the stop's cut nothing more is written: a body is counted stopped once, not swapped.
 		return nil
 	}
 	return rt.swapFn
