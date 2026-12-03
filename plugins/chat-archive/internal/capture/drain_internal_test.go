@@ -95,7 +95,7 @@ func TestDrainedBodyCompletionCountedWhenWriterBusy(t *testing.T) {
 	}
 }
 
-// TestStopCountsHeldCompletions (Sol review round 1): a completion the stream goroutine still holds
+// TestStopCountsHeldCompletions: a completion the stream goroutine still holds
 // when the drain bound passes (its stream items never processed) is counted stopped and its metadata
 // charge returned. (Before, the charge was returned but the lost completion was not counted.)
 func TestStopCountsHeldCompletions(t *testing.T) {

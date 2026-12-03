@@ -1,6 +1,6 @@
 package capture
 
-// Metadata admission after the hooks (plugin 0.1.7, Sol review round 1): what an envelope keeps beyond
+// Metadata admission after the hooks (plugin 0.1.7): what an envelope keeps beyond
 // the bytes already charged for it (its hook's estimate, or a body's pool reservation) is admitted at
 // its kind's tier, never added without a limit. The writer is not running, as behind a stalled disk.
 // Every value is synthetic.

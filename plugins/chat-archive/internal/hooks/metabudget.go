@@ -81,8 +81,8 @@ func (b *MetaBudget) TryCharge(k MetaKind, n int64) bool {
 	}
 }
 
-// Adjust adds n bytes (n may be negative) without a limit: an admitted record re-charged at its
-// built size, or a record that was admitted elsewhere.
+// Adjust adds n bytes (n may be negative) without a limit. Test-only: production charges go through
+// TryCharge (or ChargeMeta), so the budget never passes its capacity; tests use Adjust to fill it.
 func (b *MetaBudget) Adjust(n int64) {
 	if n != 0 {
 		b.peak.Observe(b.used.Add(n))

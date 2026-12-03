@@ -49,8 +49,10 @@ var DroppedNames = []string{"body_budget", "handoff_full", "control_full", "usag
 // metadata_budget.<kind> counts, by kind, the records the metadata budget refused (each also counts
 // dropped.metadata_budget). stream_overflow_chunks counts the stream events the hooks refused (a full
 // stream queue or stream budget; dropped.stream_overflow counts the responses that lost them).
-// fallback_refused counts body envelopes queued without a metadata-only fallback because the metadata
-// budget refused its bytes: such an envelope is written with its body, never shed at pop.
+// fallback_refused counts body records refused whole at admission because their metadata-only fallback
+// could not be admitted (capture's writeBody): the fallback's tier refused its bytes (each also counts
+// dropped.metadata_budget and metadata_budget.<kind>), or the fallback alone keeps more than the 32 MiB
+// envelope limit (each also counts dropped.hold_oversize). No body is queued without a fallback to shed.
 //
 // Begins with a body, by encoding (capture.PrefixMap.Choose): begin_delta names a base and carries
 // only the items after it; begin_keyframe.<reason> carries the whole history, because the conversation
