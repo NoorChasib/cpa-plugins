@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
@@ -300,9 +301,7 @@ func TestStreamCaptureClaudeAndWebSocketResponses(t *testing.T) {
 	if !found {
 		t.Fatal("reassembled stream text missing from pieces")
 	}
-	if e := p.Engine(); e.Entries() != 0 || e.Pool.Used() != 0 {
-		t.Fatalf("state left: entries %d pool %d", e.Entries(), e.Pool.Used())
-	}
+	waitReleased(t, p.Engine())
 }
 
 // TestCanceledAfterTerminalEvent: CPA v8.0.60 reports a Responses WebSocket turn as canceled
@@ -391,9 +390,7 @@ func TestCanceledAfterTerminalEvent(t *testing.T) {
 			}
 		}
 	}
-	if e := p.Engine(); e.Entries() != 0 || e.Pool.Used() != 0 {
-		t.Fatalf("state left: entries %d pool %d", e.Entries(), e.Pool.Used())
-	}
+	waitReleased(t, p.Engine())
 }
 
 // TestNonStreamTerminalStatus: a non-stream response records a terminal status, as a stream
@@ -688,4 +685,24 @@ func gzipN(b []byte, n int) []byte {
 		b = buf.Bytes()
 	}
 	return b
+}
+
+// waitReleased waits until the engine holds no entry and no content-pool bytes. The writer returns
+// a write group's budgets after the outbox write has committed, so the uploader can deliver the
+// group's envelopes to the archive first. The wait fails once the held total stops falling for
+// plugintest.ProgressStall, or after plugintest.ProgressCap.
+func waitReleased(t *testing.T, e *hooks.Engine) {
+	t.Helper()
+	start := time.Now()
+	last, lastAt := int64(-1), start
+	for e.Entries() != 0 || e.Pool.Used() != 0 {
+		now := time.Now()
+		if held := int64(e.Entries()) + e.Pool.Used(); held != last {
+			last, lastAt = held, now
+		}
+		if now.Sub(lastAt) > plugintest.ProgressStall || now.Sub(start) > plugintest.ProgressCap {
+			t.Fatalf("state left: entries %d pool %d", e.Entries(), e.Pool.Used())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
