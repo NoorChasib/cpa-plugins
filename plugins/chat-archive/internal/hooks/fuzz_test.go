@@ -121,10 +121,13 @@ func TestConcurrentHookFuzzer(t *testing.T) {
 	// input_seq, so no begin key repeated at the archive.
 	p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML))
 	ob, _, _ := p.Runtime()
-	plugintest.WaitFor(t, "outbox drained", func() bool {
+	// The backlog the flood left scales with the machine's speed, and so does its drain (about
+	// 2,500 envelopes/s under -race here): wait while acks keep arriving rather than for a fixed
+	// time a slower machine can exceed.
+	plugintest.WaitForProgress(t, "outbox drained", func() bool {
 		items, _ := ob.Pending(context.Background(), time.Now().Add(time.Hour), 10, 1<<30)
 		return len(items) == 0
-	})
+	}, func() int64 { return ob.Meta().LastAckAt.UnixNano() })
 	duplexBegins := 0
 	for _, r := range h.Srv.Envelopes(h.SourceID) {
 		if strings.HasPrefix(r.Envelope.Key, "ex/duplex-") && strings.Contains(r.Envelope.Key, "/begin/") {
