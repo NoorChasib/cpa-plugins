@@ -240,7 +240,8 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 		// A restart keeps capturing until in-flight exchanges finish; turning capture off or
 		// removing the archive settings stops at once (the kill switch).
 		ok, _ := cfg.Configured()
-		p.stopRuntime(ok && cfg.Capture != config.CaptureOff)
+		keep := ok && cfg.Capture != config.CaptureOff
+		p.stopRuntime(keep, !keep)
 	}
 	p.mu.Lock()
 	p.cfg, p.cfgSet = cfg, true
@@ -506,14 +507,15 @@ func (p *Plugin) applyExact(rs *runtimeState, set wire.ExactSet) {
 // Then, still capturing, the uploader and media sender stop within their deadline (the final
 // heartbeat goes out) and the background loops are cancelled. Only then does admission close; the
 // capture runtime processes what the hooks queued, writes each stream still open as a partial
-// response, and flushes the writer. Without drain, stream losses no completion took are counted.
+// response, and flushes the writer. With ending set (shutdown, a quiesce, capture turned off), no
+// completion of this instance's capture will come: stream losses no completion took are counted.
 // The dropped counters are saved (drops counted after the final heartbeat are reported by the next
 // boot), and, with drain set, so are the open requests'
 // numbering, which the next instance on this outbox adopts so that the rest of each exchange gets
 // new keys. Then the status snapshot is refreshed, by the deadline, and the outbox is closed, by
 // StopCloseMargin after it, so the whole stop returns by then. Shutdown does not drain: CPA has already detached the
 // plugin, so no further hook arrives and no exchange continues.
-func (p *Plugin) stopRuntime(drain bool) {
+func (p *Plugin) stopRuntime(drain, ending bool) {
 	p.mu.RLock()
 	rs := p.rt
 	p.mu.RUnlock()
@@ -534,10 +536,11 @@ func (p *Plugin) stopRuntime(drain bool) {
 	rs.wg.Wait()
 	p.engine.BeginStop()
 	rs.capture.StopBy(captureBy)
-	if !drain {
-		// Capture ends here (shutdown, or capture turned off): a stream loss no response or
-		// completion took (a lost header-init whose completion never came) is counted now, so the
-		// saved counters include it.
+	if ending {
+		// Capture ends here (shutdown, a quiesce for a version upgrade, or capture turned off): a
+		// stream loss no response or completion took (a lost header-init whose completion never
+		// came) is counted now, so the saved counters include it. A reconfigure that keeps capture
+		// on keeps them for its next runtime, on the same engine.
 		p.engine.CountLosses()
 	}
 	sctx, cancel := context.WithDeadline(context.Background(), minTime(time.Now().Add(FinalSaveTimeout), deadline))
@@ -563,7 +566,7 @@ func (p *Plugin) stop(final bool) {
 	p.lifecycle.Lock()
 	defer p.lifecycle.Unlock()
 	p.cancelOpenRetry()
-	p.stopRuntime(!final)
+	p.stopRuntime(!final, true)
 	if final {
 		p.mu.Lock()
 		p.terminal = true
