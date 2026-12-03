@@ -5,6 +5,7 @@ import (
 	"unsafe"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
 )
 
 // The metadata budget (plugin 0.1.7). It bounds the bytes of the records that carry no body: the
@@ -168,6 +169,20 @@ func ResponseCharge(r *Response) int64 {
 		len(r.IncompleteReason)) + metaStringBytes(&r.Meta)
 	for _, f := range r.Flags {
 		n += 16 + int64(len(f))
+	}
+	return n
+}
+
+var streamEventStructBytes = int64(unsafe.Sizeof(wire.StreamEvent{}))
+
+// StreamResponseCharge is what a stream response the sequencer hands off holds besides its body: its
+// ResponseCharge without its headers (the segment's shared HeaderCharge covers those) plus its stream
+// events. It is reserved with the body's 4 ×, so a queued stream response is charged for its fields as
+// a hook's response is.
+func StreamResponseCharge(r *Response) int64 {
+	n := ResponseCharge(r) - headerBytes(r.Headers)
+	for _, ev := range r.Events {
+		n += streamEventStructBytes + int64(len(ev.Type)+len(ev.SteerID)+len(ev.PrevResponseID))
 	}
 	return n
 }

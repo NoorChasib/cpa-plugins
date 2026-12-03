@@ -641,8 +641,9 @@ func (rt *Runtime) flushSeg(rid string, a *acc, s *segment, status string, at ti
 	return s.re.Flush(status, at)
 }
 
-// handOff converts a reassembled response's stream reservation into 4 × its size and hands it
-// to a worker; on budget or a full queue it writes metadata only. The segment's headers are charged
+// handOff converts a reassembled response's stream reservation into 4 × its size plus its own fields
+// (hooks.StreamResponseCharge) and hands it to a worker; on budget or a full queue it writes metadata
+// only. The segment's headers are charged
 // once, at its first handoff, and the charge is shared (HeaderCharge): the segment keeps its
 // reference until it is retired and the response holds its own, so a worker's trim cannot return
 // the bytes of a header map the segment still holds, and a later response is not charged again.
@@ -683,7 +684,9 @@ func (rt *Runtime) handOff(rid string, a *acc, s *segment, sr stream.Response) {
 	if CanonFormat(s.format) == canon.FormatOpaque {
 		r.ContentType = ""
 	}
-	need := int64(len(r.Body)) * hooks.BodyReserveFactor
+	// The response's own fields (strings, Metadata, events and flags) are charged with its body, as a
+	// hook's response is; its headers are the segment's shared charge.
+	need := int64(len(r.Body))*hooks.BodyReserveFactor + hooks.StreamResponseCharge(r)
 	var hb int64
 	if s.hdr == nil {
 		hb = hooks.HandoffHeaderBytes(s.headers)
