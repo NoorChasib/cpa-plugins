@@ -94,3 +94,29 @@ func TestDrainedBodyCompletionCountedWhenWriterBusy(t *testing.T) {
 		t.Fatalf("pending = %d", len(items))
 	}
 }
+
+// TestStopCountsHeldCompletions (Sol review round 1): a completion the stream goroutine still holds
+// when the drain bound passes (its stream items never processed) is counted stopped and its metadata
+// charge returned. (Before, the charge was returned but the lost completion was not counted.)
+func TestStopCountsHeldCompletions(t *testing.T) {
+	rt, e := queueRuntime(t, 1)
+	const rid = "held-c1"
+	e.With(rid, true, func(en *hooks.Entry) { en.ChunksQueued = 1 }) // a stream item queued, never processed
+	d := &hooks.Done{Req: protocol.Completion{RequestID: rid, Outcome: "succeeded"}, ChunksQueued: 1, ObservedAt: time.Now()}
+	n := hooks.DoneCharge(d)
+	if !e.Metadata.TryCharge(hooks.MetaCompletion, n) {
+		t.Fatal("metadata")
+	}
+	e.Control <- hooks.Control{Done: d, Charge: n}
+	safego.Loop(rt.seqCtx, &rt.seqWG, "stream", e.Stats.Panic, rt.sequencer)
+	waitUntil(t, "the completion taken", 5*time.Second, func() bool { return len(e.Control) == 0 })
+	rt.drainStop() // the drain bound passed
+	rt.seqCancel()
+	rt.seqWG.Wait()
+	if s := e.Stats.Dropped()["stopped"]; s != 1 {
+		t.Fatalf("dropped.stopped = %d, want 1 (the held completion)", s)
+	}
+	if e.Metadata.Used() != 0 {
+		t.Fatalf("metadata %d after the stop", e.Metadata.Used())
+	}
+}

@@ -141,8 +141,10 @@ func (rt *Runtime) sequencer(ctx context.Context) {
 			rt.retireAcc(rid, a)
 			e.With(rid, false, func(en *hooks.Entry) { en.Truncated = true })
 		}
-		// Completions still held are lost with this goroutine's state (the drain bound passed).
-		for rid := range sq.pend {
+		// Completions still held are lost with this goroutine's state (the drain bound passed):
+		// each is counted stopped.
+		for rid, list := range sq.pend {
+			e.Stats.DropN("stopped", uint64(len(list)))
 			rt.releasePend(sq, rid)
 		}
 		rt.activeStreams.Store(0)
