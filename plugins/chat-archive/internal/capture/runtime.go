@@ -200,6 +200,9 @@ func (rt *Runtime) StopBy(deadline time.Time) {
 	rt.releaseHeld()
 	rt.writerEnd()
 	rt.writerWG.Wait()
+	// write_shedding is this writer's: the next runtime's writer starts with it down (it shares the
+	// engine's faults), so it is cleared here rather than left for a clear only a later swap arms.
+	rt.clearShedFault()
 	// The writer flushed the queue as it exited; what is left (no writer ran, or it exited by a panic)
 	// is counted stopped. The queue is closed, so nothing can be queued after this.
 	for _, r := range rt.q.close() {

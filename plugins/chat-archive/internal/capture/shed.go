@@ -18,7 +18,8 @@ import (
 //     ShedOffPermille;
 //   - a stop in its last StopMargin before its deadline (at most half of the time the stop had).
 //
-// write_shedding is raised by a swap and cleared ShedFaultHold after the last one.
+// write_shedding is raised by a swap and cleared ShedFaultHold after the last one, or when the
+// runtime stops (a reconfigure's replacement writer starts with it down).
 //
 // A shed begin has no commit callback, so the prefix map never records it: no later begin's base
 // names a begin stored without its body.
@@ -66,6 +67,15 @@ func (rt *Runtime) shedder(now time.Time) func(*writeReq) {
 		return nil
 	}
 	return rt.swapFn
+}
+
+// clearShedFault lowers write_shedding when this writer raised it. StopBy calls it once the writer
+// has exited.
+func (rt *Runtime) clearShedFault() {
+	if rt.shed.faultUp {
+		rt.shed.faultUp = false
+		rt.stats().SetFault("write_shedding", false)
+	}
 }
 
 // shedFaultDue returns how long until write_shedding is due to clear, when it is raised.
