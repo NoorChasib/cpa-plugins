@@ -101,16 +101,23 @@ func (rt *Runtime) swap(r *writeReq) {
 func (rt *Runtime) Shedding() bool { return rt.shedding.Load() }
 
 // writeBody queues a body's envelope with its fallback (nil for none). The fallback's retained bytes
-// are charged to the metadata budget at kind's admission tier; when the budget refuses them the
-// envelope is queued without a fallback (counted fallback_refused): it is then written with its body
-// whatever the shed, since its bytes are inside the content pool already. Returns as write.
+// are charged to the metadata budget at kind's admission tier, so every queued body can be shed. When
+// the tier refuses them the record is past its reserve: it is refused whole, as a metadata-only record
+// of its kind would be (dropped.metadata_budget, and the status counter fallback_refused), its body
+// released, rather than queued with a body the shed could not swap. Returns as enqueue.
 func (rt *Runtime) writeBody(rid string, env outbox.NewEnvelope, fb *outbox.NewEnvelope, kind hooks.MetaKind, commit func(bool), release func(), carried, extra int64) bool {
 	var n int64
 	if fb != nil {
 		n = retainedBytes(*fb, 0)
-		if n > EnvelopeMax || !rt.opts.Engine.Metadata.TryCharge(kind, n) {
+		if n > EnvelopeMax || !rt.opts.Engine.ChargeMeta(kind, n) {
+			if n > EnvelopeMax {
+				rt.stats().Drop("hold_oversize")
+			}
 			rt.stats().Count("fallback_refused", 1)
-			fb, n = nil, 0
+			if release != nil {
+				release()
+			}
+			return false
 		}
 	}
 	return rt.enqueueReq(rid, env, fb, n, commit, release, carried, extra, n)
