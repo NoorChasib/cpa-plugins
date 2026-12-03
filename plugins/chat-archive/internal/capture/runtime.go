@@ -556,29 +556,50 @@ func (rt *Runtime) doResponse(r *hooks.Response) {
 // doUsage writes usage.attempt. The item's usage-queue bytes stay counted until the writer wrote
 // the envelope, so masked failure bodies queued for a slow writer stay inside the usage budget. What
 // the envelope keeps beyond the hook's charge is charged to the usage budget too, within its capacity,
-// so usage records never use the metadata budget; a record whose envelope does not fit is not written
-// (usage_queue), as one the hook could not admit.
+// so usage records never use the metadata budget. As at the hook, a record that keeps a failure body or
+// response headers is charged only while the budget stays within the extras share; when it does not
+// fit, it is rebuilt without its failure body, then without its response headers (usage_queue, once),
+// and a record whose envelope does not fit even bare is not written, as one the hook could not admit.
 func (rt *Runtime) doUsage(u *hooks.UsageItem) {
 	e := rt.opts.Engine
 	n := u.Bytes
-	env, err := rt.buildUsage(rt.drainCtx, u)
-	u.Rec.FailureBody = ""
-	if err != nil {
-		if err == errStopped {
-			rt.stats().Drop("stopped")
-		}
-		e.UsageDequeued(n)
-		return
-	}
-	if over := heldBytes(env, 0, n); over > 0 && over <= EnvelopeMax {
-		if !e.TryUsageCharge(over) {
-			rt.stats().Drop("usage_queue")
+	shed := false
+	for {
+		extras := u.Rec.FailureBody != "" || u.Rec.ResponseHeaders != nil
+		env, err := rt.buildUsage(rt.drainCtx, u)
+		if err != nil {
+			if err == errStopped {
+				rt.stats().Drop("stopped")
+			}
 			e.UsageDequeued(n)
 			return
 		}
-		n += over
+		over := heldBytes(env, 0, n)
+		if over <= 0 || over > EnvelopeMax || extras && e.TryUsageExtrasCharge(over) || !extras && e.TryUsageCharge(over) {
+			u.Rec.FailureBody = ""
+			if over > 0 && over <= EnvelopeMax {
+				n += over
+			} else if keep := retainedBytes(env, 0); shed && keep < n {
+				e.UsageDequeued(n - keep) // the shed extras' bytes go back
+				n = keep
+			}
+			rt.write(env, nil, func() { e.UsageDequeued(n) }, n, 0)
+			return
+		}
+		if !shed {
+			shed = true
+			rt.stats().Drop("usage_queue")
+		}
+		switch {
+		case u.Rec.FailureBody != "":
+			u.Rec.FailureBody = ""
+		case u.Rec.ResponseHeaders != nil:
+			u.Rec.ResponseHeaders = nil
+		default:
+			e.UsageDequeued(n)
+			return
+		}
 	}
-	rt.write(env, nil, func() { e.UsageDequeued(n) }, n, 0)
 }
 
 // completeDeferred writes a completion whose Handoff work just finished.

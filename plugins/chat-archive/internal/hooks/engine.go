@@ -1382,6 +1382,12 @@ func (e *Engine) TryUsageCharge(n int64) bool {
 	return n <= 0 || e.reserveUsage(n, e.usageCap)
 }
 
+// TryUsageExtrasCharge is TryUsageCharge for a record that keeps a failure body or response headers:
+// the budget must stay within UsageExtrasPermille, as at the record's hook.
+func (e *Engine) TryUsageExtrasCharge(n int64) bool {
+	return n <= 0 || e.reserveUsage(n, e.usageCap*UsageExtrasPermille/1000)
+}
+
 // UsageBytes returns the usage budget's bytes now.
 func (e *Engine) UsageBytes() int64 { return e.usageBytes.Load() }
 
