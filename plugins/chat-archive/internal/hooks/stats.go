@@ -48,7 +48,8 @@ var DroppedNames = []string{"body_budget", "handoff_full", "control_full", "usag
 //
 // metadata_budget.<kind> counts, by kind, the records the metadata budget refused (each also counts
 // dropped.metadata_budget). stream_overflow_chunks counts the stream events the hooks refused (a full
-// stream queue or stream budget; dropped.stream_overflow counts the responses that lost them).
+// stream queue or stream budget, or a stream already truncated by an oversized or undecodable chunk or
+// a stop past its drain bound; dropped.stream_overflow counts the responses that lost them).
 // fallback_refused counts body records refused whole at admission because their metadata-only fallback
 // could not be admitted (capture's writeBody): the fallback's tier refused its bytes (each also counts
 // dropped.metadata_budget and metadata_budget.<kind>), or the fallback alone keeps more than the 32 MiB

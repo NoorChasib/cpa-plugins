@@ -385,7 +385,7 @@ type Entry struct {
 	Truncated   bool
 	// StreamGen numbers the RequestID's streams: each header-init the hooks see opens the next
 	// generation, queued or not. Overflow: the hooks refused an event of the current generation (a
-	// full stream queue or stream budget), so they refuse the rest of it. Each such loss is kept in
+	// full stream queue or stream budget, or a stream already Truncated), so they refuse the rest of it. Each such loss is kept in
 	// Losses (its generation and position) until it is counted once (dropped.stream_overflow): by the
 	// response the sequencer hands off that spans it (OverflowHandedOff), by a completion that
 	// synthesizes a response for it (take), at the next header-init of the same lifecycle (a
