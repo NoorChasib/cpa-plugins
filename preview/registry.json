@@ -73,16 +73,16 @@
       "id": "chat-archive",
       "repository": "https://github.com/NoorChasib/cpa-plugins",
       "homepage": "https://github.com/NoorChasib/cpa-plugins/tree/main/plugins/chat-archive",
-      "version": "0.1.6",
+      "version": "0.1.7",
       "install": {
         "type": "direct",
         "artifacts": [
           {
             "goos": "linux",
             "goarch": "amd64",
-            "url": "https://github.com/NoorChasib/cpa-plugins/releases/download/chat-archive/v0.1.6/chat-archive_0.1.6_linux_amd64.zip",
-            "sha256": "fa6eea32b833f38e12299b81717e858d045254f17859839aeb17e426ecf3a8ce",
-            "size": 4960108
+            "url": "https://github.com/NoorChasib/cpa-plugins/releases/download/chat-archive/v0.1.7/chat-archive_0.1.7_linux_amd64.zip",
+            "sha256": "727ca9785dd946c35509c8f236ad6e5019c53c6460d8d0b196f3794f57f6f956",
+            "size": 4996381
           }
         ]
       }
