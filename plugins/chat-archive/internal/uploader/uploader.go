@@ -795,7 +795,8 @@ func refusedForGood(err error) bool {
 
 // saveDrops saves the dropped counters when a drop signals: DropSaveGap after the first drop, a burst
 // in one write, and while drops continue at most once per DropSaveEvery (each save is an fsynced
-// commit on the connection the capture writer needs). The save before each heartbeat is separate
+// commit on the connection the capture writer needs). A failed save is retried DropSaveRetry after it,
+// and drops signalled meanwhile wait for that retry. The save before each heartbeat is separate
 // (heartbeats), so a heartbeat's counters are always in the record before it is sent.
 func (u *Uploader) saveDrops(ctx context.Context) {
 	sig := u.opts.Stats.DropSignal()
@@ -803,8 +804,10 @@ func (u *Uploader) saveDrops(ctx context.Context) {
 	for {
 		safego.Checkpoint("drop_save")
 		var retry <-chan time.Time
+		var failed time.Time
 		wrote, err := u.saveDrops1(ctx)
 		if err != nil && ctx.Err() == nil && !u.stopping() {
+			failed = time.Now()
 			retry = time.After(DropSaveRetry)
 		}
 		if wrote {
@@ -821,6 +824,9 @@ func (u *Uploader) saveDrops(ctx context.Context) {
 		wait := DropSaveGap
 		if !last.IsZero() {
 			wait = max(wait, DropSaveEvery-time.Since(last))
+		}
+		if !failed.IsZero() {
+			wait = max(wait, DropSaveRetry-time.Since(failed))
 		}
 		u.sleep(ctx, wait)
 	}
@@ -852,12 +858,17 @@ func (u *Uploader) saveDrops1(ctx context.Context) (bool, error) {
 	}
 	b := u.opts.Boot
 	b.N, b.Dropped = n, d
-	if err := u.opts.Outbox.SaveBootCounters(ctx, b); err != nil {
+	if err := saveBootCounters(ctx, u.opts.Outbox, b); err != nil {
 		return false, err
 	}
 	u.savedTotal, u.savedN = total, n
 	u.opts.Stats.Count("drop_saves", 1)
 	return true, nil
+}
+
+// saveBootCounters is the outbox save of a boot's counters (a test seam).
+var saveBootCounters = func(ctx context.Context, ob *outbox.Outbox, b outbox.BootCounters) error {
+	return ob.SaveBootCounters(ctx, b)
 }
 
 // haveCache is the in-memory have-cache: a FIFO-bounded set of hashes the archive holds outside
