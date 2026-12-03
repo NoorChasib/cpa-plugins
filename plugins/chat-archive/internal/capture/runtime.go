@@ -184,7 +184,8 @@ func (rt *Runtime) StopBy(deadline time.Time) {
 		bound = min(bound, max(time.Until(deadline), 0))
 	}
 	// The writer writes queued bodies as their metadata-only fallbacks from the stop's last
-	// StopMargin on (shed.go), so the metadata of everything queued is written before the cut.
+	// StopMargin on (shed.go), so the metadata of everything queued goes first, as far as the
+	// deadline allows.
 	rt.shedFrom.Store(stopShedAt(time.Now(), finalBy).UnixNano())
 	expire := time.AfterFunc(bound, rt.drainStop)
 	defer expire.Stop()
