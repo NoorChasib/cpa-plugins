@@ -131,17 +131,12 @@ func (e *Engine) BeforeAuth(raw []byte) []byte {
 	}
 	b.Req.Body = body
 	b.Req.BodyLen = len(body)
-	e.With(req.RequestID, false, func(en *Entry) { en.Pending++; en.BeginsOpen++ })
+	e.openBegin(req.RequestID, true)
 	select {
 	case e.Handoff <- Work{Begin: b}:
 		e.record(HookBeforeAuth, 0, len(body), "")
 	default:
-		e.With(req.RequestID, false, func(en *Entry) {
-			en.Pending--
-			if en.BeginsOpen > 0 {
-				en.BeginsOpen--
-			}
-		})
+		e.unopenBegin(req.RequestID, true)
 		e.Pool.Release(need)
 		b.Req.Body, b.Reserved = nil, 0
 		e.Stats.Drop("handoff_full")
@@ -166,18 +161,37 @@ func (e *Engine) metaBegin(b *Begin, reason string) {
 		return
 	}
 	rid := b.Req.RequestID
-	e.With(rid, false, func(en *Entry) { en.BeginsOpen++ })
+	e.openBegin(rid, false)
 	select {
 	case e.Control <- Control{Begin: b, Charge: n}:
 	default:
-		e.With(rid, false, func(en *Entry) {
-			if en.BeginsOpen > 0 {
-				en.BeginsOpen--
-			}
-		})
+		e.unopenBegin(rid, false)
 		e.Metadata.Release(n)
 		e.Stats.Drop("control_full")
 	}
+}
+
+// openBegin opens an admitted begin of rid just before its send (with pending, a Handoff begin, also
+// its pending work). A completion may have closed the entry since the begin's hook created it: the
+// entry is then recreated from its tombstone, which carries the numbering and the open count, so the
+// begin is always registered.
+func (e *Engine) openBegin(rid string, pending bool) {
+	e.With(rid, true, func(en *Entry) {
+		if pending {
+			en.Pending++
+		}
+		en.BeginsOpen++
+	})
+}
+
+// unopenBegin undoes openBegin for a begin whose send was refused. The open count is ended through
+// BeginQueued, which finds the entry or its tombstone. Pending work keeps the entry open, so its
+// count is on the live entry.
+func (e *Engine) unopenBegin(rid string, pending bool) {
+	if pending {
+		e.With(rid, false, func(en *Entry) { en.Pending-- })
+	}
+	e.BeginQueued(rid)
 }
 
 // sendControl charges a Control item of kind k to the metadata budget and makes its non-blocking
