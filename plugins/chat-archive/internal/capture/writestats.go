@@ -106,8 +106,8 @@ func (rt *Runtime) WritePath(now time.Time, window bool) WritePath {
 	return wp
 }
 
-// HeadAge returns how long the oldest envelope not yet written has waited since it was queued (0 when
-// none waits), and records it in the head age's peaks. That is the queue's head, or the first envelope
+// HeadAge returns how long the oldest envelope not yet written has waited since it entered the write
+// queue (0 when none waits; time held in the order gate is not included), and records it in the head age's peaks. That is the queue's head, or the first envelope
 // of the write in progress when it is older: a writer held in one commit is behind even with nothing
 // queued after it.
 func (rt *Runtime) HeadAge(now time.Time) time.Duration {
@@ -130,9 +130,15 @@ func (rt *Runtime) notePopped(g *writeGroup, now time.Time) {
 	}
 }
 
-// flushGroup is flush with the group's first enqueue time published for HeadAge while it runs.
+// flushGroup is flush with the group's first enqueue time published for HeadAge while it runs. Its
+// age when the write returns is recorded too, so a slow commit with no gauge read during it still
+// reaches the head age's peaks.
 func (rt *Runtime) flushGroup(g *writeGroup) {
-	rt.inflightAt.Store(g.reqs[0].at)
-	defer rt.inflightAt.Store(0)
+	at := g.reqs[0].at
+	rt.inflightAt.Store(at)
+	defer func() {
+		rt.headAge.Observe(max(time.Now().UnixNano()-at, 0))
+		rt.inflightAt.Store(0)
+	}()
 	rt.flush(g.reqs)
 }

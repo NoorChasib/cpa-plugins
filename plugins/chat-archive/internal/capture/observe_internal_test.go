@@ -4,8 +4,13 @@ package capture
 // head-age peaks since the start and per heartbeat window. Every value is synthetic.
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
 )
 
 // TestWriteStatsWindow: the writer's rate is envelopes over the last minute per second, the
@@ -100,4 +105,63 @@ func TestWriterRecordsCommits(t *testing.T) {
 	if wp.Writer.CommitP99 < 50*time.Millisecond {
 		t.Fatalf("the held commit's duration %v", wp.Writer.CommitP99)
 	}
+}
+
+// TestHeadAgePeakIsolatedSlowCommit: a lone envelope's write is held for 100 ms with nothing queued
+// behind it and no gauge read while it runs. The head age's peaks, since the start and in the
+// heartbeat window, still record the held commit. (Before, the age was sampled only at the pop and by
+// a read during the write, so the peak stayed near zero.)
+func TestHeadAgePeakIsolatedSlowCommit(t *testing.T) {
+	rec := newGroupRecorder()
+	rt, _ := recordingRuntime(t, rec)
+	queueEnv(rt, metaEnv(0))
+	waitUntil(t, "the write held", 2*time.Second, func() bool { return rec.calls.Load() == 1 })
+	time.Sleep(100 * time.Millisecond)
+	close(rec.gate)
+	waitUntil(t, "the write finished", 5*time.Second, func() bool {
+		return rt.wstats.snapshot(time.Now()).Commits == 1 && rt.inflightAt.Load() == 0
+	})
+	if all := rt.WritePath(time.Now(), false).HeadAgePeak; all < 100*time.Millisecond {
+		t.Fatalf("head age peak since the start %v, want the held commit's 100 ms", all)
+	}
+	if win := rt.WritePath(time.Now(), true).HeadAgePeak; win < 100*time.Millisecond {
+		t.Fatalf("head age peak in the window %v, want the held commit's 100 ms", win)
+	}
+}
+
+// TestHeadAgeExcludesOrderGateWait: a completion waits 100 ms in the order gate behind its open begin,
+// then the begin is queued and the completion right behind it. The head age is time spent in the write
+// queue: neither the begin at the head nor, once the begin is popped, the completion reports the gate
+// wait, and the queue's stamps rise from its head. (Before, a released record kept the stamp it got
+// before the gate, so the gauge read the gate wait as writer lag when that record reached the head.)
+func TestHeadAgeExcludesOrderGateWait(t *testing.T) {
+	rt, e := queueRuntime(t, 1)
+	const rid = "q-gate"
+	e.With(rid, true, func(en *hooks.Entry) { en.BeginsOpen++ })
+	done := metaEnv(1) // a completion: held while its begin is open
+	if !rt.enqueue(rid, done, nil, nil, 0, 0, 0) || rt.heldRecords() != 1 {
+		t.Fatalf("the completion was not held (held %d)", rt.heldRecords())
+	}
+	time.Sleep(100 * time.Millisecond)
+	begin := outbox.NewEnvelope{Kind: wire.KindExchangeBegin, Key: "ex/q-gate/begin/0", CreatedAt: time.Now(), Body: json.RawMessage(`{"request_id":"q-gate"}`)}
+	rt.endBegin(rid, func() bool { return rt.enqueue(rid, begin, nil, nil, 0, 0, 0) })
+	if queued(rt) != 2 {
+		t.Fatalf("%d queued, want the begin and the completion", queued(rt))
+	}
+	if age := rt.HeadAge(time.Now()); age >= 50*time.Millisecond {
+		t.Fatalf("head age %v with the begin at the head", age)
+	}
+	first, _ := popOne(rt)
+	if age := rt.HeadAge(time.Now()); age >= 50*time.Millisecond {
+		t.Fatalf("head age %v once the completion is the head: the gate wait counted as queue wait", age)
+	}
+	second, _ := popOne(rt)
+	if first.env.Kind != wire.KindExchangeBegin || second.at < first.at {
+		t.Fatalf("queue order %v then %v, stamps %d then %d", first.env.Kind, second.env.Kind, first.at, second.at)
+	}
+	if rt.headAge.Max() >= int64(50*time.Millisecond) {
+		t.Fatalf("head age peak %v", time.Duration(rt.headAge.Max()))
+	}
+	rt.finished(first)
+	rt.finished(second)
 }

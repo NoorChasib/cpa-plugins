@@ -91,7 +91,7 @@ type RuntimeStats struct {
 type WritePathStats struct {
 	Queue             uint64  `json:"queue"`               // envelopes queued for the writer
 	QueuePeak         uint64  `json:"queue_peak"`          //
-	HeadAgeMS         uint64  `json:"head_age_ms"`         // how long the oldest envelope not yet written has waited
+	HeadAgeMS         uint64  `json:"head_age_ms"`         // how long the oldest envelope not yet written has waited in the write queue
 	HeadAgePeakMS     uint64  `json:"head_age_peak_ms"`    //
 	MetadataBytes     uint64  `json:"metadata_bytes"`      // the metadata budget's bytes (0.1.6's hold budget)
 	MetadataPeakBytes uint64  `json:"metadata_peak_bytes"` //
