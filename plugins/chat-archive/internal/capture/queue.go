@@ -170,11 +170,16 @@ func (g *writeGroup) add(r writeReq) {
 func (q *writeQueue) popInto(g *writeGroup) (closed bool) { return q.popShed(g, nil) }
 
 // popShed is popInto that, when swap is not nil, first swaps each node it reaches that has a fallback
-// for that fallback, in place: the node keeps its place in the FIFO whether or not g then takes it.
+// for that fallback, in place, so a shed body joins the group under the metadata limit. A full group
+// takes nothing, so the node after it is left unswapped: the next pop decides its shed again.
 func (q *writeQueue) popShed(g *writeGroup, swap func(*writeReq)) (closed bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for q.head < len(q.nodes) {
+		if g.full() {
+			closed = true
+			break
+		}
 		if swap != nil && q.nodes[q.head].fb != nil {
 			swap(&q.nodes[q.head])
 		}
