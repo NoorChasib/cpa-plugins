@@ -9,8 +9,12 @@ package capture
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/safego"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
 )
 
@@ -236,5 +240,156 @@ func TestOrderGateBeginDropped(t *testing.T) {
 func TestOrderGateUsageNotGated(t *testing.T) {
 	if gated(wire.KindUsage) || gated(wire.KindExchangeBegin) || !gated(wire.KindExchangeResponse) || !gated(wire.KindExchangeAttempt) || !gated(wire.KindExchangeDone) {
 		t.Fatal("gated kinds")
+	}
+}
+
+// fillRequestShare reserves the pool's request share, so a begin is queued metadata only (Control).
+func (o *orderRig) fillRequestShare() {
+	o.t.Helper()
+	if !o.e.Pool.TryReserve(o.e.Pool.Cap() * hooks.RequestPoolPermille / 1000) {
+		o.t.Fatal("pool")
+	}
+}
+
+// openBegin marks one begin of rid open without queueing it (a begin its hook opened whose item the
+// test never hands over), creating the entry with an after-auth first.
+func (o *orderRig) openBegin(rid string) {
+	o.afterAuth(rid)
+	o.e.With(rid, false, func(en *hooks.Entry) { en.BeginsOpen++ })
+}
+
+// TestOrderGateEntryClosedWhileBeginOpen (Fable, round 0): a reused RequestID's next lifecycle opens
+// its begin (metadata only, on Control) before the sequencer takes the earlier lifecycle's completion,
+// which closes the entry. The open count goes to the RequestID's tombstone and back to the entry its
+// next hook creates, so the next lifecycle's response is still held behind its begin. (Before, the
+// count closed with the entry and the response was queued ahead of its begin.)
+func TestOrderGateEntryClosedWhileBeginOpen(t *testing.T) {
+	o := newOrderRig(t)
+	const rid = "og-6"
+	o.beforeAuth(rid)
+	o.rt.doWork(o.handoff())
+	o.complete(rid)
+	o.fillRequestShare()
+	o.beforeAuth(rid) // the next lifecycle's begin, metadata only
+	done1, begin2 := o.control(), o.control()
+	if done1.Done == nil || begin2.Begin == nil {
+		t.Fatalf("control: %+v %+v", done1, begin2)
+	}
+	o.rt.onControl(o.sq, done1)
+	if o.e.With(rid, false, func(*hooks.Entry) {}) {
+		t.Fatal("the earlier completion did not close the entry")
+	}
+	if n := o.e.BeginsOpen(rid); n != 1 {
+		t.Fatalf("open begins after the entry closed: %d, want 1", n)
+	}
+	o.response(rid)
+	o.rt.doWork(o.handoff())
+	o.rt.onControl(o.sq, begin2)
+	if got := o.kinds(); !sameKinds(got, "begin", "begin", "completion", "response") {
+		t.Fatalf("queue order %v", got)
+	}
+	if o.rt.heldRecords() != 0 || o.e.BeginsOpen(rid) != 0 {
+		t.Fatalf("left: held %d, open %d", o.rt.heldRecords(), o.e.BeginsOpen(rid))
+	}
+}
+
+// TestOrderGateReleasePaths (Fable, round 0): every path that ends an open begin without queueing it
+// queues what the begin held, and a stop queues what is left.
+//   - split_failure: the begin's split fails (the runtime is stopping); doBegin's deferred endBegin
+//     releases the held response.
+//   - control_begin_drained: a metadata-only begin still on Control at a stop's drain ends there.
+//   - sweep_tick: a begin closed without endBegin; the stream goroutine's tick releases what it held.
+//   - stop: a begin that never ends; StopBy queues the held records before the writer's last flush,
+//     so they are counted (stopped here: no writer) and their budgets returned.
+func TestOrderGateReleasePaths(t *testing.T) {
+	t.Run("split_failure", func(t *testing.T) {
+		o := newOrderRig(t)
+		const rid = "og-7"
+		o.beforeAuth(rid)
+		o.response(rid)
+		begin, resp := o.handoff(), o.handoff()
+		o.rt.doWork(resp)
+		if o.rt.heldRecords() != 1 {
+			t.Fatalf("held %d", o.rt.heldRecords())
+		}
+		o.rt.drainStop() // the begin's split now fails: errStopped
+		o.rt.doWork(begin)
+		if got := o.kinds(); !sameKinds(got, "response") || o.e.Stats.Dropped()["stopped"] != 1 || o.e.BeginsOpen(rid) != 0 {
+			t.Fatalf("queue %v, stopped %d, open %d", got, o.e.Stats.Dropped()["stopped"], o.e.BeginsOpen(rid))
+		}
+	})
+	t.Run("control_begin_drained", func(t *testing.T) {
+		o := newOrderRig(t)
+		const rid = "og-10"
+		o.fillRequestShare()
+		o.beforeAuth(rid)
+		o.response(rid)
+		beginC, resp := o.control(), o.handoff()
+		o.rt.doWork(resp)
+		if o.rt.heldRecords() != 1 {
+			t.Fatalf("held %d", o.rt.heldRecords())
+		}
+		o.e.Control <- beginC // still queued at the stop
+		o.rt.drainChannels()
+		if got := o.kinds(); !sameKinds(got, "response") || o.e.Stats.Dropped()["stopped"] != 1 || o.e.BeginsOpen(rid) != 0 {
+			t.Fatalf("queue %v, stopped %d, open %d", got, o.e.Stats.Dropped()["stopped"], o.e.BeginsOpen(rid))
+		}
+		if o.e.Metadata.Used() != 0 {
+			t.Fatalf("metadata %d: the drained begin's charge was not returned", o.e.Metadata.Used())
+		}
+	})
+	t.Run("sweep_tick", func(t *testing.T) {
+		old := SweepInterval
+		SweepInterval = 20 * time.Millisecond
+		t.Cleanup(func() { SweepInterval = old })
+		o := newOrderRig(t)
+		const rid = "og-9"
+		o.openBegin(rid)
+		o.rt.onControl(o.sq, o.control())
+		o.e.With(rid, false, func(en *hooks.Entry) { en.BeginsOpen-- }) // closed without endBegin
+		if o.rt.heldRecords() != 1 {
+			t.Fatalf("held %d", o.rt.heldRecords())
+		}
+		safego.Loop(o.rt.seqCtx, &o.rt.seqWG, "stream", o.e.Stats.Panic, o.rt.sequencer)
+		t.Cleanup(func() { o.rt.seqCancel(); o.rt.seqWG.Wait() })
+		waitUntil(t, "the tick releasing the held attempt", 5*time.Second, func() bool { return o.rt.heldRecords() == 0 && queued(o.rt) == 1 })
+	})
+	t.Run("stop", func(t *testing.T) {
+		o := newOrderRig(t)
+		const rid = "og-8"
+		o.openBegin(rid)
+		o.rt.onControl(o.sq, o.control())
+		if o.rt.heldRecords() != 1 || o.e.Metadata.Used() == 0 {
+			t.Fatalf("held %d, metadata %d", o.rt.heldRecords(), o.e.Metadata.Used())
+		}
+		o.rt.StopBy(time.Now().Add(time.Second))
+		if o.rt.heldRecords() != 0 || o.e.Stats.Dropped()["stopped"] != 1 || o.e.Metadata.Used() != 0 {
+			t.Fatalf("after the stop: held %d, stopped %d, metadata %d", o.rt.heldRecords(), o.e.Stats.Dropped()["stopped"], o.e.Metadata.Used())
+		}
+	})
+}
+
+// TestOrderGateHoldsCompletion (Fable, round 0): a completion queued while its RequestID has an open
+// begin waits in the gate and is queued right behind that begin.
+func TestOrderGateHoldsCompletion(t *testing.T) {
+	o := newOrderRig(t)
+	const rid = "og-11"
+	o.openBegin(rid)
+	o.rt.onControl(o.sq, o.control()) // the after-auth's attempt, held
+	d := &hooks.Done{Req: protocol.Completion{RequestID: rid, Outcome: "succeeded"}, ObservedAt: time.Now()}
+	o.rt.writeCompletion(d, hooks.CompletionState{})
+	if q, held := queued(o.rt), o.rt.heldRecords(); q != 0 || held != 2 {
+		t.Fatalf("with the begin open: %d queued, %d held; want 0 and 2", q, held)
+	}
+	begin := outbox.NewEnvelope{Kind: wire.KindExchangeBegin, Key: wire.ExchangeBeginKey(rid, 0), CreatedAt: time.Now(),
+		Body: json.RawMessage(`{"request_id":"og-11"}`)}
+	if !o.rt.endBegin(rid, func() bool { return o.rt.enqueue(rid, begin, nil, nil, 0, 0, 0) }) {
+		t.Fatal("begin not queued")
+	}
+	if got := o.kinds(); !sameKinds(got, "begin", "attempt", "completion") {
+		t.Fatalf("queue order %v", got)
+	}
+	if o.e.Metadata.Used() != 0 {
+		t.Fatalf("metadata %d", o.e.Metadata.Used())
 	}
 }

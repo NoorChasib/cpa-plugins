@@ -423,7 +423,11 @@ type closedRID struct {
 	LastMark                                                              inputMark
 	MarksPruned                                                           int64
 	ClosedAt                                                              int64
-	slot                                                                  int
+	// BeginsOpen carries the entry's open begins (a later lifecycle's, admitted before an earlier
+	// completion closed the entry) to the entry the RequestID's next hook creates, so the order gate
+	// still holds that lifecycle's records behind its begin.
+	BeginsOpen uint32
+	slot       int
 }
 
 type shard struct {
@@ -780,6 +784,7 @@ func seedFromClosed(en *Entry, tb *closedRID) {
 	en.NextInputSeq, en.NextOrdinal, en.NextResponse = tb.NextInputSeq, tb.NextOrdinal, tb.NextResponse
 	en.FirstHookAt, en.LastHookAt, en.BAAt, en.BAPrevAt = tb.FirstHookAt, tb.LastHookAt, tb.BAAt, tb.BAPrevAt
 	en.BASince, en.BareStart, en.TakenEnd, en.MarksPruned = tb.BASince, tb.BareStart, tb.TakenEnd, tb.MarksPruned
+	en.BeginsOpen = tb.BeginsOpen
 	en.BeforeAuthSeen = tb.BAAt != 0
 	if tb.LastMark.At != 0 {
 		en.Marks = []inputMark{tb.LastMark}
@@ -826,7 +831,7 @@ func (e *Engine) putClosed(s *shard, rid string, tb *closedRID) {
 func closedOf(en *Entry, now int64) *closedRID {
 	tb := &closedRID{NextInputSeq: en.NextInputSeq, NextOrdinal: en.NextOrdinal, NextResponse: en.NextResponse,
 		FirstHookAt: en.FirstHookAt, LastHookAt: en.LastHookAt, BAAt: en.BAAt, BAPrevAt: en.BAPrevAt, BASince: en.BASince,
-		BareStart: en.BareStart, TakenEnd: en.TakenEnd, MarksPruned: en.MarksPruned, ClosedAt: now}
+		BareStart: en.BareStart, TakenEnd: en.TakenEnd, MarksPruned: en.MarksPruned, ClosedAt: now, BeginsOpen: en.BeginsOpen}
 	if n := len(en.Marks); n > 0 {
 		tb.LastMark = en.Marks[n-1]
 		for _, m := range en.Marks[:n-1] {
@@ -1019,14 +1024,27 @@ func (e *Engine) WorkDone(rid string, begin, written bool) []*Done {
 	return d
 }
 
+// beginsOpen returns rid's open-begin count: its entry's, else its tombstone's (an entry an earlier
+// lifecycle's completion closed while a later lifecycle's begin was open), else nil. The caller holds
+// s.mu.
+func (e *Engine) beginsOpen(s *shard, rid string) *uint32 {
+	if en := s.m[rid]; en != nil {
+		return &en.BeginsOpen
+	}
+	if tb := e.lookupClosed(s, rid, e.Now().UnixNano()); tb != nil {
+		return &tb.BeginsOpen
+	}
+	return nil
+}
+
 // BeginsOpen returns how many of rid's admitted begins capture has not yet queued for the writer or
-// dropped (0 for a RequestID with no live entry).
+// dropped (0 for a RequestID with neither a live entry nor a tombstone).
 func (e *Engine) BeginsOpen(rid string) uint32 {
 	s := e.shard(rid)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if en := s.m[rid]; en != nil {
-		return en.BeginsOpen
+	if n := e.beginsOpen(s, rid); n != nil {
+		return *n
 	}
 	return 0
 }
@@ -1037,14 +1055,14 @@ func (e *Engine) BeginQueued(rid string) uint32 {
 	s := e.shard(rid)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	en := s.m[rid]
-	if en == nil {
+	n := e.beginsOpen(s, rid)
+	if n == nil {
 		return 0
 	}
-	if en.BeginsOpen > 0 {
-		en.BeginsOpen--
+	if *n > 0 {
+		*n--
 	}
-	return en.BeginsOpen
+	return *n
 }
 
 // NoteWritten records a begin or response written outside the Handoff path (metadata-only).

@@ -403,19 +403,7 @@ func (rt *Runtime) onControl(sq *seqState, c hooks.Control) {
 			e.Metadata.Release(c.Charge)
 		}
 	case c.Begin != nil:
-		rid := c.Begin.Req.RequestID
-		if rt.endBegin(rid, func() bool {
-			ms := rt.opts.Masker.Get()
-			kept, hints, _ := headers.FilterRequest(c.Begin.Req.Headers, ms.Masker, rt.opts.HMACKeyID, rt.opts.HMACKey)
-			env, _, err := rt.buildBegin(c.Begin, splitResult{dropped: c.Begin.MetaOnly}, kept, hints)
-			if err != nil {
-				e.Metadata.Release(c.Charge)
-				return false
-			}
-			return rt.enqueue(rid, env, nil, nil, 0, 0, c.Charge)
-		}) {
-			e.NoteWritten(rid, true)
-		}
+		rt.controlBegin(c)
 	case c.Response != nil:
 		if env, _, _, err := rt.buildResponse(c.Response, splitResult{dropped: c.Response.MetaOnly}); err == nil {
 			if rt.enqueue(c.Response.RequestID, env, nil, nil, 0, 0, c.Charge) {
@@ -443,6 +431,28 @@ func (rt *Runtime) onControl(sq *seqState, c hooks.Control) {
 		sq.pend[rid] = slices.Insert(list, i, &pendDone{d: d})
 		rt.evalPending(sq, rid, false)
 	}
+}
+
+// controlBegin queues a metadata-only begin from Control. It is built outside the order gate's lock;
+// only its enqueue runs inside endBegin, which a defer runs on every path (a failed build, a panic), so
+// the begin always ends.
+func (rt *Runtime) controlBegin(c hooks.Control) {
+	e := rt.opts.Engine
+	rid := c.Begin.Req.RequestID
+	var enq func() bool // nil: the begin is not written
+	defer func() {
+		if rt.endBegin(rid, enq) {
+			e.NoteWritten(rid, true)
+		}
+	}()
+	ms := rt.opts.Masker.Get()
+	kept, hints, _ := headers.FilterRequest(c.Begin.Req.Headers, ms.Masker, rt.opts.HMACKeyID, rt.opts.HMACKey)
+	env, _, err := rt.buildBegin(c.Begin, splitResult{dropped: c.Begin.MetaOnly}, kept, hints)
+	if err != nil {
+		e.Metadata.Release(c.Charge)
+		return
+	}
+	enq = func() bool { return rt.enqueue(rid, env, nil, nil, 0, 0, c.Charge) }
 }
 
 // evalPending flushes every pending completion of rid whose stream items were all processed and
