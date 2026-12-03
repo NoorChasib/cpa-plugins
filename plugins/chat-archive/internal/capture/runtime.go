@@ -312,7 +312,7 @@ func (rt *Runtime) enqueueReq(rid string, env outbox.NewEnvelope, fb *outbox.New
 		meta.Release(charged)
 		return false // counted metadata_budget
 	}
-	r := writeReq{env: env, commit: commit, release: release, meta: held + fbMeta, at: time.Now().UnixNano(), fb: fb, fbMeta: fbMeta}
+	r := writeReq{env: env, commit: commit, release: release, meta: held + fbMeta, fb: fb, fbMeta: fbMeta}
 	if !rt.push(rid, r) {
 		// The writer exited at a stop: nothing more can be written.
 		rt.stats().Drop("stopped")

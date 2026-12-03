@@ -62,7 +62,7 @@ func heldBytes(env outbox.NewEnvelope, extra, carried int64) int64 {
 // the envelope retains, or a usage item's queue bytes); meta is what it holds of the metadata budget.
 // The writer returns both after the outbox transaction that wrote the envelope returned, or when it
 // drops the envelope, so a queued envelope's bytes stay inside the budgets until they are on disk.
-// at is the enqueue time (unix ns).
+// at is when the node entered the queue (unix ns; a record the order gate held, when it was released).
 //
 // fb is a body envelope's fallback: the same envelope built metadata only (body.dropped body_budget),
 // with no commit callback, so a begin written as its fallback never becomes a prefix base. fbMeta is
@@ -98,6 +98,9 @@ func (q *writeQueue) push(r writeReq) bool {
 		q.mu.Unlock()
 		return false
 	}
+	// Stamped at insertion: a record the order gate held is stamped when it is released into the
+	// queue, so the head is always the oldest node and its age is time spent in this queue.
+	r.at = time.Now().UnixNano()
 	q.nodes = append(q.nodes, r)
 	l := int64(len(q.nodes) - q.head)
 	q.n.Store(l)
