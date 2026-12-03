@@ -17,10 +17,10 @@ import (
 // 87.5%, completions only at 100%. A refusal counts dropped.metadata_budget (a whole envelope) and
 // metadata_budget.<kind>.
 //
-// Adjust and Release never refuse: an admitted item is re-charged at the size of its built envelope
-// (the sequencer), and a completion is charged again when the writer queues it. So the budget can
-// pass its capacity by the estimate error of the records admitted just below a tier, never by more;
-// every tier then refuses until it falls back.
+// An admitted record's charge moves to its envelope once built (capture's enqueue): what the envelope
+// keeps less is released, and what it keeps more (escaped JSON, say) is admitted at the record's tier
+// again (TryCharge) or the record is refused, so the budget never passes its capacity. Adjust, which
+// never refuses, is left for tests.
 
 // MetaKind is a metadata record's admission tier.
 type MetaKind int
