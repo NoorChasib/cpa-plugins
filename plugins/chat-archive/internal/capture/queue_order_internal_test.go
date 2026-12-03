@@ -128,7 +128,14 @@ func TestWriteQueueOrderAndGroups(t *testing.T) {
 		}
 	}
 	for ; i < 1520; i++ { // 4 MiB pieces: a group stops once it reached 32 MiB
-		add(pieceEnv(i, 4<<20))
+		// Carried in the content pool, as a worker's body is: the metadata budget's tiers would
+		// refuse 80 MiB of pieces charged to it.
+		env := pieceEnv(i, 4<<20)
+		n := retainedBytes(env, 0)
+		if !e.Pool.TryReserve(n) || !rt.write(env, nil, rt.poolRelease(n), n, 0) {
+			t.Fatalf("%s refused", env.Key)
+		}
+		want = append(want, env.Key)
 	}
 	for ; i < 2100; i++ {
 		add(metaEnv(i))

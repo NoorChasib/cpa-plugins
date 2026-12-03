@@ -1214,12 +1214,11 @@ func (e *Engine) ChunksProcessed(rid string, queued uint64) bool {
 // UsageDequeued returns a usage item's bytes to the usage queue byte bound.
 func (e *Engine) UsageDequeued(n int64) { e.usageBytes.Add(-n) }
 
-// UsageCharge adds n bytes to the usage budget without a limit: what an admitted usage record's
-// envelope keeps beyond its hook's charge, so a queued record's bytes stay in its own class.
-func (e *Engine) UsageCharge(n int64) {
-	if n > 0 {
-		e.usageBytes.Add(n)
-	}
+// TryUsageCharge adds n bytes to the usage budget when it stays within its capacity: what an admitted
+// usage record's envelope keeps beyond its hook's charge, so a queued record's bytes stay in its own
+// class and the budget never passes its capacity.
+func (e *Engine) TryUsageCharge(n int64) bool {
+	return n <= 0 || e.reserveUsage(n, e.usageCap)
 }
 
 // UsageBytes returns the usage budget's bytes now.

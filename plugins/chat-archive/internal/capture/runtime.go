@@ -268,8 +268,11 @@ func (rt *Runtime) write(env outbox.NewEnvelope, commit func(bool), release func
 // with no budget), which returns carried bytes, and charged, the metadata-budget bytes already taken
 // for the envelope (a Control item's charge from its hook): both are returned at once when the
 // envelope is not queued, else by the writer once it is written or dropped. extra is the commit
-// callback's data. What the envelope keeps beyond carried is its metadata charge: charged is adjusted
-// to it, without a limit, since the record was admitted already. One that keeps more than EnvelopeMax
+// callback's data. What the envelope keeps beyond carried is its metadata charge, which charged moves
+// to: what charged has over it is returned, and what it lacks (an envelope built bigger than its
+// hook's estimate, say escaped JSON; one a worker built metadata only with no pool bytes to cover it)
+// is admitted at its kind's tier like any metadata record, or the envelope is refused
+// (metadata_budget), so the budget never passes its capacity. One that keeps more than EnvelopeMax
 // is not written (hold_oversize). rid is the envelope's RequestID ("" for none): an exchange's
 // attempts, responses and completion wait in the order gate while one of its begins is open (order.go);
 // a begin is enqueued inside endBegin.
@@ -296,7 +299,15 @@ func (rt *Runtime) enqueueReq(rid string, env outbox.NewEnvelope, fb *outbox.New
 	if held > EnvelopeMax {
 		return fail("hold_oversize")
 	}
-	meta.Adjust(held + fbMeta - charged)
+	if over := held + fbMeta - charged; over <= 0 {
+		meta.Release(-over)
+	} else if !rt.opts.Engine.ChargeMeta(metaKindOf(env.Kind), over) {
+		if release != nil {
+			release()
+		}
+		meta.Release(charged)
+		return false // counted metadata_budget
+	}
 	r := writeReq{env: env, commit: commit, release: release, meta: held + fbMeta, at: time.Now().UnixNano(), fb: fb, fbMeta: fbMeta}
 	if !rt.push(rid, r) {
 		// The writer exited at a stop: nothing more can be written.
@@ -305,6 +316,20 @@ func (rt *Runtime) enqueueReq(rid string, env outbox.NewEnvelope, fb *outbox.New
 		return false
 	}
 	return true
+}
+
+// metaKindOf is an envelope kind's metadata admission tier (a usage record keeps nothing beyond its
+// usage-budget bytes, so it never reaches one).
+func metaKindOf(k wire.Kind) hooks.MetaKind {
+	switch k {
+	case wire.KindExchangeAttempt:
+		return hooks.MetaAttempt
+	case wire.KindExchangeBegin:
+		return hooks.MetaBegin
+	case wire.KindExchangeDone:
+		return hooks.MetaCompletion
+	}
+	return hooks.MetaResponse
 }
 
 // ---- workers ----
@@ -526,8 +551,9 @@ func (rt *Runtime) doResponse(r *hooks.Response) {
 
 // doUsage writes usage.attempt. The item's usage-queue bytes stay counted until the writer wrote
 // the envelope, so masked failure bodies queued for a slow writer stay inside the usage budget. What
-// the envelope keeps beyond the hook's charge is charged to the usage budget too (without a limit:
-// the record was admitted), so usage records never use the metadata budget.
+// the envelope keeps beyond the hook's charge is charged to the usage budget too, within its capacity,
+// so usage records never use the metadata budget; a record whose envelope does not fit is not written
+// (usage_queue), as one the hook could not admit.
 func (rt *Runtime) doUsage(u *hooks.UsageItem) {
 	e := rt.opts.Engine
 	n := u.Bytes
@@ -541,7 +567,11 @@ func (rt *Runtime) doUsage(u *hooks.UsageItem) {
 		return
 	}
 	if over := heldBytes(env, 0, n); over > 0 && over <= EnvelopeMax {
-		e.UsageCharge(over)
+		if !e.TryUsageCharge(over) {
+			rt.stats().Drop("usage_queue")
+			e.UsageDequeued(n)
+			return
+		}
 		n += over
 	}
 	rt.write(env, nil, func() { e.UsageDequeued(n) }, n, 0)
