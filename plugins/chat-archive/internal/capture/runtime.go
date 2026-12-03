@@ -339,11 +339,16 @@ func metaKindOf(k wire.Kind) hooks.MetaKind {
 // ---- workers ----
 
 // worker processes bodies and usage records. Usage records come first: a worker takes a queued
-// usage record before it waits on both queues, so token rows are not held behind body splits.
+// usage record before it waits on both queues, so token rows are not held behind body splits. Once
+// the runtime stops, the rest goes through finishWork, bounded by the drain.
 func (rt *Runtime) worker(ctx context.Context) {
 	e := rt.opts.Engine
 	for {
 		safego.Checkpoint("worker")
+		if ctx.Err() != nil {
+			rt.finishWork()
+			return
+		}
 		select {
 		case u := <-e.Usage:
 			rt.doUsage(&u)
