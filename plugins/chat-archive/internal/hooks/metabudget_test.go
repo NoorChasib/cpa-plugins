@@ -17,6 +17,7 @@ import (
 	"unsafe"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
 )
 
 // TestMetaBudgetTiers: a charge is admitted while the budget stays within its kind's limit (75% for
@@ -213,6 +214,28 @@ func TestChargesCountEveryString(t *testing.T) {
 	}
 	if ResponseCharge(&Response{Headers: http.Header{"X-A": {"b"}}}) <= ResponseCharge(&Response{}) {
 		t.Error("a response's headers are not charged")
+	}
+}
+
+// TestStreamResponseChargeCoversSliceCapacity: a queued stream response holds the whole backing array
+// of its events and flags, not only the slots in use, so the charge counts their capacity.
+func TestStreamResponseChargeCoversSliceCapacity(t *testing.T) {
+	var events []wire.StreamEvent
+	for i := 0; i < 75; i++ {
+		events = append(events, wire.StreamEvent{Type: "response.steer.pending"})
+	}
+	if cap(events) <= len(events) {
+		t.Fatalf("setup: capacity %d does not exceed length %d", cap(events), len(events))
+	}
+	r := &Response{Events: events}
+	backing := int64(cap(events)) * int64(unsafe.Sizeof(wire.StreamEvent{}))
+	if got := StreamResponseCharge(r); got < backing {
+		t.Errorf("stream response charge %d is below its event array's %d bytes", got, backing)
+	}
+	flags := make([]string, 1, 64)
+	flagBacking := int64(cap(flags)) * int64(unsafe.Sizeof(""))
+	if got := ResponseCharge(&Response{Flags: flags}) - ResponseCharge(&Response{}); got < flagBacking {
+		t.Errorf("a flag slice of capacity %d adds %d to the charge, below its %d-byte array", cap(flags), got, flagBacking)
 	}
 }
 

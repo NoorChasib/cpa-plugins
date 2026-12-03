@@ -167,22 +167,27 @@ func ResponseCharge(r *Response) int64 {
 	n := controlItemBytes + responseStructBytes + headerBytes(r.Headers) + int64(len(r.RequestID)+len(r.SourceFormat)+len(r.Model)+
 		len(r.ContentType)+len(r.ContentEncoding)+len(r.MetaOnly)+len(r.ResponseID)+len(r.PrevResponseID)+len(r.TerminalStatus)+
 		len(r.IncompleteReason)) + metaStringBytes(&r.Meta)
+	n += int64(cap(r.Flags)) * stringHeaderBytes
 	for _, f := range r.Flags {
-		n += 16 + int64(len(f))
+		n += int64(len(f))
 	}
 	return n
 }
 
-var streamEventStructBytes = int64(unsafe.Sizeof(wire.StreamEvent{}))
+var (
+	streamEventStructBytes = int64(unsafe.Sizeof(wire.StreamEvent{}))
+	stringHeaderBytes      = int64(unsafe.Sizeof(""))
+)
 
 // StreamResponseCharge is what a stream response the sequencer hands off holds besides its body: its
 // ResponseCharge without its headers (the segment's shared HeaderCharge covers those) plus its stream
-// events. It is reserved with the body's 4 ×, so a queued stream response is charged for its fields as
-// a hook's response is.
+// events. Slices are charged at their capacity, since a queued response holds the whole backing array.
+// It is reserved with the body's 4 ×, so a queued stream response is charged for its fields as a hook's
+// response is.
 func StreamResponseCharge(r *Response) int64 {
-	n := ResponseCharge(r) - headerBytes(r.Headers)
+	n := ResponseCharge(r) - headerBytes(r.Headers) + int64(cap(r.Events))*streamEventStructBytes
 	for _, ev := range r.Events {
-		n += streamEventStructBytes + int64(len(ev.Type)+len(ev.SteerID)+len(ev.PrevResponseID))
+		n += int64(len(ev.Type) + len(ev.SteerID) + len(ev.PrevResponseID))
 	}
 	return n
 }
