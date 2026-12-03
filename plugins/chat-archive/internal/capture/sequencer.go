@@ -2,6 +2,7 @@ package capture
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"slices"
 	"time"
@@ -36,6 +37,12 @@ type segment struct {
 	// when this runtime picks a stream up after its first payload chunk (the start went to an
 	// earlier runtime or plugin instance), and when a stop writes a stream that is still open.
 	cut bool
+
+	// gen is the stream generation of its items (hooks.StreamItem.Gen); feedPos the position of the
+	// item being fed while its responses are handed off (0 outside onStream: a flush), so a handoff
+	// knows whether its response spans a loss the hooks recorded (hooks.OverflowHandedOff).
+	gen     uint32
+	feedPos uint64
 
 	t          time.Time        // start: the first item's hook time (header-init, else first chunk)
 	ev         hooks.StreamItem // boundary evidence of the first item (BAAt, BAPrevAt, Since)
@@ -307,7 +314,7 @@ func (rt *Runtime) releasePend(sq *seqState, rid string) {
 
 func (rt *Runtime) newSegment(a *acc, it hooks.StreamItem) *segment {
 	s := &segment{format: it.SourceFormat, model: it.Model, meta: it.Meta, asm: &stream.Assembler{}, re: stream.New(it.SourceFormat),
-		resets: a.resets, t: it.At, ev: it,
+		resets: a.resets, t: it.At, ev: it, gen: it.Gen,
 		// CPA sends the header-init first and numbers payload chunks from 0: a later chunk here
 		// means the stream started before this runtime (a restart or a plugin update).
 		cut: it.ChunkIndex > 0}
@@ -325,7 +332,7 @@ func sameLifecycle(h hooks.StreamItem, s *segment) bool {
 
 func (rt *Runtime) onStream(sq *seqState, it hooks.StreamItem) {
 	e := rt.opts.Engine
-	e.ChunkDone(it.RequestID, false)
+	pos, _ := e.ChunkDone(it.RequestID, false)
 	a := sq.accs[it.RequestID]
 	if a == nil {
 		a = &acc{}
@@ -351,7 +358,7 @@ func (rt *Runtime) onStream(sq *seqState, it hooks.StreamItem) {
 			a.cur = rt.newSegment(a, it)
 		}
 		s := a.cur
-		s.headers, s.headerInitAt = it.Headers, it.At
+		s.headers, s.headerInitAt, s.gen = it.Headers, it.At, it.Gen
 		if it.SourceFormat != "" {
 			s.format = it.SourceFormat
 		}
@@ -367,11 +374,13 @@ func (rt *Runtime) onStream(sq *seqState, it hooks.StreamItem) {
 		s.bytes += int64(len(it.Body))
 		s.state += it.Reserved // the raw chunk's reservation becomes assembled state
 		rt.streamAccum.Add(it.Reserved)
+		s.feedPos = pos
 		for _, ev := range s.asm.Add(it.Body) {
 			for _, r := range s.re.Feed(ev, it.At) {
 				rt.handOff(it.RequestID, a, s, r)
 			}
 		}
+		s.feedPos = 0
 	}
 	if it.At.After(a.cur.lastHookAt) {
 		a.cur.lastHookAt = it.At
@@ -629,15 +638,19 @@ func (rt *Runtime) handOff(rid string, a *acc, s *segment, sr stream.Response) {
 		Chunks: s.chunks, StreamBytes: s.bytes, BootstrapResets: s.resets, Events: sr.Events, Flags: sr.Flags,
 	}
 	overflowed := false
+	end := s.feedPos
+	if end == 0 {
+		end = math.MaxUint64 // a flush: the response was still open
+	}
 	e.With(rid, true, func(en *hooks.Entry) {
 		r.Index = en.NextResponse
 		en.NextResponse++
-		r.Truncated = en.Truncated || s.cut
-		overflowed = hooks.OverflowHandedOff(en)
+		overflowed = hooks.OverflowHandedOff(en, s.gen, end)
+		r.Truncated = en.Truncated || s.cut || overflowed
 	})
 	if overflowed {
-		// The first response handed off since the hooks refused a stream event of this stream:
-		// stream_overflow counts it once, whatever happens to its body next.
+		// The response was open when the hooks refused an event of its stream: stream_overflow
+		// counts it once, whatever happens to its body next.
 		e.Stats.Drop("stream_overflow")
 	}
 	s.cut = false

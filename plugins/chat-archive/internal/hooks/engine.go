@@ -324,6 +324,9 @@ type StreamItem struct {
 	Reserved     int64
 	Meta         protocol.Meta
 	Truncate     bool // an oversize chunk was passed through: mark the stream truncated
+	// Gen is the stream generation the item belongs to (Entry.StreamGen when the hook queued it): a
+	// header-init opens the next one.
+	Gen uint32
 
 	// Boundary evidence, recorded under the entry lock when the hook queued the item: the start
 	// (unix ns) of the latest and second-latest before-auth of the RequestID, and a continuity
@@ -340,6 +343,18 @@ type UsageItem struct {
 }
 
 // ---- per-RequestID state ----
+
+// StreamLoss is a stream generation's loss to an overflow: Pos is how many stream items of the
+// RequestID the hooks had queued before the first refused event (header-inits included), At that
+// event's hook time (unix ns).
+type StreamLoss struct {
+	Gen uint32
+	Pos uint64
+	At  int64
+}
+
+// maxLosses bounds Entry.Losses; a loss past it is counted at once, with no response marked.
+const maxLosses = 8
 
 // Entry is the per-RequestID state. Fields are read and written only inside With.
 type Entry struct {
@@ -364,14 +379,18 @@ type Entry struct {
 	ChunksDone  uint64
 	StreamBytes int64 // queued plus assembled bytes of the current stream
 	Truncated   bool
-	// Overflow: the hooks refused a stream event of the current stream (a full stream queue or stream
-	// budget) since its last header-init; OverflowCounted: dropped.stream_overflow already counted
-	// that loss, once, for the response that carried it (the sequencer's handoff), for the response
-	// a completion synthesized (take), or at the next header-init. Both reset at a header-init.
-	Overflow        bool
-	OverflowCounted bool
-	HookMicros      [numHooks]uint32
-	Stream          bool
+	// StreamGen numbers the RequestID's streams: each header-init the hooks see opens the next
+	// generation, queued or not. Overflow: the hooks refused an event of the current generation (a
+	// full stream queue or stream budget), so they refuse the rest of it. Each such loss is kept in
+	// Losses (its generation and position) until it is counted once (dropped.stream_overflow): by the
+	// response the sequencer hands off that spans it (OverflowHandedOff), by a completion that
+	// synthesizes a response for it (take), at the next header-init of the same lifecycle (a
+	// bootstrap retry discards the attempt that lost it), or when the entry closes.
+	StreamGen  uint32
+	Overflow   bool
+	Losses     []StreamLoss
+	HookMicros [numHooks]uint32
+	Stream     bool
 
 	// Lifecycle evidence for a RequestID that CPA reuses (an in-place WebSocket failover since
 	// v8.0.76). Hook times are the synchronous CPA hooks' own start times (unix ns), set only in
@@ -820,6 +839,7 @@ func closedOf(en *Entry, now int64) *closedRID {
 // close deletes rid's entry and leaves its tombstone. The caller holds s.mu.
 func (e *Engine) closeEntry(s *shard, rid string, en *Entry, now int64) {
 	e.releaseDeferred(en)
+	e.countLosses(en)
 	delete(s.m, rid)
 	e.putClosed(s, rid, closedOf(en, now))
 }
@@ -832,6 +852,44 @@ func (e *Engine) releaseDeferred(en *Entry) {
 		d.Charge = 0
 	}
 	en.Deferred = nil
+}
+
+// countLosses counts the stream losses an entry still holds when it is dropped: no response will
+// carry them.
+func (e *Engine) countLosses(en *Entry) {
+	if n := len(en.Losses); n > 0 {
+		e.Stats.DropN("stream_overflow", uint64(n))
+		en.Losses = nil
+	}
+}
+
+// noteLoss marks the current stream generation as overflowed at hook time at, recording its loss
+// once per generation. The caller holds the entry's lock.
+func (e *Engine) noteLoss(en *Entry, at int64) {
+	if en.Overflow {
+		return
+	}
+	en.Overflow = true
+	if len(en.Losses) >= maxLosses {
+		e.Stats.Drop("stream_overflow")
+		return
+	}
+	en.Losses = append(en.Losses, StreamLoss{Gen: en.StreamGen, Pos: en.ChunksQueued, At: at})
+}
+
+// newStreamGen opens the next stream generation at a header-init (hook time at). When the generation
+// it ends lost events and no before-auth came since (a bootstrap retry: the sequencer discards the
+// attempt), that loss is counted now; a loss of an earlier lifecycle stays for its response or
+// completion. The caller holds the entry's lock.
+func (e *Engine) newStreamGen(en *Entry) {
+	if n := len(en.Losses); en.Overflow && n > 0 {
+		if l := en.Losses[n-1]; l.Gen == en.StreamGen && en.BAAt < l.At {
+			e.Stats.Drop("stream_overflow")
+			en.Losses = en.Losses[:n-1]
+		}
+	}
+	en.StreamGen++
+	en.Overflow, en.Truncated = false, false
 }
 
 // noteHook records a synchronous hook's start in the entry's lifecycle evidence.
@@ -871,6 +929,7 @@ func (e *Engine) Delete(rid string) {
 	s.mu.Lock()
 	if en := s.m[rid]; en != nil {
 		e.releaseDeferred(en)
+		e.countLosses(en)
 	}
 	delete(s.m, rid)
 	s.mu.Unlock()
@@ -1013,9 +1072,10 @@ type CompletionState struct {
 	// LifecycleInputSeq is the input_seq of the before-auth that provably opened this lifecycle
 	// (>= 1), else 0.
 	LifecycleInputSeq uint32
-	// Overflow: the stream lost events to an overflow that no handed-off response carried (it lost
-	// its header-init or every chunk since the loss), so the completion is preceded by a synthesized
-	// metadata-only response at index OverflowIndex, truncated, counted once as stream_overflow.
+	// Overflow: the lifecycle's streams lost events to an overflow that no handed-off response
+	// carried (a stream lost its header-init or every event since the loss), so the completion is
+	// preceded by one synthesized metadata-only response at index OverflowIndex, truncated, counted
+	// once as stream_overflow.
 	Overflow      bool
 	OverflowIndex uint32
 }
@@ -1081,12 +1141,10 @@ func (e *Engine) take(s *shard, rid string, d *Done, now int64) CompletionState 
 	cs.Key, cs.AltKey, cs.Reused = completionKey(rid, en.FirstHookAt, &en.BareStart, d)
 	cs.LifecycleInputSeq = e.opener(en, d)
 	later := laterLifecycle(en, d)
-	if !later && en.Overflow && !en.OverflowCounted {
-		// No response carried the stream's loss: the completion writes one in its place. A later
-		// lifecycle's loss is left to that lifecycle's completion.
+	if takeLosses(en, d, later) {
+		// No response carried the lifecycle's loss: the completion writes one in its place.
 		cs.Overflow, cs.OverflowIndex = true, en.NextResponse
 		en.NextResponse++
-		en.OverflowCounted = true
 	}
 	if !c.IsZero() {
 		en.TakenEnd = max(en.TakenEnd, c.UnixNano())
@@ -1180,12 +1238,41 @@ func completionState(en *Entry) CompletionState {
 	return cs
 }
 
-// OverflowHandedOff is called by the sequencer, under the entry lock, for a response it hands off: it
-// reports whether the response carries a stream loss not yet counted, and marks it counted.
-func OverflowHandedOff(en *Entry) bool {
-	if en.Overflow && !en.OverflowCounted {
-		en.OverflowCounted = true
-		return true
+// takeLosses removes the stream losses that belong to d's lifecycle and reports whether there were
+// any: those whose refused event started by d's CompletedAt (no hook of d's lifecycle starts after
+// it, F1), or, with no CompletedAt, every loss unless a later lifecycle is active. A later
+// lifecycle's loss is left to its own response or completion.
+func takeLosses(en *Entry, d *Done, later bool) bool {
+	c := d.Req.CompletedAt
+	if len(en.Losses) == 0 || c.IsZero() && later {
+		return false
+	}
+	kept := en.Losses[:0]
+	for _, l := range en.Losses {
+		if !c.IsZero() && l.At > c.UnixNano() {
+			kept = append(kept, l)
+		}
+	}
+	took := len(kept) < len(en.Losses)
+	if len(kept) == 0 {
+		kept = nil
+	}
+	en.Losses = kept
+	return took
+}
+
+// OverflowHandedOff is called by the sequencer, under the entry lock, for a response of stream
+// generation gen it hands off whose last stream item is at position end (math.MaxUint64 for a
+// response its stream did not finish: a completion's or a stop's flush). It reports whether the
+// response spans a loss not yet counted, which it then carries: the loss is in its generation, and
+// the response was still open when the hooks refused the event (a response that ended before the
+// loss, though handed off after it, does not carry it).
+func OverflowHandedOff(en *Entry, gen uint32, end uint64) bool {
+	for i, l := range en.Losses {
+		if l.Gen == gen && l.Pos < end {
+			en.Losses = append(en.Losses[:i], en.Losses[i+1:]...)
+			return true
+		}
 	}
 	return false
 }
