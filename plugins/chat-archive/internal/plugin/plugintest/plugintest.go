@@ -196,7 +196,7 @@ func WaitFor(t testing.TB, what string, cond func() bool) {
 
 // ProgressStall is how long WaitForProgress waits without progress; ProgressCap bounds the
 // whole wait.
-var ProgressStall, ProgressCap = 15*time.Second, 5*time.Minute
+var ProgressStall, ProgressCap = 15 * time.Second, 5 * time.Minute
 
 // WaitForProgress polls cond while progress keeps changing. It fails once progress has stood
 // still for ProgressStall, or after ProgressCap in total. Use it for waits whose length scales
