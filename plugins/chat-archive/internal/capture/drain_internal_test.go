@@ -122,9 +122,10 @@ func TestStopCountsHeldCompletions(t *testing.T) {
 }
 
 // TestIdleSweepCountsDroppedCompletions: the idle sweep drops the completions held for a RequestID
-// whose accumulator went idle, and those held with no accumulator once every one of them is idle.
+// whose accumulator went idle, and those held with no accumulator, once every one of them is idle.
 // Each is never written, so each is counted stopped, as at a stop, and its metadata charge returned.
-// A RequestID with a completion observed after the cutoff keeps its completions, uncounted.
+// A RequestID with a completion observed after the cutoff keeps its completions, uncounted, and its
+// accumulator too.
 func TestIdleSweepCountsDroppedCompletions(t *testing.T) {
 	rt, e := queueRuntime(t, 1)
 	now := time.Now()
@@ -139,8 +140,10 @@ func TestIdleSweepCountsDroppedCompletions(t *testing.T) {
 		}
 		sq.pend[rid] = append(sq.pend[rid], &pendDone{d: d})
 	}
-	sq.accs["idle-acc"] = &acc{touched: old} // an idle accumulator with one held completion
-	hold("idle-acc", now)
+	sq.accs["idle-acc"] = &acc{touched: old} // an idle accumulator with one idle held completion
+	hold("idle-acc", old)
+	sq.accs["live-acc"] = &acc{touched: old} // an idle accumulator whose held completion is recent
+	hold("live-acc", now)
 	hold("idle-pend", old) // no accumulator, both completions idle
 	hold("idle-pend", old)
 	hold("live-pend", old) // no accumulator, one completion still recent
@@ -149,12 +152,14 @@ func TestIdleSweepCountsDroppedCompletions(t *testing.T) {
 	if s := e.Stats.Dropped()["stopped"]; s != 3 {
 		t.Fatalf("dropped.stopped = %d, want 3 (the idle-swept completions)", s)
 	}
-	if len(sq.pend) != 1 || len(sq.pend["live-pend"]) != 2 || len(sq.accs) != 0 {
+	if len(sq.pend) != 2 || len(sq.pend["live-pend"]) != 2 || len(sq.pend["live-acc"]) != 1 || len(sq.accs) != 1 || sq.accs["live-acc"] == nil {
 		t.Fatalf("after the sweep: pend %v, accs %v", sq.pend, sq.accs)
 	}
 	var kept int64
-	for _, p := range sq.pend["live-pend"] {
-		kept += p.d.Charge
+	for _, rid := range []string{"live-pend", "live-acc"} {
+		for _, p := range sq.pend[rid] {
+			kept += p.d.Charge
+		}
 	}
 	if e.Metadata.Used() != kept {
 		t.Fatalf("metadata %d after the sweep, want %d (the kept completions)", e.Metadata.Used(), kept)

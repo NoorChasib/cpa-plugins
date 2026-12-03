@@ -271,39 +271,42 @@ func (rt *Runtime) retireAcc(rid string, a *acc) {
 	a.parked, a.cur = nil, nil
 }
 
-// sweepAccs drops accumulators idle since before cutoff, with their pending completions. A segment
-// a completion kept for another lifecycle whose completion never came is written as a partial
-// response first, not dropped. A completion dropped here is never written: each is counted stopped,
-// as at a stop that ends the stream goroutine while it still holds completions.
+// sweepAccs drops accumulators idle since before cutoff, with their pending completions. Every
+// segment is written first, as at a stop: a response still open is stored as a partial response
+// (incomplete, IncompleteStopped, truncated) instead of being dropped, and a segment a completion kept
+// for another lifecycle whose completion never came is marked truncated; a segment with nothing open
+// writes nothing. An accumulator with a completion observed since cutoff is kept for it (its stream
+// items are still queued or its ownership is settling). A completion dropped here is never written:
+// each is counted stopped, as at a stop that ends the stream goroutine while it still holds
+// completions.
 func (rt *Runtime) sweepAccs(sq *seqState, cutoff time.Time) {
 	drop := func(rid string) {
 		rt.opts.Engine.Stats.DropN("stopped", uint64(len(sq.pend[rid])))
 		rt.releasePend(sq, rid)
 	}
+	recent := func(rid string) bool {
+		return slices.ContainsFunc(sq.pend[rid], func(p *pendDone) bool { return !p.d.ObservedAt.Before(cutoff) })
+	}
 	for rid, a := range sq.accs {
-		if !a.touched.Before(cutoff) {
+		if !a.touched.Before(cutoff) || recent(rid) {
 			continue
 		}
 		for _, s := range a.segments() {
 			if s.kept || slices.Contains(a.parked, s) {
 				s.cut = true
-				rt.writeOpen(rid, a, s)
 			}
+			rt.writeOpen(rid, a, s)
 		}
 		rt.retireAcc(rid, a)
 		delete(sq.accs, rid)
 		drop(rid)
 		delete(sq.starts, rid)
 	}
-	for rid, list := range sq.pend {
+	for rid := range sq.pend {
 		if sq.accs[rid] != nil {
 			continue
 		}
-		idle := true
-		for _, p := range list {
-			idle = idle && p.d.ObservedAt.Before(cutoff)
-		}
-		if idle {
+		if !recent(rid) {
 			drop(rid)
 			delete(sq.starts, rid)
 		}
