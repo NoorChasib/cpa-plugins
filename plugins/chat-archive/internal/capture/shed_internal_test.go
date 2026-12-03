@@ -17,6 +17,7 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/safego"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/canon"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/headers"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
@@ -414,5 +415,38 @@ func TestFallbackIsTheEnvelopeMetadataOnly(t *testing.T) {
 	if rfb.Key != renv.Key || len(rfb.Refs)+len(rfb.Pieces) != 0 || rmeta.Body.Dropped != wire.DroppedBodyBudget || rmeta.ResponseID != "resp_fb" ||
 		rmeta.ResponseID != rfull.ResponseID || rmeta.TerminalStatus != rfull.TerminalStatus || rmeta.Body.RawLen != int64(len(rbody)) {
 		t.Fatalf("response fallback %+v of %+v", rmeta, rfull)
+	}
+}
+
+// TestShedFaultClearedAtRestart: a stop's shed raises write_shedding in the retiring writer. The
+// replacement runtime (a reconfigure's, on the same engine and so the same faults) starts with the
+// fault down in its own writer state and never sheds; the fault must not stay raised. (Before, only a
+// later swap in the replacement could clear it, so it stayed raised indefinitely.)
+func TestShedFaultClearedAtRestart(t *testing.T) {
+	old := ShedFaultHold
+	ShedFaultHold = 100 * time.Millisecond
+	t.Cleanup(func() { ShedFaultHold = old })
+	rec := newGroupRecorder()
+	close(rec.gate)
+	wr, e := recordingRuntime(t, rec)
+	wr.shedFrom.Store(time.Now().UnixNano()) // as in a stop's last seconds
+	env := pieceEnv(1, 1024)
+	queueBody(t, wr, env, fallbackOf(env), hooks.MetaBegin, nil)
+	waitUntil(t, "the body written", 5*time.Second, func() bool { k, _ := rec.written(); return len(k) == 1 })
+	if !e.Stats.HasFault("write_shedding") {
+		t.Fatal("write_shedding not raised by the swap")
+	}
+	wr.StopBy(time.Now().Add(2 * time.Second))
+
+	nr := &Runtime{opts: wr.opts, prefix: NewPrefixMap()}
+	nr.initContexts()
+	nr.obWrite = rec.write
+	safego.Loop(nr.writerCtx, &nr.writerWG, "writer", e.Stats.Panic, nr.writer)
+	t.Cleanup(func() { nr.StopBy(time.Now().Add(2 * time.Second)) })
+	queueEnv(nr, metaEnv(2))
+	waitUntil(t, "the replacement's envelope written", 5*time.Second, func() bool { k, _ := rec.written(); return len(k) == 2 })
+	time.Sleep(3 * ShedFaultHold)
+	if e.Stats.HasFault("write_shedding") || e.Stats.Dropped()["write_shed"] != 1 {
+		t.Fatalf("after the restart: write_shedding %v, write_shed %d", e.Stats.HasFault("write_shedding"), e.Stats.Dropped()["write_shed"])
 	}
 }
