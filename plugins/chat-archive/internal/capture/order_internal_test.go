@@ -186,11 +186,11 @@ func TestOrderGateRefusedBegin(t *testing.T) {
 	if o.e.Stats.Other()["metadata_budget.begin"] != 1 || o.e.BeginsOpen(rid) != 0 {
 		t.Fatalf("the begin was not refused by its tier: %v, open %d", o.e.Stats.Other(), o.e.BeginsOpen(rid))
 	}
+	o.e.Metadata.Release(fill) // room again for the response's fallback
 	o.response(rid)
 	o.rt.doWork(o.handoff())
 	if got := o.kinds(); !sameKinds(got, "response") || o.rt.heldRecords() != 0 {
 		t.Fatalf("queue %v, held %d", got, o.rt.heldRecords())
-	o.e.Metadata.Release(fill) // room again for the response's fallback
 	}
 }
 
