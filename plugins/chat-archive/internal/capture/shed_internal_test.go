@@ -80,8 +80,9 @@ func queueBody(t *testing.T, rt *Runtime, env outbox.NewEnvelope, fb *outbox.New
 // metadata budget is then put at 80%, so the shed holds. Every envelope is written once, in enqueue
 // order. Each body with a fallback is written as that fallback (no pieces, the fallback's bytes), its
 // pool bytes returned, its commit callback never called, dropped.write_shed counting it, and
-// write_shedding raised. A response body whose fallback the 75% tier refused was queued without one
-// (fallback_refused) and is written with its body. Every budget returns to what the test holds.
+// write_shedding raised. A response body whose fallback the 75% tier refuses is refused whole at
+// admission (fallback_refused, metadata_budget), never queued with a body the shed cannot swap. Every
+// budget returns to what the test holds.
 func TestShedSwapKeepsOrder(t *testing.T) {
 	rec := newGroupRecorder()
 	rt, e := recordingRuntime(t, rec)
@@ -101,20 +102,29 @@ func TestShedSwapKeepsOrder(t *testing.T) {
 	for i := 1; i <= 6; i++ {
 		if i%2 == 1 {
 			env := pieceEnv(i, 4096)
-			kind := hooks.MetaBegin
-			if i == 5 {
-				kind = hooks.MetaResponse // refused at 80%: queued without a fallback
+			if i == 5 { // a response: its fallback's tier (75%) refuses it at 80%
+				n := retainedBytes(env, 0)
+				if !e.Pool.TryReserve(n) {
+					t.Fatal("pool")
+				}
+				if rt.writeBody("", env, fallbackOf(env), hooks.MetaResponse, cs.fn(env.Key), rt.poolRelease(n), n, 0) {
+					t.Fatalf("%s queued with a fallback its tier refused", env.Key)
+				}
+				continue
 			}
-			queueBody(t, rt, env, fallbackOf(env), kind, cs.fn(env.Key))
-			bodies = append(bodies, body{env, kind})
+			queueBody(t, rt, env, fallbackOf(env), hooks.MetaBegin, cs.fn(env.Key))
+			bodies = append(bodies, body{env, hooks.MetaBegin})
 			want = append(want, env.Key)
 		} else {
 			queueEnv(rt, metaEnv(i))
 			want = append(want, metaEnv(i).Key)
 		}
 	}
-	if n := e.Stats.Other()["fallback_refused"]; n != 1 {
-		t.Fatalf("fallback_refused = %d, want 1", n)
+	if n, m := e.Stats.Other()["fallback_refused"], e.Stats.Other()["metadata_budget.response"]; n != 1 || m != 1 {
+		t.Fatalf("fallback_refused = %d, metadata_budget.response = %d, want 1 and 1", n, m)
+	}
+	if e.Pool.Used() != 2*retainedBytes(pieceEnv(1, 4096), 0) {
+		t.Fatalf("pool %d: the refused body's bytes were not returned", e.Pool.Used())
 	}
 	close(rec.gate)
 	waitUntil(t, "every envelope written", 5*time.Second, func() bool { k, _ := rec.written(); return len(k) == len(want) })
@@ -131,12 +141,6 @@ func TestShedSwapKeepsOrder(t *testing.T) {
 	for _, b := range bodies {
 		got := byKey[b.env.Key]
 		ins, called := cs.get(b.env.Key)
-		if b.kind == hooks.MetaResponse {
-			if len(got.Pieces) != 1 || !ins {
-				t.Fatalf("%s without a fallback: pieces %d, committed %v", b.env.Key, len(got.Pieces), ins)
-			}
-			continue
-		}
 		if len(got.Pieces) != 0 || len(got.Refs) != 0 || string(got.Body) != string(fallbackOf(b.env).Body) {
 			t.Fatalf("%s not written as its fallback: pieces %d body %s", b.env.Key, len(got.Pieces), got.Body)
 		}
@@ -307,6 +311,61 @@ func TestStopWritesMetadataFirst(t *testing.T) {
 				t.Fatalf("budgets left: pool %d metadata %d", e.Pool.Used(), e.Metadata.Used())
 			}
 		})
+	}
+}
+
+// TestFallbackRefusedNeverUnsheddable (Sol review round 1): with the metadata budget at 80%, so the
+// shed is already on, a response body whose fallback its 75% tier refuses is refused whole at
+// admission (fallback_refused, metadata_budget) instead of being queued with a body the shed cannot
+// swap; a begin body, whose tier still admits its fallback, is queued with it. A stop whose writer is
+// released only after the stop's shed point then writes no piece: every body queued is written as its
+// fallback, in its place. (Before, the response was queued without a fallback and written whole in the
+// stop's last seconds, ahead of the metadata behind it.)
+func TestFallbackRefusedNeverUnsheddable(t *testing.T) {
+	rec := newGroupRecorder()
+	rt, e := recordingRuntime(t, rec)
+	queueEnv(rt, metaEnv(0))
+	waitUntil(t, "the writer holding the first group", 5*time.Second, func() bool { return rec.calls.Load() == 1 })
+	fill := e.Metadata.Cap() * 8 / 10
+	e.Metadata.Adjust(fill)
+	resp := pieceEnv(1, 4096)
+	n := retainedBytes(resp, 0)
+	if !e.Pool.TryReserve(n) {
+		t.Fatal("pool")
+	}
+	if rt.writeBody("", resp, fallbackOf(resp), hooks.MetaResponse, nil, rt.poolRelease(n), n, 0) {
+		t.Fatal("a response body was queued although its fallback's tier refused it")
+	}
+	begin := pieceEnv(2, 4096)
+	queueBody(t, rt, begin, fallbackOf(begin), hooks.MetaBegin, nil)
+	queueEnv(rt, metaEnv(3))
+	rt.q.mu.Lock()
+	for _, r := range rt.q.nodes[rt.q.head:] {
+		if len(r.env.Pieces) > 0 && r.fb == nil {
+			rt.q.mu.Unlock()
+			t.Fatalf("%s queued with pieces and no fallback", r.env.Key)
+		}
+	}
+	rt.q.mu.Unlock()
+	if o := e.Stats.Other(); o["fallback_refused"] != 1 || o["metadata_budget.response"] != 1 {
+		t.Fatalf("counters %v", o)
+	}
+	e.Metadata.Release(fill)
+	time.AfterFunc(1500*time.Millisecond, func() { close(rec.gate) }) // the shed starts 1 s in
+	rt.StopBy(time.Now().Add(2 * time.Second))
+	keys, groups := rec.written()
+	if want := []string{metaEnv(0).Key, begin.Key, metaEnv(3).Key}; !slices.Equal(keys, want) {
+		t.Fatalf("written %v, want %v", keys, want)
+	}
+	for _, g := range groups {
+		for _, env := range g {
+			if len(env.Pieces) != 0 {
+				t.Fatalf("%s written with %d pieces after the stop's shed point", env.Key, len(env.Pieces))
+			}
+		}
+	}
+	if e.Stats.Dropped()["write_shed"] != 1 || e.Stats.Dropped()["stopped"] != 0 || e.Pool.Used() != 0 || e.Metadata.Used() != 0 {
+		t.Fatalf("dropped %v, pool %d, metadata %d", e.Stats.Dropped(), e.Pool.Used(), e.Metadata.Used())
 	}
 }
 

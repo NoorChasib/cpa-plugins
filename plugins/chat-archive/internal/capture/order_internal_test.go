@@ -180,7 +180,8 @@ func TestOrderGateRefusedBegin(t *testing.T) {
 	if !o.e.Pool.TryReserve(o.e.Pool.Cap() * hooks.RequestPoolPermille / 1000) {
 		t.Fatal("pool")
 	}
-	o.e.Metadata.Adjust(o.e.Metadata.Cap()*7/8 + 1)
+	fill := o.e.Metadata.Cap()*7/8 + 1
+	o.e.Metadata.Adjust(fill)
 	o.beforeAuth(rid)
 	if o.e.Stats.Other()["metadata_budget.begin"] != 1 || o.e.BeginsOpen(rid) != 0 {
 		t.Fatalf("the begin was not refused by its tier: %v, open %d", o.e.Stats.Other(), o.e.BeginsOpen(rid))
@@ -189,6 +190,7 @@ func TestOrderGateRefusedBegin(t *testing.T) {
 	o.rt.doWork(o.handoff())
 	if got := o.kinds(); !sameKinds(got, "response") || o.rt.heldRecords() != 0 {
 		t.Fatalf("queue %v, held %d", got, o.rt.heldRecords())
+	o.e.Metadata.Release(fill) // room again for the response's fallback
 	}
 }
 
