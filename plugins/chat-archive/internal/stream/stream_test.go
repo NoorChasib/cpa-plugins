@@ -256,3 +256,23 @@ func TestGenericStream(t *testing.T) {
 		t.Fatalf("generic = %+v %s", rs, rs[0].Body)
 	}
 }
+
+// TestAssemblerReleasesLargePayloadBuffer: once a multi-MiB SSE payload is dispatched (copied into its
+// event), the assembler does not keep the buffer it was gathered in, so it holds nothing of it after
+// the stream charge for that payload is returned; a small payload's buffer is still reused. (Before, the
+// buffer's capacity stayed with the assembler until the segment was retired.)
+func TestAssemblerReleasesLargePayloadBuffer(t *testing.T) {
+	var a Assembler
+	big := `{"type":"response.completed","response":{"output_text":"` + strings.Repeat("x", 4<<20) + `"}}`
+	evs := a.Add([]byte("event: response.completed\ndata: " + big + "\n\n"))
+	if len(evs) != 1 || len(evs[0].Data) != len(big) {
+		t.Fatalf("%d events", len(evs))
+	}
+	if c := cap(a.data); c > maxKeptData {
+		t.Fatalf("assembler keeps a %d-byte payload buffer after dispatch", c)
+	}
+	a.Add([]byte("data: {\"type\":\"ping\"}\n\n"))
+	if c := cap(a.data); c == 0 {
+		t.Fatal("a small payload's buffer was not kept for reuse")
+	}
+}

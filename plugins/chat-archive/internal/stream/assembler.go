@@ -221,8 +221,16 @@ func (a *Assembler) dispatch(out []Event) []Event {
 		}
 	}
 	a.data, a.hasData, a.name = a.data[:0], false, ""
+	if cap(a.data) > maxKeptData {
+		// The event was copied out: a large payload's buffer is not kept for the next one, so the
+		// assembler holds no more than maxKeptData once the stream charge for that payload is returned.
+		a.data = nil
+	}
 	return out
 }
+
+// maxKeptData is the largest payload buffer the assembler reuses across events.
+const maxKeptData = 64 << 10
 
 func (a *Assembler) line(l []byte, out []Event, terminated bool) []Event {
 	t := bytes.TrimRight(l, " \t")
