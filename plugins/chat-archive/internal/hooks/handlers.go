@@ -111,7 +111,10 @@ func (e *Engine) BeforeAuth(raw []byte) []byte {
 		e.metaBegin(b, "")
 		return out
 	}
-	need := int64(req.BodyLen)*BodyReserveFactor + HandoffHeaderBytes(req.Headers)
+	// The queued begin holds its decoded headers, strings and Metadata as well as its body: all of it
+	// is charged (BeginCharge), so the handoff queue is bounded by bytes. The worker keeps what its
+	// envelope retains and returns the rest (trimKept).
+	need := int64(req.BodyLen)*BodyReserveFactor + BeginCharge(b)
 	if !e.Pool.TryReserveRequest(need) {
 		e.Stats.Drop("body_budget")
 		e.record(HookBeforeAuth, 0, req.BodyLen, "body_budget")
@@ -290,7 +293,8 @@ func (e *Engine) Response(raw []byte) []byte {
 		e.metaResponse(r, "")
 		return OK
 	}
-	need := int64(req.BodyLen)*BodyReserveFactor + HandoffHeaderBytes(req.ResponseHeaders)
+	// As for a begin: the queued response's headers, strings and Metadata are charged with its body.
+	need := int64(req.BodyLen)*BodyReserveFactor + ResponseCharge(r)
 	if !e.Pool.TryReserve(need) {
 		e.Stats.Drop("body_budget")
 		e.metaResponse(r, wire.DroppedBodyBudget)
@@ -378,6 +382,8 @@ func (e *Engine) StreamChunk(raw []byte) []byte {
 	it := StreamItem{RequestID: req.RequestID, SourceFormat: req.SourceFormat, Model: req.Model, ChunkIndex: req.ChunkIndex,
 		Headers: req.ResponseHeaders, At: start, Meta: req.Meta}
 	if req.ChunkIndex == protocol.StreamHeaderInit {
+		it.Charge = StreamItemCharge(&it)
+		charged := e.Pool.TryReserveStream(it.Charge)
 		e.With(req.RequestID, true, func(en *Entry) {
 			noteHook(en, start.UnixNano())
 			e.evidence(en, &it)
@@ -386,35 +392,44 @@ func (e *Engine) StreamChunk(raw []byte) []byte {
 			en.ChunksQueued++
 			en.Stream = true
 		})
-		select {
-		case e.Stream <- it:
-			e.record(hook, -1, 0, "")
-		default:
-			// In metadata capture a stream yields no response, so a lost header-init loses none.
-			full := cfg.Capture == "full"
-			e.With(req.RequestID, false, func(en *Entry) {
-				en.ChunksQueued--
-				if full {
-					e.noteLoss(en, start.UnixNano())
-				} else {
-					en.Truncated = true
-				}
-			})
-			e.Stats.Count("stream_overflow_chunks", 1)
+		if charged {
+			select {
+			case e.Stream <- it:
+				e.record(hook, -1, 0, "")
+				return OK
+			default:
+				e.Pool.ReleaseStream(it.Charge)
+			}
 		}
+		// A full queue or stream sub-budget loses the header-init. In metadata capture a stream
+		// yields no response, so a lost header-init loses none.
+		full := cfg.Capture == "full"
+		e.With(req.RequestID, false, func(en *Entry) {
+			en.ChunksQueued--
+			if full {
+				e.noteLoss(en, start.UnixNano())
+			} else {
+				en.Truncated = true
+			}
+		})
+		e.Stats.Count("stream_overflow_chunks", 1)
 		return OK
 	}
 	if cfg.Capture != "full" {
 		return OK
 	}
 	n := int64(req.BodyLen)
+	// The body counts toward the stream's own cap (Entry.StreamBytes); the decoded strings and
+	// Metadata the queued item holds are charged to the stream sub-budget with it (StreamItem.Charge),
+	// so a large Metadata on small chunks cannot fill the queue past the budget.
+	it.Charge = StreamItemCharge(&it)
 	ok := false
 	e.With(req.RequestID, true, func(en *Entry) {
 		noteHook(en, start.UnixNano())
 		e.evidence(en, &it)
 		en.Stream = true
 		it.Gen = en.StreamGen
-		if en.Truncated || en.Overflow || en.StreamBytes+n > StreamPerStream || !e.Pool.TryReserveStream(n) {
+		if en.Truncated || en.Overflow || en.StreamBytes+n > StreamPerStream || !e.Pool.TryReserveStream(n+it.Charge) {
 			e.noteLoss(en, start.UnixNano())
 			return
 		}
@@ -429,6 +444,7 @@ func (e *Engine) StreamChunk(raw []byte) []byte {
 	}
 	body, err := protocol.DecodeBase64(sp.Body)
 	if err != nil {
+		e.Pool.ReleaseStream(it.Charge)
 		e.unqueueChunk(req.RequestID, n, 0)
 		e.Stats.HookError(hook)
 		return OK
@@ -438,6 +454,7 @@ func (e *Engine) StreamChunk(raw []byte) []byte {
 	case e.Stream <- it:
 		e.record(hook, req.ChunkIndex, len(body), "")
 	default:
+		e.Pool.ReleaseStream(it.Charge)
 		e.unqueueChunk(req.RequestID, n, start.UnixNano())
 		e.Stats.Count("stream_overflow_chunks", 1)
 		e.record(hook, req.ChunkIndex, len(body), "stream_overflow")

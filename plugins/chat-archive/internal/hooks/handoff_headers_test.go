@@ -27,8 +27,8 @@ func decodedLen(body []byte) int64 {
 }
 
 // TestHandoffHeadersCharged: a begin's request headers and a non-stream response's response headers
-// are reserved at 1 × their decoded size on top of 4 × the body, and the reservation goes to the
-// worker with the item. A body whose headers do not fit the pool is shed (body_budget) and its
+// are reserved at 1 × their decoded size on top of 4 × the body, with the item's strings and
+// Metadata (BeginCharge, ResponseCharge), and the reservation goes to the worker with the item. A body whose headers do not fit the pool is shed (body_budget) and its
 // envelope kept as metadata, with nothing left reserved.
 func TestHandoffHeadersCharged(t *testing.T) {
 	e := running(t, "full")
@@ -42,11 +42,11 @@ func TestHandoffHeadersCharged(t *testing.T) {
 		t.Fatalf("handoff holds %d items, want 2", len(e.Handoff))
 	}
 	b, r := <-e.Handoff, <-e.Handoff
-	if want := 4*decodedLen(body) + headerBytes(b.Begin.Req.Headers); b.Begin.Reserved != want || headerBytes(b.Begin.Req.Headers) < 8*1024 {
-		t.Fatalf("begin reserved %d, want 4 × body + headers = %d", b.Begin.Reserved, want)
+	if want := 4*decodedLen(body) + BeginCharge(b.Begin); b.Begin.Reserved != want || headerBytes(b.Begin.Req.Headers) < 8*1024 {
+		t.Fatalf("begin reserved %d, want 4 × body + headers and fields = %d", b.Begin.Reserved, want)
 	}
-	if want := 4*decodedLen(body) + headerBytes(respH); r.Response.Reserved != want {
-		t.Fatalf("response reserved %d, want 4 × body + headers = %d", r.Response.Reserved, want)
+	if want := 4*decodedLen(body) + ResponseCharge(r.Response); r.Response.Reserved != want || want < 4*decodedLen(body)+headerBytes(respH) {
+		t.Fatalf("response reserved %d, want 4 × body + headers and fields = %d", r.Response.Reserved, want)
 	}
 	if got := e.Pool.Used(); got != b.Begin.Reserved+r.Response.Reserved {
 		t.Fatalf("pool %d, reservations %d", got, b.Begin.Reserved+r.Response.Reserved)

@@ -324,6 +324,10 @@ type StreamItem struct {
 	Reserved     int64
 	Meta         protocol.Meta
 	Truncate     bool // an oversize chunk was passed through: mark the stream truncated
+	// Charge is the stream sub-budget the hook took for the decoded fields the queued item holds
+	// besides its body (StreamItemCharge: the header-init's headers, the strings and Metadata).
+	// It is not part of Entry.StreamBytes; whoever takes the item off the queue returns it.
+	Charge int64
 	// Gen is the stream generation the item belongs to (Entry.StreamGen when the hook queued it): a
 	// header-init opens the next one.
 	Gen uint32

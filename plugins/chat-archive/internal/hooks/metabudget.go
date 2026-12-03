@@ -145,6 +145,13 @@ func AttemptCharge(a *Attempt) int64 {
 	return controlItemBytes + attemptStructBytes + int64(len(r.RequestID)+len(r.ToFormat)+len(r.Model)) + metaStringBytes(&r.Meta)
 }
 
+// StreamItemCharge is what a queued stream item holds besides its body: its decoded headers (a
+// header-init's) and strings. The hook charges it to the stream sub-budget (StreamItem.Charge), so
+// the stream queue's slots are bounded by bytes whatever the Metadata carries.
+func StreamItemCharge(it *StreamItem) int64 {
+	return headerBytes(it.Headers) + int64(len(it.RequestID)+len(it.SourceFormat)+len(it.Model)) + metaStringBytes(&it.Meta)
+}
+
 // BeginCharge is a queued metadata-only begin's charge: its struct, strings and decoded request
 // headers (by the header estimator) and its fixed cost.
 func BeginCharge(b *Begin) int64 {
