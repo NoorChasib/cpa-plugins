@@ -872,6 +872,20 @@ func (e *Engine) countLosses(en *Entry) {
 	}
 }
 
+// CountLosses counts every stream loss the entries still hold (dropped.stream_overflow) and clears
+// them. A stop that ends capture calls it before it saves the drop counters: no completion will come
+// to claim them.
+func (e *Engine) CountLosses() {
+	for i := range e.shards {
+		s := &e.shards[i]
+		s.mu.Lock()
+		for _, en := range s.m {
+			e.countLosses(en)
+		}
+		s.mu.Unlock()
+	}
+}
+
 // noteLoss marks the current stream generation as overflowed at hook time at, recording its loss
 // once per generation. The caller holds the entry's lock.
 func (e *Engine) noteLoss(en *Entry, at int64) {
