@@ -2,7 +2,10 @@ package uploader
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -359,4 +362,63 @@ func TestDropSavesLimitedWhileDropsContinue(t *testing.T) {
 	if s := saves(); s > 2+uint64(time.Since(start)/every) {
 		t.Fatalf("%d saves in %v", s, time.Since(start))
 	}
+}
+
+// TestDropSaveRetryAfterFailure: while saves fail, continuous drops do not drive save attempts at the
+// DropSaveGap cadence: after a failed attempt the loop waits DropSaveRetry, whatever drops signal
+// meanwhile, then saves the counters once the outbox takes them again.
+func TestDropSaveRetryAfterFailure(t *testing.T) {
+	setHeartbeatEvery(t, time.Hour)
+	setDropSaveGap(t, 5*time.Millisecond)
+	setDropSaveEvery(t, 50*time.Millisecond)
+	const retry = 300 * time.Millisecond
+	oldRetry := DropSaveRetry
+	DropSaveRetry = retry
+	t.Cleanup(func() { DropSaveRetry = oldRetry })
+	var mu sync.Mutex
+	var attempts []time.Time
+	failing := true
+	old := saveBootCounters
+	saveBootCounters = func(ctx context.Context, ob *outbox.Outbox, b outbox.BootCounters) error {
+		mu.Lock()
+		attempts = append(attempts, time.Now())
+		f := failing
+		mu.Unlock()
+		if f {
+			return errors.New("synthetic save failure")
+		}
+		return old(ctx, ob, b)
+	}
+	t.Cleanup(func() { saveBootCounters = old })
+	srv := clienttest.NewServer(clienttest.Options{})
+	t.Cleanup(srv.Close)
+	src, token := srv.AddSource("cpa-plugin", "test")
+	b := startBoot(t, srv, token, filepath.Join(t.TempDir(), "d"), bootA)
+	waitFor(t, "heartbeat", func() bool { return len(heartbeatsOf(srv, src, bootA)) == 1 })
+
+	const storm = 1500 * time.Millisecond
+	start := time.Now()
+	for time.Since(start) < storm {
+		b.stats.Drop("parse_error")
+		time.Sleep(2 * time.Millisecond)
+	}
+	mu.Lock()
+	got := slices.Clone(attempts)
+	failing = false
+	mu.Unlock()
+	if len(got) < 2 {
+		t.Fatalf("%d save attempts in %v of drops with failing saves", len(got), storm)
+	}
+	for i := 1; i < len(got); i++ {
+		if d := got[i].Sub(got[i-1]); d < retry-20*time.Millisecond {
+			t.Fatalf("attempt %d came %v after a failed one, want at least DropSaveRetry (%v); %d attempts", i, d, retry, len(got))
+		}
+	}
+	if limit := 1 + int(time.Since(start)/retry); len(got) > limit {
+		t.Fatalf("%d attempts in %v, want at most %d", len(got), time.Since(start), limit)
+	}
+	waitFor(t, "the counters saved once saves succeed", func() bool {
+		recs, _ := b.ob.BootCounters(context.Background())
+		return len(recs) == 1 && recs[0].Dropped["parse_error"] > 0
+	})
 }
