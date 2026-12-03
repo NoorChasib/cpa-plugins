@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -189,14 +190,16 @@ func TestStreamBudgets(t *testing.T) {
 	for i := 0; i < 70; i++ {
 		e.StreamChunk(rpc(map[string]any{"RequestID": "s1", "ChunkIndex": i, "Body": chunk}))
 	}
-	var truncated, overflow bool
+	var overflow bool
+	var losses []StreamLoss
 	var queued uint64
-	e.With("s1", false, func(en *Entry) { truncated, overflow, queued = en.Truncated, en.Overflow, en.ChunksQueued })
-	// The refused events count as stream_overflow_chunks at the hook; dropped.stream_overflow counts
-	// the response that lost them, once, when the sequencer hands it off (0.1.7).
-	if !truncated || !overflow || e.Stats.Other()["stream_overflow_chunks"] == 0 || e.Stats.Dropped()["stream_overflow"] != 0 ||
-		e.Pool.StreamUsed() > StreamPerStream {
-		t.Fatalf("per-stream cap not enforced: truncated=%v overflow=%v used=%d", truncated, overflow, e.Pool.StreamUsed())
+	e.With("s1", false, func(en *Entry) { overflow, losses, queued = en.Overflow, slices.Clone(en.Losses), en.ChunksQueued })
+	// The refused events count as stream_overflow_chunks at the hook, and the stream's loss is
+	// recorded once, at the position of the first refused event; dropped.stream_overflow counts the
+	// response that spans it, once, when the sequencer hands it off (0.1.7).
+	if !overflow || len(losses) != 1 || losses[0].Pos != queued || e.Stats.Other()["stream_overflow_chunks"] == 0 ||
+		e.Stats.Dropped()["stream_overflow"] != 0 || e.Pool.StreamUsed() > StreamPerStream {
+		t.Fatalf("per-stream cap not enforced: overflow=%v losses=%+v queued=%d used=%d", overflow, losses, queued, e.Pool.StreamUsed())
 	}
 	if int(queued) != len(e.Stream) {
 		t.Fatalf("queued %d, channel %d", queued, len(e.Stream))

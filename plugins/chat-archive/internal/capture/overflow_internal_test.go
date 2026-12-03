@@ -179,8 +179,9 @@ func TestStreamOverflowPerResponseDuplex(t *testing.T) {
 }
 
 // TestStreamOverflowResetAtHeaderInit: the overflow mark resets at the next header-init. A bootstrap
-// retry after its first attempt lost an event counts that loss once, at the header-init, and the
-// retry's own response is whole: not truncated, counted no further, and no synthesized response.
+// retry (no before-auth since the loss) after its first attempt lost an event counts that loss once,
+// at the header-init, and the retry's own response is whole: not truncated, counted no further, and
+// no synthesized response.
 func TestStreamOverflowResetAtHeaderInit(t *testing.T) {
 	r := newRig(t, rigOpts{})
 	const id = "ov-reset"
@@ -189,15 +190,16 @@ func TestStreamOverflowResetAtHeaderInit(t *testing.T) {
 	r.aa(id)
 	r.chunk(id, -1, "")
 	r.refused(func() { r.chunk(id, 0, evCreated("resp_try1")) })
-	var overflow, truncated bool
-	r.e.With(id, false, func(en *hooks.Entry) { overflow, truncated = en.Overflow, en.Truncated })
-	if resp, _ := r.overflowCounts(); !overflow || !truncated || resp != 0 {
-		t.Fatalf("after the loss: overflow %v truncated %v stream_overflow %d", overflow, truncated, resp)
+	var overflow bool
+	var losses int
+	r.e.With(id, false, func(en *hooks.Entry) { overflow, losses = en.Overflow, len(en.Losses) })
+	if resp, _ := r.overflowCounts(); !overflow || losses != 1 || resp != 0 {
+		t.Fatalf("after the loss: overflow %v losses %d stream_overflow %d", overflow, losses, resp)
 	}
 	r.chunk(id, -1, "") // the retry's header-init
-	r.e.With(id, false, func(en *hooks.Entry) { overflow, truncated = en.Overflow, en.Truncated })
-	if resp, chunks := r.overflowCounts(); overflow || truncated || resp != 1 || chunks != 1 {
-		t.Fatalf("after the header-init: overflow %v truncated %v stream_overflow %d chunks %d", overflow, truncated, resp, chunks)
+	r.e.With(id, false, func(en *hooks.Entry) { overflow, losses = en.Overflow, len(en.Losses) })
+	if resp, chunks := r.overflowCounts(); overflow || losses != 0 || resp != 1 || chunks != 1 {
+		t.Fatalf("after the header-init: overflow %v losses %d stream_overflow %d chunks %d", overflow, losses, resp, chunks)
 	}
 	r.chunk(id, 0, evCreated("resp_try2"))
 	r.chunk(id, 1, evItem("retry"))
@@ -214,4 +216,77 @@ func TestStreamOverflowResetAtHeaderInit(t *testing.T) {
 	if resp, _ := r.overflowCounts(); resp != 1 {
 		t.Fatalf("stream_overflow %d after the retry, want 1", resp)
 	}
+}
+
+// TestStreamOverflowSpansTheLoss (Sol review round 1): a loss is carried only by a response that was
+// open when the hooks refused the event.
+//   - delayed_terminal: a duplex RequestID's first turn ends in events still queued when the hooks
+//     refuse every event of its second turn. The first turn's response, handed off after the loss, is
+//     whole; the second turn gets the synthesized response, counted once. (Before, the first response
+//     took the loss, marked truncated, and the second turn had no response.)
+//   - later_header_init: a reused RequestID's first lifecycle loses an event; the next lifecycle's
+//     before-auth and header-init reach the hooks before the first completion is processed. The first
+//     lifecycle's partial response still carries the loss (truncated, counted once) and the second's
+//     response is whole. (Before, the header-init counted the loss and reset it, so the partial response
+//     was stored as if whole.)
+func TestStreamOverflowSpansTheLoss(t *testing.T) {
+	t.Run("delayed_terminal", func(t *testing.T) {
+		r := newRig(t, rigOpts{})
+		const id = "ov-span-1"
+		s := r.clk.step()
+		r.ba(id, "turn")
+		r.aa(id)
+		r.chunk(id, -1, "")
+		r.chunk(id, 0, evCreated("resp_s1"))
+		r.chunk(id, 1, evItem("first"))
+		r.chunk(id, 2, evDone("resp_s1")) // queued, not yet processed
+		r.refused(func() { r.chunk(id, 3, evCreated("resp_s2")) })
+		r.chunk(id, 4, evItem("lost"))
+		r.chunk(id, 5, evDone("resp_s2"))
+		r.complete(id, "succeeded", s, r.clk.step())
+		r.feedAttempts()
+		r.feedStreams()
+		r.feedDone(s)
+		done := wire.ExchangeCompletionKey(id)
+		g := r.waitKeys(wire.ExchangeResponseKey(id, 0), wire.ExchangeResponseKey(id, 1), done)
+		if resp, chunks := r.overflowCounts(); resp != 1 || chunks != 3 {
+			t.Fatalf("stream_overflow %d (want 1), stream_overflow_chunks %d (want 3)", resp, chunks)
+		}
+		first, synth := g.resp[wire.ExchangeResponseKey(id, 0)], g.resp[wire.ExchangeResponseKey(id, 1)]
+		if first.Truncated || first.ResponseID != "resp_s1" || !synth.Truncated || synth.Body.Dropped != wire.DroppedBodyBudget {
+			t.Fatalf("first %+v, synthesized %+v", first, synth)
+		}
+		if len(g.resp) != 2 || g.comp[done].Responses != 2 {
+			t.Fatalf("responses stored %d, completion responses %d", len(g.resp), g.comp[done].Responses)
+		}
+		r.seqOrder(wire.ExchangeBeginKey(id, 0), wire.ExchangeResponseKey(id, 0), wire.ExchangeResponseKey(id, 1), done)
+	})
+	t.Run("later_header_init", func(t *testing.T) {
+		r := newRig(t, rigOpts{})
+		s1 := r.l1()
+		r.chunk(rid, 1, evItem("partial"))
+		r.refused(func() { r.chunk(rid, 2, evItem("lost")) })
+		c1 := r.clk.step()
+		s2 := r.l2Start()
+		r.l2End()
+		r.complete(rid, "failed", s1, c1)
+		r.complete(rid, "succeeded", s2, r.clk.step())
+		r.feedAttempts()
+		r.feedStreams()
+		r.feedDone(s1)
+		r.feedDone(s2)
+		g := r.waitFor("both lifecycles' responses", func(g got) bool {
+			return len(g.respByID("resp_l1")) == 1 && len(g.respByID("resp_l2")) == 1 && len(g.comp) == 2
+		})
+		if resp, _ := r.overflowCounts(); resp != 1 {
+			t.Fatalf("stream_overflow %d, want 1", resp)
+		}
+		if l1, l2 := g.respByID("resp_l1")[0], g.respByID("resp_l2")[0]; !l1.Truncated || l2.Truncated {
+			t.Fatalf("first lifecycle's response truncated %v (want true), second's %v (want false)", l1.Truncated, l2.Truncated)
+		}
+		if len(g.resp) != 2 {
+			t.Fatalf("stored %v", g.keys)
+		}
+		r.noDuplicates()
+	})
 }
