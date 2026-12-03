@@ -39,7 +39,7 @@ func TestMaintainDeferral(t *testing.T) {
 	}
 }
 
-// TestMaintainPassesBounded (Sol review round 1): with Maintain always reporting more work, a forced
+// TestMaintainPassesBounded: with Maintain always reporting more work, a forced
 // run (the deferral's cap) makes one pass, not 16; a routine run stops before a further pass once the
 // write queue is behind again, and otherwise stops at 16.
 func TestMaintainPassesBounded(t *testing.T) {

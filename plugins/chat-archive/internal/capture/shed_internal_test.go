@@ -314,7 +314,7 @@ func TestStopWritesMetadataFirst(t *testing.T) {
 	}
 }
 
-// TestFallbackRefusedNeverUnsheddable (Sol review round 1): with the metadata budget at 80%, so the
+// TestFallbackRefusedNeverUnsheddable: with the metadata budget at 80%, so the
 // shed is already on, a response body whose fallback its 75% tier refuses is refused whole at
 // admission (fallback_refused, metadata_budget) instead of being queued with a body the shed cannot
 // swap; a begin body, whose tier still admits its fallback, is queued with it. A stop whose writer is

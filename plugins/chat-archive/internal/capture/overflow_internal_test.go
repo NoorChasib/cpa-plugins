@@ -218,7 +218,7 @@ func TestStreamOverflowResetAtHeaderInit(t *testing.T) {
 	}
 }
 
-// TestStreamOverflowSpansTheLoss (Sol review round 1): a loss is carried only by a response that was
+// TestStreamOverflowSpansTheLoss: a loss is carried only by a response that was
 // open when the hooks refused the event.
 //   - delayed_terminal: a duplex RequestID's first turn ends in events still queued when the hooks
 //     refuse every event of its second turn. The first turn's response, handed off after the loss, is

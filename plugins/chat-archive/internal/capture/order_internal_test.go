@@ -258,7 +258,7 @@ func (o *orderRig) openBegin(rid string) {
 	o.e.With(rid, false, func(en *hooks.Entry) { en.BeginsOpen++ })
 }
 
-// TestOrderGateEntryClosedWhileBeginOpen (Fable, round 0): a reused RequestID's next lifecycle opens
+// TestOrderGateEntryClosedWhileBeginOpen: a reused RequestID's next lifecycle opens
 // its begin (metadata only, on Control) before the sequencer takes the earlier lifecycle's completion,
 // which closes the entry. The open count goes to the RequestID's tombstone and back to the entry its
 // next hook creates, so the next lifecycle's response is still held behind its begin. (Before, the
@@ -293,7 +293,7 @@ func TestOrderGateEntryClosedWhileBeginOpen(t *testing.T) {
 	}
 }
 
-// TestOrderGateReleasePaths (Fable, round 0): every path that ends an open begin without queueing it
+// TestOrderGateReleasePaths: every path that ends an open begin without queueing it
 // queues what the begin held, and a stop queues what is left.
 //   - split_failure: the begin's split fails (the runtime is stopping); doBegin's deferred endBegin
 //     releases the held response.
@@ -369,7 +369,7 @@ func TestOrderGateReleasePaths(t *testing.T) {
 	})
 }
 
-// TestOrderGateHoldsCompletion (Fable, round 0): a completion queued while its RequestID has an open
+// TestOrderGateHoldsCompletion: a completion queued while its RequestID has an open
 // begin waits in the gate and is queued right behind that begin.
 func TestOrderGateHoldsCompletion(t *testing.T) {
 	o := newOrderRig(t)
