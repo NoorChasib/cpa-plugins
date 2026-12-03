@@ -193,3 +193,30 @@ func WaitFor(t testing.TB, what string, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// ProgressStall is how long WaitForProgress waits without progress; ProgressCap bounds the
+// whole wait.
+var ProgressStall, ProgressCap = 15*time.Second, 5*time.Minute
+
+// WaitForProgress polls cond while progress keeps changing. It fails once progress has stood
+// still for ProgressStall, or after ProgressCap in total. Use it for waits whose length scales
+// with a backlog (an outbox drain after a flood): a slow or constrained machine takes longer
+// but still advances, which a fixed WaitFor bound would report as a hang.
+func WaitForProgress(t testing.TB, what string, cond func() bool, progress func() int64) {
+	t.Helper()
+	start := time.Now()
+	last, lastAt := progress(), start
+	for !cond() {
+		now := time.Now()
+		if p := progress(); p != last {
+			last, lastAt = p, now
+		}
+		if now.Sub(lastAt) > ProgressStall {
+			t.Fatalf("timeout waiting for %s: no progress for %v", what, ProgressStall)
+		}
+		if now.Sub(start) > ProgressCap {
+			t.Fatalf("timeout waiting for %s: still progressing after %v", what, ProgressCap)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
