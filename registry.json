@@ -121,7 +121,7 @@
       "description": "Serialized weekly quota polling with a persistent cache and provider-wide 429 cooldowns. Preview: Linux amd64 only.",
       "author": "NoorChasib",
       "license": "MIT",
-      "version": "0.8.1",
+      "version": "0.9.0",
       "repository": "https://github.com/NoorChasib/cpa-plugins",
       "homepage": "https://github.com/NoorChasib/cpa-plugins/tree/main/plugins/quota-cache",
       "install": {
@@ -130,9 +130,9 @@
           {
             "goos": "linux",
             "goarch": "amd64",
-            "url": "https://github.com/NoorChasib/cpa-plugins/releases/download/quota-cache/v0.8.1/quota-cache_0.8.1_linux_amd64.zip",
-            "sha256": "818ef049bea26a46408dce0839acdec8aa45fd1f34c1ec6114b70974e0d19613",
-            "size": 5001165
+            "url": "https://github.com/NoorChasib/cpa-plugins/releases/download/quota-cache/v0.9.0/quota-cache_0.9.0_linux_amd64.zip",
+            "sha256": "bf03ab514f86adf92cf0077076bedc0ed47bc2ebd2fd4d1a306ba8eb5e2bb01b",
+            "size": 5001725
           }
         ]
       }
