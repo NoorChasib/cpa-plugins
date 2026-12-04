@@ -3,7 +3,9 @@ package plugin
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -43,7 +45,8 @@ var codexAccount = cache.Account{Provider: "codex", AuthIndex: "two"}
 // Dating banked resets is an optional second request on top of a usage reading
 // already in hand. However it fails, including with 429, the poll is the usage
 // request's: a success with the usage status, followed by the account details
-// any successful poll may read. Only the expiry is lost.
+// any successful poll may read. Only the expiries are lost, the soonest and
+// the list alike.
 func TestResetInventoryFailuresNeverTouchThePoll(t *testing.T) {
 	for name, fail := range map[string]func(*claudeHost){
 		"rate limited":    func(h *claudeHost) { h.statuses[codexResetCreditsURL] = 429 },
@@ -60,8 +63,8 @@ func TestResetInventoryFailuresNeverTouchThePoll(t *testing.T) {
 			if observation.HTTPStatus != 200 || !observation.RequestSent || observation.Percent != 40 || observation.ObservedAt.IsZero() {
 				t.Fatalf("observation = %+v", observation)
 			}
-			if credits := observation.Quota.ResetCredits; credits == nil || credits.AvailableCount != 2 || credits.SoonestExpiry != nil {
-				t.Fatalf("reset credits = %+v; want the count kept and the expiry unknown", credits)
+			if credits := observation.Quota.ResetCredits; credits == nil || credits.AvailableCount != 2 || credits.SoonestExpiry != nil || credits.Expiries != nil {
+				t.Fatalf("reset credits = %+v; want the count kept and the expiries unknown", credits)
 			}
 			if host.count(codexResetCreditsURL) != 1 || host.count(codexSubscriptionsURL) != 1 {
 				t.Fatalf("asked %v", host.asked)
@@ -98,5 +101,48 @@ func TestARateLimitedResetInventoryDoesNotPauseCodex(t *testing.T) {
 	}
 	if poll := snapshot.History[len(snapshot.History)-1]; poll.Outcome != "success" || poll.HTTPStatus != 200 {
 		t.Fatalf("poll = %+v; want a success with the usage status", poll)
+	}
+	if credits := entry.Quota.ResetCredits; credits == nil || credits.AvailableCount != 2 || credits.Expiries != nil {
+		t.Fatalf("reset credits = %+v; want the count kept and no expiries", credits)
+	}
+}
+
+// End to end through the real writer: every spendable credit's own expiry
+// reaches the snapshot file under reset_credits.expiries, soonest first, as
+// RFC 3339 UTC strings, and reads back as it left. A redeemed credit's date
+// does not, and the soonest is the list's first entry.
+func TestCodexResetExpiriesReachTheSnapshot(t *testing.T) {
+	host := newCodexHost()
+	host.bodies[codexResetCreditsURL] = `{"credits":[` +
+		`{"id":"c1","status":"available","expires_at":"2099-03-01T00:00:00Z"},` +
+		`{"id":"c2","status":"redeemed","expires_at":"2099-01-15T00:00:00Z"},` +
+		`{"id":"c3","status":"available","expires_at":"2099-01-01T01:00:00+01:00"}]}`
+	opts := cache.Options{Path: filepath.Join(t.TempDir(), "cache", "snapshot.json"), Interval: 15 * time.Minute, Spacing: time.Second}
+	current, err := cache.Open(opts, fetcherWith(host, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer current.Close()
+	if err := current.Step(context.Background(), time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(opts.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wire = `"expiries":["2099-01-01T00:00:00Z","2099-03-01T00:00:00Z"]`
+	if !strings.Contains(string(raw), wire) || strings.Contains(string(raw), "2099-01-15") {
+		t.Fatalf("snapshot = %s\nwant it to carry %s and nothing of the redeemed credit", raw, wire)
+	}
+	snapshot, err := client.Load(opts.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credits := snapshot.Entries[client.Key("codex", "two")].Quota.ResetCredits
+	first, second := time.Date(2099, time.January, 1, 0, 0, 0, 0, time.UTC), time.Date(2099, time.March, 1, 0, 0, 0, 0, time.UTC)
+	if credits == nil || credits.AvailableCount != 2 || len(credits.Expiries) != 2 ||
+		!credits.Expiries[0].Equal(first) || !credits.Expiries[1].Equal(second) ||
+		credits.SoonestExpiry == nil || !credits.SoonestExpiry.Equal(first) {
+		t.Fatalf("reset credits read back = %+v; want 2 expiring %s and %s", credits, first, second)
 	}
 }

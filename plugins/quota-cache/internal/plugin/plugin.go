@@ -33,7 +33,7 @@ const ID = "quota-cache"
 // route and data-directory name.
 const PluginName = "Quota Cache"
 
-var Version = "0.8.1"
+var Version = "0.9.0"
 
 // rawManagementSchema is the first schema at which CPA hands this plugin's
 // management JSON to the browser as it is. Below it, CPA HTML-escapes every

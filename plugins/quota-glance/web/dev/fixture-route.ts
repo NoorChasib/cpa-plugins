@@ -77,7 +77,9 @@ export const EPOCH_FIELDS: ReadonlySet<string> = new Set([
   // the one number on the page that would look broken rather than stale.
   "lastRequestAtEpoch",
   // The banked-reset deadline, so the countdown beside a credit reads the same
-  // distance from now as it would against a live snapshot.
+  // distance from now as it would against a live snapshot. The same key dates
+  // each of a Codex account's resets in its `expiries`, and rebase() walks
+  // into lists, so every line of the card's list moves with the row above it.
   "expiresAtEpoch",
   // When a Claude reset cooldown lifts, and when a subscription renews: both
   // tick on the page, and both would read as long past without this. A Claude
@@ -162,6 +164,7 @@ function withBalance(doc: Doc, patch: Doc): Doc {
   return { ...doc, balances: ((doc.balances as Doc[] | undefined) ?? []).map((balance) => ({ ...balance, ...patch })) }
 }
 
+const MINUTE = 60
 const HOUR = 3600
 const DAY = 86400
 
@@ -178,10 +181,16 @@ type Resets = {
    * Claude credential: a Claude press must name a kind.
    */
   kinds?: KindResets[]
+  /**
+   * A Codex account's resets dated one by one, as the plugin lists them:
+   * soonest first, no more than `count`, the first equal to `expiresIn`.
+   * Fewer than `count` leaves the rest undated. None when absent.
+   */
+  expiries?: number[]
 }
 
 /** One kind of a Claude account's resets. */
-type KindResets = { kind: string } & Omit<Resets, "kinds">
+type KindResets = { kind: string } & Omit<Resets, "kinds" | "expiries">
 
 /** What one fixture credential is given when the golden documents do not say. */
 type Extras = { renewalIn?: number; credits?: Doc; resets?: Resets }
@@ -265,7 +274,7 @@ const EXTRAS: Record<string, Extras> = {
 }
 
 function resetsAt(built: number, resets: Resets): Doc {
-  const one = (part: Omit<Resets, "kinds">): Doc => ({
+  const one = (part: Omit<Resets, "kinds" | "expiries">): Doc => ({
     availableCount: part.count,
     expiresAtEpoch: part.expiresIn === null ? null : built + part.expiresIn,
     expiresInSeconds: part.expiresIn,
@@ -273,29 +282,37 @@ function resetsAt(built: number, resets: Resets): Doc {
     hold: part.hold,
     holdUntilEpoch: part.holdIn === null ? null : built + part.holdIn,
   })
-  if (resets.kinds === undefined) return one(resets)
+  const { kinds, expiries = [], ...top } = resets
+  const listed = {
+    ...one(top),
+    expiries: expiries.map((inSeconds) => ({ expiresAtEpoch: built + inSeconds, expiresInSeconds: inSeconds })),
+  }
+  if (kinds === undefined) return listed
   return {
-    ...one(resets),
+    ...listed,
     redeemable: false,
-    kinds: resets.kinds.map(({ kind, ...part }) => ({ kind, ...one(part) })),
+    kinds: kinds.map(({ kind, ...part }) => ({ kind, ...one(part) })),
   }
 }
 
 /**
  * A credential's resets as the plugin publishes them now, for a golden
- * document or an extra built before there were kinds. Codex gets the empty
- * list it always carries. Claude gets one full entry carrying the whole
- * inventory — what Quota Cache makes of grants that predate kinds — and a top
- * level never redeemable. Left alone when the document already says something
- * about kinds, even an empty list, which on Claude is a Quota Cache older than
- * them and a state worth seeing.
+ * document or an extra built before there were kinds or dated lists. Every
+ * inventory carries `expiries`, empty unless it was given one, as the plugin
+ * always sends it. Codex gets the empty `kinds` it always carries. Claude
+ * gets one full entry carrying the whole inventory — what Quota Cache makes
+ * of grants that predate kinds — and a top level never redeemable. Its kinds
+ * are left alone when the document already says something about them, even
+ * an empty list, which on Claude is a Quota Cache older than them and a state
+ * worth seeing.
  */
 function withFullKind(credential: Doc, credits: Doc): Doc {
-  if (credits.kinds !== undefined) return credits
-  if (credential.provider !== "claude") return { ...credits, kinds: [] }
+  const listed = { ...credits, expiries: credits.expiries ?? [] }
+  if (credits.kinds !== undefined) return listed
+  if (credential.provider !== "claude") return { ...listed, kinds: [] }
   const { availableCount, expiresAtEpoch, expiresInSeconds, redeemable, hold, holdUntilEpoch } = credits
   return {
-    ...credits,
+    ...listed,
     redeemable: false,
     kinds: [{ kind: "full", availableCount, expiresAtEpoch, expiresInSeconds, redeemable, hold, holdUntilEpoch }],
   }
@@ -386,6 +403,37 @@ function withEveryHold(doc: Doc): Doc {
       resetCredits: resetsAt(built, { ...part, kinds: [{ kind: at % 2 === 0 ? "full" : "fable", ...part }] }),
     }
   })
+  return { ...doc, credentials }
+}
+
+/**
+ * Every Codex account holding six banked resets, five dated one by one: one
+ * that lapsed after Quota Cache's poll and is still in its count, so its line
+ * reads "expired" in red; the soonest still ahead inside a week, so its line
+ * is amber and is the one used next; two granted together, which lapse at the
+ * same instant and are two lines; one a month out; and one Codex left
+ * undated, which closes the list. Neither golden document has a Codex reset
+ * inside a week or one lapsed since the poll, and only the degraded one an
+ * undated remainder.
+ */
+function withEveryExpiry(doc: Doc): Doc {
+  const built = doc.generatedAtEpoch as number
+  const expiries = [-40 * MINUTE, 2 * DAY + 5 * HOUR, 9 * DAY + HOUR, 9 * DAY + HOUR, 23 * DAY + 7 * HOUR]
+  const resets: Resets = {
+    count: expiries.length + 1,
+    // The headline is the soonest still ahead of the build, as the plugin
+    // makes it, never the lapsed one before it.
+    expiresIn: expiries.find((inSeconds) => inSeconds > 0)!,
+    redeemable: true,
+    hold: "",
+    holdIn: null,
+    expiries,
+  }
+  const credentials = (doc.credentials as Doc[]).map((credential) =>
+    credential.provider === "codex"
+      ? { ...credential, resetCredits: withFullKind(credential, resetsAt(built, resets)) }
+      : credential,
+  )
   return { ...doc, credentials }
 }
 
@@ -1076,6 +1124,10 @@ function scenarios(): Record<string, () => Outcome> {
     kinds: () => withEveryKind(golden()),
     // A Quota Cache older than the kinds: counts, a note, and no Claude button.
     "kinds-unreported": () => withKindsUnreported(golden()),
+
+    // Each of a Codex account's banked resets on its own line: one inside a
+    // week, two at the same instant, and one undated.
+    expiries: () => withEveryExpiry(golden()),
 
     // Every Claude account has burned its weekly: the session card's face
     // when every reporting account is held out of its mean.

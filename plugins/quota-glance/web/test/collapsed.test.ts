@@ -11,7 +11,7 @@
 import assert from "node:assert/strict"
 import { beforeEach, describe, test } from "node:test"
 
-import { CARD, cardKey, openedKeys, setOpened } from "../src/lib/collapsed.ts"
+import { CARD, cardKey, openedKeys, resetListName, setOpened } from "../src/lib/collapsed.ts"
 
 const store = new Map<string, string>()
 const storage = {
@@ -64,6 +64,23 @@ describe("opened cards", () => {
     setOpened(cardKey("claude", CARD.apiCredits), true)
     setOpened(key, false)
     assert.deepEqual([...openedKeys()], ["claude:@api-credits"])
+  })
+
+  test("a Codex account's list of banked resets is its own, apart from every card and every other account's", () => {
+    const names = ["codex-noor@example.com.json", "accounts", "api-credits", "5f2b8c41d09e7a36"].map(resetListName)
+    for (const name of names) {
+      assert.ok(name.startsWith("@"), name)
+      assert.ok(!(Object.values(CARD) as string[]).includes(name), name)
+    }
+    assert.equal(new Set(names).size, names.length)
+    const key = cardKey("codex", resetListName("codex-noor@example.com.json"))
+    assert.equal(key, "codex:@resets:codex-noor@example.com.json")
+    setOpened(key, true)
+    const opened = openedKeys()
+    assert.equal(opened.has(key), true)
+    assert.equal(opened.has(cardKey("codex", resetListName("codex-other@example.com.json"))), false)
+    assert.equal(opened.has(cardKey("codex", CARD.accounts)), false)
+    assert.deepEqual([...setOpened(key, false)], [])
   })
 
   test("an unreadable value reads as nothing opened", () => {

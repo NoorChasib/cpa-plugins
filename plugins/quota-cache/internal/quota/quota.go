@@ -36,6 +36,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -227,12 +228,23 @@ func Fetch(ctx context.Context, doer Doer, provider string, rawAuth []byte, now 
 	// Dating the banked resets is a second request, so it is made only when the
 	// first one said there is something to date. A failure here is not a failed
 	// observation: the count is already known and everything else in this
-	// response is good, so the expiry is simply left unknown. Nor is a 429 here
-	// the poll's: the caller judges the poll by the usage request, the first
-	// one made through doer, and never by this one.
+	// response is good, so the expiries are simply left unknown, the list and
+	// the soonest alike. Nor is a 429 here the poll's: the caller judges the
+	// poll by the usage request, the first one made through doer, and never by
+	// this one.
+	//
+	// The list is published whole, one date per credit, so a reader can show
+	// each banked reset's own deadline; the soonest is its first entry, kept
+	// as a field of its own because every reader before 0.9.0 reads only that.
+	// It is not trimmed to the count: the two come from different requests,
+	// and which of them is out of date when they disagree is not something
+	// this side can tell. ResetCredits.Expiries says how a reader reconciles
+	// them.
 	if provider == "codex" && details != nil && details.ResetCredits != nil {
-		if expiry, ok := codexResetCreditExpiry(ctx, doer, creds, now); ok {
-			details.ResetCredits.SoonestExpiry = &expiry
+		if expiries := codexResetCreditExpiries(ctx, doer, creds, now); len(expiries) > 0 {
+			soonest := expiries[0]
+			details.ResetCredits.Expiries = expiries
+			details.ResetCredits.SoonestExpiry = &soonest
 		}
 	}
 	// Derived after ObservedAt is set: a weekly window is only synthesized when
@@ -373,18 +385,29 @@ func subscriptionEndFromClaims(claims map[string]any) time.Time {
 	return time.Time{}
 }
 
-// codexResetCreditExpiry returns the soonest expiry among the credits that are
-// still available to spend.
+// codexResetCreditExpiries returns the expiry of every credit that is still
+// available to spend, one entry per credit, soonest first, or nil when there
+// is none to date.
 //
-// Only entries whose status is exactly "available" are considered: a redeemed
-// or expired credit is in the list and has a date, and letting one of those set
-// the headline would announce a deadline that has already passed. An expiry
-// already behind us is dropped for the same reason.
+// Only entries whose status is exactly "available" are listed: a redeemed or
+// expired credit is in the list and has a date, and listing one of those would
+// announce a deadline for a reset the account can no longer spend. An expiry
+// already behind us is dropped for the same reason. A credit with no readable
+// date is left out rather than given a guessed one, so the list can be shorter
+// than the count the usage response gave.
 //
-// Every failure path returns false rather than an error. The caller has a
+// The inventory promises no order, so the list is sorted here, and that is
+// what makes its first entry the soonest. Two credits that lapse at the same
+// instant are two entries, because they are two resets: collapsing them would
+// show one deadline where the account stands to lose two.
+//
+// At most maxDetails entries of the response are read, as everywhere else in
+// this package, so the list is bounded by it too.
+//
+// Every failure path returns nil rather than an error. The caller has a
 // perfectly good observation in hand and this is an ornament on it; a provider
-// that renames a field here must cost the expiry line, never the poll.
-func codexResetCreditExpiry(ctx context.Context, doer Doer, creds credentials, now time.Time) (time.Time, bool) {
+// that renames a field here must cost the expiry lines, never the poll.
+func codexResetCreditExpiries(ctx context.Context, doer Doer, creds credentials, now time.Time) []time.Time {
 	response, err := doer.HTTPDo(ctx, protocol.HostHTTPRequest{
 		Method: "GET",
 		URL:    codexResetCreditsURL,
@@ -396,14 +419,14 @@ func codexResetCreditExpiry(ctx context.Context, doer Doer, creds credentials, n
 		},
 	})
 	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 || len(response.Body) > maxResponseBytes {
-		return time.Time{}, false
+		return nil
 	}
 	root, err := decodeObject(response.Body)
 	if err != nil {
-		return time.Time{}, false
+		return nil
 	}
 	list, _ := root["credits"].([]any)
-	var soonest time.Time
+	var expiries []time.Time
 	for i, item := range list {
 		if i >= maxDetails {
 			break
@@ -416,11 +439,10 @@ func codexResetCreditExpiry(ctx context.Context, doer Doer, creds credentials, n
 		if !ok || !at.After(now) {
 			continue
 		}
-		if soonest.IsZero() || at.Before(soonest) {
-			soonest = at
-		}
+		expiries = append(expiries, at)
 	}
-	return soonest, !soonest.IsZero()
+	sort.SliceStable(expiries, func(i, j int) bool { return expiries[i].Before(expiries[j]) })
+	return expiries
 }
 
 func parsePrimary(provider string, root map[string]any, now time.Time) (Observation, error) {

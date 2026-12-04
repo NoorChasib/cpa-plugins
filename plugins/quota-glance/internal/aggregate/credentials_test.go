@@ -3,6 +3,7 @@ package aggregate
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"slices"
 	"strings"
@@ -202,6 +203,148 @@ func TestAClaudeCountWithoutKindsOffersNoButton(t *testing.T) {
 		}
 		if !strings.Contains(string(raw), `"kinds":[]`) {
 			t.Fatalf("%s: %s, want kinds as an empty array", credential.Provider, raw)
+		}
+	}
+}
+
+// Codex's credits are dated one by one, and the list is what a client puts in
+// its dropdown: soonest first whatever order Quota Cache wrote them in, two
+// lapsing together kept as two, and never more of them than the account
+// holds — the soonest of them, since those lapse first and a press spends them
+// first. A date that has passed since Quota Cache's poll stays listed, counted
+// below zero, because the count from that poll still includes the reset: the
+// page says "expired" for it rather than counting it as undated. The account's
+// own soonest is the list's first entry still ahead, so the headline and the
+// dropdown's first live row never disagree, even when the credit Quota Cache
+// called soonest has lapsed since its poll.
+func TestCodexExpiriesAreListedSoonestFirst(t *testing.T) {
+	now := at(t, 0)
+	day := 24 * time.Hour
+	lapsed, ends := now.Add(-time.Minute), now
+	// Under a second either side of the build: whole seconds alone would call
+	// both of them zero, and the build must still tell which has passed.
+	justAhead, justPassed := now.Add(500*time.Millisecond), now.Add(-500*time.Millisecond)
+	d2, d5, d9, d20 := now.Add(2*day), now.Add(5*day), now.Add(9*day), now.Add(20*day)
+	for name, one := range map[string]struct {
+		count    int
+		soonest  *time.Time
+		expiries []time.Time
+		want     []time.Time
+		// wantSoonest is the account's expiresAtEpoch, nil for null.
+		wantSoonest *time.Time
+	}{
+		"unsorted, tied, trimmed to the count": {4, &d2, []time.Time{d9, d20, d2, d5, d2}, []time.Time{d2, d2, d5, d9}, &d2},
+		// Kept, and they take their places in the trim: the count was read at
+		// the poll that listed them, when they were still ahead.
+		"behind the build, or ending at it": {4, &lapsed, []time.Time{d20, lapsed, ends, d9, d5}, []time.Time{lapsed, ends, d5, d9}, &d5},
+		// More resets than dates: the rest were not dated, and stay so.
+		"fewer dates than the count":  {3, &d5, []time.Time{d5}, []time.Time{d5}, &d5},
+		"every date behind the build": {2, &lapsed, []time.Time{lapsed, ends}, []time.Time{lapsed, ends}, nil},
+		"under a second either side":  {2, &justPassed, []time.Time{justAhead, justPassed}, []time.Time{justPassed, justAhead}, &justAhead},
+		"inventory not read":          {2, nil, nil, nil, nil},
+		// A Quota Cache older than 0.9.0 dates only the soonest, which still
+		// heads the account.
+		"Quota Cache older than 0.9.0": {2, &d9, nil, nil, &d9},
+	} {
+		source := slices.Clone(one.expiries)
+		quota := &qc.Quota{Schema: 1, ResetCredits: &qc.ResetCredits{AvailableCount: one.count, SoonestExpiry: one.soonest, Expiries: source}}
+		got := oneCredential(t, Identity{AuthIndex: "codex-a@example.com.json", Provider: "codex"}, qc.Entry{Quota: quota}, true).ResetCredits
+		want := []ResetExpiry{}
+		for _, when := range one.want {
+			seconds := int64(math.Floor(when.Sub(now).Seconds()))
+			want = append(want, ResetExpiry{ExpiresAtEpoch: when.Unix(), ExpiresInSeconds: seconds})
+		}
+		if got.Expiries == nil || !slices.Equal(got.Expiries, want) {
+			t.Fatalf("%s: expiries = %+v, want %+v", name, got.Expiries, want)
+		}
+		if (got.ExpiresAtEpoch == nil) != (one.wantSoonest == nil) || (got.ExpiresAtEpoch != nil && *got.ExpiresAtEpoch != one.wantSoonest.Unix()) {
+			t.Fatalf("%s: expiresAtEpoch = %v, want %v", name, got.ExpiresAtEpoch, one.wantSoonest)
+		}
+		checkExpiries(t, name, got)
+		raw, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"expiries":[`) {
+			t.Fatalf("%s: %s, want expiries as an array", name, raw)
+		}
+		// The build sorts a copy: the snapshot it was handed is the caller's,
+		// and Build is pure.
+		if !slices.EqualFunc(source, one.expiries, time.Time.Equal) {
+			t.Fatalf("%s: the snapshot's expiries were reordered to %v", name, source)
+		}
+	}
+}
+
+// Claude's dates are on its kinds, which is where a client lists them and puts
+// its buttons, so the account-wide list stays empty even when a snapshot
+// carries one, and the account's soonest is Quota Cache's as before.
+func TestClaudeListsNoExpiriesOfItsOwn(t *testing.T) {
+	now := at(t, 0)
+	soon, later := now.Add(26*time.Hour), now.Add(9*24*time.Hour)
+	quota := &qc.Quota{Schema: 1, ResetCredits: &qc.ResetCredits{
+		AvailableCount: 2, SoonestExpiry: &soon, Expiries: []time.Time{soon, later},
+		Kinds: []qc.ResetKindCredits{{Kind: qc.ResetKindFull, AvailableCount: 2, SoonestExpiry: &soon}},
+	}}
+	got := oneCredential(t, Identity{AuthIndex: "claude-a@northwind.dev.json", Provider: "claude"}, qc.Entry{Quota: quota}, true).ResetCredits
+	if got.Expiries == nil || len(got.Expiries) != 0 || got.ExpiresAtEpoch == nil || *got.ExpiresAtEpoch != soon.Unix() {
+		t.Fatalf("claude = %+v, want no expiries of its own and its soonest from Quota Cache", got)
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"expiries":[]`) {
+		t.Fatalf("%s, want expiries as an empty array", raw)
+	}
+}
+
+// checkExpiries holds credits to what the contract promises of its expiries,
+// whatever the snapshot said: an array, never longer than the count, soonest
+// first, and the account's own soonest the first entry still ahead — or null
+// when every one has passed.
+func checkExpiries(t *testing.T, name string, credits *ResetCredits) {
+	t.Helper()
+	if credits == nil {
+		return
+	}
+	if credits.Expiries == nil {
+		t.Fatalf("%s: expiries is null", name)
+	}
+	if len(credits.Expiries) > credits.AvailableCount {
+		t.Fatalf("%s: %d expiries for a count of %d", name, len(credits.Expiries), credits.AvailableCount)
+	}
+	for i, one := range credits.Expiries {
+		if i > 0 && one.ExpiresAtEpoch < credits.Expiries[i-1].ExpiresAtEpoch {
+			t.Fatalf("%s: expiries out of order: %+v", name, credits.Expiries)
+		}
+	}
+	if len(credits.Expiries) == 0 {
+		return
+	}
+	// Whole seconds cannot say which side of the build a deadline under a
+	// second away falls, so this holds the build to what they can: every
+	// entry before the headline at or below zero, and the headline an entry
+	// at or above it — or, with no headline, every entry at or below zero.
+	if credits.ExpiresAtEpoch == nil || credits.ExpiresInSeconds == nil {
+		if credits.ExpiresAtEpoch != nil || credits.ExpiresInSeconds != nil {
+			t.Fatalf("%s: soonest only half null: %v/%v", name, credits.ExpiresAtEpoch, credits.ExpiresInSeconds)
+		}
+		for _, one := range credits.Expiries {
+			if one.ExpiresInSeconds > 0 {
+				t.Fatalf("%s: no soonest, but %+v is still ahead", name, one)
+			}
+		}
+		return
+	}
+	headline := ResetExpiry{ExpiresAtEpoch: *credits.ExpiresAtEpoch, ExpiresInSeconds: *credits.ExpiresInSeconds}
+	live := slices.Index(credits.Expiries, headline)
+	if live < 0 || headline.ExpiresInSeconds < 0 {
+		t.Fatalf("%s: soonest %+v is not a live entry of %+v", name, headline, credits.Expiries)
+	}
+	for _, one := range credits.Expiries[:live] {
+		if one.ExpiresInSeconds > 0 {
+			t.Fatalf("%s: soonest %+v, but %+v before it is still ahead", name, headline, one)
 		}
 	}
 }
@@ -426,6 +569,24 @@ func TestGoldenContractsCoverTheCredentialExtras(t *testing.T) {
 	// Codex's credits are one sort: the button on the count, and no kinds.
 	if c := credential("codex-noor@example.com.json"); c.ResetCredits == nil || !c.ResetCredits.Redeemable || len(c.ResetCredits.Kinds) != 0 {
 		t.Errorf("codex resets = %+v", c.ResetCredits)
+	}
+	// Each Codex credit dated on its own: every one of them, and, in the
+	// degraded contract, fewer dates than resets, the rest undated. Claude's
+	// list is empty, its dates being on its kinds. Every list keeps the
+	// contract's promises.
+	if c := credential("codex-noor@example.com.json"); c.ResetCredits == nil || c.ResetCredits.AvailableCount < 2 ||
+		len(c.ResetCredits.Expiries) != c.ResetCredits.AvailableCount {
+		t.Errorf("codex with every reset dated = %+v", c.ResetCredits)
+	}
+	if c := credential("codex-model@example.com.json"); c.ResetCredits == nil || len(c.ResetCredits.Expiries) < 2 ||
+		len(c.ResetCredits.Expiries) >= c.ResetCredits.AvailableCount {
+		t.Errorf("codex with some resets undated = %+v", c.ResetCredits)
+	}
+	if c := credential("claude-sierra@example.com.json"); c.ResetCredits == nil || c.ResetCredits.Expiries == nil || len(c.ResetCredits.Expiries) != 0 {
+		t.Errorf("Claude's expiries = %+v", c.ResetCredits)
+	}
+	for id, c := range byID {
+		checkExpiries(t, id, c.ResetCredits)
 	}
 	// Codex credits and renewal, and the unlimited and lapsed shapes.
 	if c := credential("codex-noor@example.com.json"); c.Credits == nil || c.Credits.Display != "57,706.15" || c.RenewalAtEpoch == nil {

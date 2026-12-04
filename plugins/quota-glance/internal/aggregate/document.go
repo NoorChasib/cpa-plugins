@@ -337,12 +337,29 @@ type ResetCredits struct {
 	// AvailableCount is at least 1 whenever this object exists.
 	AvailableCount int `json:"availableCount"`
 	// ExpiresAtEpoch and ExpiresInSeconds date the soonest credit that can
-	// still be spent, and are null when the provider did not say. A banked
+	// still be spent, and are null when the provider did not say — or, on
+	// Codex, when every entry of Expiries has lapsed since Quota Cache's poll,
+	// which a client shows as expired rather than undated. A banked
 	// reset lapses — a Codex credit thirty days after it is granted, a Claude
 	// grant at its own end date — so a count with no deadline beside it is the
 	// shape in which they are quietly lost.
 	ExpiresAtEpoch   *int64 `json:"expiresAtEpoch"`
 	ExpiresInSeconds *int64 `json:"expiresInSeconds"`
+	// Expiries dates each banked reset on its own, one entry per reset,
+	// soonest first, so a client can list every deadline rather than only the
+	// soonest. Its first entry still ahead of the build is ExpiresAtEpoch, and
+	// when every entry has passed ExpiresAtEpoch is null.
+	//
+	// Always an array, never null, and never longer than AvailableCount: the
+	// soonest AvailableCount of the dates Quota Cache read. Every one was ahead
+	// of Quota Cache's poll; one that has passed since is still listed, with
+	// ExpiresInSeconds zero or below, because the count read at that poll still
+	// includes it — a client shows it as expired, never as undated. Shorter
+	// than the count when some resets were not dated, which a client says
+	// rather than implying they are safe. Empty for Claude, for a Codex account
+	// whose inventory could not be read or dated nothing, and against a Quota
+	// Cache older than 0.9.0, which does not publish them.
+	Expiries []ResetExpiry `json:"expiries"`
 	// Redeemable is false when this plugin cannot spend the credit on the
 	// operator's behalf — the provider is not one it knows how to redeem on,
 	// the credential is disabled in CPA, or redemption is switched off in
@@ -374,6 +391,17 @@ type ResetCredits struct {
 	// which kind each reset is. A client must read that as "the kinds are not
 	// known", never as "every reset is a full one", and offer no button for it.
 	Kinds []ResetKind `json:"kinds"`
+}
+
+// ResetExpiry is one banked reset's deadline, read as ResetCredits'
+// ExpiresAtEpoch and ExpiresInSeconds are: the instant, and the whole seconds
+// from the build to it, rounded down. Zero or below for a reset that has
+// lapsed since Quota Cache's poll — the build's clock and Codex's dates are
+// both whole seconds, so one lapsing in the build's own second reads zero —
+// which stays listed until the next poll takes it out of the count.
+type ResetExpiry struct {
+	ExpiresAtEpoch   int64 `json:"expiresAtEpoch"`
+	ExpiresInSeconds int64 `json:"expiresInSeconds"`
 }
 
 // ResetKind is the part of a credential's banked resets that are of one kind.

@@ -39,6 +39,10 @@ Spending the API credit that refills soonest first is Reset Priority's
 - Quota Cache **0.6.0 or newer**, with an OpenAI API organization added on
   its page, for the [Monthly OpenAI API Credit](#openai-api-credits). Without
   one there is no OpenAI API section and nothing else changes.
+- Quota Cache **0.9.0 or newer** for each banked Codex reset's own expiry,
+  listed under its account's row in [Banked resets](#banked-resets). Against
+  an older one the card shows the count and the soonest expiry with no list,
+  and the list fills in on its own once Quota Cache is updated.
 - Quota Cache **0.2.0 or newer**, running, for the poll a spent
   [banked reset](#banked-resets) asks for, organizations or not. Against an
   older or stopped Quota Cache the card updates at its next scheduled poll,
@@ -247,6 +251,16 @@ holding at least one gets a row in its provider's **Banked resets** card, which
 is always the last card in the section, with the count and when the soonest one
 lapses. An account holding none shows nothing at all — no row, no zero — and a
 provider where none does has no such card.
+
+A Codex account holding two or more, at least one of them dated, has its count
+as a dropdown: press it to list every reset, soonest first, each with its
+countdown and the date and time it expires. The one **Use one** spends next is
+marked, one that lapsed since Quota Cache's last poll reads "expired" until the
+next poll drops it, and any that Codex left undated are counted at the end.
+When Quota Cache could not date any of them, the row shows the count with no
+list until a later poll can. Each list stays open or shut as you left it,
+in that browser. [`expiries`](docs/summary-contract.md#expiries--each-codex-credits-own-deadline)
+has the details.
 
 Both halves cost what they should. The count rides along on the usage response
 Quota Cache already fetches, so knowing it costs no request. A Claude grant's
@@ -521,13 +535,13 @@ reading", or "2 capped by weekly" on Fable) and names the accounts worth
 opening it for, with the level in words ("charlie 24% low", "sierra
 0% out"). Click it to see one line per account.
 
-Which cards you opened is remembered in that browser, under
-`quota-glance.opened` in local storage; the older `quota-glance.collapsed`
-entry is removed, so everyone starts from shut cards. It is a preference about
-how one person reads the page rather than a fact about anyone's quota, so it
-never enters the document — the plugin still serves the same bytes to every
-reader. Cards are keyed by provider and card, so opening Claude's **Session**
-leaves Codex's alone.
+Which cards you opened, and which Codex accounts' lists of banked resets, is
+remembered in that browser, under `quota-glance.opened` in local storage; the
+older `quota-glance.collapsed` entry is removed, so everyone starts from shut
+cards. It is a preference about how one person reads the page rather than a
+fact about anyone's quota, so it never enters the document — the plugin still
+serves the same bytes to every reader. Cards are keyed by provider and card,
+so opening Claude's **Session** leaves Codex's alone.
 
 Everything the page shows is precomputed here: percentages, levels, ordering,
 trend, every width in the pooled bar, the ink level of every block in an
@@ -577,8 +591,8 @@ localStorage.setItem('cli-proxy-auth', JSON.stringify({version: 0, state: {manag
 With both, the page uses the password; sign out from the key at the top right to
 look at the console's door.
 
-`?scenario=` then selects a state to look at, such as `degraded`, `holds` or
-`cpa-banned`, and `?redeem=` how a press ends, such as `reset`,
+`?scenario=` then selects a state to look at, such as `degraded`, `holds`,
+`expiries` or `cpa-banned`, and `?redeem=` how a press ends, such as `reset`,
 `cooldown-failed`, `outcome-unknown` or `gateway`. An unknown name lists the ones there are: a
 scenario in the response, an ending in the dev server's log. The stand-in
 counts CPA's failed sign-ins as CPA does; restarting the dev server lifts its

@@ -20,7 +20,10 @@ const LEGACY_KEY = "quota-glance.collapsed"
 /**
  * Bounds what one browser can accumulate. Row ids change as providers gain and
  * lose windows, and without a cap the list would keep every id this dashboard
- * ever showed. Far above any real deployment's card count.
+ * ever showed. Far above any real deployment's card count, even with a Codex
+ * account's list of banked resets open for every account (resetListName):
+ * only an open list is kept, and the least recently opened go first, so the
+ * lists of accounts that have since left are the first to make room.
  */
 const MAX_ENTRIES = 64
 
@@ -36,6 +39,16 @@ export const CARD = {
 
 export function cardKey(providerId: string, rowId: string): string {
   return `${providerId}:${rowId}`
+}
+
+/**
+ * A Codex account's list of banked resets, under its row on the Banked
+ * resets card: opened per account, so the name carries the credential's id.
+ * "@" like CARD's, so no row id can take it, and a colon none of CARD's has,
+ * so no card can either, whatever the id is.
+ */
+export function resetListName(credentialId: string): string {
+  return `@resets:${credentialId}`
 }
 
 function load(): string[] {
