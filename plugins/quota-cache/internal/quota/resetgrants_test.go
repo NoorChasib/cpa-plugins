@@ -40,6 +40,7 @@ func claudeGrants(t *testing.T, block string) *client.Quota {
 // the account's, and an account-wide hold (ineligible, a running cooldown) on
 // every kind alike. A Claude reading with resets and no kinds would read as an
 // older Quota Cache, which the dashboard takes as "cannot tell", so it fails.
+// So does one that lists Expiries, which ResetCredits promises only Codex sets.
 func checkResetKinds(t *testing.T, credits *client.ResetCredits) {
 	t.Helper()
 	if credits == nil {
@@ -76,6 +77,10 @@ func checkResetKinds(t *testing.T, credits *client.ResetCredits) {
 	}
 	if !sameInstant(soonest, credits.SoonestExpiry) {
 		t.Fatalf("the soonest kind expiry %v is not the account's %v", soonest, credits.SoonestExpiry)
+	}
+	// Expiries is Codex's alone: Claude's dates are given per kind above.
+	if credits.Expiries != nil {
+		t.Fatalf("a Claude reading lists expiries %v", credits.Expiries)
 	}
 }
 
@@ -300,6 +305,29 @@ func TestClaudeResetGrantsAreDatedWithoutASecondRequest(t *testing.T) {
 	want := time.Date(2026, time.September, 12, 0, 0, 0, 0, time.UTC)
 	if c := o.Quota.ResetCredits; c == nil || c.AvailableCount != 2 || c.SoonestExpiry == nil || !c.SoonestExpiry.Equal(want) {
 		t.Fatalf("reset credits = %+v; want 2 expiring %s", c, want)
+	}
+}
+
+// Expiries is Codex's alone. Claude's grants are dated per kind, and one grant
+// can hold several resets under a single ends_at, so a Claude reading never
+// lists its dates one by one however many dated grants it holds, and its
+// reset_credits never carries the key.
+func TestClaudeResetGrantsNeverListExpiries(t *testing.T) {
+	q := claudeGrants(t, `{"eligible":true,"grants":[`+kindFullA+`,`+kindFable+`,`+
+		`{"id":"full-c","type":"full","resets_left":3,"usable_now":true,"ends_at":"2026-09-15T00:00:00Z"}]}`)
+	c := q.ResetCredits
+	if c == nil || c.AvailableCount != 6 || c.SoonestExpiry == nil {
+		t.Fatalf("reset credits = %+v; want 6 dated resets", c)
+	}
+	if c.Expiries != nil {
+		t.Fatalf("a Claude reading lists expiries %v", c.Expiries)
+	}
+	raw, err := json.Marshal(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"expiries"`) {
+		t.Fatalf("a Claude observation carries expiries: %s", raw)
 	}
 }
 

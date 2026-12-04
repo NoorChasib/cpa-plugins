@@ -350,6 +350,92 @@
     color: var(--color-ink-2);
   }
 
+  /* A Codex row's count, when it opens the row's list of deadlines: the
+   * count as it always read, with the fold's chevron after it. Padded out to
+   * a target taller than the text, and pulled back by as much so the row
+   * keeps its height — all but a little on the left, which keeps the focus
+   * ring off the dot before it. The name's clip gives way by the ring's
+   * width, so the ring is drawn whole rather than cut at the column's edge. */
+  .qg-bwho.has-list {
+    margin: -6px;
+    padding: 6px;
+  }
+
+  .qg-bexp-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin: -3px 0 -3px -1.5px;
+    padding: 3px 5px;
+    border-radius: 5px;
+    font-weight: 400;
+    color: var(--color-ink-2);
+    cursor: pointer;
+    transition: color 120ms ease;
+  }
+
+  .qg-bexp-toggle:hover {
+    color: var(--color-ink);
+  }
+
+  .qg-bexp-toggle:focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 0;
+  }
+
+  .qg-bexp-toggle .qg-chev {
+    width: 8px;
+    height: 8px;
+    margin-top: 0;
+    color: var(--color-ink-3);
+  }
+
+  .qg-bexp-toggle:hover .qg-chev {
+    color: inherit;
+  }
+
+  .qg-bexp-toggle[aria-expanded="false"] .qg-chev {
+    transform: rotate(-90deg);
+  }
+
+  /* The list itself: under the row, from the name's column to the card's
+   * edge, one line per reset. Quiet like the deadline beside the count, with
+   * the same amber and red; the position in the dimmest ink, a column of its
+   * own so a line that wraps on a phone wraps under its words, not its
+   * number. */
+  .qg-bexp {
+    grid-column: 2 / -1;
+    grid-row: 2;
+    margin-top: 6px;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--color-ink-3);
+  }
+
+  .qg-bexp-item {
+    display: grid;
+    grid-template-columns: 14px minmax(0, 1fr);
+    column-gap: 8px;
+    padding: 2px 0;
+  }
+
+  .qg-bexp-n {
+    color: var(--color-ink-4);
+    text-align: right;
+  }
+
+  .qg-bexp-at {
+    color: var(--color-ink-2);
+  }
+
+  /* The reset "Use one" spends, said in words in the accent the row's own
+   * mark and button wear. Never split across a wrap. */
+  .qg-bexp-next {
+    font-weight: 550;
+    color: #80b1ef;
+    white-space: nowrap;
+  }
+
   .qg-bst {
     grid-area: st;
     min-width: 0;
@@ -1949,6 +2035,13 @@
     }
 
     .qg-bst {
+      font-size: 11px;
+    }
+
+    /* A Codex row's list, under the hold and the deadline now that they have
+     * a line of their own, and still from the name's column. */
+    .qg-bexp {
+      grid-row: 3;
       font-size: 11px;
     }
 

@@ -132,6 +132,7 @@
         "availableCount": 3,
         "expiresAtEpoch": 1789981200,
         "expiresInSeconds": 968400,
+        "expiries": [],
         "redeemable": false,
         "hold": "",
         "holdUntilEpoch": null,
@@ -285,6 +286,7 @@
         "availableCount": 3,
         "expiresAtEpoch": 1789495200,
         "expiresInSeconds": 482400,
+        "expiries": [],
         "redeemable": false,
         "hold": "notLimited",
         "holdUntilEpoch": null,
@@ -811,6 +813,16 @@
         "availableCount": 2,
         "expiresAtEpoch": 1790251200,
         "expiresInSeconds": 1238400,
+        "expiries": [
+          {
+            "expiresAtEpoch": 1790251200,
+            "expiresInSeconds": 1238400
+          },
+          {
+            "expiresAtEpoch": 1791273600,
+            "expiresInSeconds": 2260800
+          }
+        ],
         "redeemable": true,
         "hold": "",
         "holdUntilEpoch": null,

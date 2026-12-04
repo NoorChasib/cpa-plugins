@@ -14,8 +14,8 @@ guarantees it can rely on. Two committed examples live under `testdata/golden/`:
 
 | File | What it shows |
 | --- | --- |
-| `summary.json` | Seven healthy credentials, an OpenRouter balance, and five Claude API credit organizations as Quota Cache 0.2.0 publishes them for this snapshot (its committed `seven-credentials.credits.json`, computed from `seven-credentials.meter.json` and the settings it keeps, every credit and refill date entered on its page): on the monthly credit, on a Console reading, low, one with a cache-write difference worth showing, and one on Haiku 5.5's long-prompt tier refilled at midnight, plus an organization the meter saw that nothing names. Every one is read-only here (`editing.reason: "quotaCache"`). A Claude credential under a CPA-style auth index carries a renewal date entered on Quota Cache's page equal to the build's own day, so it reads next month's. The layout the design was drawn against, with banked resets on Codex and Claude (one Claude account holding a full reset and two Fable resets, the Fable kind with its own `notLimited` hold, and one whose grants predate kinds, so a single full entry, with a `notLimited` hold), Codex credits and a renewal date, estimated Claude renewals (a month-end start clamped to a 30-day month, an annual plan, and a plan whose billing period was never read), and Grok prepaid credits. Claude's Fable row counts each account at no more than its weekly has left, so two entries print one figure and count another (`pooledPercent`), and the row reads 36% where the Fable figures alone average 43%. |
-| `summary-degraded.json` | Every degraded state a real deployment produces — stale, failed, never-polled, disabled, unavailable, unsupported, entries with no reading, per-model rows, an unmapped window, a Grok product window folded into its credits, a reset in the past, a window with no reset at all, and a low OpenRouter balance whose last poll failed and has gone stale. A Claude account whose weekly is spent: held out of the session mean (`heldOut`, `heldOutCount`) while its idle session still prints 98%, its session reset the soonest on the card yet not the recovery the card announces, and counted as 0% on Fable while its own Fable figure reads 60%. Also the edge shapes of the credential extras: a Claude account in CPA cooldown still offering its full reset with a dated `cooldown` hold on every kind, beside a reset of a kind this build cannot name (`unknown`, counted and never offered), a cooldown already over on an entry from a Quota Cache too old to say which kind each reset is (`kinds: []`, the count with no button), a disabled account's Fable reset without its button, unlimited Codex credits, a renewal already past, an estimated renewal for an annual plan begun on Feb 29, a subscription start still ahead of the build that gives no estimate, and an empty Grok balance. Claude API credits in every account state but `ok`, against a meter that has gone stale after a `shutdown` gap: out after a refusal, a lower bound because counting began after the cycle did, needing settings (one missing only its refill date, one missing its credit with an unpriced model), pending, an unlinked organization nothing names, an orphaned API credit setting and an orphaned renewal date, all as Quota Cache publishes them for this snapshot and read-only here. Beside them are values only the items of Quota Cache 0.1.x's `claude-api-credits` gave rise to, which 0.2.0 never publishes (Where the figures come from, below): misconfigured (`organization_id_invalid`), written by Quota Cache 0.1.13, an `item-<n>` for each reason one cannot be edited anywhere, and an over-limit unlinked organization. They stay so that the golden covers the whole contract. It is also the one golden with [`openaiApiCredits`](#api-credits--openai-api-organizations), as Quota Cache 0.6.0 publishes it for this snapshot (its committed `degraded-states.openai-credits.json`): a Pro organization `ok` on its monthly credit, a Business one `out` after OpenAI refused a request with `credit_balance_exhausted` and with an image model left unpriced, one `pending`, an organization OpenAI's responses named that nothing lists, and an orphaned setting. |
+| `summary.json` | Seven healthy credentials, an OpenRouter balance, and five Claude API credit organizations as Quota Cache 0.2.0 publishes them for this snapshot (its committed `seven-credentials.credits.json`, computed from `seven-credentials.meter.json` and the settings it keeps, every credit and refill date entered on its page): on the monthly credit, on a Console reading, low, one with a cache-write difference worth showing, and one on Haiku 5.5's long-prompt tier refilled at midnight, plus an organization the meter saw that nothing names. Every one is read-only here (`editing.reason: "quotaCache"`). A Claude credential under a CPA-style auth index carries a renewal date entered on Quota Cache's page equal to the build's own day, so it reads next month's. The layout the design was drawn against, with banked resets on Codex and Claude (two Codex credits, each dated on its own in `expiries`; one Claude account holding a full reset and two Fable resets, the Fable kind with its own `notLimited` hold; and one whose grants predate kinds, so a single full entry, with a `notLimited` hold), Codex credits and a renewal date, estimated Claude renewals (a month-end start clamped to a 30-day month, an annual plan, and a plan whose billing period was never read), and Grok prepaid credits. Claude's Fable row counts each account at no more than its weekly has left, so two entries print one figure and count another (`pooledPercent`), and the row reads 36% where the Fable figures alone average 43%. |
+| `summary-degraded.json` | Every degraded state a real deployment produces — stale, failed, never-polled, disabled, unavailable, unsupported, entries with no reading, per-model rows, an unmapped window, a Grok product window folded into its credits, a reset in the past, a window with no reset at all, and a low OpenRouter balance whose last poll failed and has gone stale. A Claude account whose weekly is spent: held out of the session mean (`heldOut`, `heldOutCount`) while its idle session still prints 98%, its session reset the soonest on the card yet not the recovery the card announces, and counted as 0% on Fable while its own Fable figure reads 60%. Also the edge shapes of the credential extras: a Claude account in CPA cooldown still offering its full reset with a dated `cooldown` hold on every kind, beside a reset of a kind this build cannot name (`unknown`, counted and never offered), a cooldown already over on an entry from a Quota Cache too old to say which kind each reset is (`kinds: []`, the count with no button), a disabled account's Fable reset without its button, three Codex resets of which only two are dated (`expiries` shorter than `availableCount`), unlimited Codex credits, a renewal already past, an estimated renewal for an annual plan begun on Feb 29, a subscription start still ahead of the build that gives no estimate, and an empty Grok balance. Claude API credits in every account state but `ok`, against a meter that has gone stale after a `shutdown` gap: out after a refusal, a lower bound because counting began after the cycle did, needing settings (one missing only its refill date, one missing its credit with an unpriced model), pending, an unlinked organization nothing names, an orphaned API credit setting and an orphaned renewal date, all as Quota Cache publishes them for this snapshot and read-only here. Beside them are values only the items of Quota Cache 0.1.x's `claude-api-credits` gave rise to, which 0.2.0 never publishes (Where the figures come from, below): misconfigured (`organization_id_invalid`), written by Quota Cache 0.1.13, an `item-<n>` for each reason one cannot be edited anywhere, and an over-limit unlinked organization. They stay so that the golden covers the whole contract. It is also the one golden with [`openaiApiCredits`](#api-credits--openai-api-organizations), as Quota Cache 0.6.0 publishes it for this snapshot (its committed `degraded-states.openai-credits.json`): a Pro organization `ok` on its monthly credit, a Business one `out` after OpenAI refused a request with `credit_balance_exhausted` and with an image model left unpriced, one `pending`, an organization OpenAI's responses named that nothing lists, and an orphaned setting. |
 
 Both are byte-identical to what the route serves and are regenerated with
 `make golden`. CI fails if a build stops reproducing them, so a change to either
@@ -253,6 +253,7 @@ which is the ordinary case.
   "availableCount": 3,
   "expiresAtEpoch": 1789981200,
   "expiresInSeconds": 968400,
+  "expiries": [],
   "redeemable": false,
   "hold": "",
   "holdUntilEpoch": null,
@@ -268,11 +269,63 @@ which is the ordinary case.
 | Field | Meaning |
 | --- | --- |
 | `availableCount` | At least 1 whenever this object exists. Every kind's together. |
-| `expiresAtEpoch` / `expiresInSeconds` | The soonest credit that can still be spent. **`null` when the provider did not date it** — render that differently from a distant deadline rather than implying safety. |
+| `expiresAtEpoch` / `expiresInSeconds` | The soonest credit that can still be spent. **`null` when the provider did not date it** — render that differently from a distant deadline rather than implying safety. On Codex also `null` when every entry of [`expiries`](#expiries--each-codex-credits-own-deadline) has lapsed since Quota Cache's poll, which is expired, not undated. |
+| `expiries` | Each Codex credit's own deadline, soonest first, at most `availableCount` of them, below. Always an array: `[]` for Claude, whose dates are on its `kinds`. |
 | `redeemable` | Whether this dashboard may spend it with one press on the count. **Always `false` for Claude**, whose press must name a kind: there each entry of `kinds` says so for its kind. |
 | `hold` | The provider's reason, at the last poll, that none can be spent right now: `notLimited` (Claude only resets an account that is at a limit), `cooldown` (one was spent recently), `paused`, `ineligible`. `""` when one can be, and always `""` for Codex, which gives no such reason. |
 | `holdUntilEpoch` | When a `cooldown` hold lifts, and `null` otherwise. A cooldown whose end has already passed arrives as `hold: ""` with this `null`. |
 | `kinds` | Claude's resets broken down by what spending one does, below. Always an array: `[]` for Codex, whose credits are all one sort. |
+
+#### `expiries` — each Codex credit's own deadline
+
+```json
+"resetCredits": {
+  "availableCount": 3,
+  "expiresAtEpoch": 1789714800,
+  "expiresInSeconds": 702000,
+  "expiries": [
+    { "expiresAtEpoch": 1789714800, "expiresInSeconds": 702000 },
+    { "expiresAtEpoch": 1790699400, "expiresInSeconds": 1686600 }
+  ],
+  "redeemable": true,
+  "hold": "",
+  "holdUntilEpoch": null,
+  "kinds": []
+}
+```
+
+A Codex account's credits lapse one by one, each thirty days after it was
+granted, so `expiries` lists every credit Quota Cache dated rather than only
+the soonest: one entry per credit, **soonest first**, each read as
+`expiresAtEpoch` and `expiresInSeconds` are. Two credits that lapse at the same
+instant are two entries. The first entry still ahead of the build is the
+account's own `expiresAtEpoch` and `expiresInSeconds`, and it is the credit a
+Codex press is expected to spend: the plugin consumes the one closest to
+lapsing among those Codex lists as available at the press
+([What a press does](#what-a-press-does-and-what-comes-back)), read afresh from
+the provider rather than from the last poll, and a credit stops being available
+once it lapses.
+
+Every date was ahead of Quota Cache's poll. One that has passed since stays in
+the list, with `expiresInSeconds` zero or below, because `availableCount` was read
+at that same poll and still counts the credit; the next poll takes it out of
+both. **Render such an entry as expired**, never drop it into the undated
+remainder below. When every entry has passed, `expiresAtEpoch` is `null`.
+
+It never holds more than `availableCount` entries. Quota Cache reads the count
+from the usage response and the dates from the credit inventory straight after
+it, so more dates than resets means a credit was granted between the two reads;
+the list keeps the soonest `availableCount`, and the next poll counts the new
+one. It can hold fewer, when the inventory left a credit undated or one was
+spent between the two reads, as above, where one of three is undated.
+**Render that remainder — `availableCount` less the entries — as undated, never
+as safe**, as a `null` `expiresAtEpoch` is.
+
+It is `[]` on Claude, whose dates are on its [`kinds`](#kinds--which-kind-each-claude-reset-is);
+on a Codex account whose credit inventory could not be read or dated none of
+them; and against a Quota Cache older than 0.9.0, which publishes only the
+soonest, still in `expiresAtEpoch`. Quota Glance older than 0.14.0 omits it;
+read a missing `expiries` as `[]`.
 
 #### `kinds` — which kind each Claude reset is
 

@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-VERSION ?= 0.13.1
+VERSION ?= 0.14.0
 
 # The dashboard. Its build output is committed, because `go build` embeds it and
 # must never need Node; web-verify is what stops that committed copy drifting.

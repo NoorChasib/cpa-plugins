@@ -606,6 +606,7 @@ describe("rebasing", () => {
       "holds",
       "kinds",
       "kinds-unreported",
+      "expiries",
     ]) {
       const reply = await call("GET", `${RESOURCE_SUMMARY}?scenario=${scenario}`, TOKEN)
       assert.equal(reply.status, 200, scenario)
@@ -629,6 +630,34 @@ describe("rebasing", () => {
       assert.ok(nextRefill && fullAtEpoch !== null, scenario)
       assert.equal(now + nextRefill.refillInSeconds, nextRefill.refillAtEpoch)
       assert.equal(now + (fullInSeconds ?? 0), fullAtEpoch)
+    }
+  })
+
+  // The key is the one the row's own deadline has, so the walk above cannot
+  // tell an entry left behind from one moved: this compares them.
+  test("moves each Codex reset's own deadline with the row's", async () => {
+    for (const scenario of ["golden", "degraded", "expiries"]) {
+      const read = async (rebase: string) => {
+        const reply = await call("GET", `${RESOURCE_SUMMARY}?scenario=${scenario}${rebase}`, TOKEN)
+        assert.equal(reply.status, 200, scenario)
+        return JSON.parse(reply.body) as Summary
+      }
+      const frozen = await read("&rebase=0")
+      const moved = await read("")
+      const offset = moved.generatedAtEpoch - frozen.generatedAtEpoch
+      assert.ok(offset > 0, scenario)
+      let listed = 0
+      for (const [index, credential] of frozen.credentials.entries()) {
+        const before = credential.resetCredits?.expiries ?? []
+        const after = moved.credentials[index]!.resetCredits?.expiries ?? []
+        assert.deepEqual(
+          after,
+          before.map((entry) => ({ ...entry, expiresAtEpoch: entry.expiresAtEpoch + offset })),
+          `${scenario}: ${credential.id}`,
+        )
+        listed += before.length
+      }
+      assert.ok(listed > 0, `${scenario} dates no reset on its own`)
     }
   })
 })
@@ -712,6 +741,75 @@ describe("banked resets by kind, in the scenarios", () => {
       assert.deepEqual(one.resetCredits!.kinds, [], one.id)
       assert.equal(one.resetCredits!.redeemable, false, one.id)
       assert.ok(one.resetCredits!.availableCount >= 1, one.id)
+    }
+  })
+})
+
+describe("each Codex reset's own deadline, in the scenarios", () => {
+  const { call } = serve()
+  const summary = async (scenario: string) => {
+    const reply = await call("GET", `${RESOURCE_SUMMARY}?scenario=${scenario}`, TOKEN)
+    assert.equal(reply.status, 200, scenario)
+    return JSON.parse(reply.body) as Summary
+  }
+  const codexHolding = (doc: Summary): Credential[] =>
+    doc.credentials.filter((one) => one.provider === "codex" && one.resetCredits !== null)
+
+  // What the plugin promises of `expiries` (docs/summary-contract.md), held
+  // to every inventory the dev server hands the page, so a scenario patched
+  // here cannot show the page a list the plugin would never send.
+  test("every inventory lists them as the plugin does", async () => {
+    for (const scenario of ["golden", "degraded", "holds", "kinds", "kinds-unreported", "expiries"]) {
+      const doc = await summary(scenario)
+      for (const one of doc.credentials) {
+        const credits = one.resetCredits
+        if (!credits) continue
+        const where = `${scenario}: ${one.id}`
+        const expiries = credits.expiries
+        assert.ok(Array.isArray(expiries), where)
+        if (one.provider === "claude") assert.deepEqual(expiries, [], where)
+        assert.ok(expiries.length <= credits.availableCount, where)
+        for (const [index, entry] of expiries.entries()) {
+          assert.equal(entry.expiresAtEpoch - doc.generatedAtEpoch, entry.expiresInSeconds, where)
+          if (index > 0) assert.ok(expiries[index - 1]!.expiresAtEpoch <= entry.expiresAtEpoch, where)
+        }
+        // The headline is the first entry still ahead of the build; any before
+        // it lapsed after Quota Cache's poll. Null when every one has passed.
+        if (expiries.length > 0) {
+          const live = expiries.find((entry) => entry.expiresAtEpoch > doc.generatedAtEpoch)
+          assert.equal(credits.expiresAtEpoch, live?.expiresAtEpoch ?? null, where)
+        }
+      }
+    }
+  })
+
+  test("the golden scenarios date several Codex resets: every one in golden, and some in degraded", async () => {
+    const dated = async (scenario: string) =>
+      codexHolding(await summary(scenario)).map((one) => [
+        one.resetCredits!.availableCount,
+        one.resetCredits!.expiries!.length,
+      ])
+    assert.ok((await dated("golden")).some(([count, listed]) => count! >= 2 && listed === count))
+    assert.ok((await dated("degraded")).some(([count, listed]) => listed! >= 1 && listed! < count!))
+  })
+
+  test("the expiries scenario puts every line on screen: lapsed, inside a week, at one instant, and undated", async () => {
+    const holding = codexHolding(await summary("expiries"))
+    assert.ok(holding.length > 0)
+    for (const one of holding) {
+      const credits = one.resetCredits!
+      const expiries = credits.expiries!
+      const at = expiries.map((entry) => entry.expiresAtEpoch)
+      assert.ok(expiries.length >= 2, one.id)
+      assert.ok(expiries.length < credits.availableCount, `${one.id} leaves none undated`)
+      assert.ok(expiries[0]!.expiresInSeconds < 0, `${one.id} has none lapsed since the poll`)
+      const live = expiries.filter((entry) => entry.expiresInSeconds > 0)
+      assert.ok(live[0]!.expiresInSeconds <= 7 * 86400, `${one.id} has none inside a week`)
+      assert.equal(credits.expiresAtEpoch, live[0]!.expiresAtEpoch, `${one.id} heads with the lapsed one`)
+      assert.ok(expiries.slice(1).some((entry) => entry.expiresInSeconds > 7 * 86400), one.id)
+      assert.ok(new Set(at).size < at.length, `${one.id} has no two at one instant`)
+      assert.equal(credits.redeemable, true, one.id)
+      assert.deepEqual(credits.kinds, [], one.id)
     }
   })
 })

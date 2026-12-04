@@ -329,8 +329,9 @@ func parseDetails(provider string, root map[string]any, now time.Time) *client.Q
 // the dashboard says nothing at all. A negative or fractional count is a
 // response this code does not understand, and is dropped rather than rendered.
 //
-// Expiry is deliberately not read here. It lives on a separate endpoint, and
-// the caller attaches it only when the count says there is something to expire.
+// Expiries are deliberately not read here. They live on a separate endpoint,
+// and the caller attaches them, every available credit's own and the soonest
+// among them, only when the count says there is something to expire.
 func resetCredits(root map[string]any) *client.ResetCredits {
 	o := object(root, "rate_limit_reset_credits", "rateLimitResetCredits")
 	if o == nil {

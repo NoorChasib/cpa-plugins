@@ -173,6 +173,23 @@ export interface ResetCredits {
   expiresAtEpoch: number | null
   expiresInSeconds: number | null
   /**
+   * Each Codex reset's own deadline, one entry per reset, soonest first: a
+   * Codex account's credits lapse one by one, thirty days after each was
+   * granted, so the soonest alone says nothing about the rest. Its first entry
+   * still ahead of the build is `expiresAtEpoch`, and it is the one a Codex
+   * press is expected to spend: the plugin consumes the credit closest to
+   * lapsing among those Codex still lists as available. Any
+   * before it lapsed after Quota Cache's poll and are still in the count until
+   * the next one: show them as expired.
+   *
+   * Never longer than `availableCount`, and shorter when some were not dated —
+   * a remainder to show as undated, never as safe. Empty on Claude, whose
+   * dates are on `kinds`, and against a Quota Cache older than 0.9.0, which
+   * dates only the soonest. Optional because a plugin older than 0.14.0 sends
+   * no such field; read it with resetExpiries.ts's expiryList.
+   */
+  expiries?: ResetExpiry[]
+  /**
    * Whether this dashboard may spend it. False when redeeming is switched off,
    * when the credential is parked, or when it is not one this plugin can
    * authenticate. The count still shows; only the button goes. Never offer
@@ -200,6 +217,17 @@ export interface ResetCredits {
    * older plugin sends no such field; read it with resetKinds.ts's kindsOf.
    */
   kinds?: ResetKindCredits[]
+}
+
+/**
+ * One banked reset's deadline, read as ResetCredits' own pair is: the
+ * instant, and the whole seconds from the build to it, zero or below for one
+ * that lapsed after Quota Cache's poll. The page ticks its countdown from the
+ * instant.
+ */
+export interface ResetExpiry {
+  expiresAtEpoch: number
+  expiresInSeconds: number
 }
 
 /** One bucket of the ring. Empty buckets are present, and are half the shape. */

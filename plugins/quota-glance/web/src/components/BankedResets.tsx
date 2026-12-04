@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react"
 
 import { useChecks } from "../lib/checking"
 import { isChecking, startCheck } from "../lib/checks"
+import { resetListName } from "../lib/collapsed"
 import { useNowSeconds } from "../lib/now"
 import {
   CLAUDE_RULE,
@@ -34,9 +35,11 @@ import {
   othersHeld,
   UNKNOWN_KIND,
 } from "../lib/resetKinds"
-import { formatDuration } from "../lib/time"
+import { type ExpiryList, expiryList, headlineOf, listsEach, spentNext } from "../lib/resetExpiries"
+import { formatClock, formatDate, formatDuration } from "../lib/time"
 import type { Credential, ResetKindCredits } from "../lib/types"
 import { CheckingPill } from "./CheckingPill"
+import { Chevron } from "./Fold"
 
 /**
  * Banked rate-limit resets, as one card at the foot of its provider's section
@@ -56,7 +59,9 @@ import { CheckingPill } from "./CheckingPill"
  * An account holding two kinds has a row in each group. Nothing on the card
  * spends "a reset": every Claude button and dialog names the kind it spends,
  * and the press carries it, so the plugin spends that kind or nothing. Codex's
- * are all one sort and keep the rows and the "Use one" they always had.
+ * are all one sort and keep the rows and the "Use one" they always had; an
+ * account holding several opens onto each one's own deadline, as Claude's
+ * card gives each kind its own.
  *
  * Nothing at all is drawn when no credential in the provider holds one, which
  * is the ordinary case.
@@ -508,6 +513,67 @@ type Figures = {
 }
 
 /**
+ * Whether the reader has opened a row's list, and the press that opens or
+ * shuts it: the section's own fold state (ProviderSection), so it is kept in
+ * this browser with every card's.
+ */
+type Disclosure = { open: boolean; onToggle: () => void }
+
+/**
+ * The list a plain Codex row opens onto: one line per dated reset, soonest
+ * first, then one for any the provider left undated.
+ *
+ * Each line says where it stands in the order, how long it has — the row's own
+ * words and ink, so inside a week is amber and past is "expired" in red — and
+ * the day and time it lapses in the reader's zone, which a countdown alone
+ * cannot be checked against. The first still ahead is the one "Use one"
+ * spends, since the plugin consumes the credit closest to lapsing, and its
+ * line says so in words wherever the button is there to press. Undated resets
+ * close the list on a line of their own rather than dropping out of it: a
+ * reset nobody dated is not one anybody can say is safe.
+ */
+function ExpiryLines({ list, now, offered }: { list: ExpiryList; now: number; offered: boolean }) {
+  const next = offered ? spentNext(list.dated, now) : -1
+  return (
+    <>
+      {list.dated.map((at, index) => {
+        const expiry = expiryOf(at, now, false)
+        return (
+          // By position: two resets granted together lapse at the same
+          // instant, and are two lines.
+          <li key={index} className="qg-bexp-item">
+            <span className="qg-bexp-n num">{index + 1}</span>
+            <span className="qg-bexp-line">
+              <span className={expiry.tone}>{expiry.text}</span>
+              {" · "}
+              <span className="qg-bexp-at">
+                {formatDate(at)}, {formatClock(at)}
+              </span>
+              {index === next && (
+                <>
+                  {" · "}
+                  <span className="qg-bexp-next" title="Use one spends the reset closest to lapsing first.">
+                    used next
+                  </span>
+                </>
+              )}
+            </span>
+          </li>
+        )
+      })}
+      {list.undated > 0 && (
+        <li className="qg-bexp-item">
+          <span className="qg-bexp-n" />
+          <span className="qg-bexp-line">
+            {list.undated} more · {expiryOf(null, now, false).text}
+          </span>
+        </li>
+      )}
+    </>
+  )
+}
+
+/**
  * One account's banked resets — of one kind, in a Claude group — who, how
  * many, the provider's hold and the deadline, and, when this page can spend
  * one, the button.
@@ -535,6 +601,16 @@ type Figures = {
  * hold and the deadline give way to "Checking the new limits…": every figure
  * on the row is from before the reset, and this is the one row of the
  * account's that is never folded away.
+ *
+ * A plain Codex row holding two resets or more, at least one dated, opens
+ * onto each one's own deadline (ExpiryLines): its count is the button, with
+ * the fold's chevron, shut until the reader opens it and kept as they left
+ * it. The row above the list is unchanged — the soonest deadline, the button
+ * — so a reader who never opens it loses nothing. While the account is being
+ * checked the list goes with the deadline it would repeat, and the count is
+ * plain text again: every date on it, the one marked as used next among
+ * them, is from before the reset just spent. The reader's choice is kept, and
+ * the list returns as they left it with the new figures.
  */
 function ResetRow({
   credential,
@@ -545,6 +621,7 @@ function ResetRow({
   offered,
   busy,
   onAsk,
+  list,
 }: {
   credential: Credential
   name: AccountName
@@ -557,23 +634,39 @@ function ResetRow({
   offered: boolean
   busy: boolean
   onAsk: () => void
+  /** A plain Codex row's list of deadlines, opened or not; absent on every other row. */
+  list?: Disclosure
 }) {
   const now = useNowSeconds()
+  const listID = useId()
   // Quota Cache is polling the account after a reset spent here: the count,
   // the hold and the deadline on this row are all from before it.
   const checking = isChecking(useChecks(), credential, now)
   // `?? ""` and `?? null` for a document from a plugin older than the hold.
   const hold = holdText(figures.hold ?? "", figures.holdUntilEpoch ?? null, now)
   const cooling = (figures.hold ?? "") === "cooldown" && hold !== null
+  // Each reset's own deadline, on a plain Codex row; the whole inventory is
+  // the row's, so it is read from the account. Drawn only where it says more
+  // than the row does, and never while the account is being checked.
+  const dates = list ? expiryList(credential.resetCredits) : null
+  // The soonest deadline still ahead by this page's clock, as the list's
+  // lines are read, or "expired" once every reset the row counts has lapsed
+  // (headlineOf).
+  const headAt = dates ? headlineOf(dates, figures.expiresAtEpoch, now) : figures.expiresAtEpoch
   // Short beside a hold, which already fills most of the line.
-  const expiry = expiryOf(figures.expiresAtEpoch, now, hold !== null)
+  const expiry = expiryOf(headAt, now, hold !== null)
   const address = credential.email || credential.id
-  const long = expiryOf(figures.expiresAtEpoch, now, false).text
+  const long = expiryOf(headAt, now, false).text
   const count = figures.availableCount
+  const several = dates !== null && listsEach(dates)
+  const disclosure = several && !checking ? list : undefined
   // Everything the row says, whole, for the hover and for assistive
-  // technology — of this kind, on Claude.
+  // technology — of this kind, on Claude. Where the account's resets are
+  // dated one by one, the deadline beside the count is the soonest of them,
+  // and is said to be.
   const banked = kind === null ? plural(count, "reset") : countOf(count, kind)
-  const detail = `${banked} banked, ${long}${hold ? `, ${hold}` : ""}${checking ? ", checking the new limits" : ""}`
+  const soonest = several && headAt !== null && headAt > now ? "the soonest " : ""
+  const detail = `${banked} banked, ${soonest}${long}${hold ? `, ${hold}` : ""}${checking ? ", checking the new limits" : ""}`
   const words = kind === null ? null : kindWords(kind)
   const mark = kind ?? (unsorted ? UNKNOWN_KIND : null)
 
@@ -582,10 +675,30 @@ function ResetRow({
       <span className="qg-pico">{cooling ? <HoldIcon /> : mark === null ? <ResetIcon /> : <KindIcon kind={mark} />}</span>
       {/* The qualifier never gives way: when two accounts share a local part
         * it is the half that tells their rows apart. */}
-      <span className="qg-bwho">
+      <span className={`qg-bwho ${disclosure ? "has-list" : ""}`}>
         <span className="qg-plocal">{name.local}</span>
         {name.qualifier && <span className="qg-pqual">{name.qualifier}</span>}
-        <span className="qg-pn">· {plural(count, "reset")}</span>
+        {disclosure ? (
+          <span className="qg-pn">
+            ·{" "}
+            {/* Named by the count it shows, then what it opens: a list of
+              * controls reading "3 resets" for every account would tell
+              * nobody which account's they are. */}
+            <button
+              type="button"
+              className="qg-bexp-toggle"
+              aria-expanded={disclosure.open}
+              aria-controls={listID}
+              aria-label={`${plural(count, "reset")} on ${address}, each with its expiry`}
+              onClick={disclosure.onToggle}
+            >
+              {plural(count, "reset")}
+              <Chevron />
+            </button>
+          </span>
+        ) : (
+          <span className="qg-pn">· {plural(count, "reset")}</span>
+        )}
       </span>
       <span className="qg-bst">
         {checking ? (
@@ -628,6 +741,24 @@ function ResetRow({
             />
           </svg>
         </button>
+      )}
+      {/* Present whenever the count is a button, so the button always
+        * controls something; its lines only while open, like a card's rows,
+        * so a shut list keeps no countdowns ticking. An explicit list role,
+        * because Safari stops announcing a list once its markers are styled
+        * away. No title: the row's would otherwise describe every line as
+        * the soonest. */}
+      {disclosure && dates && (
+        <ol
+          id={listID}
+          hidden={!disclosure.open}
+          role="list"
+          className="qg-bexp"
+          aria-label={`When each of ${address}'s resets expires, soonest first`}
+          title=""
+        >
+          {disclosure.open && <ExpiryLines list={dates} now={now} offered={offered} />}
+        </ol>
       )}
     </div>
   )
@@ -730,8 +861,20 @@ function UnsortedGroup({
  * Present while any account holds one or a press still has something to
  * report — the last reset spent takes its row away, and the outcome must not
  * go with it.
+ *
+ * `fold` is the section's: whether the reader opened a card or list by its
+ * name, and the press that opens or shuts it. Each Codex row's list of
+ * deadlines is opened by the account's own name (collapsed.ts resetListName).
  */
-export function BankedResetsCard({ state, names }: { state: BankedResets; names: Map<string, AccountName> }) {
+export function BankedResetsCard({
+  state,
+  names,
+  fold,
+}: {
+  state: BankedResets
+  names: Map<string, AccountName>
+  fold: (name: string) => Disclosure
+}) {
   if (state.holding.length === 0 && state.notices.length === 0 && !state.asking) return null
   // One provider per card: ProviderSection hands over only its own, and names
   // it. Named rather than read off a row, because the card outlives its last
@@ -761,6 +904,7 @@ export function BankedResetsCard({ state, names }: { state: BankedResets; names:
               offered={credential.resetCredits!.redeemable && canRedeemHere()}
               busy={state.busy}
               onAsk={() => state.ask(credential, "")}
+              list={fold(resetListName(credential.id))}
             />
           ))}
         </div>

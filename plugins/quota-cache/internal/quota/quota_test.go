@@ -5,10 +5,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/internal/protocol"
 )
 
@@ -197,10 +202,46 @@ func (r *routingDoer) asked(url string) bool {
 
 const codexUsageWithBankedResets = `{"plan_type":"pro","rate_limit":{"primary_window":{"used_percent":40,"limit_window_seconds":604800}},"rate_limit_reset_credits":{"available_count":2}}`
 
-// The count rides along on the usage response, and the expiry is the soonest
-// among the credits that can still be spent. A redeemed credit and one that
-// has already lapsed both carry dates, and neither may set the headline.
-func TestCodexBanksResetCountAndDatesTheSoonestSpendableCredit(t *testing.T) {
+// codexInventory polls a Codex account whose usage response banks two resets
+// and whose inventory endpoint answers with body, and returns the reset
+// credits that reached the snapshot. The inventory is an ornament on the
+// poll, so every case also checks that the poll itself came through whole.
+func codexInventory(t *testing.T, body string) *client.ResetCredits {
+	t.Helper()
+	doer := &routingDoer{bodies: map[string]string{codexUsageURL: codexUsageWithBankedResets, codexResetCreditsURL: body}}
+	observation, err := Fetch(context.Background(), doer, "codex", []byte(`{"access_token":"tok","account_id":"acct-1"}`), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if observation.Percent != 40 || !observation.ObservedAt.Equal(now) {
+		t.Fatalf("the usage observation was damaged by the inventory: %+v", observation)
+	}
+	credits := observation.Quota.ResetCredits
+	if credits == nil || credits.AvailableCount != 2 {
+		t.Fatalf("reset credits = %+v; want the usage response's count of 2", credits)
+	}
+	return credits
+}
+
+// expiryStrings renders expiries as the snapshot writes them, so a test can
+// state a whole ordered list, and that every entry is UTC, in one comparison.
+func expiryStrings(expiries []time.Time) []string {
+	if expiries == nil {
+		return nil
+	}
+	out := make([]string, 0, len(expiries))
+	for _, at := range expiries {
+		raw, _ := json.Marshal(at)
+		out = append(out, strings.Trim(string(raw), `"`))
+	}
+	return out
+}
+
+// The count rides along on the usage response, and the inventory dates each
+// credit that can still be spent, soonest first. A redeemed credit and one
+// that has already lapsed both carry dates, and neither may be listed or set
+// the headline.
+func TestCodexBanksResetCountAndDatesEverySpendableCredit(t *testing.T) {
 	doer := &routingDoer{bodies: map[string]string{
 		codexUsageURL: codexUsageWithBankedResets,
 		codexResetCreditsURL: `{"available_count":2,"credits":[` +
@@ -223,10 +264,112 @@ func TestCodexBanksResetCountAndDatesTheSoonestSpendableCredit(t *testing.T) {
 	if credits.SoonestExpiry == nil || !credits.SoonestExpiry.Equal(want) {
 		t.Fatalf("soonest expiry = %v, want %s", credits.SoonestExpiry, want)
 	}
+	// c4 and c2 are the two left, in that order although the response listed
+	// c2 first.
+	if got, want := expiryStrings(credits.Expiries), []string{"2026-09-11T00:00:00Z", "2026-09-20T00:00:00Z"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("expiries = %q, want %q", got, want)
+	}
+}
+
+// The list is what lets a reader show every banked reset's own deadline, so
+// it must hold one entry per spendable credit, soonest first, whatever order
+// the provider used. Two credits that lapse together are two resets the
+// account stands to lose, so they are two entries. The count comes from the
+// usage response and the dates from the inventory, so the list is neither
+// padded to the count nor trimmed to it.
+func TestCodexResetExpiriesListEachSpendableCreditSoonestFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		credits string
+		want    []string
+	}{
+		{
+			name: "unsorted",
+			credits: `{"id":"c1","status":"available","expires_at":"2026-09-30T00:00:00Z"},` +
+				`{"id":"c2","status":"available","expires_at":"2026-09-07T00:00:00Z"},` +
+				`{"id":"c3","status":"available","expires_at":"2026-09-15T12:30:00Z"}`,
+			want: []string{"2026-09-07T00:00:00Z", "2026-09-15T12:30:00Z", "2026-09-30T00:00:00Z"},
+		},
+		{
+			// The same instant written two ways is still two credits, and both
+			// are stored in UTC.
+			name: "ties",
+			credits: `{"id":"c1","status":"available","expires_at":"2026-09-20T02:00:00+02:00"},` +
+				`{"id":"c2","status":"available","expires_at":"2026-09-10T00:00:00Z"},` +
+				`{"id":"c3","status":"available","expires_at":"2026-09-20T00:00:00Z"}`,
+			want: []string{"2026-09-10T00:00:00Z", "2026-09-20T00:00:00Z", "2026-09-20T00:00:00Z"},
+		},
+		{
+			// More dated credits than the usage response counted: the list is
+			// published whole, for a reader to reconcile.
+			name: "more than the count",
+			credits: `{"id":"c1","status":"available","expires_at":"2026-09-25T00:00:00Z"},` +
+				`{"id":"c2","status":"available","expiresAt":"2026-09-06T00:00:00Z"},` +
+				`{"id":"c3","status":"available","expires_at":"2026-09-12T00:00:00Z"}`,
+			want: []string{"2026-09-06T00:00:00Z", "2026-09-12T00:00:00Z", "2026-09-25T00:00:00Z"},
+		},
+		{
+			// An undated credit is left out rather than given a guessed date,
+			// so the list can be shorter than the count.
+			name: "partly undated",
+			credits: `{"id":"c1","status":"available"},` +
+				`{"id":"c2","status":"available","expires_at":"not a date"},` +
+				`{"id":"c3","status":"available","expires_at":"2026-09-18T00:00:00Z"}`,
+			want: []string{"2026-09-18T00:00:00Z"},
+		},
+		{
+			// Only "available" is spendable; anything else is left out, however
+			// soon it is dated.
+			name: "other statuses",
+			credits: `{"id":"c1","status":"redeemed","expires_at":"2026-09-05T00:00:00Z"},` +
+				`{"id":"c2","expires_at":"2026-09-06T00:00:00Z"},` +
+				`{"id":"c3","status":"expired","expires_at":"2026-09-07T00:00:00Z"},` +
+				`{"id":"c4","status":"available","expires_at":"2026-09-21T00:00:00Z"},` +
+				`{"id":"c5","status":"pending","expires_at":"2026-09-08T00:00:00Z"}`,
+			want: []string{"2026-09-21T00:00:00Z"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			credits := codexInventory(t, `{"credits":[`+tc.credits+`]}`)
+			if got := expiryStrings(credits.Expiries); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("expiries = %q, want %q", got, tc.want)
+			}
+			if credits.SoonestExpiry == nil || !credits.SoonestExpiry.Equal(credits.Expiries[0]) {
+				t.Fatalf("soonest expiry = %v, want the list's first entry %s", credits.SoonestExpiry, credits.Expiries[0])
+			}
+		})
+	}
+}
+
+// The inventory is read no further than every other list in a response, so
+// the dates are bounded too. The bound is on what is read, not on what is
+// kept after sorting: credits past it are never looked at, however soon they
+// lapse.
+func TestCodexResetExpiriesAreBounded(t *testing.T) {
+	entries := make([]string, 0, maxDetails+8)
+	for i := 0; i < maxDetails+8; i++ {
+		// Each credit lapses an hour before the one listed ahead of it.
+		at := now.Add(time.Duration(200-i) * time.Hour).Format(time.RFC3339)
+		entries = append(entries, fmt.Sprintf(`{"id":"c%02d","status":"available","expires_at":%q}`, i, at))
+	}
+	credits := codexInventory(t, `{"credits":[`+strings.Join(entries, ",")+`]}`)
+	if len(credits.Expiries) != maxDetails {
+		t.Fatalf("%d expiries, want %d", len(credits.Expiries), maxDetails)
+	}
+	if want := now.Add(time.Duration(200-(maxDetails-1)) * time.Hour); !credits.Expiries[0].Equal(want) {
+		t.Fatalf("soonest = %s, want %s, the last credit within the bound", credits.Expiries[0], want)
+	}
+	for i := 1; i < len(credits.Expiries); i++ {
+		if credits.Expiries[i].Before(credits.Expiries[i-1]) {
+			t.Fatalf("expiries out of order at %d: %v", i, credits.Expiries)
+		}
+	}
 }
 
 // The inventory endpoint is an ornament on an observation that is already
-// complete. Losing it costs the expiry line and nothing else.
+// complete. Losing it costs the expiry lines and nothing else: the list and
+// the soonest are both left unset, never one without the other, and never an
+// empty list a reader could take for "read, and nothing dated".
 func TestCodexKeepsTheResetCountWhenTheInventoryCannotBeRead(t *testing.T) {
 	for name, doer := range map[string]*routingDoer{
 		"transport error": {
@@ -237,9 +380,30 @@ func TestCodexKeepsTheResetCountWhenTheInventoryCannotBeRead(t *testing.T) {
 			bodies: map[string]string{codexUsageURL: codexUsageWithBankedResets},
 			status: map[string]int{codexResetCreditsURL: 500},
 		},
+		"rate limited": {
+			bodies: map[string]string{codexUsageURL: codexUsageWithBankedResets, codexResetCreditsURL: `{"credits":[]}`},
+			status: map[string]int{codexResetCreditsURL: 429},
+		},
+		"malformed body": {bodies: map[string]string{
+			codexUsageURL:        codexUsageWithBankedResets,
+			codexResetCreditsURL: `{"credits":[`,
+		}},
+		"credits not a list": {bodies: map[string]string{
+			codexUsageURL:        codexUsageWithBankedResets,
+			codexResetCreditsURL: `{"credits":{"id":"c1","status":"available","expires_at":"2026-09-20T00:00:00Z"}}`,
+		}},
+		"empty inventory": {bodies: map[string]string{
+			codexUsageURL:        codexUsageWithBankedResets,
+			codexResetCreditsURL: `{"credits":[]}`,
+		}},
 		"undated entries": {bodies: map[string]string{
 			codexUsageURL:        codexUsageWithBankedResets,
 			codexResetCreditsURL: `{"credits":[{"id":"c1","status":"available"}]}`,
+		}},
+		"nothing spendable still ahead": {bodies: map[string]string{
+			codexUsageURL: codexUsageWithBankedResets,
+			codexResetCreditsURL: `{"credits":[{"id":"c1","status":"redeemed","expires_at":"2026-09-20T00:00:00Z"},` +
+				`{"id":"c2","status":"available","expires_at":"2026-09-01T00:00:00Z"}]}`,
 		}},
 	} {
 		observation, err := Fetch(context.Background(), doer, "codex", []byte(`{"access_token":"tok","account_id":"acct-1"}`), now)
@@ -247,8 +411,11 @@ func TestCodexKeepsTheResetCountWhenTheInventoryCannotBeRead(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 		credits := observation.Quota.ResetCredits
-		if credits == nil || credits.AvailableCount != 2 || credits.SoonestExpiry != nil {
+		if credits == nil || credits.AvailableCount != 2 || credits.SoonestExpiry != nil || credits.Expiries != nil {
 			t.Fatalf("%s: reset credits = %+v", name, credits)
+		}
+		if raw, _ := json.Marshal(credits); strings.Contains(string(raw), `"expiries"`) {
+			t.Fatalf("%s: an unread inventory still wrote expiries: %s", name, raw)
 		}
 		if observation.Percent != 40 {
 			t.Fatalf("%s: the observation itself was damaged: %+v", name, observation)
@@ -297,22 +464,83 @@ func TestCodexInventoryRequestCarriesTheAccountContext(t *testing.T) {
 	}
 }
 
-// Nothing from the inventory response may reach the snapshot except the one
-// timestamp: credit ids and labels are account identifiers with no display use.
+// Nothing from the inventory response may reach the snapshot except the
+// timestamps of the credits that can still be spent: credit ids and labels are
+// account identifiers with no display use, and a status or the date of a
+// credit that is gone says nothing a reader can act on. Listing every credit's
+// date rather than one must not open a way for anything else to follow it.
 func TestCodexInventoryLeaksNothingIntoTheSnapshot(t *testing.T) {
 	doer := &routingDoer{bodies: map[string]string{
 		codexUsageURL: codexUsageWithBankedResets,
 		codexResetCreditsURL: `{"credits":[{"id":"RateLimitResetCredit_synthetic-id","status":"available",` +
-			`"title":"synthetic-label","expires_at":"2026-09-20T00:00:00Z"}]}`,
+			`"title":"synthetic-label","expires_at":"2026-09-20T00:00:00Z"},` +
+			`{"id":"RateLimitResetCredit_synthetic-twin","status":"available","title":"synthetic-twin-label",` +
+			`"description":"synthetic-description","expires_at":"2026-09-20T00:00:00Z"},` +
+			`{"id":"RateLimitResetCredit_synthetic-spent","status":"redeemed","title":"synthetic-spent-label",` +
+			`"redeemed_at":"2026-09-03T00:00:00Z","expires_at":"2026-09-05T00:00:00Z"}]}`,
 	}}
 	observation, err := Fetch(context.Background(), doer, "codex", []byte(`{"access_token":"tok","account_id":"acct-1"}`), now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(observation.Quota)
-	for _, secret := range []string{"synthetic-id", "synthetic-label", "RateLimitResetCredit"} {
+	for _, secret := range []string{"synthetic-id", "synthetic-label", "synthetic-twin", "synthetic-description", "synthetic-spent",
+		"RateLimitResetCredit", "redeemed", "2026-09-03", "2026-09-05"} {
 		if strings.Contains(string(raw), secret) {
-			t.Fatalf("the snapshot carries %q from the inventory response", secret)
+			t.Fatalf("the snapshot carries %q from the inventory response: %s", secret, raw)
 		}
+	}
+	// What does reach it is exactly the count and the two spendable credits'
+	// dates, the whole reset_credits object stated here.
+	const wire = `"reset_credits":{"available_count":2,"soonest_expiry":"2026-09-20T00:00:00Z",` +
+		`"expiries":["2026-09-20T00:00:00Z","2026-09-20T00:00:00Z"]}`
+	if !strings.Contains(string(raw), wire) {
+		t.Fatalf("snapshot = %s\nwant it to carry %s", raw, wire)
+	}
+}
+
+// The list reaches a reader through the snapshot file as it left the poll,
+// under the documented key, as RFC 3339 UTC strings. It is omitted when the
+// inventory dated nothing, and a snapshot written before 0.9.0 reads back with
+// none, which a reader must take as "not read".
+func TestCodexResetExpiriesSurviveTheSnapshot(t *testing.T) {
+	dated := &client.Quota{Schema: 1, ObservedAt: now, ResetCredits: codexInventory(t, `{"credits":[`+
+		`{"id":"c1","status":"available","expires_at":"2026-09-20T02:00:00+02:00"},`+
+		`{"id":"c2","status":"available","expires_at":"2026-09-11T00:00:00Z"}]}`)}
+	undated := &client.Quota{Schema: 1, ObservedAt: now, ResetCredits: codexInventory(t, `{"credits":[{"id":"c1","status":"available"}]}`)}
+	raw, err := json.Marshal(client.Snapshot{Schema: 1, WrittenAt: now, ProviderCooldown: map[string]time.Time{}, Entries: map[string]client.Entry{
+		client.Key("codex", "dated"):   {Provider: "codex", AuthIndex: "dated", ObservedAt: now, Quota: dated},
+		client.Key("codex", "undated"): {Provider: "codex", AuthIndex: "undated", ObservedAt: now, Quota: undated},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wire = `"reset_credits":{"available_count":2,"soonest_expiry":"2026-09-11T00:00:00Z",` +
+		`"expiries":["2026-09-11T00:00:00Z","2026-09-20T00:00:00Z"]}`
+	if !strings.Contains(string(raw), wire) {
+		t.Fatalf("snapshot = %s\nwant it to carry %s", raw, wire)
+	}
+	if !strings.Contains(string(raw), `"reset_credits":{"available_count":2}`) || strings.Count(string(raw), `"expiries"`) != 1 {
+		t.Fatalf("snapshot = %s\nwant the undated account's reset_credits without expiries", raw)
+	}
+	path := filepath.Join(t.TempDir(), "snapshot.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for index, want := range map[string][]string{"dated": {"2026-09-11T00:00:00Z", "2026-09-20T00:00:00Z"}, "undated": nil} {
+		read, err := client.ReadQuota(path, "codex", index, now, time.Hour)
+		if err != nil || read.ResetCredits == nil {
+			t.Fatalf("%s: read back %+v, %v", index, read.ResetCredits, err)
+		}
+		if got := expiryStrings(read.ResetCredits.Expiries); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: expiries read back = %q, want %q", index, got, want)
+		}
+	}
+	var older client.ResetCredits
+	if err := json.Unmarshal([]byte(`{"available_count":2,"soonest_expiry":"2026-09-20T00:00:00Z"}`), &older); err != nil {
+		t.Fatal(err)
+	}
+	if older.AvailableCount != 2 || older.SoonestExpiry == nil || older.Expiries != nil {
+		t.Fatalf("an older snapshot's reset credits read back as %+v, want no expiries", older)
 	}
 }

@@ -63,7 +63,7 @@ const ID = "quota-glance"
 // route and data-directory name.
 const PluginName = "Quota Glance"
 
-var Version = "0.13.1"
+var Version = "0.14.0"
 
 // rawManagementSchema is the first RPC schema at which CPA hands this plugin's
 // management JSON to the browser as it is. Below it, CPA HTML-escapes every

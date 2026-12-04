@@ -65,6 +65,21 @@ type ResetCredits struct {
 	// did not date its entries, or no live Claude grant carried an end date.
 	// The count above is still authoritative.
 	SoonestExpiry *time.Time `json:"soonest_expiry,omitempty"`
+	// Expiries dates every credit the inventory listed as available with a
+	// deadline still ahead of the observation, one entry per credit, soonest
+	// first, so a reader can show each banked reset's own deadline rather than
+	// only the soonest. Its first entry is SoonestExpiry. Two credits that
+	// lapse at the same instant are two entries.
+	//
+	// Codex only, and nil when the inventory could not be read or dated none
+	// of its credits, exactly when SoonestExpiry is nil. It may hold fewer
+	// entries than AvailableCount, when some credits were undated, and is not
+	// trimmed to it: the count comes from the usage response and the dates
+	// from a second request, and a reader that wants one date per counted
+	// reset keeps the soonest AvailableCount of them. Nil for Claude, and nil
+	// from a Quota Cache older than 0.9.0, which a reader must take as "not
+	// read", never as "undated".
+	Expiries []time.Time `json:"expiries,omitempty"`
 	// Hold is the provider's own reason that none can be spent right now, as of
 	// this observation: "not_limited" (the provider only allows a reset once the
 	// account is at a limit), "cooldown" (one was spent recently), "paused", or

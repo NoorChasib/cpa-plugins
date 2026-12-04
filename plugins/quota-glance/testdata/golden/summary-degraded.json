@@ -57,6 +57,7 @@
         "availableCount": 1,
         "expiresAtEpoch": null,
         "expiresInSeconds": null,
+        "expiries": [],
         "redeemable": false,
         "hold": "",
         "holdUntilEpoch": null,
@@ -99,6 +100,7 @@
         "availableCount": 1,
         "expiresAtEpoch": 1790726400,
         "expiresInSeconds": 1713600,
+        "expiries": [],
         "redeemable": false,
         "hold": "",
         "holdUntilEpoch": null,
@@ -243,6 +245,7 @@
         "availableCount": 2,
         "expiresAtEpoch": 1789171200,
         "expiresInSeconds": 158400,
+        "expiries": [],
         "redeemable": false,
         "hold": "cooldown",
         "holdUntilEpoch": 1789020000,
@@ -353,9 +356,19 @@
         "live": true
       },
       "resetCredits": {
-        "availableCount": 1,
-        "expiresAtEpoch": null,
-        "expiresInSeconds": null,
+        "availableCount": 3,
+        "expiresAtEpoch": 1789714800,
+        "expiresInSeconds": 702000,
+        "expiries": [
+          {
+            "expiresAtEpoch": 1789714800,
+            "expiresInSeconds": 702000
+          },
+          {
+            "expiresAtEpoch": 1790699400,
+            "expiresInSeconds": 1686600
+          }
+        ],
         "redeemable": true,
         "hold": "",
         "holdUntilEpoch": null,

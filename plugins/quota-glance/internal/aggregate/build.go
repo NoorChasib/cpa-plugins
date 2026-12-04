@@ -649,9 +649,9 @@ func resetCreditsOf(r record, redeemable bool, now time.Time) *ResetCredits {
 	credits := &ResetCredits{
 		AvailableCount: source.AvailableCount,
 		Redeemable:     offered,
+		Expiries:       []ResetExpiry{},
 		Kinds:          []ResetKind{},
 	}
-	credits.ExpiresAtEpoch, credits.ExpiresInSeconds = expiryOf(source.SoonestExpiry, now)
 	credits.Hold, credits.HoldUntilEpoch = holdOf(source.Hold, source.HoldUntil, now)
 	if r.identity.Provider == "claude" {
 		// A Claude press names the kind it spends, so the buttons go on the
@@ -660,10 +660,79 @@ func resetCreditsOf(r record, redeemable bool, now time.Time) *ResetCredits {
 		// reset gets spent by someone who meant a Fable one. An account whose
 		// Quota Cache gave no kinds keeps its count with no button anywhere,
 		// until Quota Cache is updated and can say which kind each one is.
+		//
+		// Its dates are on the kinds too, which is where a client lists them,
+		// so Expiries stays empty whatever the snapshot carried.
 		credits.Redeemable = false
 		credits.Kinds = resetKindsOf(source.Kinds, offered, now)
 	}
+	live := -1
+	if r.identity.Provider != "claude" {
+		credits.Expiries, live = resetExpiriesOf(source.Expiries, source.AvailableCount, now)
+	}
+	// The account's soonest expiry is the list's first entry still ahead of the
+	// build whenever there is a list, so the two never disagree as built: the
+	// headline and the dropdown's first live row are the same credit, the one a
+	// Codex press is expected to spend. Entries before it lapsed after Quota
+	// Cache's poll, and are not a deadline still to meet, which is all the
+	// headline has ever reported. Without a list — Claude, an inventory not
+	// read, a Quota Cache older than 0.9.0 — it is Quota Cache's own soonest,
+	// as it always was.
+	if len(credits.Expiries) > 0 {
+		if live >= 0 {
+			first := credits.Expiries[live]
+			credits.ExpiresAtEpoch, credits.ExpiresInSeconds = &first.ExpiresAtEpoch, &first.ExpiresInSeconds
+		}
+	} else {
+		credits.ExpiresAtEpoch, credits.ExpiresInSeconds = expiryOf(source.SoonestExpiry, now)
+	}
 	return credits
+}
+
+// resetExpiriesOf dates each banked reset Quota Cache listed, soonest first,
+// keeping at most count of them, and is an empty slice rather than nil when
+// there are none. live is the index of the first entry still ahead of the
+// build, or -1 when every one has passed; it is judged on the instants, not
+// on the whole seconds, so a deadline under a second away is still live, as
+// expiryOf has always held it.
+//
+// Every date Quota Cache listed was ahead of its poll. One that has passed
+// since is kept, with its seconds counted below zero, because the count beside
+// it was read at that same poll and still includes the credit: dropping its
+// date would leave a reset in the count with no date beside it, which the page
+// can only call undated, when the truth is that it has lapsed. The page says
+// "expired" for it until the next poll takes it out of the count too.
+//
+// The list is sorted here although Quota Cache publishes it sorted, because
+// its first live entry is what the page heads the account with and what a
+// press spends, and an order this build only assumed would let one snapshot
+// written by hand, or by a later Quota Cache, put the wrong credit there. Two
+// credits lapsing at the same instant stay two entries: each is a reset the
+// account holds.
+//
+// The trim is to the count because the count is what the page says the
+// account holds, and a list longer than it would contradict the row it hangs
+// from. Quota Cache reads the count from the usage response and the dates from
+// the credit inventory straight after it, so more dates than the count means a
+// credit arrived between the two reads; the soonest are kept, since those lapse
+// first and a press spends them first, and the next poll counts the newcomer.
+// Fewer dates than the count is left as it is: a credit the inventory did not
+// date, or one spent in between, and the client shows the remainder as undated
+// rather than inventing a deadline for it.
+func resetExpiriesOf(source []time.Time, count int, now time.Time) (expiries []ResetExpiry, live int) {
+	sorted := slices.Clone(source)
+	slices.SortFunc(sorted, time.Time.Compare)
+	if len(sorted) > count {
+		sorted = sorted[:max(count, 0)]
+	}
+	expiries, live = make([]ResetExpiry, 0, len(sorted)), -1
+	for i, at := range sorted {
+		if live < 0 && at.After(now) {
+			live = i
+		}
+		expiries = append(expiries, resetExpiryOf(at, now))
+	}
+	return expiries, live
 }
 
 // resetKindsOf carries Quota Cache's per-kind breakdown onto the credential:
@@ -713,8 +782,24 @@ func expiryOf(at *time.Time, now time.Time) (*int64, *int64) {
 	if at == nil || !at.After(now) {
 		return nil, nil
 	}
-	epoch, seconds := at.Unix(), int64(at.Sub(now)/time.Second)
-	return &epoch, &seconds
+	one := resetExpiryOf(*at, now)
+	return &one.ExpiresAtEpoch, &one.ExpiresInSeconds
+}
+
+// resetExpiryOf is the arithmetic expiryOf does, so that a list of expiries
+// and the soonest one beside it are counted down by the same rule: whole
+// seconds from the build, rounded down. For an instant ahead of the build that
+// is the truncation it always was; for one behind it, which only a list keeps,
+// rounding down means a deadline that has passed never reads above zero. One
+// that lapses in the build's own second reads zero, and is not live: liveness
+// is judged on the instants (resetExpiriesOf), never on this figure.
+func resetExpiryOf(at, now time.Time) ResetExpiry {
+	left := at.Sub(now)
+	seconds := int64(left / time.Second)
+	if left < 0 && left%time.Second != 0 {
+		seconds--
+	}
+	return ResetExpiry{ExpiresAtEpoch: at.Unix(), ExpiresInSeconds: seconds}
 }
 
 // redeemableProvider reports whether this plugin knows how to spend a banked

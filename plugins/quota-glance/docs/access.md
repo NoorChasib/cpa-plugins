@@ -60,7 +60,7 @@ timer, costs the whole address its management access in about five minutes.
 | --- | --- | --- |
 | `quota-glance.token` | local storage | The dashboard password. Written when you sign in or open a `?token=` link (which is then taken out of the address bar), removed by **Sign out**. |
 | `quota-glance.console-refused` | local storage | The console latch, below. |
-| `quota-glance.opened` | local storage | Which cards you opened; every card starts shut. Not a credential. The older `quota-glance.collapsed` entry is removed on first load. |
+| `quota-glance.opened` | local storage | Which cards you opened, and which Codex accounts' lists of banked resets (kept by credential id, usually the auth file's name); every card and list starts shut. Not a credential. The older `quota-glance.collapsed` entry is removed on first load. |
 | — | this document's memory | The password the plugin refused, the ids of presses whose answer never arrived, and any console key whose last request got no answer at all. A reload forgets all three. |
 
 The page reads the console's own entries — `cli-proxy-auth`, and the legacy

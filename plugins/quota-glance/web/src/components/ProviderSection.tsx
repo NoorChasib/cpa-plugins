@@ -65,7 +65,8 @@ export function ProviderSection({
 
   // Read once at mount rather than per render: this is a preference the reader
   // sets here, so storage is the record and this is the working copy. Every
-  // card starts shut; these are the ones the reader opened.
+  // card starts shut, and every Codex account's list of banked resets; these
+  // are the ones the reader opened.
   const [opened, setOpenedKeys] = useState(openedKeys)
   const fold = (name: string) => {
     const key = cardKey(provider.id, name)
@@ -110,7 +111,7 @@ export function ProviderSection({
         <SoloAccount credential={held[0]!} title={provider.title} />
       ) : null}
 
-      <BankedResetsCard state={resets} names={names} />
+      <BankedResetsCard state={resets} names={names} fold={fold} />
     </section>
   )
 }
