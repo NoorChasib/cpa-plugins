@@ -35,8 +35,11 @@ type Observation struct {
 	// so a fetcher that did not read them cannot erase what an earlier read
 	// learned.
 	AccountDetails *client.AccountDetails
-	RequestSent    bool
-	HTTPStatus     int
+	// OpenAICosts replaces the entry's on success, as Quota does, and is nil
+	// for every provider but openai-costs.
+	OpenAICosts *client.OpenAICostReport
+	RequestSent bool
+	HTTPStatus  int
 }
 
 // Fetcher performs one poll. known is the account details the snapshot already
@@ -289,7 +292,8 @@ func (c *Cache) Step(ctx context.Context, now time.Time) (result error) {
 	}
 	active := map[string]Account{}
 	for _, a := range accounts {
-		if a.AuthIndex != "" && (a.Provider == "claude" || a.Provider == "codex" || a.Provider == "xai" || a.Provider == "openrouter" || a.Provider == client.ProviderAnthropicAPI) {
+		if a.AuthIndex != "" && (a.Provider == "claude" || a.Provider == "codex" || a.Provider == "xai" || a.Provider == "openrouter" ||
+			a.Provider == client.ProviderOpenAICosts || a.Provider == client.ProviderAnthropicAPI) {
 			active[client.Key(a.Provider, a.AuthIndex)] = a
 		}
 	}
@@ -427,6 +431,7 @@ func (c *Cache) Step(ctx context.Context, now time.Time) (result error) {
 			c.data.Totals.Successes++
 			entry.Percent, entry.ResetAt, entry.ObservedAt = observation.Percent, observation.ResetAt, observation.ObservedAt
 			entry.Quota = observation.Quota
+			entry.OpenAICosts = observation.OpenAICosts
 			// One observation replaces the previous one wholesale, so a window
 			// the latest response stopped reporting disappears rather than
 			// lingering as stale data under a fresh timestamp.

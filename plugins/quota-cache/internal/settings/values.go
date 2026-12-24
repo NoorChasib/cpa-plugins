@@ -6,9 +6,11 @@
 //
 // The OpenAI API credit's monthly amounts, refill dates and API Platform
 // readings live in snapshot.openai-settings.json, in the same schema with
-// OpenAI's account ids and organizations and never a renewal date. A
-// Provider says which file a function reads: every function without For in
-// its name reads Claude's.
+// OpenAI's account ids and organizations and never a renewal date, and the
+// Google Cloud credit's monthly amounts, grant dates and AI Studio readings in
+// snapshot.google-settings.json, with Google's account ids and billing
+// accounts. A Provider says which file a function reads: every function
+// without For in its name reads Claude's.
 //
 // Loading checks shape only. A value that was valid when it was saved stays
 // loadable however old it gets: a reading taken before the last refill, or for
@@ -54,11 +56,12 @@ type Values struct {
 	// 0 without a file.
 	Revision uint64
 	// APICredits is keyed by the anthropic-api account id, "org-" and 12 hex
-	// digits, or in the OpenAI file by the OpenAI account id, "oai-" and 12
+	// digits, in the OpenAI file by the OpenAI account id, "oai-" and 12 hex
+	// digits, and in the Google file by the Google account id, "gcb-" and 12
 	// hex digits.
 	APICredits map[string]APICredit
 	// Renewals is keyed by a Claude credential's CPA auth index, 16 hex
-	// digits. It is always empty in the OpenAI file.
+	// digits. It is always empty in the OpenAI and Google files.
 	Renewals map[string]Renewal
 	// Unreadable is set when the settings file exists but failed a shape rule.
 	// Nothing in it applies, the maps are empty, and nothing may be saved
@@ -66,8 +69,10 @@ type Values struct {
 	Unreadable bool
 }
 
-// APICredit is the page's values for one Console organization, or one OpenAI
-// API organization in the OpenAI file. An empty string is a value not set.
+// APICredit is the page's values for one Console organization, one OpenAI
+// API organization in the OpenAI file, or one Cloud Billing account in the
+// Google file, whose Renews is its grant date. An empty string is a value not
+// set.
 type APICredit struct {
 	MonthlyUSD string
 	// Renews is a date, "2026-10-29".
@@ -77,8 +82,8 @@ type APICredit struct {
 	UpdatedAt time.Time
 }
 
-// Reading is what Console, or API Platform for an OpenAI organization, showed
-// as left of the credit, and when.
+// Reading is what Console, or API Platform for an OpenAI organization, or AI
+// Studio for a Google billing account, showed as left of the credit, and when.
 type Reading struct {
 	RemainingUSD string
 	At           time.Time
@@ -87,8 +92,11 @@ type Reading struct {
 	// was saved. A reading for another organization is never used.
 	OrganizationID string
 	// Baseline is the meter's usage from 00:00 UTC of the reading's day to the
-	// start of its hour, taken when it was saved. What the organization spent
-	// since the reading is its daily usage from that day, less this.
+	// start of its hour, taken when it was saved, for a Google billing account
+	// its credentials' merged. A reading saved within five minutes of being
+	// taken has the usage of its hour until the save in it too. What the
+	// organization spent since the reading is its daily usage from that day,
+	// less this.
 	Baseline Baseline
 }
 
@@ -96,8 +104,10 @@ type Reading struct {
 // it is priced by the same function as the meter it is subtracted from.
 type Baseline struct {
 	DayStart time.Time
-	Until    time.Time
-	Usage    []client.MeterUsage
+	// Until is the start of the reading's hour, whether or not Usage has that
+	// hour's usage too.
+	Until time.Time
+	Usage []client.MeterUsage
 }
 
 // Renewal is a Claude subscription's renewal date as the operator set it.

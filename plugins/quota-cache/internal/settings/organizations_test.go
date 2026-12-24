@@ -281,8 +281,8 @@ func TestOrganizationsBatchRevisions(t *testing.T) {
 		t.Fatalf("rename: %+v, %v", result, err)
 	}
 	o := s.Current()
-	if o.Revision != orgFirst+1 || o.Items[0] != (Organization{Label: "One", OrganizationID: orgOne, Rev: orgFirst + 1, UpdatedAt: later}) ||
-		o.Items[1] != (Organization{Label: "two", OrganizationID: orgTwo, Rev: orgFirst, UpdatedAt: orgNow}) {
+	if o.Revision != orgFirst+1 || !reflect.DeepEqual(o.Items[0], Organization{Label: "One", OrganizationID: orgOne, Rev: orgFirst + 1, UpdatedAt: later}) ||
+		!reflect.DeepEqual(o.Items[1], Organization{Label: "two", OrganizationID: orgTwo, Rev: orgFirst, UpdatedAt: orgNow}) {
 		t.Fatalf("after rename: %+v", o)
 	}
 	result, err = s.Apply(OrganizationsBatch{BaseRevision: orgRev(1), Ops: []OrganizationOp{removeOp(orgOne), addOp("three", orgThree)}}, later.Add(time.Minute))
@@ -290,7 +290,7 @@ func TestOrganizationsBatchRevisions(t *testing.T) {
 		t.Fatalf("remove: %+v, %v", result, err)
 	}
 	o = s.Current()
-	if o.Revision != orgFirst+2 || len(o.Items) != 2 || o.Items[0].OrganizationID != orgTwo || o.Items[1] != (Organization{Label: "three", OrganizationID: orgThree, Rev: orgFirst + 2, UpdatedAt: later.Add(time.Minute)}) {
+	if o.Revision != orgFirst+2 || len(o.Items) != 2 || o.Items[0].OrganizationID != orgTwo || !reflect.DeepEqual(o.Items[1], Organization{Label: "three", OrganizationID: orgThree, Rev: orgFirst + 2, UpdatedAt: later.Add(time.Minute)}) {
 		t.Fatalf("after remove: %+v", o)
 	}
 	if again := OpenOrganizations(snapshotIn(filepath.Dir(s.Path()))).Current(); !reflect.DeepEqual(again, o) {

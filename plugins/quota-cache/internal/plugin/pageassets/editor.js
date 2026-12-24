@@ -1,10 +1,12 @@
 (function (page) {
   'use strict';
   // The editor: the Organizations, Claude API credits and Claude renewal dates
-  // cards, and the OpenAI organizations and OpenAI API credits cards, which
-  // are the first two again for the OpenAI API credit: each API credit is a
-  // lane of two cards, drawn and saved by the same code in its provider's
-  // words (PROVIDERS). It is embedded after app.js in the page's one script
+  // cards, the OpenAI organizations and OpenAI API credits cards, which are
+  // the first two again for the OpenAI API credit, and the Google billing
+  // accounts and Google Cloud credits cards, the same two for the Google
+  // Cloud credit, whose billing accounts also list their keys: each API
+  // credit is a lane of two cards, drawn and saved by the same code in its
+  // provider's words (PROVIDERS). It is embedded after app.js in the page's one script
   // element and reads the session, refusal and decoding rules from app.js's
   // namespace, so a save follows exactly the rules a status read does:
   //
@@ -120,14 +122,18 @@
     if (thisOne <= at) return {start: thisOne, end: refillIn(year, month + 1, day)};
     return {start: refillIn(year, month - 1, day), end: thisOne};
   }
-  const cycleText = cycle => 'this cycle ' + utcDay(cycle.start) + ' – ' + utcDay(cycle.end);
+  // The cycle a refill date gives, under the field being edited. A stacking
+  // credit (Google's) has no cycle that ends: its grant date gives the last
+  // grant and the next.
+  const cycleText = (cycle, stacking = false) => (stacking ? 'last grant ' + utcDay(cycle.start) + ' · next ' + utcDay(cycle.end) : 'this cycle ' + utcDay(cycle.start) + ' – ' + utcDay(cycle.end));
   // What a refill date means, under the field being edited; days 29 to 31
-  // say what happens in a shorter month.
-  function refillRule(renews) {
+  // say what happens in a shorter month. verb is what happens on the day:
+  // Refills, or Grants arrive for a stacking credit.
+  function refillRule(renews, verb = 'Refills') {
     const date = readDate(renews);
     if (date.kind !== 'ok') return null;
     const day = Number(date.value.slice(8, 10));
-    return day >= 29 ? 'Refills on the ' + ordinal(day) + ', or on the last day of shorter months.' : 'Refills on the ' + ordinal(day) + ' of every month at 00:00 UTC';
+    return day >= 29 ? verb + ' on the ' + ordinal(day) + ', or on the last day of shorter months.' : verb + ' on the ' + ordinal(day) + ' of every month at 00:00 UTC';
   }
 
   // ---------------------------------------------------------------------------
@@ -156,6 +162,13 @@
     const at = new Date(epoch * 1000);
     const pad = n => String(n).padStart(2, '0');
     return at.getFullYear() + '-' + pad(at.getMonth() + 1) + '-' + pad(at.getDate()) + 'T' + pad(at.getHours()) + ':' + pad(at.getMinutes());
+  }
+  // When a reading entered now was taken: to the minute, or to the second when
+  // the stored reading is of this very minute, so the same amount again is a
+  // new reading and not the stored one sent back.
+  function newReadingAt(stored, now) {
+    const minute = localInputValue(now);
+    return stored && localInstant(minute) === stored.atEpoch ? minute + ':' + String(Math.floor(now) % 60).padStart(2, '0') : minute;
   }
   // An instant as the plugin takes one: RFC 3339 in UTC, whole seconds.
   const rfc3339 = epoch => new Date(Math.floor(epoch) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -211,7 +224,9 @@
   // ({kind: 'set', amount, at}). renews is the refill date the batch makes
   // effective for the row, which is what the plugin checks a new reading
   // against; now is the page's clock; words, when given, say where the amount
-  // is read (CONSOLE_WORDS).
+  // is read (CONSOLE_WORDS). A stacking credit's words (Google's) say so: its
+  // reading is never before a refill, since every later grant is added to it
+  // (settings.Batch.Check), but one taken on a grant day is still flagged.
   function readingField(settings, edit, context) {
     const words = context.words || CONSOLE_WORDS;
     const stored = settings.reading || null;
@@ -234,7 +249,7 @@
     if (at === null) state.atError = 'Enter a full date and time.';
     else if (same) state.atError = null;
     else if (at < context.now - READING_MAX_AGE || at > context.now + READING_MAX_AHEAD) state.atError = READING_TIME_MESSAGE;
-    else if (cycle !== null && at < cycle.start) state.atError = beforeRefillMessage(cycle.start);
+    else if (cycle !== null && at < cycle.start && words.stacking !== true) state.atError = beforeRefillMessage(cycle.start);
     state.at = at;
     state.onRefillDay = at !== null && cycle !== null && at >= cycle.start && at < cycle.start + 86400;
     state.desired = desired || sent;
@@ -297,9 +312,11 @@
   }
   // The API credit card's Save: every changed editable row, in account order,
   // each with its full desired state, then each orphan marked for removal
-  // with every value null. kind is the batch's: apiCredits, or
-  // openaiApiCredits for the OpenAI API credit card.
-  function creditPlan(accounts, draft, now, settingsOf, limits, kind = 'apiCredits') {
+  // with every value null. kind is the batch's: apiCredits,
+  // openaiApiCredits for the OpenAI API credit card, or googleCloudCredits
+  // for the Google Cloud credit card, whose words say its reading is never
+  // before a refill.
+  function creditPlan(accounts, draft, now, settingsOf, limits, kind = 'apiCredits', words) {
     const items = [];
     let changes = 0;
     let errors = 0;
@@ -308,7 +325,7 @@
       const edit = draft.rows[account.id];
       const settings = settingsOf(account);
       if (edit === undefined || !settings.editable) continue;
-      const row = creditRow(settings, edit, now);
+      const row = creditRow(settings, edit, now, words);
       changes += row.changes;
       errors += row.errors;
       unsaved += row.unsaved;
@@ -455,6 +472,35 @@
     const value = String(input).trim();
     return OPENAI_ORGANIZATION.test(value) ? value : null;
   }
+  // client.NormalizeGoogleBillingAccount, ported: a Cloud Billing account
+  // ID, trimmed of what strings.TrimSpace trims (Unicode's White_Space, which
+  // String.prototype.trim does not quite match) and upper-cased a character
+  // at a time, as strings.ToUpper does, so ß stays ß rather than becoming
+  // SS; then three groups of six letters or digits joined by dashes, 18
+  // characters in all, as Google writes 010101-F0FFF0-10XX01. Null for
+  // anything else, a billingAccounts/ resource name included.
+  const GO_SPACE = /^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+  const GOOGLE_BILLING_ACCOUNT = /^[0-9A-Z]{6}-[0-9A-Z]{6}-[0-9A-Z]{6}$/;
+  function normalizeGoogleBillingAccount(input) {
+    const value = [...String(input).replace(GO_SPACE, '')].map(c => { const upper = c.toUpperCase(); return [...upper].length === 1 ? upper : c; }).join('');
+    return GOOGLE_BILLING_ACCOUNT.test(value) ? value : null;
+  }
+  // client.ValidGoogleCredential: CPA's auth index, 16 lower-case hex digits,
+  // the only name the Google meter has for a Gemini API key or a Vertex
+  // credential. The page calls them keys.
+  const GOOGLE_CREDENTIAL = /^[0-9a-f]{16}$/;
+  const validGoogleCredential = id => typeof id === 'string' && GOOGLE_CREDENTIAL.test(id);
+  // client.MaxGoogleCredentials: the most keys the billing accounts list,
+  // across all of them.
+  const MAX_GOOGLE_CREDENTIALS = 16;
+  const tooManyCredentials = max => max + ' keys at most across every billing account. Take one off before assigning another.';
+  const INVALID_CREDENTIAL_MESSAGE = 'This is not a key Quota Cache counts: its CPA auth index must be 16 lower-case hex digits.';
+  const DUPLICATE_CREDENTIAL_MESSAGE = 'This key is already assigned to another billing account. Remove it from that one too, and Save moves it here.';
+  // What becomes of a key a save leaves on no billing account: the Google
+  // meter forgets it as a key seen, and notes it again at its next request.
+  const KEY_LEFT_UNASSIGNED = 'A key saved on no billing account is not counted, and is listed under Seen in traffic again only after its next request through CPA.';
+  // A billing account's keys as the status lists them: its credentials.
+  const keysOf = item => (isObject(item) && Array.isArray(item.credentials) ? item.credentials.filter(key => typeof key === 'string') : []);
   // settings.ValidOrganizationLabel: 1 to 64 characters, no surrounding
   // spaces, each one printable (a letter, mark, number, punctuation, symbol
   // or the plain space; unicode.IsPrint).
@@ -472,6 +518,80 @@
   const CLAUDE_RULES = Object.freeze({kind: 'organizations', normalize: normalizeOrganizationID, idMessage: ORGANIZATION_ID_MESSAGE});
   const OPENAI_RULES = Object.freeze({kind: 'openaiOrganizations', normalize: normalizeOpenAIOrganization,
     idMessage: 'Enter the organization as OpenAI’s responses name it: 1 to 64 letters, digits, dots, underscores or dashes, such as user-… for a personal organization.'});
+  // Google's billing accounts also list their keys (credentials), and name
+  // what they refuse as billing accounts.
+  const GOOGLE_RULES = Object.freeze({kind: 'googleOrganizations', normalize: normalizeGoogleBillingAccount, credentials: true, maxCredentials: MAX_GOOGLE_CREDENTIALS,
+    idMessage: 'Enter the billing account ID as the Google Cloud console shows it: 18 letters and digits in three groups of six, like 010101-F0FFF0-10XX01.',
+    duplicateMessage: 'This billing account is already listed.', duplicateLabelMessage: 'Another billing account already has this label.',
+    tooMany: max => max + ' billing accounts at most. Remove one before adding another.'});
+
+  // The keys a Google organizations draft frees, in list order: each key a
+  // billing account it keeps lists and it takes off, and each key of a
+  // billing account it removes, as {key, from, removing}, from being the
+  // item. The plugin applies a batch's ops in order, so a freed key can be
+  // assigned to another billing account in the same save (credentialPlan).
+  // Saved unassigned, a key leaves every list, and the Google meter lists it
+  // under Seen in traffic again only once it carries another request.
+  function freedKeys(items, draft) {
+    const unassign = isObject(draft.unassign) ? draft.unassign : {};
+    return items.filter(isObject).flatMap(item => {
+      const removing = draft.remove[item.id] === true;
+      const off = isObject(unassign[item.id]) ? unassign[item.id] : {};
+      return keysOf(item).filter(key => removing || off[key] === true).map(key => ({key, from: item, removing}));
+    });
+  }
+  // The keys a Google organizations draft assigns and takes off, judged
+  // against items, the list it was made against: {ops, changes, errors,
+  // add}. add is the keys the add row takes. A key assigned to an account
+  // the draft removes is no change. A key an account the draft keeps still
+  // lists cannot be assigned; one the draft frees can (freedKeys).
+  //
+  // The plugin judges each op against the list the ops before it left, a
+  // key on one account at most and max keys in all after each op, so the
+  // ops come in two runs, after the removes, which free their accounts'
+  // keys: first each account that takes keys off, with the keys it keeps,
+  // then each account that takes keys on, with its whole new list. Each list
+  // is sorted as the plugin keeps it. Every key leaves before it joins, even
+  // when two accounts swap keys, and the total only falls, then only rises
+  // to what the draft ends with. An account that does both has an op in
+  // each run.
+  function credentialPlan(items, draft, max) {
+    const assign = isObject(draft.assign) ? draft.assign : {};
+    const unassign = isObject(draft.unassign) ? draft.unassign : {};
+    const errors = {};
+    const kept = items.filter(item => draft.remove[item.id] !== true);
+    const freed = new Set(freedKeys(items, draft).map(one => one.key));
+    const held = new Set(kept.flatMap(keysOf).filter(key => !freed.has(key)));
+    const assigned = to => Object.keys(assign).filter(key => assign[key] === to);
+    const judge = (keys, at) => {
+      for (const key of keys) {
+        if (!validGoogleCredential(key)) errors[at] = INVALID_CREDENTIAL_MESSAGE;
+        else if (held.has(key)) errors[at] = DUPLICATE_CREDENTIAL_MESSAGE;
+      }
+    };
+    const leaving = [];
+    const joining = [];
+    let changes = 0;
+    let total = 0;
+    for (const item of kept) {
+      const before = keysOf(item);
+      const off = isObject(unassign[item.id]) ? unassign[item.id] : {};
+      const staying = before.filter(key => off[key] !== true);
+      const on = assigned(item.id).filter(key => !before.includes(key));
+      judge(on, item.id + ':credentials');
+      const after = staying.concat(on).sort();
+      changes += before.length - staying.length + on.length;
+      total += after.length;
+      if (staying.length < before.length) leaving.push({op: 'credentials', id: item.id, credentials: staying.slice().sort()});
+      if (on.length > 0) joining.push({op: 'credentials', id: item.id, credentials: after});
+    }
+    const add = assigned('add').sort();
+    judge(add, 'add:credentials');
+    changes += add.length;
+    total += add.length;
+    if (total > max) errors.credentials = tooManyCredentials(max);
+    return {ops: leaving.concat(joining), changes, errors, add};
+  }
 
   // An organizations draft: {rename: {id: label typed}, remove: {id: true},
   // add: {label, organizationId}}. Its Save is one batch whose ops the plugin
@@ -480,13 +600,22 @@
   // plugin judges them. errors are keyed "<id>:label", "add:label",
   // "add:organizationId" and "add:". refs[i] names the row and field of op i,
   // so a refusal the plugin names by op index lands under its field. rules
-  // are the provider's (CLAUDE_RULES, OPENAI_RULES).
+  // are the provider's (CLAUDE_RULES, OPENAI_RULES, GOOGLE_RULES).
+  //
+  // A Google draft also has assign: {key: account id, or "add" for the
+  // account on the add row}, for keys seen in traffic and keys it frees
+  // (freedKeys), and unassign: {account id: {key: true}}, for keys an
+  // account lists. Their credentials ops come after the renames
+  // (credentialPlan), and the add carries the keys assigned to it; their
+  // errors are keyed "<id>:credentials", "add:credentials" and "credentials"
+  // for the total.
   const emptyOrganizationsDraft = () => ({rename: {}, remove: {}, add: {label: '', organizationId: ''}});
   function organizationsPlan(items, draft, revision, limits, rules = CLAUDE_RULES) {
     const ops = [];
     const refs = [];
     const errors = {};
     let changes = 0;
+    const duplicateLabel = rules.duplicateLabelMessage || DUPLICATE_LABEL_MESSAGE;
     let list = items.map(item => ({id: item.id, label: item.label, organizationId: item.organization_id}));
     for (const item of items) {
       if (!draft.remove[item.id]) continue;
@@ -501,25 +630,36 @@
       if (label === item.label) continue;
       changes++;
       if (!validOrganizationLabel(label)) { errors[item.id + ':label'] = LABEL_MESSAGE; continue; }
-      if (list.some(one => one.id !== item.id && sameLabel(one.label, label))) { errors[item.id + ':label'] = DUPLICATE_LABEL_MESSAGE; continue; }
+      if (list.some(one => one.id !== item.id && sameLabel(one.label, label))) { errors[item.id + ':label'] = duplicateLabel; continue; }
       list = list.map(one => (one.id === item.id ? Object.assign({}, one, {label}) : one));
       ops.push({op: 'rename', id: item.id, label});
       refs.push({row: item.id, field: 'label'});
     }
+    const keys = rules.credentials === true ? credentialPlan(items, draft, rules.maxCredentials) : null;
+    if (keys) {
+      changes += keys.changes;
+      Object.assign(errors, keys.errors);
+      for (const op of keys.ops) {
+        ops.push(op);
+        refs.push({row: op.id, field: 'credentials'});
+      }
+    }
     const addLabel = draft.add.label.trim();
     const typedID = draft.add.organizationId;
     let normalized = null;
-    if (addLabel !== '' || typedID.trim() !== '') {
+    if (addLabel !== '' || typedID.trim() !== '' || (keys && keys.add.length > 0)) {
       changes++;
       normalized = rules.normalize(typedID);
       if (!validOrganizationLabel(addLabel)) errors['add:label'] = LABEL_MESSAGE;
-      else if (list.some(one => sameLabel(one.label, addLabel))) errors['add:label'] = DUPLICATE_LABEL_MESSAGE;
+      else if (list.some(one => sameLabel(one.label, addLabel))) errors['add:label'] = duplicateLabel;
       if (normalized === null) errors['add:organizationId'] = rules.idMessage;
-      else if (list.some(one => one.organizationId === normalized)) errors['add:organizationId'] = DUPLICATE_ORGANIZATION_MESSAGE;
+      else if (list.some(one => one.organizationId === normalized)) errors['add:organizationId'] = rules.duplicateMessage || DUPLICATE_ORGANIZATION_MESSAGE;
       if (errors['add:label'] === undefined && errors['add:organizationId'] === undefined) {
-        if (list.length >= limits.maxItems) errors['add:'] = tooManyOrganizations(limits.maxItems);
+        if (list.length >= limits.maxItems) errors['add:'] = (rules.tooMany || tooManyOrganizations)(limits.maxItems);
         else {
-          ops.push({op: 'add', label: addLabel, organizationId: normalized});
+          const add = {op: 'add', label: addLabel, organizationId: normalized};
+          if (keys && keys.add.length > 0) add.credentials = keys.add;
+          ops.push(add);
           refs.push({row: 'add', field: 'label'});
         }
       }
@@ -535,11 +675,23 @@
   }
   // An organizations draft after a 409 conflict: the rows now are the
   // plugin's, so the renames and removals made against the old list go, and
-  // the unsaved add row stays.
-  const organizationsAfterConflict = draft => ({rename: {}, remove: {}, add: Object.assign({}, draft.add)});
+  // the unsaved add row stays. A Google draft keeps the keys seen in traffic
+  // assigned to its add row, and drops those assigned to or taken off a
+  // listed account, and those the draft freed from items, the old list
+  // (freedKeys), since what freed them is dropped.
+  function organizationsAfterConflict(draft, items = []) {
+    const next = {rename: {}, remove: {}, add: Object.assign({}, draft.add)};
+    const freed = new Set(freedKeys(items, draft).map(one => one.key));
+    if (isObject(draft.assign)) next.assign = Object.fromEntries(Object.entries(draft.assign).filter(([key, to]) => to === 'add' && !freed.has(key)));
+    if (isObject(draft.unassign)) next.unassign = {};
+    return next;
+  }
+  // Whether a Google draft assigns a key to item or takes one off it.
+  const keysEdited = (item, draft) => (isObject(draft.assign) && Object.values(draft.assign).includes(item.id)) ||
+    (isObject(draft.unassign) && isObject(draft.unassign[item.id]) && Object.values(draft.unassign[item.id]).includes(true));
   // The items of the list a draft was made against that it renames or
-  // removes.
-  const organizationEdits = (items, draft) => items.filter(item => draft.remove[item.id] === true || (draft.rename[item.id] !== undefined && draft.rename[item.id].trim() !== item.label));
+  // removes, or whose keys it changes.
+  const organizationEdits = (items, draft) => items.filter(item => draft.remove[item.id] === true || (draft.rename[item.id] !== undefined && draft.rename[item.id].trim() !== item.label) || keysEdited(item, draft));
   // The list an organizations draft keeps when a newer status is drawn while
   // the card is open: the list before, {revision, items}, or null. The file's
   // revision covers the whole list, so renames and removals made against one
@@ -556,11 +708,12 @@
   }
   // The foot after an organizations 409: the rows are the plugin's list now,
   // so the renames and removals made against the old one, named by the labels
-  // they were made against, were dropped.
-  function organizationsConflictText(labels) {
-    if (labels.length === 0) return ORGANIZATIONS_CONFLICT_FOOT;
+  // they were made against, were dropped. things names what the list holds:
+  // organizations, or Google's billing accounts.
+  function organizationsConflictText(labels, things = 'organizations') {
+    if (labels.length === 0) return ORGANIZATIONS_CONFLICT_FOOT.replace('the organizations', 'the ' + things);
     const one = labels.length === 1;
-    return 'Not saved. Another device changed the organizations first. The list now shows theirs, so your ' + (one ? 'change to ' : 'changes to ') + andList(labels) + (one ? ' was' : ' were') +
+    return 'Not saved. Another device changed the ' + things + ' first. The list now shows theirs, so your ' + (one ? 'change to ' : 'changes to ') + andList(labels) + (one ? ' was' : ' were') +
       ' dropped; check it, then make ' + (one ? 'it' : 'them') + ' again.';
   }
   // The question Remove asks. What was entered here for the organization
@@ -594,20 +747,26 @@
   // The API credit card's head while no organization is counted. It says to
   // set credits and dates only when every organization lacks one of them: one
   // waiting on the meter may have both, and its row says what it waits for.
-  function noneCountedText(accounts) {
+  // p, when given, is the provider whose words say it (PROVIDERS): Google's
+  // names billing accounts, and its remedy the AI Studio reading too.
+  function noneCountedText(accounts, p) {
     const lacks = account => {
       const issues = Array.isArray(account.dataIssues) ? account.dataIssues : [];
-      return account.state === 'needsSettings' || issues.includes('needsCredit') || issues.includes('needsRefillDate');
+      return account.state === 'needsSettings' || issues.includes('needsCredit') || issues.includes('needsRefillDate') || issues.includes('needsReading');
     };
-    const remedy = accounts.length > 0 && accounts.every(lacks) ? ': set each one’s monthly credit and refill date' : '';
-    return plural(accounts.length, 'organization', 'organizations') + ' · none counted yet' + remedy;
+    const remedy = accounts.length > 0 && accounts.every(lacks) ? (p ? p.noneCountedRemedy : ': set each one’s monthly credit and refill date') : '';
+    const noun = p ? p.noun : ['organization', 'organizations'];
+    return plural(accounts.length, noun[0], noun[1]) + ' · none counted yet' + remedy;
   }
 
   // ---------------------------------------------------------------------------
   // What came of a save
 
   const FIELD_CODES = new Set(['invalid_monthly_usd', 'invalid_renews', 'invalid_date', 'invalid_reading_amount', 'invalid_reading_time', 'reading_before_refill']);
-  const OPERATION_CODES = new Set(['invalid_label', 'duplicate_label', 'invalid_organization_id', 'duplicate_organization', 'too_many_organizations', 'unknown_id']);
+  // invalid_credentials and duplicate_credential are a Google billing
+  // account's alone, with field credentials.
+  const OPERATION_CODES = new Set(['invalid_label', 'duplicate_label', 'invalid_organization_id', 'duplicate_organization', 'too_many_organizations', 'unknown_id',
+    'invalid_credentials', 'duplicate_credential']);
   // Every code the save route answers with (settings_route.go).
   const PLUGIN_CODES = new Set([...FIELD_CODES, ...OPERATION_CODES, 'cache_stopped', 'cross_site', 'unsupported_media_type', 'invalid_request', 'settings_unavailable',
     'organizations_unavailable', 'not_editable', 'conflict', 'too_many_writes', 'settings_full', 'settings_unwritable']);
@@ -635,6 +794,9 @@
       case 'duplicate_organization': return DUPLICATE_ORGANIZATION_MESSAGE;
       case 'too_many_organizations': return tooManyOrganizations(16);
       case 'unknown_id': return 'This organization is no longer listed. Cancel, then select Refresh view to see the current list.';
+      // The plugin cannot say which of the two rules a key broke.
+      case 'invalid_credentials': return 'Quota Cache refused these keys: each must be a CPA auth index of 16 lower-case hex digits, and the billing accounts list 16 keys at most in all. Take one off before assigning another.';
+      case 'duplicate_credential': return 'A key belongs to one billing account at most, and one of these is already another billing account’s. Remove it from that one too, then save again.';
       default: return 'Check this value.';
     }
   }
@@ -762,9 +924,11 @@
   // state's own list while there is one, else the meter file's, which the
   // meter keeps while no organization is listed and the lane publishes
   // nothing. One already listed, as just after an add the state has not
-  // caught up with, is left out.
-  function seenInTraffic(state, meter, items) {
-    const listed = new Set((Array.isArray(items) ? items : []).filter(isObject).map(item => item.organization_id));
+  // caught up with, is left out. listedOf names what an item lists: its
+  // organization, or a Google billing account's keys, which the Google meter
+  // counts as its organizations.
+  function seenInTraffic(state, meter, items, listedOf = item => [item.organization_id]) {
+    const listed = new Set((Array.isArray(items) ? items : []).filter(isObject).flatMap(listedOf));
     const doc = isObject(state) && isObject(state.api_credits) ? state.api_credits : null;
     const seen = doc
       ? (Array.isArray(doc.unlinked) ? doc.unlinked : []).filter(one => isObject(one) && one.reason === 'notConfigured')
@@ -792,8 +956,31 @@
   // nowhere the operator can copy it from, so the card is where they find it.
   // Claude's meter panel lists its own. Claude's API credit card shows
   // whenever its editor does; OpenAI's only once it has something to show.
+  //
+  // Google's lane lists Cloud Billing accounts, each with the keys whose
+  // traffic it pays for, which the Google meter counts by CPA auth index: no
+  // response names a billing account, so its card offers the keys seen in
+  // traffic to assign. Its credit stacks (stacking): each month's grant is
+  // added to what is left, so its card says left of available and what the
+  // next grant adds, and its reading is never before a refill.
+  //
+  // ORGANIZATION_WORDS are the words Claude's and OpenAI's lanes share,
+  // which name organizations that refill each cycle.
+  const ORGANIZATION_WORDS = Object.freeze({
+    noun: Object.freeze(['organization', 'organizations']), aNoun: 'an organization', rowNoun: 'Organization',
+    orgsCounted: ' · their API credit is counted below',
+    addLabel: 'Add organization', addRowTitle: 'Add an organization', editLabel: 'Edit organizations',
+    labelHelp: 'Up to 64 characters, not used by another organization.',
+    removeNote: '', orgsUnreadable: organizationsUnreadableText,
+    unknownId: 'This organization is no longer listed. Cancel, then select Refresh view to see the current list.',
+    noneYet: 'No organizations yet', noneCountedRemedy: ': set each one’s monthly credit and refill date',
+    tooOld: 'over 31 days old; not used', notEditable: 'This organization cannot be edited here.', noReading: 'None this cycle',
+    refillNoun: 'refill date', refillLabel: 'Refills on, UTC', refillColumn: 'Refills (UTC)', refillVerb: 'Refills',
+    stacking: false,
+  });
   const PROVIDERS = Object.freeze({
     claude: Object.freeze({
+      ...ORGANIZATION_WORDS,
       stateKey: 'credit_state', editorKey: 'editor', meterKey: null,
       orgsSection: 'organizations', orgsHeading: 'Organizations',
       creditsSection: 'api-credits', creditsHeading: 'Claude API credits', creditsCardAlways: true,
@@ -830,6 +1017,7 @@
       statusLink: 'Enter Console reading',
     }),
     openai: Object.freeze({
+      ...ORGANIZATION_WORDS,
       stateKey: 'openai_credits', editorKey: 'openai_editor', meterKey: 'openai_meter',
       orgsSection: 'openai-organizations', orgsHeading: 'OpenAI organizations',
       creditsSection: 'openai-api-credits', creditsHeading: 'OpenAI API credits', creditsCardAlways: false,
@@ -868,17 +1056,171 @@
       refillHelp: 'The day your ChatGPT subscription renews; only the day of the month is used.',
       creditsEditHelp: 'A refill date repeats on that day every month, at 00:00 UTC. Labels and organizations are edited under OpenAI organizations.',
       creditsFootIntro: 'You set monthly credits, refill dates and API Platform readings here, and organizations above. ',
-      creditsFoot: pricedOn => 'Spend is metered from openai-compatibility traffic and priced at OpenAI’s list prices' + (pricedOn ? ' of ' + pricedOn : '') +
-        ' (Standard, Flex, Fast and Ultrafast; long context over 272K input tokens). Built-in tool calls, storage and the 10% regional-processing uplift are not counted; complimentary data-sharing tokens are counted as if billed. ' +
+      // Where OpenAI's cost report gives an organization's settled days, the
+      // last of them through (a UTC day), they are its figure and every
+      // other day is metered: those after, and those before a day the report
+      // lacks. covers names the organizations it covers when the card lists
+      // others, whose spend is all metered. What the meter leaves out is in
+      // the report, so it is then said of the metered part.
+      creditsFoot: (pricedOn, through, covers) => (!through ? 'Spend'
+        : (covers ? 'For ' + covers + ', spend' : 'Spend') + ' on the days OpenAI’s cost report covers, through ' + through + ' (UTC), is its figure; all other spend') +
+        ' is metered from openai-compatibility traffic and priced at OpenAI’s list prices' + (pricedOn ? ' of ' + pricedOn : '') +
+        ' (Standard, Flex, Fast and Ultrafast; long context over 272K input tokens). ' + (through ? 'In the metered part, built-in' : 'Built-in') + ' tool calls, storage and the 10% regional-processing uplift are not counted; complimentary data-sharing tokens are counted as if billed. ' +
         'Quota Glance 0.11.0 or newer shows these figures; Reset Priority does not route on them.',
       creditsSaved: '. Quota Glance 0.11.0 or newer shows them from its next read of the cache.',
       statusLink: 'Enter API Platform reading',
     }),
+    google: Object.freeze({
+      stateKey: 'google_credits', editorKey: 'google_editor', meterKey: 'google_meter',
+      orgsSection: 'google-billing-accounts', orgsHeading: 'Google billing accounts',
+      creditsSection: 'google-cloud-credits', creditsHeading: 'Google Cloud credits', creditsCardAlways: false,
+      ids: Object.freeze({org: 'qc-gcb-org', credit: 'qc-gcb-credit', reading: 'qc-gcb-reading-'}),
+      rules: GOOGLE_RULES, creditsKind: 'googleCloudCredits',
+      files: Object.freeze({organizations: '.google-organizations.json', settings: '.google-settings.json'}),
+      noun: Object.freeze(['billing account', 'billing accounts']), aNoun: 'a billing account', rowNoun: 'Billing account',
+      orgNoun: Object.freeze(['Cloud Billing account', 'Cloud Billing accounts']),
+      orgsLabel: 'Google Cloud Billing accounts',
+      orgsHint: 'Cloud Billing accounts whose Google Cloud credit Quota Cache counts, each with its keys',
+      orgsCounted: ' · their Google Cloud credit is counted below',
+      idLabel: 'Billing account ID',
+      // 18 characters, shown whole.
+      shortId: id => id,
+      idHelp: () => 'From the Google Cloud console → Billing → My Billing Accounts: 18 characters, like 010101-F0FFF0-10XX01, in any case. It is not a secret.',
+      idWarning: () => null,
+      addLabel: 'Add billing account', addRowTitle: 'Add a billing account', editLabel: 'Edit billing accounts',
+      labelHelp: 'Up to 64 characters, not used by another billing account.',
+      orgsEmpty: Object.freeze([
+        'No Google billing accounts yet. Add the Cloud Billing account your Google AI plan’s monthly credit is applied to, then assign it the Gemini API keys whose projects bill to it.',
+        'Each key is listed below under Seen in traffic, by its CPA auth index, once it has carried a request through CPA. A key is counted from when it is assigned.',
+      ]),
+      orgsFoot: 'Assign each billing account the keys whose projects bill to it, under Seen in traffic; a key belongs to one billing account at most. Set each one’s monthly credit, grant date and AI Studio reading in Google Cloud credits below. ' +
+        'Renaming a billing account keeps its values and keys. Removing one keeps its values as an orphan you can clear there.',
+      orgsEditHelp: 'Save applies every change together, or none of them. A billing account ID cannot be changed: a different ID is a different billing account, so remove this one, add the other, and assign it the keys in the same save. ' +
+        'To move a key, remove it from one billing account and assign it to the other before saving, then enter a new AI Studio reading for both: a reading entered before a billing account’s keys changed is not used.',
+      sameOrganization: 'the same billing account ID',
+      removeNote: ' Assign its keys to another billing account before saving to keep counting them. ' + KEY_LEFT_UNASSIGNED,
+      orgsUnreadable: file => 'Quota Cache cannot read its Google organizations file, so no billing account is listed, no key is counted, and editing them here is unavailable. Fix the file’s owner or permissions, or move ' +
+        file + ' aside and add the billing accounts and their keys again. The page picks that up within a few seconds.',
+      unknownId: 'This billing account is no longer listed. Cancel, then select Refresh view to see the current list.',
+      orgsSaved: '. Google Cloud credits below lists them from the next view update.',
+      listedUnder: 'Google billing accounts',
+      noneYet: 'No billing accounts yet',
+      noneListed: 'No Google billing accounts yet. Add one under Google billing accounts above, then set its monthly credit, grant date and AI Studio reading here.',
+      noneReadable: 'No Google billing accounts are listed: Quota Cache cannot read its Google organizations file. Billing accounts can be added above once it can read that file again.',
+      noneCountedRemedy: ': set each one’s monthly credit and grant date, and enter an AI Studio reading',
+      creditsLabel: 'Google Cloud credits by billing account',
+      creditsFormLabel: 'Monthly credits, grant dates and AI Studio readings',
+      readingNoun: 'AI Studio reading', aReading: 'an AI Studio reading', readingLeft: 'Left in AI Studio',
+      readingHelp: 'From AI Studio → Billing: the promotional credit it says is left. Google’s credit carries over from month to month, so the estimate starts from a reading and adds each grant after it. ' +
+        'Enter US dollars: on a billing account in another currency, add up each grant’s Percentage remaining in Cloud console → Billing → Credits times its US dollar amount (one untouched $100 grant is $100.00).',
+      refillDay: 'Today is a grant day. If AI Studio does not show today’s grant yet, enter the reading once it does.',
+      words: Object.freeze({amount: 'Enter the amount AI Studio shows, like 143.20.', empty: 'Enter the amount AI Studio shows.', stacking: true}),
+      otherOrganization: 'for another billing account; not used',
+      tooOld: 'over 40 days old; not used', notEditable: 'This billing account cannot be edited here.', noReading: 'None yet',
+      refillNoun: 'grant date', refillLabel: 'Grant date, UTC', refillColumn: 'Next grant (UTC)', refillVerb: 'Grants arrive',
+      stacking: true,
+      monthlyHelp: 'What your Google AI plan grants each month: Ultra 20x $100, Ultra 5x $40, Pro $10.',
+      refillHelp: 'The monthly anniversary of your first claim, shown in AI Studio Billing: each grant there expires a year later on that day. Only the day of the month is used.',
+      creditsEditHelp: 'A grant date repeats on that day every month, at 00:00 UTC. Labels, billing account IDs and keys are edited under Google billing accounts.',
+      creditsFootIntro: 'You set monthly credits, grant dates and AI Studio readings here, and billing accounts and their keys above. ',
+      creditsFoot: pricedOn => 'Each month’s grant is added to what is left, up to 12 grants’ worth: left is out of what was available after the latest grant, and the next grant adds to it. ' +
+        'After a plan change, set the new monthly credit and enter an AI Studio reading after each grant for the next 12 months. ' +
+        'Spend is metered from Gemini API-key traffic and priced at the Gemini API’s list prices' + (pricedOn ? ' of ' + pricedOn : '') +
+        ' (Standard, Flex and Priority). Vertex AI usage is counted but not priced; grounding and context-cache storage are not counted. Quota Glance 0.15.0 or newer shows these figures; Reset Priority does not route on them.',
+      creditsSaved: '. Quota Glance 0.15.0 or newer shows them from its next read of the cache.',
+      statusLink: 'Enter AI Studio reading',
+    }),
   });
 
-  // The rules above, for scripts/tests/editor.test.mjs and openai.test.mjs.
+  // The API credit card's head while organizations are counted: what is left
+  // across them, and the soonest refill, naming each account by label(id). A
+  // stacking credit's (Google's) is left of what was available after each
+  // one's latest grant, and its next refill is a grant that adds to it.
+  function poolHint(doc, p, label) {
+    const pool = doc.pool || {};
+    const refill = isObject(pool.nextRefill) ? pool.nextRefill : null;
+    const names = refill ? strings(refill.accountIds).map(label).join(', ') + ' ' + utcDay(refill.refillAtEpoch) : '';
+    const across = ' across ' + plural(pool.countedCount, p.noun[0], p.noun[1]);
+    if (p.stacking) {
+      return (pool.lowerBound ? '≤ ' : '≈ ') + pool.leftText + ' left of ' + (pool.availableText || pool.monthlyCreditText) + ' available' + across + (refill ? ' · next grant ' + names + ' adds ' + refill.gainText : '');
+    }
+    return (pool.lowerBound ? '≤ ' : '≈ ') + pool.leftText + ' left of ' + pool.monthlyCreditText + across + (refill ? ' · next refill ' + names + ', +' + refill.gainText : '');
+  }
+  // The API credit card's total row: [what is counted, the figures]. On a
+  // bound, used is at least what it says and left at most, as each row says
+  // them. Spend missing from before a stacking credit's grant lowers what was
+  // available after it, so what was used of that is no bound: only left is. It
+  // is never full again, so it says what the next grant adds instead of when
+  // everything is refilled.
+  function poolTotal(pool, p) {
+    const atLeast = pool.lowerBound && !p.stacking ? '≥' : '≈';
+    const approx = pool.lowerBound ? '≤' : '≈';
+    const counted = (pool.countedCount === pool.accountCount ? 'All ' + plural(pool.accountCount, p.noun[0], p.noun[1]) : pool.countedCount + ' of ' + pool.accountCount + ' ' + p.noun[1] + ' counted') + ':';
+    if (p.stacking) {
+      const refill = isObject(pool.nextRefill) ? pool.nextRefill : null;
+      return [counted, ' ' + atLeast + ' ' + pool.usedText + ' used of ' + (pool.availableText || pool.monthlyCreditText) + ' available · ' + approx + ' ' + pool.leftText + ' left' +
+        (refill ? ' · the next grant, ' + utcDay(refill.refillAtEpoch) + ', adds ' + refill.gainText : '')];
+    }
+    return [counted, ' ' + atLeast + ' ' + pool.usedText + ' used of ' + pool.monthlyCreditText + ' this cycle · ' + approx + ' ' + pool.leftText + ' left' +
+      (typeof pool.fullAtEpoch === 'number' ? ' · all refilled by ' + utcDay(pool.fullAtEpoch) : '')];
+  }
+  // An account's monthly credit as its row prints it: the state's text, else,
+  // for a pending account, whose state stops before it, the amount saved on
+  // the page; "" when neither is there.
+  function monthlyCreditTextOf(account) {
+    if (account.monthlyCreditText) return account.monthlyCreditText;
+    const saved = isObject(account.settings) ? account.settings.monthlyUsd : '';
+    return typeof saved === 'string' && MONTHLY_USD.test(saved) ? moneyText(saved) : '';
+  }
+  // What an account's credit used is taken against: its monthly credit, or a
+  // stacking credit's available, what it held after its latest grant.
+  const creditOf = (account, p) => (p.stacking && account.availableText ? account.availableText + ' available' : account.monthlyCreditText);
+  // The days of an OpenAI account's window that OpenAI's cost report covers,
+  // [fromEpoch, throughEpoch) in whole UTC days: what the report says was
+  // spent on them, beside what the meter priced them at, and that the days
+  // after are metered. Null for anything else.
+  function costReportText(report) {
+    if (!isObject(report) || !Number.isInteger(report.fromEpoch) || !Number.isInteger(report.throughEpoch) || report.throughEpoch <= report.fromEpoch) return null;
+    const last = report.throughEpoch - 86400;
+    const days = last > report.fromEpoch ? utcDay(report.fromEpoch) + ' – ' + utcDay(last) : utcDay(report.fromEpoch);
+    return days + ' (UTC) from OpenAI’s cost report: ' + report.spentText + ', where the meter had ' + report.meteredText + '; metered since';
+  }
+  // The last day OpenAI's cost report gives the card's spend for, a UTC day,
+  // the latest among the accounts it covers; "" when it covers none.
+  function costReportThrough(accounts) {
+    const days = accounts.map(account => account.costReport)
+      .filter(report => isObject(report) && Number.isInteger(report.fromEpoch) && Number.isInteger(report.throughEpoch) && report.throughEpoch > report.fromEpoch)
+      .map(report => report.throughEpoch - 86400);
+    return days.length > 0 ? utcDay(Math.max(...days)) : '';
+  }
+  // An account's state, as its row's pill says it: [words, tone]. p's words
+  // name the refill date (Google's is a grant date), and only Google's
+  // account can lack just a reading, or have its requests refused for an
+  // empty Prepay balance (prepayEmpty), which pauses its credit while it
+  // stays counted, ok or stale: said first, in red, as Quota Glance's chip
+  // says it.
+  function statePill(account, p = PROVIDERS.claude) {
+    const issues = Array.isArray(account.dataIssues) ? account.dataIssues : [];
+    if ((account.state === 'ok' || account.state === 'stale') && issues.includes('prepayEmpty')) return ['Prepay empty', 'error'];
+    switch (account.state) {
+      case 'ok': return account.level === 'critical' ? ['Critical', 'error'] : account.level === 'low' ? ['Low', 'warn'] : ['OK', 'ok'];
+      case 'stale': return ['Stale', 'warn'];
+      case 'out': return ['Out', 'error'];
+      case 'needsSettings': {
+        const credit = issues.includes('needsCredit');
+        const date = issues.includes('needsRefillDate');
+        if (credit) return [date ? 'Needs credit and date' : 'Needs credit', 'warn'];
+        return [date || !issues.includes('needsReading') ? 'Needs ' + p.refillNoun : 'Needs reading', 'warn'];
+      }
+      case 'pending': return ['Pending', ''];
+      default: return [account.state || 'Unknown', ''];
+    }
+  }
+
+  // The rules above, for scripts/tests/editor.test.mjs, openai.test.mjs and
+  // google.test.mjs.
   const logic = Object.freeze({
-    readMoney, moneyText, sameAmount, readDate, dateEpoch, utcDay, cycleOn, cycleText, refillRule, ordinal, localInstant, localInputValue, rfc3339, utcClock,
+    readMoney, moneyText, sameAmount, readDate, dateEpoch, utcDay, cycleOn, cycleText, refillRule, ordinal, localInstant, localInputValue, newReadingAt, rfc3339, utcClock,
     READING_MAX_AGE, READING_MAX_AHEAD, AMOUNT_MESSAGE, READING_AMOUNT_MESSAGE, READING_TIME_MESSAGE, READING_TIME_REFUSED, creditField, refillField, renewalField, readingField,
     creditRow, emptyDraft, editCredit, markRemoved, creditPlan, reconcileCredits, reconcileRenewals, editRenewal, renewalPlan, dropConflicts, dropRefused, refusedRowsText,
     liveOrphans, orphanAfterConflict, newerRevision,
@@ -886,6 +1228,7 @@
     configIgnoredText, organizationsUnreadableText, shortOrganizationID, shortCredentialID, creditsEditLabel, noneCountedText, FIELD_CODES, OPERATION_CODES, PLUGIN_CODES, FIELD_FOOT, CONFLICT_FOOT, CONFLICT_FIELD, SIGN_IN_FOOT, LOST,
     fieldMessage, saveErrorText, refusedText, refusalHold, retryText, outcomeOf, creditOrphansOf, heldCreditsOf, settingsUnreadableText,
     normalizeOpenAIOrganization, shortOpenAIOrganization, CLAUDE_RULES, OPENAI_RULES, PROVIDERS, seenInTraffic, agoText,
+    normalizeGoogleBillingAccount, validGoogleCredential, MAX_GOOGLE_CREDENTIALS, GOOGLE_RULES, credentialPlan, freedKeys, KEY_LEFT_UNASSIGNED, keysOf, poolHint, poolTotal, creditOf, costReportText, costReportThrough, monthlyCreditTextOf, statePill,
   });
 
   // ---------------------------------------------------------------------------
@@ -999,13 +1342,16 @@
   const renewals = Object.assign(card('renewals', 'qc-renewals', ['qc-renewals-edit', 'qc-renewals-table']), {draft: emptyDraft(), overlay: {}, gone: new Set(), revised: {}});
   const openaiOrgs = Object.assign(card('openai-organizations', 'qc-oai-orgs', ['qc-oai-orgs-edit', 'qc-oai-orgs-add', 'qc-oai-orgs-table']), {draft: emptyOrganizationsDraft(), base: null, confirmRemove: null});
   const openaiCredits = Object.assign(card('openai-api-credits', 'qc-oai-credits', ['qc-oai-credits-edit', 'qc-oai-credits-table']), {draft: emptyDraft(), overlay: {}, focused: null, gone: new Set(), revised: {}});
-  const cards = [orgs, credits, renewals, openaiOrgs, openaiCredits];
+  const googleOrgs = Object.assign(card('google-billing-accounts', 'qc-gcb-orgs', ['qc-gcb-orgs-edit', 'qc-gcb-orgs-add', 'qc-gcb-orgs-table']), {draft: emptyOrganizationsDraft(), base: null, confirmRemove: null});
+  const googleCredits = Object.assign(card('google-cloud-credits', 'qc-gcb-credits', ['qc-gcb-credits-edit', 'qc-gcb-credits-table']), {draft: emptyDraft(), overlay: {}, focused: null, gone: new Set(), revised: {}});
+  const cards = [orgs, credits, renewals, openaiOrgs, openaiCredits, googleOrgs, googleCredits];
   const editing = () => cards.some(one => one.editing);
   // Each API credit's organizations and API credit cards, with its
   // provider's keys and words.
   const claudeLane = {p: PROVIDERS.claude, orgs, credits};
   const openaiLane = {p: PROVIDERS.openai, orgs: openaiOrgs, credits: openaiCredits};
-  const lanes = [claudeLane, openaiLane];
+  const googleLane = {p: PROVIDERS.google, orgs: googleOrgs, credits: googleCredits};
+  const lanes = [claudeLane, openaiLane, googleLane];
 
   const creditStateOf = lane => (status && isObject(status[lane.p.stateKey]) ? status[lane.p.stateKey] : null);
   const creditDocumentOf = lane => { const state = creditStateOf(lane); return state && isObject(state.api_credits) ? state.api_credits : null; };
@@ -1024,11 +1370,12 @@
     const info = editor && isObject(editor.organizations) ? editor.organizations : {available: false, reason: '', revision: '', max_items: 16, max_ops: 16, items: []};
     return lane.orgs.base ? Object.assign({}, info, lane.orgs.base) : info;
   }
-  // What a lane's organizations card offers to add (seenInTraffic).
+  // What a lane's organizations card offers to add (seenInTraffic), or for
+  // Google's, the keys it offers to assign.
   function seenOf(lane) {
     if (!lane.p.meterKey) return [];
     const meter = status && isObject(status[lane.p.meterKey]) ? status[lane.p.meterKey] : null;
-    return seenInTraffic(creditStateOf(lane), meter, organizationsInfoOf(lane).items);
+    return seenInTraffic(creditStateOf(lane), meter, organizationsInfoOf(lane).items, lane.p.rules.credentials === true ? keysOf : undefined);
   }
   const limits = editor => ({
     maxApiCreditItems: editor && Number.isInteger(editor.max_api_credit_items) ? editor.max_api_credit_items : LIMITS.maxApiCreditItems,
@@ -1344,14 +1691,15 @@
   // ---------------------------------------------------------------------------
   // Organizations: a lane's organizations, above its API credit card, whose
   // rows they decide. Claude's are the Claude Console organizations; OpenAI's
-  // are OpenAI API organizations, named as OpenAI's responses name them.
+  // are OpenAI API organizations, named as OpenAI's responses name them;
+  // Google's are Cloud Billing accounts, each with its keys.
 
   function organizationNotesOf(lane) {
     const {p, orgs} = lane;
     const state = creditStateOf(lane);
     const info = organizationsInfoOf(lane);
     const notes = [];
-    if (info.reason === 'organizationsUnreadable') notes.push(h('div', {class: 'alert error', role: 'alert'}, organizationsUnreadableText(besideSnapshot(p.files.organizations))));
+    if (info.reason === 'organizationsUnreadable') notes.push(h('div', {class: 'alert error', role: 'alert'}, p.orgsUnreadable(besideSnapshot(p.files.organizations))));
     const block = state && isObject(state.organizations) ? state.organizations : null;
     const ignored = block && Number.isInteger(block.config_items_ignored) ? block.config_items_ignored : 0;
     const key = p.orgsSection + '-config:' + ignored;
@@ -1364,17 +1712,68 @@
     return notes;
   }
   // Opens the card, on its add row when adding, with organizationId filled in
-  // and marked picked when one seen in traffic was picked.
+  // and marked picked when one seen in traffic was picked. A Google draft
+  // also holds the keys it assigns and takes off.
   function startOrganizationsOf(lane, adding, organizationId) {
     const {p, orgs} = lane;
     if (editing()) return;
-    orgs.draft = Object.assign(emptyOrganizationsDraft(), {add: organizationId ? {label: '', organizationId, picked: true} : {label: '', organizationId: ''}});
+    orgs.draft = Object.assign(emptyOrganizationsDraft(), {add: organizationId ? {label: '', organizationId, picked: true} : {label: '', organizationId: ''}},
+      p.rules.credentials === true ? {assign: {}, unassign: {}} : {});
     orgs.base = null;
     orgs.confirmRemove = null;
     setEditing(orgs, true);
     renderAll();
     focusLater(adding ? p.ids.org + '-add-label' : p.ids.org + '-0-label');
   }
+  // Opens Google's card to assign key, seen in traffic: to the one billing
+  // account listed, with focus where it is assigned, or with several, where
+  // one is picked; with none, to a new billing account on the add row, which
+  // the page filled, so its empty fields are not marked to fix until typed in
+  // or tried with a save (addErrorOf).
+  function startAssignOf(lane, key) {
+    const {p, orgs} = lane;
+    if (editing()) return;
+    const items = organizationsInfoOf(lane).items || [];
+    const to = items.length === 0 ? 'add' : items.length === 1 ? items[0].id : null;
+    orgs.draft = Object.assign(emptyOrganizationsDraft(), {assign: to ? {[key]: to} : {}, unassign: {}}, to === 'add' ? {add: {label: '', organizationId: '', picked: true}} : {});
+    orgs.base = null;
+    orgs.confirmRemove = null;
+    setEditing(orgs, true);
+    renderAll();
+    const index = seenOf(lane).findIndex(one => one.organizationId === key);
+    focusLater(to === 'add' ? p.ids.org + '-add-label' : p.ids.org + '-seen-' + index + '-to');
+  }
+  // A key seen in traffic assigned to the billing account to, "add" for the
+  // add row's, or "" for none. Focus stays on where it was picked.
+  function assignKeyOf(lane, key, to) {
+    const {orgs} = lane;
+    const assign = Object.assign({}, orgs.draft.assign || {});
+    if (to) assign[key] = to;
+    else delete assign[key];
+    orgs.draft = Object.assign({}, orgs.draft, {assign});
+    for (const mark of Object.keys(orgs.marks)) if (mark === 'credentials' || mark.endsWith(':credentials')) delete orgs.marks[mark];
+    renderAll();
+  }
+  // A key item lists, taken off it (on) or kept again, then focus on focus,
+  // the link that undoes the press. Kept again, it is no longer moved to
+  // another billing account either.
+  function unassignKeyOf(lane, item, key, on, focus) {
+    const {orgs} = lane;
+    const unassign = Object.assign({}, orgs.draft.unassign || {});
+    const off = Object.assign({}, unassign[item.id] || {});
+    if (on) off[key] = true;
+    else delete off[key];
+    if (Object.keys(off).length > 0) unassign[item.id] = off;
+    else delete unassign[item.id];
+    orgs.draft = Object.assign({}, orgs.draft, {unassign}, on ? {} : {assign: keysUnmoved(orgs.draft.assign, [key])});
+    delete orgs.marks[item.id + ':credentials'];
+    delete orgs.marks.credentials;
+    renderAll();
+    focusFirst(focus);
+  }
+  // A Google draft's assign without keys, which their billing account keeps
+  // again: they are no longer moved. Any other draft's, unchanged.
+  const keysUnmoved = (assign, keys) => (isObject(assign) ? Object.fromEntries(Object.entries(assign).filter(([key]) => !keys.includes(key))) : assign);
   function cancelOrganizationsOf(lane) {
     const {orgs} = lane;
     orgs.draft = emptyOrganizationsDraft();
@@ -1386,9 +1785,12 @@
   // What the add row says to fix at key. An empty label is not said while the
   // organization on the row is one picked under Seen in traffic and the label
   // was neither typed in nor tried with a save: the page filled the row, not
-  // the user. organizationsPlan still counts it, so Save stays held off.
+  // the user. organizationsPlan still counts it, so Save stays held off. On
+  // Google's card the page fills the add row with a key, not the billing
+  // account, so an empty billing account ID is not said then either.
   function addErrorOf(orgs, result, key) {
     if (key === 'add:label' && orgs.draft.add.picked === true && orgs.draft.add.label === '') return null;
+    if (key === 'add:organizationId' && isObject(orgs.draft.assign) && orgs.draft.add.picked === true && orgs.draft.add.organizationId === '') return null;
     return result.errors[key] || (orgs.marks[key] && orgs.marks[key].text) || null;
   }
   // The organizations seen in traffic that none listed, each with Add, which
@@ -1398,6 +1800,7 @@
   // the organizations cannot be edited.
   function seenPart(lane, seen, empty) {
     const {p, orgs} = lane;
+    if (p.rules.credentials === true) return seenKeysPart(lane, seen, null);
     if (!p.meterKey || (!seen.length && !empty)) return null;
     const now = nowSeconds();
     const pick = organizationId => () => {
@@ -1416,6 +1819,98 @@
           link('Add', pick(one.organizationId), {id: p.ids.org + '-seen-' + index, disabled: off, 'aria-label': 'Add ' + one.organizationId}))))
         : h('p', null, 'Nothing seen yet.'));
   }
+  // Google's keys seen in traffic that no billing account lists, each named
+  // by its CPA auth index, shortened, with its requests and when it was last
+  // seen. At rest each has Assign, which opens the card to assign it, or,
+  // while no billing account is listed, Add billing account, which opens it
+  // with the key on the add row. While the card is edited each has where it
+  // is assigned: a listed billing account, the one on the add row, or none.
+  // Google's card always shows the part, since a billing account needs its
+  // keys assigned there before anything is counted. result, while the card
+  // is edited, says what is to fix about the keys in all.
+  function seenKeysPart(lane, seen, result) {
+    const {p, orgs} = lane;
+    const now = nowSeconds();
+    const items = organizationsInfoOf(lane).items || [];
+    const off = orgs.editing ? orgs.saving : editing();
+    const line = (one, index, control) => h('li', null,
+      h('span', {id: p.ids.org + '-seen-' + index + '-key', class: 'num', title: one.organizationId}, shortCredentialID(one.organizationId)), sep(), plural(one.requests, 'request', 'requests'),
+      one.lastSeenEpoch === null ? null : [sep(), 'last seen ' + agoText(one.lastSeenEpoch, now)], sep(), control);
+    const pick = (one, index) => {
+      const short = shortCredentialID(one.organizationId);
+      if (!orgs.editing) {
+        const start = () => startAssignOf(lane, one.organizationId);
+        return items.length > 0
+          ? link('Assign', start, {id: p.ids.org + '-seen-' + index, disabled: off, 'aria-label': 'Assign key ' + short})
+          : link(p.addLabel, start, {id: p.ids.org + '-seen-' + index, disabled: off, 'aria-label': p.addLabel + ' for key ' + short});
+      }
+      const id = p.ids.org + '-seen-' + index + '-to';
+      const to = isObject(orgs.draft.assign) && typeof orgs.draft.assign[one.organizationId] === 'string' ? orgs.draft.assign[one.organizationId] : '';
+      return [h('span', {id: id + '-label'}, 'assign to '),
+        h('select', {id, disabled: off, 'aria-labelledby': p.ids.org + '-seen-' + index + '-key ' + id + '-label', on: {change: event => assignKeyOf(lane, one.organizationId, event.target.value)}},
+          h('option', {value: '', selected: to === ''}, 'Not assigned'),
+          items.map(item => h('option', {value: item.id, selected: to === item.id, disabled: orgs.draft.remove[item.id] === true}, item.label + (orgs.draft.remove[item.id] === true ? ' (removing)' : ''))),
+          h('option', {value: 'add', selected: to === 'add'}, 'A new billing account, below'))];
+    };
+    const assigned = items.some(item => keysOf(item).length > 0);
+    const total = result && (result.errors.credentials || (orgs.marks.credentials && orgs.marks.credentials.text));
+    return h('div', {class: 'seen'}, h('h3', null, 'Seen in traffic'),
+      seen.length
+        ? h('ul', {class: 'meter-list'}, seen.map((one, index) => line(one, index, pick(one, index))))
+        : h('p', null, assigned ? 'Every key seen in traffic is assigned.' : 'Nothing seen yet.'),
+      total ? h('p', {class: 'cap bad'}, total) : null);
+  }
+  // A billing account's keys while Google's card is edited, item's or, with
+  // item null, the add row's: each key it lists with Remove, or once taken
+  // off, Undo; then those assigned to it under Seen in traffic or moved to
+  // it from another billing account; and what is to fix about them. A key
+  // taken off, and each key of a billing account being removed, has where
+  // it moves in the same save: another billing account listed, the one on
+  // the add row, or none, which the line says leaves it uncounted.
+  function keysLineOf(lane, item, index, result) {
+    const {p, orgs} = lane;
+    const busy = orgs.saving;
+    const at = item ? item.id : 'add';
+    const removing = item !== null && orgs.draft.remove[item.id] === true;
+    const listed = item ? keysOf(item) : [];
+    const off = item && isObject(orgs.draft.unassign) && isObject(orgs.draft.unassign[item.id]) ? orgs.draft.unassign[item.id] : {};
+    const assign = isObject(orgs.draft.assign) ? orgs.draft.assign : {};
+    const joining = Object.keys(assign).filter(key => assign[key] === at && !listed.includes(key));
+    const name = item ? item.label : 'the new billing account';
+    const idOf = k => p.ids.org + '-' + index + '-key-' + k;
+    const items = organizationsInfoOf(lane).items || [];
+    const moved = key => typeof assign[key] === 'string' && assign[key] !== '' && orgs.draft.remove[assign[key]] !== true;
+    // Where a key freed from item moves, as Seen in traffic's assign to.
+    const moveTo = (key, k) => {
+      const id = idOf(k) + '-to';
+      const to = typeof assign[key] === 'string' ? assign[key] : '';
+      return [sep(), h('span', {id: id + '-label'}, 'assign to '),
+        h('select', {id, disabled: busy, 'aria-labelledby': idOf(k) + '-key ' + id + '-label', on: {change: event => assignKeyOf(lane, key, event.target.value)}},
+          h('option', {value: '', selected: to === ''}, 'Not assigned'),
+          items.filter(other => other.id !== item.id).map(other => h('option', {value: other.id, selected: to === other.id, disabled: orgs.draft.remove[other.id] === true}, other.label + (orgs.draft.remove[other.id] === true ? ' (removing)' : ''))),
+          h('option', {value: 'add', selected: to === 'add'}, 'A new billing account, below'))];
+    };
+    const keys = listed.map((key, k) => {
+      const short = shortCredentialID(key);
+      const act = removing ? moveTo(key, k) : off[key] === true
+        ? [sep(), h('span', {class: 'dirty'}, 'taking off'), sep(), link('Undo', () => unassignKeyOf(lane, item, key, false, idOf(k) + '-remove'), {id: idOf(k) + '-undo', disabled: busy, 'aria-label': 'Undo taking key ' + short + ' off ' + name}), moveTo(key, k)]
+        : [sep(), link('Remove', () => unassignKeyOf(lane, item, key, true, idOf(k) + '-undo'), {id: idOf(k) + '-remove', disabled: busy, 'aria-label': 'Remove key ' + short + ' from ' + name})];
+      return h('li', null, h('span', {id: idOf(k) + '-key', class: 'num', title: key}, short), act);
+    });
+    const unmoved = listed.some(key => (removing || off[key] === true) && !moved(key));
+    // A key being assigned can be undone here too, even once a newer status
+    // no longer lists it under Seen in traffic.
+    if (!removing) {
+      joining.forEach((key, k) => keys.push(h('li', null, h('span', {class: 'num', title: key}, shortCredentialID(key)), sep(), h('span', {class: 'dirty'}, 'assigning'), sep(),
+        link('Undo', () => { assignKeyOf(lane, key, ''); focusFirst(p.ids.org + '-' + index + '-key-' + (listed.length + k) + '-undo', p.ids.org + '-' + index + '-label', p.ids.org + '-add-label'); },
+          {id: idOf(listed.length + k) + '-undo', disabled: busy, 'aria-label': 'Undo assigning key ' + shortCredentialID(key) + ' to ' + name}))));
+    }
+    const error = result.errors[at + ':credentials'] || (orgs.marks[at + ':credentials'] && orgs.marks[at + ':credentials'].text);
+    return h('div', {class: 'keys'}, h('span', {class: 'label'}, 'Keys'),
+      keys.length ? h('ul', {class: 'key-list'}, keys) : h('span', {class: 'cap'}, item ? 'None assigned. Assign its keys under Seen in traffic below.' : 'Assign its keys under Seen in traffic below.'),
+      unmoved ? h('span', {class: 'cap'}, KEY_LEFT_UNASSIGNED) : null,
+      error ? h('span', {class: 'cap bad'}, error) : null);
+  }
   function renderOrganizationsOf(lane) {
     const {p, orgs} = lane;
     const section = $(p.orgsSection);
@@ -1430,23 +1925,28 @@
     const counted = plural(items.length, p.orgNoun[0], p.orgNoun[1]);
     const head = h('div', {class: 'section-head'},
       h('h2', {id: p.orgsSection + '-heading', tabindex: '-1'}, p.orgsHeading),
-      orgs.saved ? savedLine(orgs.saved) : h('span', {class: 'hint'}, items.length ? counted + ' · their API credit is counted below' : p.orgsHint),
-      info.available === true && items.length ? h('div', {class: 'head-actions'}, editButton('Edit organizations', () => startOrganizationsOf(lane, false), false, !canEdit, orgs.key + '-edit')) : null);
+      orgs.saved ? savedLine(orgs.saved) : h('span', {class: 'hint'}, items.length ? counted + p.orgsCounted : p.orgsHint),
+      info.available === true && items.length ? h('div', {class: 'head-actions'}, editButton(p.editLabel, () => startOrganizationsOf(lane, false), false, !canEdit, orgs.key + '-edit')) : null);
     const seen = info.available === true ? seenPart(lane, seenOf(lane), items.length === 0) : null;
+    // Google's billing accounts list their keys, each by its CPA auth index,
+    // shortened.
+    const keys = p.rules.credentials === true;
+    const keysCell = item => (keysOf(item).length ? keysOf(item).map((key, k) => [k ? sep() : null, h('span', {class: 'num', title: key}, shortCredentialID(key))]) : muted('None assigned'));
     let body = null;
     if (items.length) {
       body = h('div', {class: 'card'},
         h('div', {id: orgs.key + '-table', class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': p.orgsLabel}, h('table', null,
-          h('thead', null, h('tr', null, h('th', {scope: 'col'}, 'Label'), h('th', {scope: 'col'}, p.idLabel))),
+          h('thead', null, h('tr', null, h('th', {scope: 'col'}, 'Label'), h('th', {scope: 'col'}, p.idLabel), keys ? h('th', {scope: 'col'}, 'Keys') : null)),
           h('tbody', null, items.map(item => h('tr', null,
             h('td', {class: 'account'}, item.label),
-            h('td', null, h('span', {class: 'org-id', title: item.organization_id}, p.shortId(item.organization_id)))))))),
+            h('td', null, h('span', {class: 'org-id', title: item.organization_id}, p.shortId(item.organization_id))),
+            keys ? h('td', null, keysCell(item)) : null))))),
         seen,
         h('div', {class: 'card-foot'}, h('p', null, p.orgsFoot)));
     } else if (info.available === true) {
       body = h('div', {class: 'card'}, h('div', {class: 'empty-cta'},
         p.orgsEmpty.map(text => h('p', null, text)),
-        h('button', {id: orgs.key + '-add', type: 'button', disabled: !canEdit, on: {click: () => startOrganizationsOf(lane, true)}}, 'Add organization')),
+        h('button', {id: orgs.key + '-add', type: 'button', disabled: !canEdit, on: {click: () => startOrganizationsOf(lane, true)}}, p.addLabel)),
       seen);
     }
     settle(section, [head, ...organizationNotesOf(lane), ...(body ? [body] : [])]);
@@ -1464,6 +1964,7 @@
     const items = Array.isArray(info.items) ? info.items : [];
     const result = organizationsPlanNowOf(lane);
     const busy = orgs.saving;
+    const keys = p.rules.credentials === true;
     const rows = items.map((item, index) => {
       const removing = orgs.draft.remove[item.id] === true;
       const typed = orgs.draft.rename[item.id];
@@ -1471,7 +1972,7 @@
       const bad = Boolean(result.errors[item.id + ':label'] || orgs.marks[item.id + ':label']);
       const id = org + '-' + index + '-label';
       const input = h('input', {id, type: 'text', value: typed !== undefined ? typed : item.label, autocomplete: 'off', spellcheck: 'false', disabled: removing || busy,
-        'aria-label': 'Label for organization ' + item.organization_id, 'aria-describedby': id + '-caps', 'aria-invalid': bad ? 'true' : null,
+        'aria-label': 'Label for ' + p.noun[0] + ' ' + item.organization_id, 'aria-describedby': id + '-caps', 'aria-invalid': bad ? 'true' : null,
         on: {input: event => { orgs.draft.rename = Object.assign({}, orgs.draft.rename, {[item.id]: event.target.value}); delete orgs.marks[item.id + ':label']; updateOrganizationsOf(lane); }}});
       const caps = h('span', {id: id + '-caps', class: 'caps', 'data-row': item.id});
       fillOrganizationCapsOf(lane, caps, item, result);
@@ -1479,11 +1980,12 @@
         h('div', {class: 'edit-grid orgs-grid'},
           h('div', {class: 'field'}, box(boxClasses({changed: changed && !removing, bad, busy}) + (removing ? ' is-removed' : ''), null, input), caps),
           h('div', {class: 'field'}, h('span', {class: 'org-id' + (removing ? ' muted' : '')}, item.organization_id)),
-          h('div', {class: 'field row-acts'}, removing ? null : link('Remove', () => { orgs.confirmRemove = item.id; renderAll(); focusLater(org + '-keep'); }, {id: org + '-' + index + '-remove', disabled: busy, 'aria-expanded': orgs.confirmRemove === item.id ? 'true' : 'false', 'aria-label': 'Remove ' + item.label}))));
+          h('div', {class: 'field row-acts'}, removing ? null : link('Remove', () => { orgs.confirmRemove = item.id; renderAll(); focusLater(org + '-keep'); }, {id: org + '-' + index + '-remove', disabled: busy, 'aria-expanded': orgs.confirmRemove === item.id ? 'true' : 'false', 'aria-label': 'Remove ' + item.label}))),
+        keys ? keysLineOf(lane, item, index, result) : null);
       if (orgs.confirmRemove === item.id && !removing) {
         const label = typed !== undefined && typed.trim() ? typed.trim() : item.label;
         row.append(h('div', {class: 'alert warn confirm', role: 'group', 'aria-labelledby': org + '-remove-question'},
-          h('p', {id: org + '-remove-question'}, removeQuestion(label, p.sameOrganization)),
+          h('p', {id: org + '-remove-question'}, removeQuestion(label, p.sameOrganization) + p.removeNote),
           h('div', {class: 'edit-acts'},
             h('button', {id: org + '-keep', type: 'button', class: 'secondary', on: {click: () => { orgs.confirmRemove = null; renderAll(); focusFirst(org + '-' + index + '-remove'); }}}, 'Keep'),
             h('button', {id: org + '-remove', type: 'button', class: 'danger', on: {click: () => {
@@ -1502,15 +2004,19 @@
       on: {input: event => { orgs.draft.add = Object.assign({}, orgs.draft.add, {organizationId: event.target.value}); delete orgs.marks['add:organizationId']; updateOrganizationsOf(lane); }}});
     const max = Number.isInteger(info.max_items) ? info.max_items : LIMITS.maxOrganizations;
     const addRow = h('div', {class: 'org-edit org-add'},
-      h('div', {class: 'org-head'}, h('b', null, 'Add an organization'), secondary(max + ' at most')),
+      h('div', {class: 'org-head'}, h('b', null, p.addRowTitle), secondary(max + ' at most')),
       h('div', {class: 'edit-grid orgs-grid'},
         h('div', {class: 'field'}, h('label', {class: 'label', for: org + '-add-label'}, 'Label'),
           box(boxClasses({changed: orgs.draft.add.label !== '', bad: addBad('add:label'), busy}), null, addLabel), h('span', {id: org + '-add-label-caps', class: 'caps', 'data-row': 'add:label'})),
         h('div', {class: 'field'}, h('label', {class: 'label', for: org + '-add-id'}, p.idLabel),
-          box(' id' + boxClasses({changed: orgs.draft.add.organizationId !== '', bad: addBad('add:organizationId'), busy}), null, addID), h('span', {id: org + '-add-id-caps', class: 'caps', 'data-row': 'add:organizationId'}))));
+          box(' id' + boxClasses({changed: orgs.draft.add.organizationId !== '', bad: addBad('add:organizationId'), busy}), null, addID), h('span', {id: org + '-add-id-caps', class: 'caps', 'data-row': 'add:organizationId'}))),
+      keys ? keysLineOf(lane, null, 'add', result) : null);
+    // Google's keys are assigned where they are seen, so its part is there
+    // whatever it lists, with what is to fix about the keys in all.
+    const seen = info.available !== true ? null : keys ? seenKeysPart(lane, seenOf(lane), result) : seenPart(lane, seenOf(lane), false);
     const form = h('form', {novalidate: true, class: 'card', 'aria-label': p.orgsLabel, 'aria-busy': busy ? 'true' : null, on: {submit: event => { event.preventDefault(); saveOrganizationsOf(lane); }}},
       items.length ? h('div', {class: 'edit-head orgs-grid', 'aria-hidden': 'true'}, h('span', null, 'Label'), h('span', null, p.idLabel), h('span')) : null,
-      rows, addRow, info.available === true ? seenPart(lane, seenOf(lane), false) : null, h('div', {class: 'foot-slot'}));
+      rows, addRow, seen, h('div', {class: 'foot-slot'}));
     const nodes = [editHead(p.orgsSection + '-heading', p.orgsHeading, orgs, result.unsaved), form];
     fillOrganizationAddCapsOf(lane, form, result);
     form.querySelector('.foot-slot').replaceWith(organizationsFootOf(lane, result, null));
@@ -1526,8 +2032,13 @@
     const error = result.errors[key] || (orgs.marks[key] && orgs.marks[key].text);
     if (removing) {
       const index = organizationIndexOf(lane, item.id);
+      // Kept again, a billing account keeps its keys, other than those taken
+      // off it, so they are no longer moved.
       settle(caps, [h('span', {class: 'cap'}, h('span', {class: 'dirty'}, 'removing'), sep(), link('Undo', () => {
-        const remove = Object.assign({}, orgs.draft.remove); delete remove[item.id]; orgs.draft.remove = remove; renderAll(); focusFirst(p.ids.org + '-' + index + '-remove');
+        const remove = Object.assign({}, orgs.draft.remove); delete remove[item.id]; orgs.draft.remove = remove;
+        const off = isObject(orgs.draft.unassign) && isObject(orgs.draft.unassign[item.id]) ? orgs.draft.unassign[item.id] : {};
+        if (isObject(orgs.draft.assign)) orgs.draft.assign = keysUnmoved(orgs.draft.assign, keysOf(item).filter(key => off[key] !== true));
+        renderAll(); focusFirst(p.ids.org + '-' + index + '-remove');
       }, {id: p.ids.org + '-' + index + '-undo', disabled: orgs.saving}))]);
       return;
     }
@@ -1550,7 +2061,7 @@
     const idCaps = root.querySelector('[data-row="add:organizationId"]');
     if (!labelCaps || !idCaps) return;
     const message = key => addErrorOf(orgs, result, key);
-    settle(labelCaps, [message('add:label') ? h('span', {class: 'cap bad'}, message('add:label')) : h('span', {class: 'cap'}, 'Up to 64 characters, not used by another organization.')]);
+    settle(labelCaps, [message('add:label') ? h('span', {class: 'cap bad'}, message('add:label')) : h('span', {class: 'cap'}, p.labelHelp)]);
     const nodes = [];
     const warning = p.idWarning(orgs.draft.add.organizationId);
     if (message('add:organizationId')) nodes.push(h('span', {class: 'cap bad'}, message('add:organizationId')));
@@ -1594,7 +2105,7 @@
     const label = within(section, p.ids.org + '-add-label');
     const id = within(section, p.ids.org + '-add-id');
     if (label) fillBox(label, '', {changed: orgs.draft.add.label !== '', bad: Boolean(addErrorOf(orgs, result, 'add:label')), busy: orgs.saving});
-    if (id) fillBox(id, ' id', {changed: orgs.draft.add.organizationId !== '', bad: Boolean(result.errors['add:organizationId'] || orgs.marks['add:organizationId']), busy: orgs.saving});
+    if (id) fillBox(id, ' id', {changed: orgs.draft.add.organizationId !== '', bad: Boolean(addErrorOf(orgs, result, 'add:organizationId')), busy: orgs.saving});
     fillOrganizationAddCapsOf(lane, section, result);
     const foot = section.querySelector('.edit-foot');
     if (foot) organizationsFootOf(lane, result, foot);
@@ -1610,9 +2121,16 @@
   // What a refusal says on a lane's card: the organization and the reading
   // named as its provider names them. outcomeOf's words are Claude's.
   function refusalWords(lane, outcome) {
-    if (outcome.code === 'invalid_organization_id') return lane.p.rules.idMessage;
-    if (outcome.code === 'invalid_reading_amount') return lane.p.words.amount;
-    return outcome.text;
+    const {p} = lane;
+    switch (outcome.code) {
+      case 'invalid_organization_id': return p.rules.idMessage;
+      case 'invalid_reading_amount': return p.words.amount;
+      case 'duplicate_organization': return p.rules.duplicateMessage || outcome.text;
+      case 'duplicate_label': return p.rules.duplicateLabelMessage || outcome.text;
+      case 'too_many_organizations': return p.rules.tooMany ? p.rules.tooMany(LIMITS.maxOrganizations) : outcome.text;
+      case 'unknown_id': return p.unknownId;
+      default: return outcome.text;
+    }
   }
   async function saveOrganizationsOf(lane) {
     const {p, orgs} = lane;
@@ -1642,16 +2160,20 @@
       case 'conflict': {
         // The rows become the plugin's list, and the renames and removals
         // made against the old one go, by name; the unsaved add row stays.
-        const dropped = organizationEdits(Array.isArray(organizationsInfoOf(lane).items) ? organizationsInfoOf(lane).items : [], orgs.draft).map(item => item.label);
+        const before = Array.isArray(organizationsInfoOf(lane).items) ? organizationsInfoOf(lane).items : [];
+        const dropped = organizationEdits(before, orgs.draft).map(item => item.label);
         orgs.base = {revision: outcome.revision, items: (outcome.organizations || []).filter(isObject)};
-        orgs.draft = organizationsAfterConflict(orgs.draft);
-        orgs.status = {tone: 'bad', text: organizationsConflictText(dropped)};
+        orgs.draft = organizationsAfterConflict(orgs.draft, before);
+        orgs.status = {tone: 'bad', text: organizationsConflictText(dropped, p.noun[1])};
         orgs.failed = orgs.draft.add.label.trim() !== '' || orgs.draft.add.organizationId.trim() !== '';
         break;
       }
       case 'operation': {
+        // A Google billing account's keys refused land under its keys, or
+        // the add row's.
         const ref = result.refs[outcome.op];
-        const key = ref ? (ref.row === 'add' ? 'add:' + (outcome.field === 'organizationId' ? 'organizationId' : outcome.field === '' ? '' : 'label') : ref.row + ':label') : '';
+        const key = !ref ? '' : outcome.field === 'credentials' ? ref.row + ':credentials'
+          : ref.row === 'add' ? 'add:' + (outcome.field === 'organizationId' ? 'organizationId' : outcome.field === '' ? '' : 'label') : ref.row + ':label';
         if (ref) orgs.marks[key] = {text: refusalWords(lane, outcome), tone: 'bad'};
         orgs.status = {tone: 'bad', text: ref ? FIELD_FOOT : refusalWords(lane, outcome)};
         orgs.failed = true;
@@ -1678,17 +2200,15 @@
 
   const settingsIn = (lane, account) => overlaid(account.settings, lane.credits.overlay[account.id]);
   const creditName = account => account.label;
-  // Why a row is locked: every organization is editable while the saved
-  // settings can be read.
-  const NOT_EDITABLE = 'This organization cannot be edited here.';
   // Whether a reading would settle what the row says: it is out, it is
   // counted but incomplete for want of one, or it lacks only a refill date,
-  // which a reading stands in for.
+  // which a reading stands in for, or, a Google billing account, the reading
+  // its credit is rolled forward from.
   const READING_SETTLES = ['meterStartedLate', 'meterGap', 'readingOnRefillDay', 'claudeCodeRefused'];
   function wantsReading(account) {
     const issues = Array.isArray(account.dataIssues) ? account.dataIssues : [];
     if (account.state === 'out') return true;
-    if (account.state === 'needsSettings') return issues.includes('needsRefillDate') && !issues.includes('needsCredit');
+    if (account.state === 'needsSettings') return issues.includes('needsReading') || (issues.includes('needsRefillDate') && !issues.includes('needsCredit'));
     return account.counted === true && READING_SETTLES.some(issue => issues.includes(issue));
   }
   function untilText(epoch, now) {
@@ -1697,23 +2217,15 @@
     if (remaining < 86400) return 'in ' + Math.max(1, Math.round(remaining / 3600)) + 'h';
     return 'in ' + plural(Math.floor(epoch / 86400) - Math.floor(now / 86400), 'day', 'days');
   }
-  function statePill(account) {
-    const issues = Array.isArray(account.dataIssues) ? account.dataIssues : [];
-    switch (account.state) {
-      case 'ok': return account.level === 'critical' ? ['Critical', 'error'] : account.level === 'low' ? ['Low', 'warn'] : ['OK', 'ok'];
-      case 'stale': return ['Stale', 'warn'];
-      case 'out': return ['Out', 'error'];
-      case 'needsSettings': return [issues.includes('needsCredit') && issues.includes('needsRefillDate') ? 'Needs credit and date' : issues.includes('needsCredit') ? 'Needs credit' : 'Needs refill date', 'warn'];
-      case 'pending': return ['Pending', ''];
-      default: return [account.state || 'Unknown', ''];
-    }
-  }
   function unusedText(reason, at, p) {
     switch (reason) {
       case '': return localDateTime(at) + ' · ' + utcStamp(at) + ' · in use';
       case 'beforeRefill': return 'on ' + utcDay(at) + ', before the last refill; not used';
       case 'otherOrganization': return p.otherOrganization;
-      case 'tooOld': return 'over 31 days old; not used';
+      case 'tooOld': return p.tooOld;
+      // Google's only: the keys its spend is counted from are no longer the
+      // ones the reading was entered with.
+      case 'credentialsChanged': return 'on ' + utcDay(at) + ', entered before its keys changed; not used';
       case 'future': return 'dated in the future; not used';
       default: return 'on ' + utcDay(at) + '; not used';
     }
@@ -1721,16 +2233,18 @@
   function creditCellsOf(lane, account, now) {
     const {p} = lane;
     const s = account.settings || {};
-    // A value entered here carries its mark; it is the only kind there is.
+    // A value entered here carries its mark; it is the only kind there is. A
+    // pending account's state carries no monthly credit text, so its amount
+    // is the one saved.
     const credit = account.monthlyCreditSource === 'dashboard'
-      ? [h('span', {class: 'num'}, account.monthlyCreditText), secondary(setMark(), 'entered here')]
+      ? [h('span', {class: 'num'}, monthlyCreditTextOf(account)), secondary(setMark(), 'entered here')]
       : [muted('Not set')];
     const refill = typeof account.renewsAtEpoch === 'number'
       ? [utcDay(account.renewsAtEpoch), secondary(setMark(), 'entered here · ', untilText(account.renewsAtEpoch, now))]
       : [muted('Not set')];
     const reading = s.reading
       ? [h('span', {class: 'num'}, moneyText(s.reading.remainingUsd)), secondary(unusedText(s.readingUnusedReason || '', s.reading.atEpoch, p))]
-      : [muted('None this cycle')];
+      : [muted(p.noReading)];
     let used;
     if (account.hasEstimate) {
       const out = account.state === 'out';
@@ -1738,10 +2252,13 @@
       const left = out && account.estimateLeftText ? 'out · the estimate had ' + account.estimateLeftText + ' left' : (account.lowerBound ? '≤ ' : '≈ ') + account.leftText + ' left';
       const progress = h('progress', {max: '100', 'aria-label': creditName(account) + ' credit used'});
       progress.value = percent;
-      used = [h('span', {class: 'num'}, (account.lowerBound ? '≥ ' : '') + account.usedText + ' of ' + account.monthlyCreditText), progress, secondary(left)];
-    } else if (typeof account.spentSinceEpoch === 'number' && account.spentText) used = [h('span', {class: 'num'}, account.spentText + ' metered'), secondary('no credit to count against')];
+      used = [h('span', {class: 'num'}, (account.lowerBound && !p.stacking ? '≥ ' : '') + account.usedText + ' of ' + creditOf(account, p)), progress, secondary(left)];
+    } else if (typeof account.spentSinceEpoch === 'number' && account.spentText) used = [h('span', {class: 'num'}, account.spentText + (isObject(account.costReport) ? ' spent' : ' metered')), secondary('no credit to count against')];
     else used = [muted('—')];
-    const [word, tone] = statePill(account);
+    // An OpenAI account's settled days, from OpenAI's cost report.
+    const report = costReportText(account.costReport);
+    if (report) used.push(secondary(report));
+    const [word, tone] = statePill(account, p);
     const statusCell = [h('span', {class: 'pill' + (tone ? ' ' + tone : '')}, word), account.issue ? secondary(account.issue) : null];
     const info = editorInfoOf(lane);
     if (info && info.available === true && s.editable && wantsReading(account)) {
@@ -1750,14 +2267,11 @@
     }
     return [credit, refill, reading, used, statusCell];
   }
-  function creditsHint(doc) {
+  function creditsHint(doc, p) {
     const pool = doc.pool || {};
     const accounts = accountsOf(doc);
-    if (!pool.hasEstimate) return noneCountedText(accounts);
-    const label = id => { const account = accounts.find(item => item.id === id); return account ? creditName(account) : id; };
-    const refill = isObject(pool.nextRefill) ? pool.nextRefill : null;
-    return (pool.lowerBound ? '≤ ' : '≈ ') + pool.leftText + ' left of ' + pool.monthlyCreditText + ' across ' + plural(pool.countedCount, 'organization', 'organizations') +
-      (refill ? ' · next refill ' + strings(refill.accountIds).map(label).join(', ') + ' ' + utcDay(refill.refillAtEpoch) + ', +' + refill.gainText : '');
+    if (!pool.hasEstimate) return noneCountedText(accounts, p);
+    return poolHint(doc, p, id => { const account = accounts.find(item => item.id === id); return account ? creditName(account) : id; });
   }
   // A reading for the account id names, as the status now lists it.
   function enterReadingOf(lane, id) {
@@ -1765,7 +2279,7 @@
     const account = accountsOf(creditDocumentOf(lane)).find(item => item.id === id);
     if (!account || editing()) return;
     startCreditsOf(lane);
-    credits.draft = editCredit(credits.draft, {id: account.id, settings: settingsIn(lane, account)}, creditName(account), 'reading', {kind: 'set', amount: '', at: localInputValue(nowSeconds())});
+    credits.draft = editCredit(credits.draft, {id: account.id, settings: settingsIn(lane, account)}, creditName(account), 'reading', {kind: 'set', amount: '', at: newReadingAt(settingsIn(lane, account).reading, nowSeconds())});
     renderAll();
     const index = accountsOf(creditDocumentOf(lane)).findIndex(item => item.id === account.id);
     focusLater(p.ids.credit + '-' + index + '-amount');
@@ -1808,10 +2322,10 @@
     const editLabel = creditsEditLabel(accounts, counted);
     const head = h('div', {class: 'section-head'},
       h('h2', {id: p.creditsSection + '-heading', tabindex: '-1'}, p.creditsHeading),
-      credits.saved ? savedLine(credits.saved) : h('span', {class: 'hint'}, off ? 'Saved values cannot be read' : doc ? creditsHint(doc) : state ? 'No organizations yet' : 'Waiting for Quota Cache’s first figures'),
+      credits.saved ? savedLine(credits.saved) : h('span', {class: 'hint'}, off ? 'Saved values cannot be read' : doc ? creditsHint(doc, p) : state ? p.noneYet : 'Waiting for Quota Cache’s first figures'),
       canEdit ? h('div', {class: 'head-actions'}, editButton(editLabel, () => startCreditsOf(lane), editLabel === SET_CREDITS, editing(), credits.key + '-edit')) : null);
     const alerts = off ? [h('div', {class: 'alert error', role: 'alert'}, off)] : [];
-    const orphanLines = orphans.map(orphan => h('p', {class: 'orphan'}, 'Saved values for an organization no longer listed under ' + p.listedUnder + ': ', h('span', {class: 'num'}, orphan.id), canEdit ? ' · clear them under ' + editLabel : ''));
+    const orphanLines = orphans.map(orphan => h('p', {class: 'orphan'}, 'Saved values for ' + p.aNoun + ' no longer listed under ' + p.listedUnder + ': ', h('span', {class: 'num'}, orphan.id), canEdit ? ' · clear them under ' + editLabel : ''));
     const heldLines = heldLinesOf(editor);
     const unreadable = organizationsUnreadableOf(lane);
     if (!doc) {
@@ -1822,14 +2336,10 @@
     }
     const now = nowSeconds();
     const pool = doc.pool || {};
-    const approx = pool.lowerBound ? '≤' : '≈';
-    const total = pool.hasEstimate
-      ? h('tfoot', null, h('tr', null, h('td', {colspan: '6'},
-        h('b', null, (pool.countedCount === pool.accountCount ? 'All ' + plural(pool.accountCount, 'organization', 'organizations') : pool.countedCount + ' of ' + pool.accountCount + ' organizations counted') + ':'),
-        ' ' + approx + ' ' + pool.usedText + ' used of ' + pool.monthlyCreditText + ' this cycle · ' + approx + ' ' + pool.leftText + ' left' + (typeof pool.fullAtEpoch === 'number' ? ' · all refilled by ' + utcDay(pool.fullAtEpoch) : ''))))
-      : null;
+    const [totalHead, totalFigures] = poolTotal(pool, p);
+    const total = pool.hasEstimate ? h('tfoot', null, h('tr', null, h('td', {colspan: '6'}, h('b', null, totalHead), totalFigures))) : null;
     const table = h('table', null,
-      h('thead', null, h('tr', null, ['Organization', 'Monthly credit', 'Refills (UTC)', p.readingNoun, 'Credit used (est.)', 'Status'].map(title => h('th', {scope: 'col'}, title)))),
+      h('thead', null, h('tr', null, [p.rowNoun, 'Monthly credit', p.refillColumn, p.readingNoun, 'Credit used (est.)', 'Status'].map(title => h('th', {scope: 'col'}, title)))),
       h('tbody', null, accounts.map(account => {
         const cells = creditCellsOf(lane, account, now);
         return h('tr', null,
@@ -1838,10 +2348,14 @@
       })),
       total);
     const pricedOn = doc.pricing && /^\d{4}-\d{2}-\d{2}$/.test(doc.pricing.asOf) ? utcDay(dateEpoch(doc.pricing.asOf)) : doc.pricing ? doc.pricing.asOf : '';
+    // The accounts OpenAI's cost report covers, which the foot names when
+    // there are others.
+    const covered = accounts.filter(account => costReportText(account.costReport) !== null);
+    const covers = covered.length < accounts.length ? covered.map(creditName).join(', ') : '';
     settle(section, [head, ...alerts, h('div', {class: 'card'}, h('div', {id: credits.key + '-table', class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': p.creditsLabel}, table), orphanLines, heldLines,
       h('div', {class: 'card-foot'}, h('p', null, p.creditsFootIntro +
         (accounts.some(account => account.monthlyCreditSource === 'dashboard' || account.renewsSource === 'dashboard') ? '● marks a value entered here. ' : '') +
-        p.creditsFoot(pricedOn))))]);
+        p.creditsFoot(pricedOn, costReportThrough(accounts), covers))))]);
   }
   // One line per held value, with nothing to press: clearing one could delete
   // values an organization in the unreadable file still uses.
@@ -1852,7 +2366,7 @@
   function creditsPlanNowOf(lane) {
     const editor = editorInfoOf(lane);
     return creditPlan(accountsOf(creditDocumentOf(lane)), lane.credits.draft, nowSeconds(), account => settingsIn(lane, account),
-      {maxItems: limits(editor).maxApiCreditItems, maxBytes: limits(editor).maxBytes}, lane.p.creditsKind);
+      {maxItems: limits(editor).maxApiCreditItems, maxBytes: limits(editor).maxBytes}, lane.p.creditsKind, lane.p.words);
   }
   const markOf = (lane, id, key) => lane.credits.marks[id + ':' + key] || null;
   function editCreditFieldOf(lane, account, key, edit) {
@@ -1876,8 +2390,9 @@
       // named by its organization first, then its label.
       const named = part => idOf('name') + ' ' + idOf(part);
       const head = h('div', {class: 'org-head'}, h('b', {id: idOf('name')}, name), secondary(account.organizationId));
-      if (credits.gone.has(account.id)) return h('div', {class: 'org-edit'}, head, h('p', {class: 'locked'}, 'Quota Cache no longer offers this organization for editing, so your change to it was dropped. Cancel, then select Refresh view to see why.'));
-      if (!settings.editable) return h('div', {class: 'org-edit'}, head, h('p', {class: 'locked'}, NOT_EDITABLE));
+      if (credits.gone.has(account.id)) return h('div', {class: 'org-edit'}, head, h('p', {class: 'locked'}, 'Quota Cache no longer offers this ' + p.noun[0] + ' for editing, so your change to it was dropped. Cancel, then select Refresh view to see why.'));
+      // Every organization is editable while the saved settings can be read.
+      if (!settings.editable) return h('div', {class: 'org-edit'}, head, h('p', {class: 'locked'}, p.notEditable));
       const row = creditRow(settings, credits.draft.rows[account.id], now, p.words);
       const monthly = h('input', {id: idOf('monthly'), type: 'text', inputmode: 'decimal', value: row.monthlyUsd.text, placeholder: 'not set', disabled: busy, spellcheck: 'false', autocomplete: 'off', 'aria-labelledby': named('monthly-label'), 'aria-describedby': idOf('monthly-caps'),
         on: {input: event => { editCreditFieldOf(lane, account, 'monthlyUsd', {kind: 'set', text: event.target.value}); updateCreditsOf(lane); }}});
@@ -1891,13 +2406,13 @@
         head,
         h('div', {class: 'edit-grid'},
           h('div', {class: 'field'}, h('label', {class: 'label', for: idOf('monthly'), id: idOf('monthly-label')}, 'Monthly credit, USD'), box('', '$', monthly), h('span', {id: idOf('monthly-caps'), class: 'caps', 'data-caps': 'monthlyUsd'})),
-          h('div', {class: 'field'}, h('label', {class: 'label', for: idOf('refill'), id: idOf('refill-label')}, 'Refills on, UTC'), box('', null, refill), h('span', {id: idOf('refill-caps'), class: 'caps', 'data-caps': 'renews'})),
+          h('div', {class: 'field'}, h('label', {class: 'label', for: idOf('refill'), id: idOf('refill-label')}, p.refillLabel), box('', null, refill), h('span', {id: idOf('refill-caps'), class: 'caps', 'data-caps': 'renews'})),
           readingPartOf(lane, account, settings, row, index, busy, now)));
     });
     const orphans = liveOrphans(orphansOf(lane), credits.gone, credits.revised).map((orphan, index) => {
       const removing = credits.draft.remove[orphan.id] !== undefined;
       const idOf = part => p.ids.credit + '-orphan-' + index + '-' + part;
-      return h('p', {class: 'orphan'}, 'Saved values for an organization no longer listed under ' + p.listedUnder + ': ', h('span', {class: 'num'}, orphan.id), sep(),
+      return h('p', {class: 'orphan'}, 'Saved values for ' + p.aNoun + ' no longer listed under ' + p.listedUnder + ': ', h('span', {class: 'num'}, orphan.id), sep(),
         removing ? [h('span', {class: 'dirty'}, 'removing'), sep(), link('Undo', () => { credits.draft = markRemoved(credits.draft, orphan, false); renderAll(); focusFirst(idOf('remove')); }, {id: idOf('undo'), disabled: busy})]
           : link('Remove', () => { credits.draft = markRemoved(credits.draft, orphan, true); renderAll(); focusFirst(idOf('undo')); }, {id: idOf('remove'), disabled: busy, 'aria-label': 'Remove saved values for ' + orphan.id}));
     });
@@ -1934,13 +2449,14 @@
     }
     const stored = reading.stored;
     const change = () => { set({kind: 'set', amount: stored ? stored.remainingUsd : '', at: localInputValue(stored ? stored.atEpoch : nowSeconds())}); focusLater(idOf('amount')); };
-    const add = () => { set({kind: 'set', amount: '', at: localInputValue(nowSeconds())}); focusLater(idOf('amount')); };
+    const add = () => { set({kind: 'set', amount: '', at: newReadingAt(stored, nowSeconds())}); focusLater(idOf('amount')); };
     let line;
     if (reading.edit && reading.edit.kind === 'clear') line = [h('span', {class: 'dirty'}, 'cleared'), sep(), link('Undo', () => set(undefined, ...atRest), {id: idOf('reading-undo'), disabled: busy})];
-    else if (!stored) line = ['None this cycle', sep(), link('Add', add, {id: idOf('reading-add'), disabled: busy, 'aria-label': 'Add ' + p.aReading + ' for ' + creditName(account)})];
+    else if (!stored) line = [p.noReading, sep(), link('Add', add, {id: idOf('reading-add'), disabled: busy, 'aria-label': 'Add ' + p.aReading + ' for ' + creditName(account)})];
     else {
       line = [h('b', {class: 'num'}, moneyText(stored.remainingUsd)), ' ', reading.unusedReason === '' ? 'at ' + localDateTime(stored.atEpoch) + ' · ' + utcStamp(stored.atEpoch) : unusedText(reading.unusedReason, stored.atEpoch, p)];
       if (reading.unusedReason === '') line.push(sep(), link('Change', change, {id: idOf('reading-change'), disabled: busy, 'aria-label': 'Change the ' + p.readingNoun + ' for ' + creditName(account)}));
+      else line.push(sep(), link('Add', add, {id: idOf('reading-add'), disabled: busy, 'aria-label': 'Add ' + p.aReading + ' for ' + creditName(account)}));
       line.push(sep(), link('Clear', () => set({kind: 'clear'}, idOf('reading-undo')), {id: idOf('reading-clear'), disabled: busy, 'aria-label': 'Clear the ' + p.readingNoun + ' for ' + creditName(account)}));
     }
     return h('div', {class: 'field'}, h('span', {class: 'label'}, p.readingNoun), h('span', {class: 'cap'}, line), h('span', {class: 'caps', 'data-caps': 'reading'}));
@@ -1955,7 +2471,7 @@
     const input = p.ids.credit + '-' + index + '-' + (key === 'monthlyUsd' ? 'monthly' : 'refill');
     const edit = next => { editCreditFieldOf(lane, account, key, next); renderAll(); focusLater(input); };
     const undo = () => link('Undo', () => edit(undefined), {disabled: busy});
-    const clear = () => link('Clear', () => edit({kind: 'drop'}), {disabled: busy, 'aria-label': 'Clear the ' + (kind === 'money' ? 'monthly credit' : 'refill date') + ' for ' + creditName(account)});
+    const clear = () => link('Clear', () => edit({kind: 'drop'}), {disabled: busy, 'aria-label': 'Clear the ' + (kind === 'money' ? 'monthly credit' : p.refillNoun) + ' for ' + creditName(account)});
     const mark = markOf(lane, account.id, key);
     const out = [];
     if (state.error !== null) {
@@ -2008,8 +2524,9 @@
     const accounts = accountsOf(creditDocumentOf(lane));
     const now = nowSeconds();
     const busy = credits.saving;
-    // What to enter in a field, where the provider says (OpenAI's monthly
-    // credit and refill date), on a row with no value of its own there yet.
+    // What to enter in a field, where the provider says (OpenAI's and
+    // Google's monthly credit and refill or grant date), on a row with no
+    // value of its own there yet.
     const help = (text, field) => (text && !field.stored ? [h('span', {class: 'cap help'}, text)] : []);
     accounts.forEach((account, index) => {
       const settings = settingsIn(lane, account);
@@ -2019,9 +2536,9 @@
       const row = creditRow(settings, credits.draft.rows[account.id], now, p.words);
       const refillValue = row.renews.error === null ? row.renews.desired || row.renews.text : '';
       const cycle = refillValue ? cycleOn(refillValue, now) : null;
-      const rule = refillValue ? refillRule(refillValue) : null;
+      const rule = refillValue ? refillRule(refillValue, p.refillVerb) : null;
       const hint = (credits.focused === account.id || row.renews.changed) && (cycle || rule)
-        ? [h('span', {class: 'cap help'}, rule, rule && cycle ? h('br') : null, cycle ? cycleText(cycle) : null)] : [];
+        ? [h('span', {class: 'cap help'}, rule, rule && cycle ? h('br') : null, cycle ? cycleText(cycle, p.stacking) : null)] : [];
       // Captions keep every node that did not change (settle): focus
       // entering or leaving a refill date, which shows or hides its hint,
       // and the window taking focus again (resync) must not take away the
@@ -2371,6 +2888,8 @@
     renderRenewals();
     renderOrganizationsOf(openaiLane);
     renderCreditsOf(openaiLane);
+    renderOrganizationsOf(googleLane);
+    renderCreditsOf(googleLane);
   }
   // Every card at rest, for a timer, a dismissal or the same status drawn
   // again, which change only what those show. A card being
@@ -2382,6 +2901,8 @@
     if (!renewals.editing) renderRenewals();
     if (!openaiOrgs.editing) renderOrganizationsOf(openaiLane);
     if (!openaiCredits.editing) renderCreditsOf(openaiLane);
+    if (!googleOrgs.editing) renderOrganizationsOf(googleLane);
+    if (!googleCredits.editing) renderCreditsOf(googleLane);
   }
   // A new status: a card being edited keeps its draft, minus rows the status
   // no longer lists, which are dropped and said so. An organizations card,
@@ -2428,7 +2949,7 @@
     // A link from Quota Glance names a section by its fragment, which exists
     // only once a status has drawn it, and can be scrolled to only once the
     // view around it is shown. Until then it is tried again at each render.
-    if (!scrolled && /^#(organizations|api-credits|renewals|openai-organizations|openai-api-credits)$/.test(location.hash)) {
+    if (!scrolled && /^#(organizations|api-credits|renewals|openai-organizations|openai-api-credits|google-billing-accounts|google-cloud-credits)$/.test(location.hash)) {
       const target = $(location.hash.slice(1));
       if (target && !target.hidden && target.getClientRects().length > 0) {
         scrolled = true;
@@ -2439,7 +2960,8 @@
   // Leaving with unsaved edits asks first, those still to fix included.
   window.addEventListener('beforeunload', event => {
     const unsaved = (orgs.editing && organizationsPlanNow().unsaved > 0) || (credits.editing && creditsPlanNow().unsaved > 0) || (renewals.editing && renewalsPlanNow().unsaved > 0) ||
-      (openaiOrgs.editing && organizationsPlanNowOf(openaiLane).unsaved > 0) || (openaiCredits.editing && creditsPlanNowOf(openaiLane).unsaved > 0);
+      (openaiOrgs.editing && organizationsPlanNowOf(openaiLane).unsaved > 0) || (openaiCredits.editing && creditsPlanNowOf(openaiLane).unsaved > 0) ||
+      (googleOrgs.editing && organizationsPlanNowOf(googleLane).unsaved > 0) || (googleCredits.editing && creditsPlanNowOf(googleLane).unsaved > 0);
     if (unsaved) { event.preventDefault(); event.returnValue = ''; }
   });
   // Save follows the console's session: signing in again with another key in
@@ -2447,6 +2969,7 @@
   const resync = () => {
     if (orgs.editing) updateOrganizations(); if (credits.editing) updateCredits(); if (renewals.editing) updateRenewals();
     if (openaiOrgs.editing) updateOrganizationsOf(openaiLane); if (openaiCredits.editing) updateCreditsOf(openaiLane);
+    if (googleOrgs.editing) updateOrganizationsOf(googleLane); if (googleCredits.editing) updateCreditsOf(googleLane);
   };
   window.addEventListener('focus', resync);
   window.addEventListener('storage', resync);

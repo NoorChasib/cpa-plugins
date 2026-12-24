@@ -32,6 +32,17 @@ import (
 // and rules (client.OpenAIOrganizationsPath), each organization named as the
 // openai-organization response header names it, case kept, and keyed by
 // client.OpenAICreditOrgAccount: OpenOrganizationsFor(OpenAI, snapshotPath).
+//
+// The Google Cloud Billing accounts have one too
+// (client.GoogleOrganizationsPath), each keyed by client.GoogleCreditAccount,
+// whose entries also list the CPA credentials, by auth index, whose traffic
+// the billing account pays for: a "credentials" array no other provider's file
+// may hold, nor "credentials_changed_at", when that list was last set, which
+// makes a reading entered before it unused. A credential belongs to one
+// billing account at most, and the file lists at most
+// client.MaxGoogleCredentials across every billing account: the Google meter
+// links each one as an organization, and its file keeps the meter file's
+// caps.
 
 const (
 	// organizationsSchema is the only organizations schema this build reads
@@ -48,11 +59,13 @@ const (
 	MaxOrganizationLabelRunes = 64
 )
 
-// The operations of an organizations batch.
+// The operations of an organizations batch. OpCredentials, which replaces a
+// billing account's credentials, is Google's alone.
 const (
-	OpAdd    = "add"
-	OpRename = "rename"
-	OpRemove = "remove"
+	OpAdd         = "add"
+	OpRename      = "rename"
+	OpRemove      = "remove"
+	OpCredentials = "credentials"
 )
 
 // An organizations batch's error codes, each answered 400 with the op's index
@@ -64,6 +77,13 @@ const (
 	CodeDuplicateOrganization = "duplicate_organization"
 	CodeTooManyOrganizations  = "too_many_organizations"
 	CodeUnknownID             = "unknown_id"
+	// CodeInvalidCredentials: a credential that is not a CPA auth index
+	// (client.ValidGoogleCredential), or more than
+	// client.MaxGoogleCredentials of them across every billing account.
+	CodeInvalidCredentials = "invalid_credentials"
+	// CodeDuplicateCredential: a credential listed twice, or already another
+	// billing account's.
+	CodeDuplicateCredential = "duplicate_credential"
 )
 
 // ErrOrganizationsUnavailable: the organizations file could not be read, so
@@ -88,8 +108,9 @@ type Organizations struct {
 	Items []Organization
 }
 
-// Organization is one Claude Console organization, or one OpenAI API
-// organization in the OpenAI file.
+// Organization is one Claude Console organization, one OpenAI API
+// organization in the OpenAI file, or one Cloud Billing account in the Google
+// file.
 type Organization struct {
 	// Label is the operator's display name: trimmed, at most
 	// MaxOrganizationLabelRunes printable characters, unique ignoring case.
@@ -99,8 +120,18 @@ type Organization struct {
 	// for OpenAI's), and unique. It never changes: a different ID is a
 	// different organization.
 	OrganizationID string
-	Rev            uint64
-	UpdatedAt      time.Time
+	// Credentials are, for a Google billing account, the CPA auth indexes
+	// whose traffic it pays for, sorted, each listed once and by no other
+	// billing account; never nil in the Google file, and nil in every other.
+	Credentials []string
+	// CredentialsChangedAt is when Credentials were last set: when the billing
+	// account was added, or a credentials op last changed them. The baseline
+	// of an AI Studio reading entered before that is other credentials' usage,
+	// so the reading is not used; an add counts, since removing a billing
+	// account keeps its reading. Always zero but in the Google file.
+	CredentialsChangedAt time.Time
+	Rev                  uint64
+	UpdatedAt            time.Time
 }
 
 // ID is the organization's Claude account id, client.APICreditOrgAccount.
@@ -121,6 +152,9 @@ func (o Organizations) clone() Organizations {
 	o.Items = slices.Clone(o.Items)
 	if o.Items == nil {
 		o.Items = []Organization{}
+	}
+	for i := range o.Items {
+		o.Items[i].Credentials = slices.Clone(o.Items[i].Credentials)
 	}
 	return o
 }
@@ -150,6 +184,58 @@ type organizationDoc struct {
 	UpdatedAt      *string `json:"updated_at"`
 }
 
+// googleOrganizationsDoc is the Google file: the same keys, and each entry's
+// credentials, which must be present, and when they last changed, which is
+// left out while they never have.
+type googleOrganizationsDoc struct {
+	Schema        *int                    `json:"schema"`
+	Revision      *string                 `json:"revision"`
+	Organizations []googleOrganizationDoc `json:"organizations"`
+}
+
+type googleOrganizationDoc struct {
+	Label                *string   `json:"label"`
+	OrganizationID       *string   `json:"organization_id"`
+	Credentials          *[]string `json:"credentials"`
+	CredentialsChangedAt *string   `json:"credentials_changed_at,omitempty"`
+	Rev                  *string   `json:"rev"`
+	UpdatedAt            *string   `json:"updated_at"`
+}
+
+// credentialsDoc is what a Google entry has beside every provider's keys.
+type credentialsDoc struct {
+	list      []string
+	changedAt *string
+}
+
+// decodeOrganizationsDoc reads p's file shape strictly: Google's, with each
+// entry's credentials, or every other provider's, which has none and refuses
+// their keys. ok is false for anything else, an entry of Google's without
+// credentials included. Each entry comes back with its credentials, nil for
+// a provider without.
+func decodeOrganizationsDoc(p *Provider, raw []byte) (doc organizationsDoc, credentials []credentialsDoc, ok bool) {
+	if !p.credentials {
+		ok = strictDecode(raw, &doc) == nil
+		return doc, make([]credentialsDoc, len(doc.Organizations)), ok
+	}
+	var google googleOrganizationsDoc
+	if strictDecode(raw, &google) != nil {
+		return organizationsDoc{}, nil, false
+	}
+	doc = organizationsDoc{Schema: google.Schema, Revision: google.Revision}
+	if google.Organizations != nil {
+		doc.Organizations = make([]organizationDoc, 0, len(google.Organizations))
+	}
+	for _, entry := range google.Organizations {
+		if entry.Credentials == nil || *entry.Credentials == nil {
+			return organizationsDoc{}, nil, false
+		}
+		doc.Organizations = append(doc.Organizations, organizationDoc{Label: entry.Label, OrganizationID: entry.OrganizationID, Rev: entry.Rev, UpdatedAt: entry.UpdatedAt})
+		credentials = append(credentials, credentialsDoc{list: *entry.Credentials, changedAt: entry.CredentialsChangedAt})
+	}
+	return doc, credentials, true
+}
+
 // decodeOrganizations reads the Claude organizations file:
 // decodeOrganizationsFor(Claude, raw).
 func decodeOrganizations(raw []byte) (Organizations, error) {
@@ -161,13 +247,17 @@ func decodeOrganizations(raw []byte) (Organizations, error) {
 // trailing data, schema 1, a revision and a list, at most MaxOrganizations
 // entries, each with a valid label unique ignoring case, an Organization ID
 // in p's normalized form and unique, a rev in [1, revision], and an
-// updated_at in the one instant form.
+// updated_at in the one instant form. Each Google entry also lists its
+// credentials, sorted CPA auth indexes that no entry lists twice, at most
+// client.MaxGoogleCredentials across every entry, and may have a
+// credentials_changed_at in the instant form; every other provider's has
+// neither key.
 func decodeOrganizationsFor(p *Provider, raw []byte) (Organizations, error) {
 	if len(raw) > MaxOrganizationsBytes {
 		return Organizations{}, errShape
 	}
-	var doc organizationsDoc
-	if strictDecode(raw, &doc) != nil || doc.Schema == nil || *doc.Schema != organizationsSchema ||
+	doc, credentials, ok := decodeOrganizationsDoc(p, raw)
+	if !ok || doc.Schema == nil || *doc.Schema != organizationsSchema ||
 		doc.Revision == nil || doc.Organizations == nil {
 		return Organizations{}, errShape
 	}
@@ -176,7 +266,7 @@ func decodeOrganizationsFor(p *Provider, raw []byte) (Organizations, error) {
 		return Organizations{}, errShape
 	}
 	o := Organizations{State: client.OrganizationsStateOK, Revision: revision, Items: []Organization{}}
-	for _, entry := range doc.Organizations {
+	for i, entry := range doc.Organizations {
 		if entry.Label == nil || entry.OrganizationID == nil || entry.Rev == nil || entry.UpdatedAt == nil {
 			return Organizations{}, errShape
 		}
@@ -185,7 +275,14 @@ func decodeOrganizationsFor(p *Provider, raw []byte) (Organizations, error) {
 		if !okRev || rev < 1 || rev > revision || !okUpdated {
 			return Organizations{}, errShape
 		}
-		item := Organization{Label: *entry.Label, OrganizationID: *entry.OrganizationID, Rev: rev, UpdatedAt: updated}
+		item := Organization{Label: *entry.Label, OrganizationID: *entry.OrganizationID, Credentials: credentials[i].list, Rev: rev, UpdatedAt: updated}
+		if changed := credentials[i].changedAt; changed != nil {
+			at, ok := parseStamp(*changed)
+			if !ok {
+				return Organizations{}, errShape
+			}
+			item.CredentialsChangedAt = at
+		}
 		if !fits(p, item, o.Items) {
 			return Organizations{}, errShape
 		}
@@ -198,7 +295,9 @@ func decodeOrganizationsFor(p *Provider, raw []byte) (Organizations, error) {
 // ignoring case; an Organization ID in p's normalized form that no entry
 // has, matched exactly; and room under MaxOrganizations. Two OpenAI
 // organizations that differ only in case are two, as the header names them;
-// Claude's are lower-case.
+// Claude's are lower-case. A Google entry's credentials are sorted, valid,
+// no entry's in list, and with list's at most client.MaxGoogleCredentials;
+// any other provider's entry has none.
 func fits(p *Provider, item Organization, list []Organization) bool {
 	if len(list) >= MaxOrganizations || !ValidOrganizationLabel(item.Label) {
 		return false
@@ -206,7 +305,69 @@ func fits(p *Provider, item Organization, list []Organization) bool {
 	if org, ok := p.normalizeOrganization(item.OrganizationID); !ok || org != item.OrganizationID {
 		return false
 	}
+	if !p.credentials && item.Credentials != nil {
+		return false
+	}
+	if p.credentials {
+		normalized, code := normalizeCredentials(item.Credentials)
+		if code != "" || !slices.Equal(normalized, item.Credentials) || credentialHeldAt(list, item.Credentials, -1) >= 0 ||
+			credentialsBeside(list, -1)+len(item.Credentials) > client.MaxGoogleCredentials {
+			return false
+		}
+	}
 	return labelAt(list, item.Label, -1) < 0 && organizationAt(list, item.OrganizationID) < 0
+}
+
+// normalizeCredentials is a billing account's credentials as the file keeps
+// them, sorted and never nil, or the code that refuses them: a credential
+// that is not a CPA auth index or more than client.MaxGoogleCredentials of
+// them is CodeInvalidCredentials, and one listed twice
+// CodeDuplicateCredential.
+func normalizeCredentials(credentials []string) ([]string, string) {
+	if len(credentials) > client.MaxGoogleCredentials {
+		return nil, CodeInvalidCredentials
+	}
+	for _, credential := range credentials {
+		if !client.ValidGoogleCredential(credential) {
+			return nil, CodeInvalidCredentials
+		}
+	}
+	sorted := slices.Sorted(slices.Values(credentials))
+	if len(slices.Compact(slices.Clone(sorted))) != len(sorted) {
+		return nil, CodeDuplicateCredential
+	}
+	if sorted == nil {
+		sorted = []string{}
+	}
+	return sorted, ""
+}
+
+// credentialsBeside is how many credentials the entries of list other than
+// except list together.
+func credentialsBeside(list []Organization, except int) int {
+	n := 0
+	for i, item := range list {
+		if i != except {
+			n += len(item.Credentials)
+		}
+	}
+	return n
+}
+
+// credentialHeldAt is the index of the entry other than except that lists
+// one of credentials, or -1.
+func credentialHeldAt(list []Organization, credentials []string, except int) int {
+	for i, item := range list {
+		if i == except {
+			continue
+		}
+		for _, credential := range credentials {
+			if slices.Contains(item.Credentials, credential) {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // labelAt is the index of the entry other than except whose label is label,
@@ -251,13 +412,39 @@ func parseRevision(s string) (uint64, bool) {
 	return n, err == nil
 }
 
-// encodeOrganizations writes o as the organizations file.
-func encodeOrganizations(o Organizations) ([]byte, error) {
+// encodeOrganizations writes o as the Claude organizations file:
+// encodeOrganizationsFor(Claude, o).
+func encodeOrganizations(o Organizations) ([]byte, error) { return encodeOrganizationsFor(Claude, o) }
+
+// encodeOrganizationsFor writes o as p's organizations file: with each
+// entry's credentials, [] for none, and when they last changed in Google's,
+// and without either in every other.
+func encodeOrganizationsFor(p *Provider, o Organizations) ([]byte, error) {
 	schema, revision := organizationsSchema, strconv.FormatUint(o.Revision, 10)
-	doc := organizationsDoc{Schema: &schema, Revision: &revision, Organizations: make([]organizationDoc, 0, len(o.Items))}
-	for _, item := range o.Items {
-		label, org, rev, updated := item.Label, item.OrganizationID, strconv.FormatUint(item.Rev, 10), stampOf(item.UpdatedAt)
-		doc.Organizations = append(doc.Organizations, organizationDoc{Label: &label, OrganizationID: &org, Rev: &rev, UpdatedAt: &updated})
+	var doc any
+	if p.credentials {
+		google := googleOrganizationsDoc{Schema: &schema, Revision: &revision, Organizations: make([]googleOrganizationDoc, 0, len(o.Items))}
+		for _, item := range o.Items {
+			label, org, rev, updated := item.Label, item.OrganizationID, strconv.FormatUint(item.Rev, 10), stampOf(item.UpdatedAt)
+			credentials := slices.Clone(item.Credentials)
+			if credentials == nil {
+				credentials = []string{}
+			}
+			entry := googleOrganizationDoc{Label: &label, OrganizationID: &org, Credentials: &credentials, Rev: &rev, UpdatedAt: &updated}
+			if !item.CredentialsChangedAt.IsZero() {
+				changed := stampOf(item.CredentialsChangedAt)
+				entry.CredentialsChangedAt = &changed
+			}
+			google.Organizations = append(google.Organizations, entry)
+		}
+		doc = google
+	} else {
+		plain := organizationsDoc{Schema: &schema, Revision: &revision, Organizations: make([]organizationDoc, 0, len(o.Items))}
+		for _, item := range o.Items {
+			label, org, rev, updated := item.Label, item.OrganizationID, strconv.FormatUint(item.Rev, 10), stampOf(item.UpdatedAt)
+			plain.Organizations = append(plain.Organizations, organizationDoc{Label: &label, OrganizationID: &org, Rev: &rev, UpdatedAt: &updated})
+		}
+		doc = plain
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -431,7 +618,7 @@ func (s *OrganizationStore) Sync() bool {
 // commit writes next over the file, after its load rules accept the bytes,
 // and swaps it in. The caller holds s.mu.
 func (s *OrganizationStore) commit(next Organizations) error {
-	raw, err := encodeOrganizations(next)
+	raw, err := encodeOrganizationsFor(s.provider, next)
 	if err != nil {
 		return ErrUnwritable
 	}
@@ -455,12 +642,15 @@ type OrganizationsBatch struct {
 }
 
 // OrganizationOp is one operation. Add uses Label and OrganizationID, as
-// sent; rename uses ID and Label; remove uses ID.
+// sent, and for Google Credentials, nil when not sent; rename uses ID and
+// Label; remove uses ID; credentials, Google's alone, uses ID and
+// Credentials, which replace the billing account's.
 type OrganizationOp struct {
 	Op             string
 	ID             string
 	Label          string
 	OrganizationID string
+	Credentials    []string
 }
 
 // ParseOrganizationsBatch reads a Claude organizations batch, kind
@@ -470,11 +660,14 @@ func ParseOrganizationsBatch(raw []byte) (OrganizationsBatch, error) {
 }
 
 // ParseOrganizationsBatchFor reads a batch for p's organizations card from
-// JSON: an object with exactly kind, p's ("organizations" or
-// "openaiOrganizations"), baseRevision and ops, between one op and
-// MaxOrganizationOps, each with exactly its operation's keys, every one a
-// string. Anything else, another provider's kind included, is
-// ErrInvalidRequest. The values themselves are judged by Apply.
+// JSON: an object with exactly kind, p's ("organizations",
+// "openaiOrganizations" or "googleOrganizations"), baseRevision and ops,
+// between one op and MaxOrganizationOps, each with exactly its operation's
+// keys, every one a string. Google's add may also carry credentials, and its
+// credentials op has exactly op, id and credentials, each an array of strings;
+// no other provider's op may carry them. Anything else, another provider's
+// kind included, is ErrInvalidRequest. The values themselves are judged by
+// Apply.
 func ParseOrganizationsBatchFor(p *Provider, raw []byte) (OrganizationsBatch, error) {
 	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' {
 		return OrganizationsBatch{}, ErrInvalidRequest
@@ -500,6 +693,19 @@ func ParseOrganizationsBatchFor(p *Provider, raw []byte) (OrganizationsBatch, er
 		op := OrganizationOp{Op: *head.Op}
 		switch op.Op {
 		case OpAdd:
+			if p.credentials {
+				var w struct {
+					Op             required       `json:"op"`
+					Label          required       `json:"label"`
+					OrganizationID required       `json:"organizationId"`
+					Credentials    credentialList `json:"credentials"`
+				}
+				if strictDecode(rawOp, &w) != nil || !w.Label.set || !w.OrganizationID.set {
+					return OrganizationsBatch{}, ErrInvalidRequest
+				}
+				op.Label, op.OrganizationID, op.Credentials = w.Label.value, w.OrganizationID.value, w.Credentials.value
+				break
+			}
 			var w struct {
 				Op             required `json:"op"`
 				Label          required `json:"label"`
@@ -528,12 +734,44 @@ func ParseOrganizationsBatchFor(p *Provider, raw []byte) (OrganizationsBatch, er
 				return OrganizationsBatch{}, ErrInvalidRequest
 			}
 			op.ID = w.ID.value
+		case OpCredentials:
+			var w struct {
+				Op          required       `json:"op"`
+				ID          required       `json:"id"`
+				Credentials credentialList `json:"credentials"`
+			}
+			if !p.credentials || strictDecode(rawOp, &w) != nil || !w.ID.set || !w.Credentials.set {
+				return OrganizationsBatch{}, ErrInvalidRequest
+			}
+			op.ID, op.Credentials = w.ID.value, w.Credentials.value
 		default:
 			return OrganizationsBatch{}, ErrInvalidRequest
 		}
 		b.Ops = append(b.Ops, op)
 	}
 	return b, nil
+}
+
+// credentialList is a batch's credentials: present, and an array of strings,
+// never null. Its values are judged by Apply.
+type credentialList struct {
+	set   bool
+	value []string
+}
+
+func (c *credentialList) UnmarshalJSON(raw []byte) error {
+	if string(raw) == "null" {
+		return errors.New("null")
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return err
+	}
+	c.set, c.value = true, list
+	if c.value == nil {
+		c.value = []string{}
+	}
+	return nil
 }
 
 // OpError is an op the rules refuse: the code the page shows a message for,
@@ -566,8 +804,9 @@ type OrganizationsResult struct {
 	// written.
 	Unchanged bool
 	// Added, Renamed and Removed count the ops that changed the list, for the
-	// log.
-	Added, Renamed, Removed int
+	// log, and Credentials the credentials ops that changed a billing
+	// account's credentials.
+	Added, Renamed, Removed, Credentials int
 }
 
 // Apply saves one batch, all or nothing: ErrClosed, ErrOrganizationsUnavailable,
@@ -626,11 +865,19 @@ func (s *OrganizationStore) Apply(b OrganizationsBatch, now time.Time) (Organiza
 }
 
 // apply runs the ops in order on a copy of list, stamping what they change
-// with revision and now, and returns the new list, or the first op the rules
-// refuse. An add takes the Organization ID in p's normalized form; a rename
-// or remove names the entry by p's account id.
+// with revision and now, an add or a credentials op for Google also as the
+// entry's CredentialsChangedAt, and returns the new list, or the first op the rules
+// refuse. An add takes the Organization ID in p's normalized form, and for
+// Google its credentials, none when not sent; a rename, remove or
+// credentials op names the entry by p's account id. A credential belongs to
+// one billing account at most, so moving one takes a credentials op on the
+// account it leaves before the one on the account it joins, and the list
+// holds at most client.MaxGoogleCredentials after each op.
 func (b OrganizationsBatch) apply(p *Provider, list []Organization, revision uint64, now time.Time) ([]Organization, OrganizationsResult, *OpError) {
 	list = slices.Clone(list)
+	for i := range list {
+		list[i].Credentials = slices.Clone(list[i].Credentials)
+	}
 	var result OrganizationsResult
 	for i, op := range b.Ops {
 		fail := func(code, field string) ([]Organization, OrganizationsResult, *OpError) {
@@ -651,7 +898,20 @@ func (b OrganizationsBatch) apply(p *Provider, list []Organization, revision uin
 			case len(list) >= MaxOrganizations:
 				return fail(CodeTooManyOrganizations, "")
 			default:
-				list = append(list, Organization{Label: label, OrganizationID: org, Rev: revision, UpdatedAt: now})
+				item := Organization{Label: label, OrganizationID: org, Rev: revision, UpdatedAt: now}
+				if p.credentials {
+					credentials, code := normalizeCredentials(op.Credentials)
+					switch {
+					case code != "":
+						return fail(code, "credentials")
+					case credentialHeldAt(list, credentials, -1) >= 0:
+						return fail(CodeDuplicateCredential, "credentials")
+					case credentialsBeside(list, -1)+len(credentials) > client.MaxGoogleCredentials:
+						return fail(CodeInvalidCredentials, "credentials")
+					}
+					item.Credentials, item.CredentialsChangedAt = credentials, now
+				}
+				list = append(list, item)
 				result.Added++
 			}
 		case OpRename:
@@ -674,6 +934,30 @@ func (b OrganizationsBatch) apply(p *Provider, list []Organization, revision uin
 			}
 			list = slices.Delete(list, at, at+1)
 			result.Removed++
+		case OpCredentials:
+			at := idAt(p, list, op.ID)
+			credentials, code := normalizeCredentials(op.Credentials)
+			switch {
+			case !p.credentials:
+				return fail(ErrInvalidRequest.Error(), "op")
+			case at < 0:
+				return fail(CodeUnknownID, "id")
+			case code != "":
+				return fail(code, "credentials")
+			case credentialHeldAt(list, credentials, at) >= 0:
+				return fail(CodeDuplicateCredential, "credentials")
+			case credentialsBeside(list, at)+len(credentials) > client.MaxGoogleCredentials:
+				return fail(CodeInvalidCredentials, "credentials")
+			case !slices.Equal(list[at].Credentials, credentials):
+				// Always past the last change, to the second, and so not before
+				// a reading saved since it (newReading), however soon it came.
+				changed := now
+				if last := list[at].CredentialsChangedAt; !last.IsZero() && !changed.After(last) {
+					changed = last.Add(time.Second)
+				}
+				list[at].Credentials, list[at].CredentialsChangedAt, list[at].Rev, list[at].UpdatedAt = credentials, changed, revision, now
+				result.Credentials++
+			}
 		default:
 			return fail(ErrInvalidRequest.Error(), "op")
 		}
@@ -682,9 +966,9 @@ func (b OrganizationsBatch) apply(p *Provider, list []Organization, revision uin
 }
 
 // sameOrganizations reports whether a and b list the same organizations, with
-// the same labels, in the same order.
+// the same labels and credentials, in the same order.
 func sameOrganizations(a, b []Organization) bool {
 	return slices.EqualFunc(a, b, func(x, y Organization) bool {
-		return x.Label == y.Label && x.OrganizationID == y.OrganizationID
+		return x.Label == y.Label && x.OrganizationID == y.OrganizationID && slices.Equal(x.Credentials, y.Credentials)
 	})
 }

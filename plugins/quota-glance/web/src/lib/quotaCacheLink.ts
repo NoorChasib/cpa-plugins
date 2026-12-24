@@ -24,10 +24,12 @@ export const QUOTA_CACHE_PAGE = "/v0/resource/plugins/quota-cache/status"
 
 /**
  * The sections of Quota Cache's page a card links to: its element IDs. The
- * OpenAI API credit's is on the page of Quota Cache 0.6.0 and newer, the only
- * Quota Cache that publishes the credit its card shows.
+ * OpenAI API credit's is on the page of Quota Cache 0.6.0 and newer, and the
+ * Google Cloud credit's two, its billing accounts with their keys and its
+ * credits, on that of 0.10.0 and newer, the only Quota Caches that publish
+ * the credits their cards show.
  */
-export type QuotaCacheSection = "api-credits" | "renewals" | "openai-api-credits"
+export type QuotaCacheSection = "api-credits" | "renewals" | "openai-api-credits" | "google-billing-accounts" | "google-cloud-credits"
 
 /** What the link depends on, beyond where this page is. */
 export interface LinkAccess {

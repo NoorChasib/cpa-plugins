@@ -39,6 +39,9 @@ Spending the API credit that refills soonest first is Reset Priority's
 - Quota Cache **0.6.0 or newer**, with an OpenAI API organization added on
   its page, for the [Monthly OpenAI API Credit](#openai-api-credits). Without
   one there is no OpenAI API section and nothing else changes.
+- Quota Cache **0.10.0 or newer**, with a Cloud Billing account added on its
+  page, for the [Google Cloud Credit](#google-cloud-credit). Without one there
+  is no Google Cloud section and nothing else changes.
 - Quota Cache **0.9.0 or newer** for each banked Codex reset's own expiry,
   listed under its account's row in [Banked resets](#banked-resets). Against
   an older one the card shows the count and the soonest expiry with no list,
@@ -462,8 +465,10 @@ The **Monthly OpenAI API Credit** card estimates how much is left of the
 monthly API credit a ChatGPT Pro or Business plan grants one OpenAI API
 organization. It needs Quota Cache **0.6.0 or newer** with the organization
 added under **OpenAI organizations** on its page, as described in
-[its README](../quota-cache/README.md#openai-api-credits-optional). Neither
-plugin asks OpenAI anything and neither holds an OpenAI key.
+[its README](../quota-cache/README.md#openai-api-credits-optional). Quota
+Glance asks OpenAI nothing and holds no OpenAI key. Neither does Quota Cache,
+unless its optional `openai-admin-key` is set to read
+[OpenAI's cost report](../quota-cache/README.md#openai-cost-report-optional).
 
 The card has a section of its own, **OpenAI API**, below the quota providers.
 It is never under Codex: Codex's section is ChatGPT sign-ins, and OpenAI does
@@ -475,8 +480,34 @@ Glance shows it read-only. Each organization's monthly credit, its refill date
 and its **API Platform readings** are edited on Quota Cache's page, and the
 card's foot links there as the Claude card's does. With no OpenAI organization
 listed, or against a Quota Cache older than 0.6.0, there is no section and
-`openaiApiCredits` is absent from the document. See
+`openaiApiCredits` is absent from the document. When Quota Cache 0.10.0 or
+newer reads OpenAI's cost report, the card says which days' spend is
+OpenAI's own figure and which is metered since. See
 [docs/summary-contract.md](docs/summary-contract.md#api-credits--openai-api-organizations)
+for the fields.
+
+## Google Cloud credit
+
+The **Google Cloud Credit** card estimates how much is left of the monthly
+Google Cloud credit a Google AI Pro or Ultra plan grants one Cloud Billing
+account through the Google Developer Program. It needs Quota Cache **0.10.0
+or newer** with the billing account added under **Google billing accounts** on
+its page, its Gemini API keys assigned to it, and an AI Studio reading
+entered, as described in
+[its README](../quota-cache/README.md#google-cloud-credit-optional). Neither
+plugin asks Google anything and neither holds a Google key.
+
+The card has a section of its own, **Google Cloud**, below the OpenAI API
+section, and is under none of CPA's Google providers. It reads like the Claude
+card, in Google's words, with one difference: Google's credit carries over,
+each month's grant added to what is left. So the card shows what is left of
+what was available after the latest grant, and what the next grant adds,
+rather than a monthly credit and its refill. The monthly credit, the grant
+date and the **AI Studio readings** are edited on Quota Cache's page, and the
+card's foot links there as the Claude card's does. With no billing account
+listed, or against a Quota Cache older than 0.10.0, there is no section and
+`googleCloudCredits` is absent from the document. See
+[docs/summary-contract.md](docs/summary-contract.md#api-credits--google-cloud-billing-accounts)
 for the fields.
 
 ## The dashboard

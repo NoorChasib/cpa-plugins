@@ -1,6 +1,9 @@
 // What the Monthly API Credit card says about each Console organization, in
-// words. The OpenAI API credit is drawn by the same card, from the same
-// shape, and says the few things that differ in OpenAI's words: CreditCopy.
+// words. The OpenAI API credit and the Google Cloud credit are drawn by the
+// same card, from the same shape, and say the few things that differ in their
+// own words: CreditCopy. The Google credit is granted differently, a grant
+// each month that stacks on what is left rather than a refill, and the card
+// words that from the document's grant model (grantWords).
 //
 // Every figure on the card is an estimate: Quota Cache prices the tokens CPA
 // metered for each organization at Anthropic's list prices, from a Console
@@ -8,7 +11,7 @@
 // refill, and publishes the result. The card says so once ("est." in the
 // column heads, ≈ on the pool's figure) and marks a figure that is only a
 // bound — some spend may be missing — with ≤ on what is left and ≥ on what is
-// used.
+// used, which on a stacking credit is no bound and stays ≈.
 //
 // Every amount printed is the server's text. Nothing here adds, subtracts or
 // rounds money: Quota Cache does that on exact rationals and hands over
@@ -24,7 +27,7 @@
 // are therefore returned as instants (`since`, `at`) and printed by the card.
 
 import type { FoldFlag } from "./pool"
-import type { APICreditAccount, APICreditMeter, APICredits } from "./types"
+import type { APICreditAccount, APICreditAccountCostReport, APICreditGap, APICreditMeter, APICredits } from "./types"
 
 /**
  * The colour of a mark: a level's ("low", "critical"), a reading that needs a
@@ -47,11 +50,13 @@ export interface CreditMark {
 }
 
 /**
- * What a line's link to Quota Cache's page asks for: a Console reading, or
- * the setting the row lacks. "Enter Console reading in Quota Cache" and "Set
- * in Quota Cache".
+ * What a line's link to Quota Cache's page asks for: a Console reading, the
+ * setting the row lacks, or, for a Google billing account with no key
+ * assigned, its keys, which are assigned on another card of that page. "Enter
+ * Console reading in Quota Cache", "Set in Quota Cache" and "Assign keys in
+ * Quota Cache".
  */
-export type CreditLink = "reading" | "settings"
+export type CreditLink = "reading" | "settings" | "keys"
 
 /**
  * A sentence about an account or the pool. `{age}` stands for how long ago
@@ -77,19 +82,43 @@ export function creditName(account: Pick<APICreditAccount, "id" | "label">): str
 const has = (account: Pick<APICreditAccount, "dataIssues">, issue: string) => account.dataIssues.includes(issue)
 
 /**
+ * A monthly credit of $0 that leaves nothing to estimate. On a stacking
+ * credit a $0 grant adds nothing, but what the reading held is still there,
+ * with its own available, left and level, so it is drawn as any other.
+ */
+const zeroCredit = (account: Pick<APICreditAccount, "dataIssues" | "available">) =>
+  has(account, "zeroCredit") && account.available === undefined
+
+/**
+ * Whether spend is past the credit now. On a refilled credit, any overage is:
+ * nothing is left while there is one. A stacking credit's overage is all the
+ * spend past it since the reading, which Google billed to the Prepay balance,
+ * and it stays after a later grant adds to what is left; so while anything
+ * is left it is past, not now, and the server's fraction and level stand.
+ */
+export function pastCredit(account: Pick<APICreditAccount, "overage" | "available" | "left">): boolean {
+  return account.overage > 0 && (account.available === undefined || account.left <= 0)
+}
+
+/**
  * How much of its credit an account has left, as a word, or null when that is
  * unremarkable or unknown: "out" once Anthropic refused it for low credit,
- * "past credit" once spend has passed the credit, else the server's level.
- * The figure is the amount left.
+ * "Prepay empty" once Google refused a billing account's requests because
+ * its Prepay balance is $0, which pauses the credit whatever is left of it,
+ * "past credit" while spend is past the credit (pastCredit), else the
+ * server's level. The figure is the amount left.
  */
 export function creditLevel(
-  account: Pick<APICreditAccount, "state" | "hasEstimate" | "level" | "leftText" | "overage" | "dataIssues">,
+  account: Pick<APICreditAccount, "state" | "hasEstimate" | "level" | "leftText" | "left" | "overage" | "dataIssues" | "available">,
 ): CreditMark | null {
   if (account.state === "out") return { figure: account.leftText, word: "out", tone: "critical" }
-  if (!account.hasEstimate || has(account, "zeroCredit")) return null
+  // Said as a word: what is left stands, and cannot be spent until funds are
+  // added. The line under the row says so, and when.
+  if (has(account, "prepayEmpty")) return { figure: "", word: "Prepay empty", tone: "bad" }
+  if (!account.hasEstimate || zeroCredit(account)) return null
   // Said as a word: the figure would be $0.00, and the overage is in the
   // note under the row.
-  if (account.overage > 0 && has(account, "overCredit")) return { figure: "", word: "past credit", tone: "low" }
+  if (pastCredit(account) && has(account, "overCredit")) return { figure: "", word: "past credit", tone: "low" }
   if (account.level === "critical") return { figure: account.leftText, word: "critical", tone: "critical" }
   if (account.level === "low") return { figure: account.leftText, word: "low", tone: "low" }
   return null
@@ -220,17 +249,20 @@ export type CreditBar =
       kind: "bar"
       fraction: number
       level: string
-      /** Empty, on a red track: Anthropic refused it, or spend passed the credit. */
+      /** Empty, on a red track: Anthropic refused it, or spend is past the credit (pastCredit). */
       empty: "" | "out" | "over"
     }
   | { kind: "none"; text: string }
 
 /**
  * The bar, or the words in its place on a dashed rule, so an absent figure is
- * never drawn as an empty bar. A settings gap says which value to set.
+ * never drawn as an empty bar. A settings gap says which value to set, on a
+ * stacking credit (`words`) its grant date rather than a refill date, or that
+ * it needs a reading; a billing account with no key assigned says so.
  */
 export function creditBar(
-  account: Pick<APICreditAccount, "state" | "hasEstimate" | "remainingFraction" | "level" | "overage" | "dataIssues">,
+  account: Pick<APICreditAccount, "state" | "hasEstimate" | "remainingFraction" | "level" | "left" | "overage" | "dataIssues" | "available">,
+  words: Pick<GrantWords, "date"> = REFILL_WORDS,
 ): CreditBar {
   switch (account.state) {
     case "misconfigured":
@@ -238,20 +270,21 @@ export function creditBar(
     case "cacheTooOld":
       return { kind: "none", text: "no figures from Quota Cache" }
     case "pending":
-      return { kind: "none", text: "waiting for the meter" }
+      return { kind: "none", text: has(account, "needsCredentials") ? "no key assigned" : "waiting for the meter" }
     case "needsSettings": {
       const credit = has(account, "needsCredit")
       const refill = has(account, "needsRefillDate")
-      if (credit && refill) return { kind: "none", text: "set credit and refill date" }
-      if (refill) return { kind: "none", text: "set the refill date" }
-      return { kind: "none", text: credit ? "set the monthly credit" : "set credit and refill date" }
+      if (credit && refill) return { kind: "none", text: `set credit and ${words.date}` }
+      if (refill) return { kind: "none", text: `set the ${words.date}` }
+      if (!credit && has(account, "needsReading")) return { kind: "none", text: "enter a reading" }
+      return { kind: "none", text: credit ? "set the monthly credit" : `set credit and ${words.date}` }
     }
   }
-  if (has(account, "zeroCredit")) return { kind: "none", text: "no credit this month" }
+  if (zeroCredit(account)) return { kind: "none", text: "no credit this month" }
   if (!account.hasEstimate) return { kind: "none", text: "no estimate" }
   const fraction = Math.max(0, Math.min(1, account.remainingFraction))
   if (account.state === "out") return { kind: "bar", fraction: 0, level: "critical", empty: "out" }
-  if (account.overage > 0) return { kind: "bar", fraction: 0, level: "critical", empty: "over" }
+  if (pastCredit(account)) return { kind: "bar", fraction: 0, level: "critical", empty: "over" }
   return { kind: "bar", fraction, level: account.level, empty: "" }
 }
 
@@ -260,12 +293,12 @@ export interface CreditFigures {
   left: string | null
   /** "≤" on a bound: there may be less left. */
   leftMark: "" | "≤"
-  /** "of $200.00", "" when the credit is not known. */
+  /** "of $200.00", "" when the credit is not known; on a stacking credit, what was available. */
   of: string
   /** The figure stands alone, with no credit to be a share of: "$106.00 left". */
   leftAlone: boolean
   used: string | null
-  /** "≥" on a bound: there may be more used. */
+  /** "≥" on a bound: there may be more used. Never on what a stacking credit used. */
   usedMark: "" | "≥"
   /** "used" of the credit, or "spent" when there is no credit for it to be a share of. */
   usedWord: "used" | "spent"
@@ -276,9 +309,12 @@ export interface CreditFigures {
 /**
  * The row's figures. Without the card's ≈ — the column heads say "est." once
  * — and with ≤ and ≥ on a bound. An account Anthropic refused prints what it
- * is out of, without either: a refusal is not an estimate.
+ * is out of, without either: a refusal is not an estimate. A stacking
+ * credit's left is of what was available after its latest grant, which only
+ * it carries, not of the monthly grant.
  */
 export function creditFigures(account: APICreditAccount): CreditFigures {
+  const of = account.availableText ?? account.monthlyCreditText
   const none: CreditFigures = {
     left: null,
     leftMark: "",
@@ -301,22 +337,25 @@ export function creditFigures(account: APICreditAccount): CreditFigures {
         ...none,
         ...marks,
         left: account.hasEstimate ? account.leftText : null,
-        leftAlone: account.hasEstimate && account.monthlyCreditText === "",
-        of: account.hasEstimate ? account.monthlyCreditText : "",
+        leftAlone: account.hasEstimate && of === "",
+        of: account.hasEstimate ? of : "",
         used: account.spentSinceEpoch !== null && account.spentText !== "" ? account.spentText : null,
         usedWord: "spent",
       }
   }
   if (!account.hasEstimate) return none
-  if (has(account, "zeroCredit")) {
+  if (zeroCredit(account)) {
     return { ...none, ...marks, left: account.leftText, of: account.monthlyCreditText, used: account.spentText, usedWord: "spent" }
   }
   return {
     ...none,
     ...marks,
     left: account.leftText,
-    of: account.monthlyCreditText,
+    of,
     used: account.usedText,
+    // Spend missing from before a stacking credit's grant lowers what was
+    // available after it, so what was used of that is no bound.
+    usedMark: account.availableText === undefined ? marks.usedMark : "",
     past: account.overage > 0 ? account.overageText : "",
   }
 }
@@ -349,6 +388,15 @@ const ISSUE_TONE: Record<string, CreditNote["tone"]> = {
   configMonthlyUsdInvalid: "warn",
   configRenewsInvalid: "warn",
   adminKeyIgnored: "quiet",
+  // OpenAI's cost report: its last poll failed, or it is for another
+  // organization. Neither makes a figure a bound.
+  costsFailing: "warn",
+  costsOtherOrganization: "warn",
+  // A Google billing account: no key assigned, no reading to start from, or
+  // requests refused because its Prepay balance is $0.
+  needsCredentials: "warn",
+  needsReading: "warn",
+  prepayEmpty: "bad",
 }
 
 /** The issues a Console reading would settle, which earn the row an "Enter Console reading" link. */
@@ -357,14 +405,21 @@ const READING_SETTLES = ["meterStartedLate", "meterGap", "readingOnRefillDay", "
 /**
  * Whether a Console reading would settle what the row says: it is out, it is
  * counted but incomplete for want of one, or it lacks only a refill date,
- * which a reading stands in for. A row that lacks its monthly credit needs
- * that first, whatever else it says.
+ * which a reading stands in for, or only the reading a stacking credit
+ * starts from. A row that lacks its monthly credit needs that first,
+ * whatever else it says.
  */
 export function wantsReading(account: Pick<APICreditAccount, "state" | "counted" | "dataIssues">): boolean {
   if (account.state === "out") return true
-  if (account.state === "needsSettings") return has(account, "needsRefillDate") && !has(account, "needsCredit")
+  if (account.state === "needsSettings") {
+    return (has(account, "needsRefillDate") || has(account, "needsReading")) && !has(account, "needsCredit")
+  }
   return account.counted && READING_SETTLES.some((issue) => has(account, issue))
 }
+
+/** A row that lacks nothing but the reading a stacking credit starts from. */
+const needsOnlyReading = (account: Pick<APICreditAccount, "dataIssues">) =>
+  has(account, "needsReading") && !has(account, "needsCredit") && !has(account, "needsRefillDate")
 
 /**
  * Whether Quota Cache's page can edit this row: nothing but the card's own
@@ -378,19 +433,22 @@ export function editsInQuotaCache(account: Pick<APICreditAccount, "settings">): 
 
 /**
  * The link a row's line ends with, or none: what the row lacks, for one that
- * needs a setting, else a Console reading, for one a reading would settle.
- * Only for a row Quota Cache's page can edit.
+ * needs a setting, or the keys of a Google billing account with none
+ * assigned, else a Console reading, for one a reading would settle. Only for
+ * a row Quota Cache's page can edit.
  */
 function linkOf(account: APICreditAccount): CreditLink | undefined {
   if (!editsInQuotaCache(account)) return undefined
-  if (account.state === "needsSettings") return "settings"
+  if (account.state === "pending" && has(account, "needsCredentials")) return "keys"
+  if (account.state === "needsSettings") return needsOnlyReading(account) ? "reading" : "settings"
   return wantsReading(account) ? "reading" : undefined
 }
 
 /**
  * The server's own sentence about the account, toned by the issue it is
  * about; null when it has none. An account Anthropic refused has the
- * refusal's time after its sentence.
+ * refusal's time after its sentence, and so does a Google billing account
+ * whose requests are refused for an empty Prepay balance.
  */
 function issueNote(account: APICreditAccount): CreditNote | null {
   if (!account.issue) return null
@@ -399,6 +457,8 @@ function issueNote(account: APICreditAccount): CreditNote | null {
   if (account.state === "out") {
     const at = has(account, "refusedNearlySpent") ? account.refusals.claudeCodeLastAtEpoch : account.refusals.lastAtEpoch
     if (at !== null) note.at = at
+  } else if (first === "prepayEmpty" && account.refusals.lastAtEpoch !== null) {
+    note.at = account.refusals.lastAtEpoch
   }
   const link = linkOf(account)
   if (link) note.link = link
@@ -516,24 +576,176 @@ export function creditNotes(account: APICreditAccount, shared: SharedIssue[] = [
   return notes
 }
 
-/** Where the estimate starts from, for the bar's hover: a Console reading, or the monthly credit. */
+/**
+ * The part of an account's spend that is OpenAI's own figure rather than the
+ * meter's: the days its cost report covers, from `fromEpoch` to the last of
+ * them, `lastDayEpoch` (00:00 UTC), what the report says was spent on them,
+ * and what the meter priced the same days at.
+ */
+export interface CostReportPart {
+  fromEpoch: number
+  lastDayEpoch: number
+  spentText: string
+  meteredText: string
+}
+
+/** The account's cost-report part, or null when the report covers none of its window. */
+export function costReportPart(account: Pick<APICreditAccount, "costReport">): CostReportPart | null {
+  const report = account.costReport
+  if (!report || report.throughEpoch <= report.fromEpoch) return null
+  return {
+    fromEpoch: report.fromEpoch,
+    lastDayEpoch: report.throughEpoch - DAY,
+    spentText: report.spentText,
+    meteredText: report.meteredText,
+  }
+}
+
+/**
+ * The last day OpenAI's cost report gives the card's spend for, at 00:00 UTC:
+ * the latest among the accounts it covers, which all share one report. Null
+ * when it covers none, as on every card but the OpenAI one.
+ */
+export function costReportThrough(accounts: Pick<APICreditAccount, "costReport">[]): number | null {
+  const days = accounts.map(costReportPart).flatMap((part) => (part ? [part.lastDayEpoch] : []))
+  return days.length > 0 ? Math.max(...days) : null
+}
+
+/**
+ * The accounts OpenAI's cost report covers, by name, when the card has others
+ * too, whose spend is all metered; "" when it covers every one, or none.
+ */
+function reportedOnly(accounts: Pick<APICreditAccount, "id" | "label" | "costReport">[]): string {
+  const covered = accounts.filter((account) => costReportPart(account) !== null)
+  return covered.length < accounts.length ? listNames(covered.map(creditName)) : ""
+}
+
+/**
+ * Where the card's spend comes from, as its head and its big figure's hover
+ * say it: estimated from CPA traffic, or, where OpenAI's cost report covers
+ * it, OpenAI's figure through its last settled day and the rest metered: the
+ * days since, any before a day the report lacks, and the accounts it does not
+ * cover, so it names those it does when the card has others. `day` prints a
+ * UTC calendar day.
+ */
+export function spendSource(
+  accounts: Pick<APICreditAccount, "id" | "label" | "costReport">[],
+  day: (epoch: number) => string,
+): string {
+  const through = costReportThrough(accounts)
+  if (through === null) return "Estimated from CPA traffic"
+  const only = reportedOnly(accounts)
+  return `From OpenAI's cost report${only && ` for ${only}`} through ${day(through)}, the rest metered`
+}
+
+/**
+ * The foot's clause on the spend: what it is estimated at, `pricedOn` being
+ * the day the price table was read, and where OpenAI's cost report covers
+ * it, that the days it covers, through its last settled one, are OpenAI's
+ * figure, for the accounts it covers when the card has others.
+ */
+export function spendFoot(
+  accounts: Pick<APICreditAccount, "id" | "label" | "costReport">[],
+  copy: Pick<CreditCopy, "prices">,
+  pricedOn: string,
+  day: (epoch: number) => string,
+): string {
+  const through = costReportThrough(accounts)
+  const estimated = `estimated from CPA traffic at ${copy.prices} of ${pricedOn}`
+  if (through === null) return `spend is ${estimated}`
+  const only = reportedOnly(accounts)
+  return `spend${only && ` for ${only}`} on the days OpenAI's cost report covers, through ${day(through)}, is its figure, and all other spend is ${estimated}`
+}
+
+/**
+ * The foot's sentence on what the estimate leaves out or counts as billed.
+ * OpenAI's cost report has what the meter leaves out, so where it covers some
+ * of the spend the sentence is said of the metered part.
+ */
+export function notCountedText(accounts: Pick<APICreditAccount, "costReport">[], copy: Pick<CreditCopy, "notCounted">): string {
+  const text = copy.notCounted
+  return text && costReportThrough(accounts) !== null ? `In the metered part, ${text.charAt(0).toLowerCase()}${text.slice(1)}` : text
+}
+
+/**
+ * Where the estimate starts from, for the bar's hover: a Console reading, or
+ * the monthly credit. A stacking credit's reading is rolled forward through
+ * each grant since (`grants`), and the spend since either may count OpenAI's
+ * cost report for the days it covers (`costReport`). Each is there only when
+ * it applies:
+ * `grants` once a grant has been added since the reading, which takes a
+ * monthly credit above $0 and a grant date, and a latest grant after it.
+ */
 export type CreditBasis =
-  | { kind: "reading"; remainingText: string; atEpoch: number; spentSinceText: string }
-  | { kind: "credit"; monthlyCreditText: string; spentText: string }
+  | { kind: "reading"; remainingText: string; atEpoch: number; spentSinceText: string; grants?: true; costReport?: CostReportPart }
+  | { kind: "credit"; monthlyCreditText: string; spentText: string; costReport?: CostReportPart }
+
+/**
+ * Whether a stacking credit's estimate has a grant added since its reading:
+ * Quota Cache adds one at each grant instant after the reading, given a
+ * monthly credit above $0 and a grant date, and the latest of them is the
+ * start of the account's cycle. Only a stacking credit carries what was
+ * available.
+ */
+function grantedSince(account: Pick<APICreditAccount, "available" | "monthlyCredit" | "cycleStartEpoch" | "reading">): boolean {
+  return (
+    account.available !== undefined &&
+    account.monthlyCredit > 0 &&
+    account.cycleStartEpoch !== null &&
+    account.reading !== null &&
+    account.cycleStartEpoch > account.reading.atEpoch
+  )
+}
 
 export function creditBasis(account: APICreditAccount): CreditBasis | null {
+  const costReport = costReportPart(account)
+  const reported = costReport ? { costReport } : {}
   if (account.basis === "reading" && account.reading) {
     return {
       kind: "reading",
       remainingText: account.reading.remainingText,
       atEpoch: account.reading.atEpoch,
       spentSinceText: account.reading.spentSinceText,
+      ...(grantedSince(account) ? { grants: true as const } : {}),
+      ...reported,
     }
   }
   if (account.basis === "credit" && account.monthlyCreditText) {
-    return { kind: "credit", monthlyCreditText: account.monthlyCreditText, spentText: account.spentText }
+    return { kind: "credit", monthlyCreditText: account.monthlyCreditText, spentText: account.spentText, ...reported }
   }
   return null
+}
+
+/**
+ * The bar's hover, in `copy`'s words: what the estimate starts from, less
+ * what was spent since, and, where OpenAI's cost report covers part of it,
+ * how much of that is OpenAI's figure and what the meter made of the same
+ * days. A stacking credit's grants are not put as a sum: spend past what was
+ * held when a grant came was billed, not taken from it, and at most 12 grants
+ * are held, so what is left is not the reading and the grants less the spend.
+ * `at` prints the reading's instant; `day` a UTC calendar day.
+ */
+export function basisText(
+  account: APICreditAccount,
+  copy: Pick<CreditCopy, "readingNoun">,
+  at: (epoch: number) => string,
+  day: (epoch: number) => string,
+): string | undefined {
+  const basis = creditBasis(account)
+  if (!basis) return undefined
+  const report = basis.costReport
+  const reported = report
+    ? `: ${report.spentText} of it from OpenAI's cost report through ${day(report.lastDayEpoch)}, which the meter priced at ${report.meteredText}, and metered since`
+    : ""
+  if (basis.kind === "reading") {
+    const from = `From your ${copy.readingNoun} of ${basis.remainingText} on ${at(basis.atEpoch)}`
+    return basis.grants
+      ? `${from}, rolled forward: ≈ ${basis.spentSinceText} spent since, and each grant added when it arrives, at most 12 held`
+      : `${from}, less ≈ ${basis.spentSinceText} since${reported}`
+  }
+  return report
+    ? `Monthly credit ${basis.monthlyCreditText} less ≈ ${basis.spentText} this cycle${reported}`
+    : `Monthly credit ${basis.monthlyCreditText} less ≈ ${basis.spentText} metered this cycle`
 }
 
 /**
@@ -572,6 +784,20 @@ export function setHereTitles(
   }
 }
 
+/**
+ * The hover on the mark after a row's credit figure, or null for no mark:
+ * the monthly credit's, when that figure is the monthly credit. On a stacking
+ * credit the figure is what was available after the latest grant, which
+ * Quota Cache works out from the reading and the grants rather than anyone
+ * entering it, so it carries no mark; the grant date beside it still does.
+ */
+export function creditFigureTitle(
+  account: Pick<APICreditAccount, "monthlyCreditSource" | "renewsSource" | "settings" | "availableText">,
+  day: (epoch: number) => string,
+): string | null {
+  return account.availableText === undefined ? setHereTitles(account, day).credit : null
+}
+
 /** What a mark beside a value entered on Quota Cache's page is called, and what the foot's legend says. */
 export const ENTERED_HERE = "entered in Quota Cache"
 
@@ -587,18 +813,30 @@ export function dateEpoch(value: string): number {
   return Date.UTC(year!, month! - 1, day!) / 1000
 }
 
-/** Why an uncounted account is left out of the pool, as the pool's line says it. */
-function leftOutReason(account: Pick<APICreditAccount, "state" | "dataIssues">): string {
+/**
+ * Why an uncounted account is left out of the pool, as the pool's line says
+ * it, naming the date it lacks in `words` and the reading in `copy`'s.
+ */
+function leftOutReason(
+  account: Pick<APICreditAccount, "state" | "dataIssues" | "settings">,
+  words: Pick<GrantWords, "date">,
+  copy: Pick<CreditCopy, "readingNoun">,
+): string {
   switch (account.state) {
     case "needsSettings": {
       const credit = has(account, "needsCredit")
       const refill = has(account, "needsRefillDate")
-      if (credit && refill) return "set its monthly credit and refill date"
-      if (refill) return "set its refill date"
+      if (credit && refill) return `set its monthly credit and ${words.date}`
+      if (refill) return `set its ${words.date}`
+      if (!credit && has(account, "needsReading")) {
+        return account.settings.readingUnusedReason === "credentialsChanged"
+          ? `its keys changed after its ${copy.readingNoun}, so enter a new one`
+          : `enter its ${copy.readingNoun}`
+      }
       return "set its monthly credit"
     }
     case "pending":
-      return "it is not counted yet"
+      return has(account, "needsCredentials") ? "no key is assigned to it" : "it is not counted yet"
     case "misconfigured":
       return "its configuration needs fixing"
     case "cacheTooOld":
@@ -640,7 +878,21 @@ export interface CreditCopy {
   prices: string
   /** A sentence after the foot's first line on what the estimate leaves out or counts as billed, or "" for none. */
   notCounted: string
+  /**
+   * What the pool's line says after naming something CPA sent traffic from
+   * that nothing in Quota Cache counts: which list does not name it, and what
+   * to do. The organizations' sentence when absent.
+   */
+  unlinked?: string
+  /**
+   * What the pool's line after the first few of those calls the rest, in the
+   * singular: "and 2 more keys". "organization" when absent.
+   */
+  unlinkedNoun?: string
 }
+
+/** The pool's line about an organization nothing in Quota Cache names, after it is named. */
+const UNLINKED_ORGANIZATION = "which no organization in Quota Cache names. If it is yours, add it on Quota Cache's page."
 
 /** The Claude API credit's words, which the card has always used. */
 export const CLAUDE_COPY: CreditCopy = {
@@ -670,6 +922,92 @@ export const OPENAI_COPY: CreditCopy = {
   prices: "OpenAI's list prices",
   notCounted:
     "Built-in tool calls, storage and the 10% regional-processing uplift are not counted; complimentary data-sharing tokens are counted as if billed.",
+}
+
+/**
+ * The Google Cloud credit's words. What Quota Cache counts is a Cloud Billing
+ * account's keys, as its page calls the credentials it assigns, named by
+ * CPA's auth index, 16 hex digits, so one the meter saw that no billing
+ * account lists is named as an organization id is, by its first and last
+ * four: "Google key c0ff…00ff". The reading is what AI Studio's Billing page
+ * says is left of the credit.
+ */
+export const GOOGLE_COPY: CreditCopy = {
+  heading: "Google Cloud Credit",
+  readingNoun: "AI Studio reading",
+  readingLink: "Enter AI Studio reading in Quota Cache",
+  organizationNoun: "Google key",
+  shortOrganization,
+  foot: "Credits, grant dates and AI Studio readings are set in Quota Cache",
+  prices: "the Gemini API's list prices",
+  notCounted:
+    "Grounding, context-cache storage and anything else the billing account pays for outside CPA are not counted; Vertex AI is counted but not priced.",
+  unlinked: "which no billing account in Quota Cache lists. If it is yours, assign it on Quota Cache's page.",
+  unlinkedNoun: "key",
+}
+
+/**
+ * The words that depend on how the credit is granted: a refill each cycle
+ * that restores what was used, or, on a stacking credit, a grant each month
+ * added to what is left, so that there is no monthly credit to be used of,
+ * nor a cycle, only what was available after the latest grant.
+ */
+export interface GrantWords {
+  stacking: boolean
+  /** What a credit's next date is called where a value is asked for: "set the refill date". */
+  date: string
+  /** The bar's hover on the share the next refill or grant adds. */
+  gainTitle: string
+  /** The rows' column heads: left, used and the next date. */
+  heads: { left: string; used: string; next: string }
+  /** A row's next date, before it in the narrow layout ("refills Oct 28") and in its hover on the first day. */
+  next: string
+  nextTitle: string
+  /** A row on the first day of its cycle. */
+  today: string
+  /** What the pool's used is of, after the amount: "this cycle", "available". */
+  usedOf: string
+  /** What the pool's overage is past: "credit", "available". */
+  overOf: string
+}
+
+/** A refilled credit's words, which the card has always used: Claude's and OpenAI's. */
+export const REFILL_WORDS: GrantWords = {
+  stacking: false,
+  date: "refill date",
+  gainTitle: "back at the next refill",
+  heads: { left: "Left of monthly credit (est.)", used: "Used this cycle (est.)", next: "Credit refills" },
+  next: "refills",
+  nextTitle: "Next refill",
+  today: "refilled today",
+  usedOf: "this cycle",
+  overOf: "credit",
+}
+
+/** A stacking credit's words: the Google Cloud credit's. */
+export const STACKING_WORDS: GrantWords = {
+  stacking: true,
+  date: "grant date",
+  gainTitle: "added at the next grant",
+  heads: { left: "Left of available (est.)", used: "Used (est.)", next: "Next grant" },
+  next: "next grant",
+  nextTitle: "Next grant",
+  today: "granted today",
+  usedOf: "available",
+  overOf: "available",
+}
+
+/** The card's words for how its credit is granted, from the document's grant model. */
+export function grantWords(credits: Pick<APICredits, "grantModel">): GrantWords {
+  return credits.grantModel === "stacking" ? STACKING_WORDS : REFILL_WORDS
+}
+
+/**
+ * What the pool's left is of: the monthly credits summed, or on a stacking
+ * credit what was available after each account's latest grant.
+ */
+export function poolOf(pool: Pick<APICredits["pool"], "monthlyCreditText" | "availableText">, words: Pick<GrantWords, "stacking">): string {
+  return words.stacking ? (pool.availableText ?? "") : pool.monthlyCreditText
 }
 
 /**
@@ -717,12 +1055,14 @@ const UNLINKED_LINES = 3
  * share (`shared`), once, after whom it is about; each organization CPA sent
  * traffic from that no counted item names, in `copy`'s words; a stretch the
  * meter was not counting; and records it dropped, could not match, or could
- * not read. The last two only when they fall after the oldest anchor the pool
- * counts from, where they can have touched its figures, and not when a shared
- * sentence already says so. Empty when there is nothing to add.
+ * not read. The last two only where they can have touched a counted
+ * account's figures, as Quota Cache judges each account: after its anchor,
+ * and not inside the days OpenAI's cost report gives its spend for
+ * (meteredGap, meteredAt); and not when a shared sentence already says so.
+ * Empty when there is nothing to add.
  */
 export function poolNotes(
-  credits: Pick<APICredits, "pool" | "accounts" | "unlinked" | "meter">,
+  credits: Pick<APICredits, "pool" | "accounts" | "unlinked" | "meter" | "grantModel">,
   now: number,
   shared: SharedIssue[] = sharedIssues(credits.accounts),
   copy: CreditCopy = CLAUDE_COPY,
@@ -733,7 +1073,7 @@ export function poolNotes(
   const out = accounts.filter((account) => !account.counted)
   if (out.length > 0) {
     const clauses = [`counts ${pool.countedCount} of ${pool.accountCount} accounts`]
-    if (out.length === 1) clauses.push(`${creditName(out[0]!)} is left out: ${leftOutReason(out[0]!)}`)
+    if (out.length === 1) clauses.push(`${creditName(out[0]!)} is left out: ${leftOutReason(out[0]!, grantWords(credits), copy)}`)
     else if (out.length <= 3) clauses.push(`${listNames(out.map(creditName))} are left out`)
     else clauses.push(`${out.length} are left out`)
     notes.push({ text: clauses.join(" · "), tone: "warn" })
@@ -753,29 +1093,34 @@ export function poolNotes(
       org.requests === 1 ? "request" : "requests"
     }, last {age} ago)`
     notes.push({
-      // Over the limit only on the Claude credit: an OpenAI organization is
-      // always one added on Quota Cache's page, so it is never in an item.
+      // Over the limit only on the Claude credit: an OpenAI organization or a
+      // Google billing account is always one added on Quota Cache's page, so
+      // it is never in an item.
       text:
         org.reason === "overLimit"
           ? `${sent}, which is in an item past the first 16 in claude-api-credits, so it is not counted.`
-          : `${sent}, which no organization in Quota Cache names. If it is yours, add it on Quota Cache's page.`,
+          : `${sent}, ${copy.unlinked ?? UNLINKED_ORGANIZATION}`,
       tone: "warn",
       since: org.lastSeenEpoch,
     })
   }
   if (unlinked.length > UNLINKED_LINES) {
     const more = unlinked.length - UNLINKED_LINES
-    notes.push({ text: `and ${more} more ${more === 1 ? "organization" : "organizations"}`, tone: "warn" })
+    const noun = copy.unlinkedNoun ?? "organization"
+    notes.push({ text: `and ${more} more ${more === 1 ? noun : `${noun}s`}`, tone: "warn" })
   }
 
-  const anchors = accounts
+  const windows = accounts
     .filter((account) => account.counted)
-    .map(creditAnchor)
-    .filter((anchor): anchor is number => anchor !== null)
-  if (meter !== null && anchors.length > 0) {
-    const oldest = Math.min(...anchors)
-    const after = (epoch: number | null) => epoch !== null && epoch > oldest
-    const gap = meter.gaps.some((gap) => gap.toEpoch - gap.fromEpoch >= BRIEF_GAP_SECONDS && gap.toEpoch > oldest)
+    .flatMap((account): MeteredWindow[] => {
+      const anchor = creditAnchor(account)
+      return anchor === null ? [] : [{ anchor, report: account.costReport ?? null }]
+    })
+  if (meter !== null && windows.length > 0) {
+    const after = (epoch: number | null) => epoch !== null && windows.some((counted) => meteredAt(counted, epoch))
+    const gap = meter.gaps.some(
+      (gap) => gap.toEpoch - gap.fromEpoch >= BRIEF_GAP_SECONDS && windows.some((counted) => meteredGap(counted, gap)),
+    )
     if ((gap || meterStopped(meter, now)) && !sharedSays("meterGap")) {
       notes.push({ text: "Quota Cache was not counting for part of this period, so some spend may be missing.", tone: "warn" })
     }
@@ -789,6 +1134,41 @@ export function poolNotes(
     if (lost && !sharedSays(lost[0])) notes.push({ text: lost[1], tone: "warn" })
   }
   return notes
+}
+
+/**
+ * A counted account's window, as the pool's lines judge what touched it: from
+ * its anchor, less the days OpenAI's cost report gives its spend for,
+ * [fromEpoch, throughEpoch), where the meter's own count is not used.
+ */
+interface MeteredWindow {
+  anchor: number
+  report: Pick<APICreditAccountCostReport, "fromEpoch" | "throughEpoch"> | null
+}
+
+/**
+ * Whether a stretch the meter was not counting touched the window's metered
+ * part, as Quota Cache's meterGapAfter judges it: it ends after the anchor,
+ * and the report covers none of the window, or the stretch starts before the
+ * report's days with the meter counting some of the window before them, or
+ * it runs past their end.
+ */
+function meteredGap(counted: MeteredWindow, gap: Pick<APICreditGap, "fromEpoch" | "toEpoch">): boolean {
+  const { anchor, report } = counted
+  if (gap.toEpoch <= anchor) return false
+  return report === null || (anchor < report.fromEpoch && gap.fromEpoch < report.fromEpoch) || gap.toEpoch > report.throughEpoch
+}
+
+/**
+ * Whether an event the meter keeps only the latest instant of may have cost
+ * the window spend the meter missed, as Quota Cache's meteredAt judges it:
+ * it is after the anchor, and the report covers none of the window, or the
+ * meter counts some of the window before the report's days, where an earlier
+ * one could hide behind it, or the event is on or after their end.
+ */
+function meteredAt(counted: MeteredWindow, epoch: number): boolean {
+  const { anchor, report } = counted
+  return epoch > anchor && (report === null || anchor < report.fromEpoch || epoch >= report.throughEpoch)
 }
 
 /** Whether any figure on the card was entered on Quota Cache's page: the foot then explains the dot. */

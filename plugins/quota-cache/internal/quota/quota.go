@@ -136,6 +136,9 @@ type Observation struct {
 	// AccountDetails is set by ApplyDetails, never by Fetch: the slow account
 	// endpoints are read on their own schedule, not on every poll.
 	AccountDetails *client.AccountDetails
+
+	// OpenAICosts is OpenAI's cost report, set by FetchOpenAICosts alone.
+	OpenAICosts *client.OpenAICostReport
 }
 
 // Supported reports whether the provider has a usage endpoint this package

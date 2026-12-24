@@ -10,10 +10,11 @@
 // Quota Cache's published credit state is read from -credits. By default that
 // is the file beside the snapshot, where the plugin reads it, or, for a
 // fixture with none there, Quota Cache's own committed state for the fixture
-// of the same name. Its OpenAI API credit state is found the same way, beside
-// the snapshot or else Quota Cache's committed one for the fixture, with no
-// flag of its own. The API credit cards are read-only: their values are edited
-// on Quota Cache's page, and the retired settings routes answer 410 here too.
+// of the same name. Its OpenAI API credit state and its Google Cloud credit
+// state are found the same way, beside the snapshot or else Quota Cache's
+// committed one for the fixture, with no flag of their own. The API credit
+// cards are read-only: their values are edited on Quota Cache's page, and the
+// retired settings routes answer 410 here too.
 package main
 
 import (
@@ -77,6 +78,7 @@ func main() {
 		log.Printf("no usable credit state from Quota Cache (%s); the API credit card lists its organizations without figures", creditsError)
 	}
 	openAICredits, openAICreditsError := openAICreditsFor(*snapshot, result)
+	googleCredits, googleCreditsError := googleCreditsFor(*snapshot, result)
 	served := api.New("quota-glance", *token)
 	served.Publish(aggregate.Build(aggregate.Input{
 		Warmup:             result.Warmup,
@@ -88,6 +90,8 @@ func main() {
 		CreditsError:       creditsError,
 		OpenAICredits:      openAICredits,
 		OpenAICreditsError: openAICreditsError,
+		GoogleCredits:      googleCredits,
+		GoogleCreditsError: googleCreditsError,
 	}, now), api.Health{Version: "fixtureserve", CachePath: *snapshot, StaleAfter: "45m"})
 	if stand != nil {
 		served.SetRedeemer(stand)
@@ -156,7 +160,26 @@ func openAICreditsFor(snapshotPath string, result source.Result) (*qc.CreditStat
 	if result.OpenAICreditsError != aggregate.CreditsMissing {
 		return result.OpenAICredits, result.OpenAICreditsError
 	}
-	name := strings.TrimSuffix(filepath.Base(snapshotPath), ".json") + ".openai-credits.json"
+	return committedStateFor(snapshotPath, ".openai-credits.json")
+}
+
+// googleCreditsFor is the Google Cloud credit state to build with, found as
+// openAICreditsFor finds the OpenAI one: beside the snapshot, else Quota
+// Cache's committed Google state for a fixture of the same name. Without
+// either the document has no Google card, as an install that lists no Cloud
+// Billing account has none.
+func googleCreditsFor(snapshotPath string, result source.Result) (*qc.CreditState, string) {
+	if result.GoogleCreditsError != aggregate.CreditsMissing {
+		return result.GoogleCredits, result.GoogleCreditsError
+	}
+	return committedStateFor(snapshotPath, ".google-credits.json")
+}
+
+// committedStateFor is Quota Cache's committed credit state for the fixture
+// of the snapshot's name, the file whose name ends in suffix, and the error a
+// card takes without it.
+func committedStateFor(snapshotPath, suffix string) (*qc.CreditState, string) {
+	name := strings.TrimSuffix(filepath.Base(snapshotPath), ".json") + suffix
 	state, err := qc.LoadCredits(filepath.Join(filepath.Dir(snapshotPath), "..", "..", "..", "quota-cache", "internal", "credits", "testdata", "golden", name))
 	switch {
 	case errors.Is(err, qc.ErrCreditsMissing):

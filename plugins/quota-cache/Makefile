@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-VERSION ?= 0.9.0
+VERSION ?= 0.10.0
 .PHONY: ci build fmt-check test race vet
 fmt-check:
 	@test -z "$$(gofmt -l .)"

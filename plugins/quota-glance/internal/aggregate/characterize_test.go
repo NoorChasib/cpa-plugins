@@ -59,6 +59,26 @@ func withoutEditing(t *testing.T, raw []byte) map[string]any {
 	return block
 }
 
+// The characterization was computed with Anthropic's price table as read on
+// characterizedPricingAsOf. Quota Cache has read the page again since, on
+// claudePricingAsOf, and no model the fixtures use changed price, so only the
+// date the card names differs.
+const (
+	characterizedPricingAsOf = "2026-10-09"
+	claudePricingAsOf        = "2026-12-24"
+)
+
+// repriced turns a characterization into the card at the price table Quota
+// Cache publishes now.
+func repriced(t *testing.T, name string, want map[string]any) {
+	t.Helper()
+	pricing, _ := want["pricing"].(map[string]any)
+	if pricing == nil || pricing["asOf"] != characterizedPricingAsOf {
+		t.Fatalf("%s: the characterization's pricing is %v, not the table of %s", name, want["pricing"], characterizedPricingAsOf)
+	}
+	pricing["asOf"] = claudePricingAsOf
+}
+
 // configIssues are the issues about the values quota-glance 0.7 read from
 // Quota Cache's configuration, which Quota Cache 0.2.0 never raises.
 var configIssues = []string{qc.CreditIssueConfigMonthlyUSDInvalid, qc.CreditIssueConfigRenewsInvalid, qc.CreditIssueAdminKeyIgnored}
@@ -115,9 +135,9 @@ func enteredOnPage(t *testing.T, want, got map[string]any) {
 
 // After the move to Quota Cache, each fixture's card, built from Quota Cache's
 // published state for it, is the characterization byte for byte once the
-// read-only fields are set aside, and those are read-only, and once the values
+// read-only fields are set aside, and those are read-only, once the values
 // quota-glance 0.7 read from Quota Cache's configuration are entered on its
-// page instead.
+// page instead, and once the price table is the one Quota Cache publishes now.
 func TestPublishedCreditsMatchTheCharacterization(t *testing.T) {
 	for _, c := range characterizations {
 		t.Run(c.name, func(t *testing.T) {
@@ -135,6 +155,7 @@ func TestPublishedCreditsMatchTheCharacterization(t *testing.T) {
 			}
 			got, want := withoutEditing(t, raw), withoutEditing(t, characterization)
 			enteredOnPage(t, want, got)
+			repriced(t, c.name, want)
 			if !reflect.DeepEqual(got, want) {
 				gotText, _ := json.MarshalIndent(got, "", "  ")
 				wantText, _ := json.MarshalIndent(want, "", "  ")

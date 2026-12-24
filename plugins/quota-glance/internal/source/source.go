@@ -48,6 +48,15 @@ type Result struct {
 	// Quota Cache older than 0.6.0 never does. It never sets Reason either.
 	OpenAICredits      *qc.CreditState
 	OpenAICreditsError string
+	// GoogleCredits is quota-cache's published Google Cloud credit state,
+	// from its own file beside the snapshot, read and judged abandoned exactly
+	// as Credits is, with GoogleCreditsError saying why it cannot be shown.
+	// Missing is the ordinary value for an install that counts no Gemini
+	// traffic: Quota Cache writes the file once a Cloud Billing account is
+	// listed, and a Quota Cache older than 0.10.0 never does. It never sets
+	// Reason either.
+	GoogleCredits      *qc.CreditState
+	GoogleCreditsError string
 }
 
 var ErrUnreadable = errors.New("quota-cache snapshot cannot be read at the configured cache-path")
@@ -111,6 +120,7 @@ func Read(ctx context.Context, host Host, path string) Result {
 	}
 	result.Credits, result.CreditsError = creditsAt(path)
 	result.OpenAICredits, result.OpenAICreditsError = openAICreditsAt(path)
+	result.GoogleCredits, result.GoogleCreditsError = googleCreditsAt(path)
 	snapshot, err := qc.Load(path)
 	if err != nil {
 		// Only a positive, different version is a version bump. A file with no
@@ -129,6 +139,9 @@ func Read(ctx context.Context, host Host, path string) Result {
 		}
 		if result.OpenAICreditsError == "" && Abandoned(snapshot, result.OpenAICredits) {
 			result.OpenAICreditsError = aggregate.CreditsAbandoned
+		}
+		if result.GoogleCreditsError == "" && Abandoned(snapshot, result.GoogleCredits) {
+			result.GoogleCreditsError = aggregate.CreditsAbandoned
 		}
 	}
 	identities, rosterErr := identities(ctx, host)
@@ -155,6 +168,13 @@ func creditsAt(path string) (*qc.CreditState, string) {
 // state is read and judged by applies to it on its own.
 func openAICreditsAt(path string) (*qc.CreditState, string) {
 	return stateAt(qc.OpenAICreditsPath(path))
+}
+
+// googleCreditsAt reads the Google Cloud credit state quota-cache 0.10.0 and
+// newer publishes beside the snapshot at path, a credit state of its own read
+// and judged on its own, as openAICreditsAt's is.
+func googleCreditsAt(path string) (*qc.CreditState, string) {
+	return stateAt(qc.GoogleCreditsPath(path))
 }
 
 // stateAt reads one published credit state file. qc.LoadCredits refuses

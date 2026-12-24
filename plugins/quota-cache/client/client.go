@@ -99,6 +99,11 @@ type Entry struct {
 	// refill date of its claude-api-credits configuration here; the figures in
 	// force are in the credit state (CreditsPath). See APICredit.
 	APICredit *APICredit `json:"api_credit,omitempty"`
+	// OpenAICosts is the openai-costs entry's last good read of OpenAI's cost
+	// report, and nil on every other provider. Like Quota it is replaced by
+	// each successful poll and kept, under last_error, by a failed one. See
+	// ProviderOpenAICosts.
+	OpenAICosts *OpenAICostReport `json:"openai_costs,omitempty"`
 }
 
 // AccountDetails are the facts about an account that rarely change and cost a

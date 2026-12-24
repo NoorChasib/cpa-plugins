@@ -451,6 +451,13 @@ export interface Summary {
    */
   openaiApiCredits?: APICredits | null
   /**
+   * The Google Cloud credit of the Cloud Billing accounts Quota Cache lists,
+   * in the same shape, with `provider: "google-cloud"` and `grantModel:
+   * "stacking"`. Absent, never null, when it lists none or there is no usable
+   * Google state, and from a plugin older than 0.15.0.
+   */
+  googleCloudCredits?: APICredits | null
+  /**
    * Renewal dates stored for credentials no longer listed, oldest first.
    * Quota Cache's page clears them; this page does not list them. Absent from
    * an older plugin.
@@ -480,7 +487,12 @@ export interface APICreditPricing {
   /** The day the table was read, "2026-10-09". */
   asOf: string
   source: string
-  /** "5m": every cache write is priced at the 5-minute rate; "30m" on the OpenAI credit, at the 30-minute one. */
+  /**
+   * "5m": every cache write is priced at the 5-minute rate; "30m" on the
+   * OpenAI credit, at the 30-minute one. "5m" on the Google credit too, whose
+   * Gemini 4 writes have a five-minute default and every other write is
+   * billed at the input rate.
+   */
   cacheWrites: string
 }
 
@@ -526,7 +538,10 @@ export interface APICreditEditing {
   reason: Open<"quotaCache" | "settingsUnreadable" | "" | "disabled">
 }
 
-/** The soonest refill that restores anything to the pool. */
+/**
+ * The soonest refill that restores anything to the pool; on a stacking credit,
+ * the soonest next grant that adds anything.
+ */
 export interface APICreditRefill {
   /** Every counted account refilling at this instant, in account order. */
   accountIds: string[]
@@ -534,7 +549,12 @@ export interface APICreditRefill {
   refillInSeconds: number
   gain: number
   gainText: string
-  /** `gain` on the pool's 0-1 scale; `gainPercent` is the same, printed. */
+  /**
+   * `gain` on the pool's 0-1 scale, drawn after `remainingFraction`. On a
+   * stacking credit it is of `available` and at most `used` over it, since a
+   * grant can add more than was used: the two never pass the whole bar.
+   * `gainPercent` is the same, printed.
+   */
   gainFraction: number
   gainPercent: number
 }
@@ -551,6 +571,13 @@ export interface APICreditPool {
   lowerBound: boolean
   monthlyCredit: number
   monthlyCreditText: string
+  /**
+   * On a stacking credit, the counted accounts' `available` summed: what
+   * `used` and `remainingFraction` are taken against. Absent on every other
+   * credit and while nothing is counted.
+   */
+  available?: number
+  availableText?: string
   used: number
   usedText: string
   left: number
@@ -634,7 +661,12 @@ export interface APICreditSettings {
   configRenews: string
   configRenewsInvalid: boolean
   reading: StoredReading | null
-  readingUnusedReason: Open<"" | "beforeRefill" | "otherOrganization" | "tooOld" | "future">
+  /**
+   * Why the stored reading is not used, "" when it is or there is none.
+   * `credentialsChanged`, on a Google billing account only: its keys changed
+   * after the reading was entered.
+   */
+  readingUnusedReason: Open<"" | "beforeRefill" | "otherOrganization" | "tooOld" | "future" | "credentialsChanged">
   updatedAtEpoch: number | null
 }
 
@@ -659,6 +691,14 @@ export interface APICreditAccount {
   /** "" when the credit is not known. */
   monthlyCreditText: string
   monthlyCreditSource: APICreditSource
+  /**
+   * On a stacking credit with an estimate, what the credit held right after
+   * the latest grant since the reading, or the reading itself when none came
+   * since: what `used` and `remainingFraction` are taken against. Absent on
+   * every other credit, and without an estimate.
+   */
+  available?: number
+  availableText?: string
   spent: number
   spentText: string
   /** What `spent` counts from, or null when it counts from nothing. */
@@ -680,6 +720,12 @@ export interface APICreditAccount {
   renewsSource: APICreditSource
   /** The reading in use, else null. */
   reading: APICreditReading | null
+  /**
+   * The part of the estimated window OpenAI's cost report covers, on an
+   * OpenAI account whose window it covers; absent otherwise, and from a Quota
+   * Cache older than 0.10.0.
+   */
+  costReport?: APICreditAccountCostReport
   cacheWriteExtra: number
   /** Money text, "" below $0.01; the page writes the sentence. */
   cacheWriteExtraText: string
@@ -714,15 +760,64 @@ export interface APICreditOrphan {
   updatedAtEpoch: number
 }
 
-/** The monthly Claude API credit across every Console organization Quota Cache lists, or the OpenAI one across its OpenAI organizations. */
+/**
+ * The days of an account's estimated window OpenAI's cost report covers,
+ * [fromEpoch, throughEpoch), whole UTC days: its spend counts OpenAI's figure
+ * for them in place of the meter's.
+ */
+export interface APICreditAccountCostReport {
+  fromEpoch: number
+  /** 00:00 UTC after the last day the report covers. */
+  throughEpoch: number
+  /** What OpenAI's cost report says was spent on those days. */
+  spent: number
+  spentText: string
+  /** What the meter priced the same days at, for comparison. */
+  metered: number
+  meteredText: string
+  /** How the report was matched to the account: its organization header, or the only one listed. */
+  matchedBy: Open<"header" | "only">
+}
+
+/** OpenAI's cost report as Quota Cache last read it, while its `openai-admin-key` is set. */
+export interface APICreditCostReport {
+  /** When the report in use was read, null before the first good read. */
+  fetchedAtEpoch: number | null
+  /** The organization the report names, "" when it names none. */
+  organization: string
+  /** The project filter it was read with, empty for the whole organization, and before the first good read. */
+  projects: string[]
+  /** 00:00 UTC after the report's last settled day, null when no day is settled. */
+  throughEpoch: number | null
+  /** The last poll's error, "" when it succeeded. */
+  lastError: string
+  lastAttemptEpoch: number | null
+}
+
+/**
+ * The monthly Claude API credit across every Console organization Quota Cache
+ * lists, the OpenAI one across its OpenAI organizations, or the Google Cloud
+ * one across its Cloud Billing accounts.
+ */
 export interface APICredits {
-  /** "openai-api" on the OpenAI credit; absent on the Claude one, which never carried it. */
+  /**
+   * "openai-api" on the OpenAI credit, "google-cloud" on the Google one;
+   * absent on the Claude one, which never carried it.
+   */
   provider?: string
   title: string
   currency: string
   pricing: APICreditPricing
+  /**
+   * "stacking" on the Google Cloud credit: a grant each month, each valid for
+   * 12 months, unspent credit carried over. Absent on the others, refilled
+   * each cycle.
+   */
+  grantModel?: Open<"stacking">
   /** Null without a readable meter file. */
   meter: APICreditMeter | null
+  /** OpenAI's cost report, on the OpenAI credit while Quota Cache reads one; absent otherwise. */
+  costReport?: APICreditCostReport
   editing: APICreditEditing
   pool: APICreditPool
   /** Pre-sorted in Quota Cache's order (order, then label, then id); do not re-sort. */

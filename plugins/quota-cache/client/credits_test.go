@@ -31,16 +31,21 @@ func TestCreditConstants(t *testing.T) {
 		{"CreditSentenceStale", CreditSentenceStale, "Quota Cache has not saved its meter recently, so recent spend may be missing."},
 		{"CreditSentenceMeterGap", CreditSentenceMeterGap, "Quota Cache was not counting for part of this period, for example while it was off or reloading, so some spend may be missing. Enter a Console reading to correct it."},
 		{"CreditSentenceOpenAIMeterGap", CreditSentenceOpenAIMeterGap, "Quota Cache was not counting for part of this period, for example while it was off or reloading, so some spend may be missing. Enter an API Platform reading to correct it."},
+		{"CreditSentenceGoogleMeterGap", CreditSentenceGoogleMeterGap, "Quota Cache was not counting for part of this period, for example while it was off or reloading, so some spend may be missing. Enter an AI Studio reading to correct it."},
+		{"CreditGrantModelStacking", CreditGrantModelStacking, "stacking"},
+		{"CreditCostReportMatchedHeader", CreditCostReportMatchedHeader, "header"},
+		{"CreditCostReportMatchedOnly", CreditCostReportMatchedOnly, "only"},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("%s = %v, want %v", tc.name, tc.got, tc.want)
 		}
 	}
 	want := []string{
-		"misconfigured", "cacheTooOld", "meterMissing", "orgNotCounted", "needsCredit", "needsRefillDate", "refused",
-		"refusedNearlySpent", "stale", "meterStartedLate", "meterGap", "meterDropped", "meterFull", "meterUnattributed",
+		"misconfigured", "cacheTooOld", "meterMissing", "orgNotCounted", "needsCredentials", "needsCredit", "needsRefillDate",
+		"needsReading", "refused", "refusedNearlySpent", "prepayEmpty", "stale", "meterStartedLate", "meterGap", "meterDropped", "meterFull", "meterUnattributed",
 		"meterRejected", "unpricedModel", "zeroCredit", "overCredit", "readingAboveCredit", "readingOnRefillDay",
-		"readingUnused", "claudeCodeRefused", "noTraffic", "configMonthlyUsdInvalid", "configRenewsInvalid", "adminKeyIgnored",
+		"readingUnused", "costsFailing", "costsOtherOrganization", "claudeCodeRefused", "noTraffic", "configMonthlyUsdInvalid",
+		"configRenewsInvalid", "adminKeyIgnored",
 	}
 	if !slices.Equal(CreditIssueOrder, want) {
 		t.Errorf("CreditIssueOrder = %v", CreditIssueOrder)
@@ -288,11 +293,12 @@ func TestCreditsAtRules(t *testing.T) {
 }
 
 // A meter gap's sentence names the reading that corrects it: a Console reading
-// in the Claude document, an API Platform reading in the OpenAI one. The
-// stale sentence names neither and is the same in both, and a gap that does
-// not land first leaves the published sentence alone in both.
+// in the Claude document, an API Platform reading in the OpenAI one, an AI
+// Studio reading in the Google one. The stale sentence names none and is the
+// same in all three, and a gap that does not land first leaves the published
+// sentence alone in all three.
 func TestCreditsAtUsesTheProvidersGapSentence(t *testing.T) {
-	for provider, want := range map[string]string{"": CreditSentenceMeterGap, ProviderOpenAIAPI: CreditSentenceOpenAIMeterGap} {
+	for provider, want := range map[string]string{"": CreditSentenceMeterGap, ProviderOpenAIAPI: CreditSentenceOpenAIMeterGap, ProviderGoogleCloud: CreditSentenceGoogleMeterGap} {
 		s := sampleState()
 		s.APICredits.Provider = provider
 		s.APICredits.Meter.StoppedAtEpoch, s.APICredits.Meter.StopReason = epochOf(creditT), MeterStopQuiesce
@@ -310,8 +316,31 @@ func TestCreditsAtUsesTheProvidersGapSentence(t *testing.T) {
 			t.Errorf("provider %q, stale and gap: %s", provider, encoded(t, a))
 		}
 	}
-	if strings.Replace(CreditSentenceOpenAIMeterGap, "an API Platform reading", "a Console reading", 1) != CreditSentenceMeterGap {
-		t.Error("the two gap sentences differ in more than the reading they name")
+	if strings.Replace(CreditSentenceOpenAIMeterGap, "an API Platform reading", "a Console reading", 1) != CreditSentenceMeterGap ||
+		strings.Replace(CreditSentenceGoogleMeterGap, "an AI Studio reading", "a Console reading", 1) != CreditSentenceMeterGap {
+		t.Error("the gap sentences differ in more than the reading they name")
+	}
+}
+
+// A document and an account without OpenAI's cost report, every Claude one
+// and every OpenAI one while no openai-admin-key is configured, have no
+// costReport key at all, so their bytes are those of quota-cache 0.9.0.
+func TestCostReportIsOmittedWithoutOne(t *testing.T) {
+	raw, err := json.Marshal(sampleState())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(`costReport`)) {
+		t.Errorf("a state without a cost report names one: %s", raw)
+	}
+	loaded, err := LoadCredits(writeCredits(t, raw))
+	if err != nil || loaded.APICredits.CostReport != nil || loaded.APICredits.Accounts[0].CostReport != nil {
+		t.Errorf("loaded %v %+v", err, loaded.APICredits)
+	}
+	// A cost report written with null projects loads as none.
+	raw = []byte(`{"schema":1,"api_credits":{"costReport":{"projects":null},"accounts":[]}}`)
+	if loaded, err := LoadCredits(writeCredits(t, raw)); err != nil || loaded.APICredits.CostReport.Projects == nil {
+		t.Errorf("null projects: %v %s", err, encoded(t, loaded))
 	}
 }
 
@@ -336,7 +365,7 @@ func TestCreditDocumentProviderIsOmittedForClaude(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(keysOf(t, raw, "api_credits"), " "); got != "provider title currency pricing meter editing pool accounts unlinked orphans" {
+	if got := strings.Join(keysOf(t, raw, "api_credits"), " "); got != "provider title currency pricing meter costReport editing pool accounts unlinked orphans" {
 		t.Errorf("the OpenAI document's keys = %s", got)
 	}
 	if !bytes.Contains(raw, []byte(`"api_credits":{"provider":"openai-api","title":`)) {
@@ -348,6 +377,56 @@ func TestCreditDocumentProviderIsOmittedForClaude(t *testing.T) {
 	}
 	if got := CreditsAt(loaded, creditT.Add(time.Hour), DefaultCreditStaleAfter); got.APICredits.Provider != ProviderOpenAIAPI {
 		t.Errorf("CreditsAt dropped the provider: %q", got.APICredits.Provider)
+	}
+	if bytes.Contains(raw, []byte(`"grantModel"`)) {
+		t.Errorf("the OpenAI document names a grant model: %s", raw)
+	}
+
+	// The Google one names its provider first and its grant model after its
+	// pricing.
+	s = fullState()
+	s.APICredits.Provider, s.APICredits.GrantModel, s.APICredits.CostReport = ProviderGoogleCloud, CreditGrantModelStacking, nil
+	raw, err = json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(keysOf(t, raw, "api_credits"), " "); got != "provider title currency pricing grantModel meter editing pool accounts unlinked orphans" {
+		t.Errorf("the Google document's keys = %s", got)
+	}
+	if !bytes.Contains(raw, []byte(`"api_credits":{"provider":"google-cloud","title":`)) || !bytes.Contains(raw, []byte(`"grantModel":"stacking","meter":`)) {
+		t.Errorf("the Google document: %s", raw)
+	}
+	loaded, err = LoadCredits(writeCredits(t, raw))
+	if err != nil || loaded.APICredits.GrantModel != CreditGrantModelStacking || encoded(t, loaded) != string(raw) {
+		t.Fatalf("round trip: %v\n got %s\nwant %s", err, encoded(t, loaded), raw)
+	}
+	if got := CreditsAt(loaded, creditT.Add(time.Hour), DefaultCreditStaleAfter); got.APICredits.GrantModel != CreditGrantModelStacking ||
+		*got.APICredits.Accounts[0].Available != 0 || got.APICredits.Accounts[0].AvailableText != "$0.00" || got.APICredits.Pool.AvailableText != "$0.00" {
+		t.Errorf("CreditsAt dropped the grant model or available: %s", encoded(t, got.APICredits))
+	}
+}
+
+// Available is absent from every account and pool that has none, so the
+// Claude and OpenAI documents' bytes are those of quota-cache 0.9.0, and
+// present, $0.00 included, where a stacking credit has one.
+func TestAvailableIsOmittedWithoutOne(t *testing.T) {
+	raw, err := json.Marshal(sampleState())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only editing's available, which every document has, comes first in its
+	// object.
+	if bytes.Contains(raw, []byte(`,"available":`)) || bytes.Contains(raw, []byte(`"availableText"`)) || bytes.Contains(raw, []byte(`"grantModel"`)) {
+		t.Errorf("a state without one names available or a grant model: %s", raw)
+	}
+	zero := 0.0
+	a := CreditAccount{Available: &zero, AvailableText: "$0.00"}
+	if got := encoded(t, a); !strings.Contains(got, `"monthlyCreditSource":"","available":0,"availableText":"$0.00","spent":`) {
+		t.Errorf("an account with $0.00 available: %s", got)
+	}
+	pool := CreditPool{Available: &zero, AvailableText: "$0.00"}
+	if got := encoded(t, pool); !strings.Contains(got, `"monthlyCreditText":"","available":0,"availableText":"$0.00","used":`) {
+		t.Errorf("a pool with $0.00 available: %s", got)
 	}
 }
 
@@ -392,11 +471,16 @@ func fullState() *CreditState {
 	d.Meter.StoppedAtEpoch, d.Meter.LastDroppedEpoch, d.Meter.LastUnattributedEpoch, d.Meter.LastRejectedEpoch = epochOf(creditT), epochOf(at), epochOf(at), epochOf(at)
 	d.Meter.Gaps = []CreditGap{{FromEpoch: 1, ToEpoch: 2, Reason: MeterStopShutdown}}
 	d.Unlinked = []CreditUnlinked{{OrganizationID: "x"}}
+	d.Pool.Available, d.Pool.AvailableText = new(float64), "$0.00"
 	d.Orphans = []CreditOrphan{{ID: "org-000000000001"}}
+	d.CostReport = &CreditCostReport{FetchedAtEpoch: epochOf(at), Organization: "user-x", Projects: []string{"proj_a"},
+		ThroughEpoch: epochOf(at), LastError: "quota fetch failed", LastAttemptEpoch: epochOf(at)}
 	for i := range d.Accounts {
 		a := &d.Accounts[i]
 		a.SpentSinceEpoch, a.CycleStartEpoch, a.MeterSinceEpoch, a.LastSeenEpoch = epochOf(at), epochOf(at), epochOf(at), epochOf(at)
+		a.Available, a.AvailableText = new(float64), "$0.00"
 		a.Reading = &CreditReading{Remaining: 1}
+		a.CostReport = &CreditAccountCostReport{FromEpoch: 1, ThroughEpoch: 2, Spent: 1, SpentText: "$1.00", MatchedBy: CreditCostReportMatchedHeader}
 		a.Unpriced = []CreditUnpriced{{Model: "m", Tokens: 1}}
 		a.Refusals.LastAtEpoch, a.Refusals.ClaudeCodeLastAtEpoch = epochOf(at), epochOf(at)
 		a.Settings.Reading, a.Settings.UpdatedAtEpoch = &StoredReading{RemainingUSD: "1"}, epochOf(at)
@@ -638,8 +722,9 @@ func TestCreditStateWireNames(t *testing.T) {
 		{[]string{"settings"}, "state editable revision"},
 		{[]string{"organizations"}, "state revision config_items_ignored"},
 		{[]string{"renewals", "5f2b8c41d09e7a36"}, "date revision updatedAtEpoch"},
-		{[]string{"api_credits"}, "title currency pricing meter editing pool accounts unlinked orphans"},
+		{[]string{"api_credits"}, "title currency pricing meter costReport editing pool accounts unlinked orphans"},
 		{[]string{"api_credits", "editing"}, "available reason"},
+		{[]string{"api_credits", "costReport"}, "fetchedAtEpoch organization projects throughEpoch lastError lastAttemptEpoch"},
 	} {
 		if got := strings.Join(keysOf(t, raw, tc.path...), " "); got != tc.want {
 			t.Errorf("%v:\n got %s\nwant %s", tc.path, got, tc.want)

@@ -66,6 +66,21 @@ describe("opened cards", () => {
     assert.deepEqual([...openedKeys()], ["claude:@api-credits"])
   })
 
+  test("the Google Cloud credit's card is its own section's, apart from the Claude and OpenAI ones and from every Google provider's", () => {
+    const key = cardKey("google-cloud", CARD.apiCredits)
+    assert.equal(key, "google-cloud:@api-credits")
+    // CPA's Google provider ids, each a section of its own when a credential has it.
+    for (const provider of ["gemini", "gemini-cli", "gemini-interactions", "vertex", "aistudio", "antigravity"]) {
+      assert.notEqual(cardKey(provider, CARD.apiCredits), key, provider)
+    }
+    setOpened(key, true)
+    assert.equal(openedKeys().has(cardKey("claude", CARD.apiCredits)), false)
+    assert.equal(openedKeys().has(cardKey("openai-api", CARD.apiCredits)), false)
+    setOpened(cardKey("openai-api", CARD.apiCredits), true)
+    setOpened(key, false)
+    assert.deepEqual([...openedKeys()], ["openai-api:@api-credits"])
+  })
+
   test("a Codex account's list of banked resets is its own, apart from every card and every other account's", () => {
     const names = ["codex-noor@example.com.json", "accounts", "api-credits", "5f2b8c41d09e7a36"].map(resetListName)
     for (const name of names) {

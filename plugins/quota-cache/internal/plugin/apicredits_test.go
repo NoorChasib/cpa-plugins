@@ -79,8 +79,9 @@ func TestCreditListShapeAndOtherSettings(t *testing.T) {
 }
 
 // Organizations are edited on the page, and the panel could not describe a
-// list of objects or check one item anyway, so the panel's fields are
-// unchanged.
+// list of objects or check one item anyway, so no credit is a panel field.
+// The OpenAI cost report's admin key and project filter, from 0.10.0, are
+// fields: they are configuration, not credits.
 func TestCreditsAreNotAPanelField(t *testing.T) {
 	p := New(&testHost{})
 	defer p.Shutdown()
@@ -93,7 +94,8 @@ func TestCreditsAreNotAPanelField(t *testing.T) {
 	for _, field := range result.(protocol.Registration).Metadata.ConfigFields {
 		names = append(names, field.Name)
 	}
-	if want := []string{"cache-path", "poll-interval", "request-spacing", "openrouter-management-key", "warmup-enabled", "warmup-model", "warmup-effort", "warmup-hours", "warmup-timezone"}; !reflect.DeepEqual(names, want) {
+	if want := []string{"cache-path", "poll-interval", "request-spacing", "openrouter-management-key", "openai-admin-key", "openai-admin-projects",
+		"warmup-enabled", "warmup-model", "warmup-effort", "warmup-hours", "warmup-timezone"}; !reflect.DeepEqual(names, want) {
 		t.Fatalf("fields=%v want %v", names, want)
 	}
 }

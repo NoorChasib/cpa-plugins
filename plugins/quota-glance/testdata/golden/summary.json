@@ -1458,7 +1458,7 @@
     "title": "Monthly API Credit",
     "currency": "USD",
     "pricing": {
-      "asOf": "2026-10-09",
+      "asOf": "2026-12-24",
       "source": "https://platform.claude.com/docs/en/about-claude/pricing",
       "cacheWrites": "5m"
     },

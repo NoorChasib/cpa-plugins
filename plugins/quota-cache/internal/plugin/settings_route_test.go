@@ -594,12 +594,9 @@ func TestAReadingTakesItsBaselineFromThePublishedMeter(t *testing.T) {
 		t.Fatalf("%d %v", code, body)
 	}
 	stored := p.claude.store.Current().APICredits[alphaAccount].Reading
-	want := 0
-	if client.MeterHourStart(at).After(day) {
-		// The reading's day has an hour before the reading's own.
-		want = 1
-	}
-	if stored == nil || stored.OrganizationID != fakeOrgA || !stored.Baseline.DayStart.Equal(day) || len(stored.Baseline.Usage) != want {
+	// The day's first hour is in the baseline even while it is the reading's
+	// own, since the reading is taken now.
+	if stored == nil || stored.OrganizationID != fakeOrgA || !stored.Baseline.DayStart.Equal(day) || len(stored.Baseline.Usage) != 1 {
 		t.Fatalf("stored %+v", stored)
 	}
 	if account := accountIn(t, p.creditsFile(), alphaAccount); account.Settings.Reading == nil || account.Settings.Reading.RemainingUSD != "150.00" {

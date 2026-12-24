@@ -123,6 +123,13 @@ export const EPOCH_FIELDS: ReadonlySet<string> = new Set([
   "lastAtEpoch",
   "claudeCodeLastAtEpoch",
   "firstSeenEpoch",
+  // OpenAI's cost report: when Quota Cache last read it and last asked for
+  // it, and the end of the days it covers, the card's and each account's,
+  // which starts at its fromEpoch, above. Like the cycle's, these are 00:00
+  // UTC in the document and not once rebased.
+  "fetchedAtEpoch",
+  "lastAttemptEpoch",
+  "throughEpoch",
 ])
 
 type Doc = Record<string, unknown>
@@ -811,6 +818,44 @@ function withMeterStopped(doc: Doc): Doc {
 }
 
 /**
+ * OpenAI's cost report read ten minutes ago, settled through the day before
+ * yesterday, UTC: the OpenAI card's Pro organization counts OpenAI's own
+ * figure for its cycle's days up to then, and the meter's since. Its spend is
+ * unchanged, $40.10 of it now the report's, beside the $38.75 the meter
+ * priced the same days at. Only the degraded document has an OpenAI card.
+ */
+function withCostReport(doc: Doc): Doc {
+  const built = doc.generatedAtEpoch as number
+  const credits = doc.openaiApiCredits as Doc
+  const through = Math.floor(built / DAY) * DAY - DAY
+  const accounts = (credits.accounts as Doc[]).map((account) =>
+    account.label === "Pro"
+      ? {
+          ...account,
+          costReport: {
+            fromEpoch: account.cycleStartEpoch,
+            throughEpoch: through,
+            spent: 40.1,
+            spentText: "$40.10",
+            metered: 38.75,
+            meteredText: "$38.75",
+            matchedBy: "header",
+          },
+        }
+      : account,
+  )
+  const costReport = {
+    fetchedAtEpoch: built - 10 * MINUTE,
+    organization: (accounts.find((account) => account.label === "Pro") as Doc).organizationId,
+    projects: [],
+    throughEpoch: through,
+    lastError: "",
+    lastAttemptEpoch: built - 10 * MINUTE,
+  }
+  return { ...doc, openaiApiCredits: { ...credits, costReport, accounts } }
+}
+
+/**
  * The owner's first day: Quota Cache began counting three hours ago, after
  * every organization's cycle had started, and no Console reading has been
  * entered. Each organization counts only what it spent since then, so each
@@ -1199,6 +1244,8 @@ function scenarios(): Record<string, () => Outcome> {
     "meter-stopped": () => withMeterStopped(golden()),
     "first-day": () => withFirstDay(golden()),
     "no-meter": () => withoutMeter(golden()),
+    // The OpenAI card with OpenAI's cost report covering part of its spend.
+    "cost-report": () => withCostReport(degraded()),
 
     // Quota Cache cannot read its saved settings.
     "quota-cache-unreadable": () => withSavedSettingsUnreadable(golden()),

@@ -607,6 +607,7 @@ describe("rebasing", () => {
       "kinds",
       "kinds-unreported",
       "expiries",
+      "cost-report",
     ]) {
       const reply = await call("GET", `${RESOURCE_SUMMARY}?scenario=${scenario}`, TOKEN)
       assert.equal(reply.status, 200, scenario)

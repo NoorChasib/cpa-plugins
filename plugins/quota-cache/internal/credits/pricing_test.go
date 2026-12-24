@@ -24,14 +24,19 @@ func TestEveryPriceParses(t *testing.T) {
 	}
 }
 
-// The table as the pricing page read on 2026-10-09, row by row.
+// The table as the pricing page read on 2026-12-24, row by row, and
+// claude-3-5-haiku as it read on 2026-10-09, the page having dropped the
+// retired model since.
 func TestPriceTableMatchesThePricingPage(t *testing.T) {
 	type row = [5]string // input, 5m write, 1h write, cache read, output
 	want := map[priceKey]row{
+		{"claude-fable-5-2", ""}:                         {"8", "10", "16", "0.20", "40"},
+		{"claude-mythos-5-2", ""}:                        {"8", "10", "16", "0.20", "40"},
 		{"claude-fable-5-1", ""}:                         {"10", "12.50", "20", "0.25", "50"},
 		{"claude-mythos-5-1", ""}:                        {"10", "12.50", "20", "0.25", "50"},
 		{"claude-fable-5", ""}:                           {"10", "12.50", "20", "1", "50"},
 		{"claude-mythos-5", ""}:                          {"10", "12.50", "20", "1", "50"},
+		{"claude-opus-5-6", ""}:                          {"4", "5", "8", "0.20", "20"},
 		{"claude-opus-5-5", ""}:                          {"4", "5", "8", "0.20", "20"},
 		{"claude-opus-5", ""}:                            {"5", "6.25", "10", "0.50", "25"},
 		{"claude-opus-4-8", ""}:                          {"5", "6.25", "10", "0.50", "25"},
@@ -40,6 +45,7 @@ func TestPriceTableMatchesThePricingPage(t *testing.T) {
 		{"claude-opus-4-5", ""}:                          {"5", "6.25", "10", "0.50", "25"},
 		{"claude-opus-4-1", ""}:                          {"15", "18.75", "30", "1.50", "75"},
 		{"claude-opus-4", ""}:                            {"15", "18.75", "30", "1.50", "75"},
+		{"claude-sonnet-5-6", ""}:                        {"2", "2.50", "4", "0.10", "10"},
 		{"claude-sonnet-5-5", ""}:                        {"2", "2.50", "4", "0.10", "10"},
 		{"claude-sonnet-5", ""}:                          {"2", "2.50", "4", "0.20", "10"},
 		{"claude-sonnet-4-6", ""}:                        {"3", "3.75", "6", "0.30", "15"},
@@ -98,6 +104,23 @@ func TestOneTokenIsExact(t *testing.T) {
 	}
 }
 
+// Fable 5.2 and Mythos 5.2, added on 2026-11-09, are priced: a million tokens
+// of each kind, at the 5-minute and the 1-hour write rate, with no length tier.
+func TestClaude52IsPriced(t *testing.T) {
+	for _, model := range []string{"claude-fable-5-2", "claude-mythos-5-2", "Claude-Fable-5-2"} {
+		for _, prompt := range []string{"", client.MeterPromptOver100K} {
+			c := priceUsage([]client.MeterUsage{{Model: model, Prompt: prompt, Input: 1_000_000, Output: 1_000_000, CacheRead: 1_000_000, CacheWrite: 1_000_000}})
+			if moneyOf(c.at5m) != "$58.20" || moneyOf(c.at1h) != "$64.20" || len(c.unpriced) != 0 {
+				t.Errorf("%s %q: %s at 5m, %s at 1h, unpriced %v", model, prompt, moneyOf(c.at5m), moneyOf(c.at1h), c.unpriced)
+			}
+		}
+	}
+	// A cache read is 0.025x input, as on the 5.1 models.
+	if one := priceUsage([]client.MeterUsage{{Model: "claude-fable-5-2", CacheRead: 1}}); one.at5m.Cmp(big.NewRat(1, 5_000_000)) != 0 {
+		t.Errorf("one cache-read token = %s", one.at5m.RatString())
+	}
+}
+
 // Haiku 5.5 bills a prompt over 100,000 tokens at its higher tier; the class
 // on any other model is priced at that model's base rate.
 func TestPromptClasses(t *testing.T) {
@@ -138,7 +161,7 @@ func TestUnpricedAndOther(t *testing.T) {
 // The table's provenance is in the published state.
 func TestPricingIsEmitted(t *testing.T) {
 	pricing := computeFixture(t, "seven-credentials").APICredits.Pricing
-	if pricing.AsOf != "2026-10-09" || pricing.Source != "https://platform.claude.com/docs/en/about-claude/pricing" || pricing.CacheWrites != "5m" {
+	if pricing.AsOf != "2026-12-24" || pricing.Source != "https://platform.claude.com/docs/en/about-claude/pricing" || pricing.CacheWrites != "5m" {
 		t.Errorf("pricing = %+v", pricing)
 	}
 }

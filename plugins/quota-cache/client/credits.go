@@ -34,8 +34,10 @@ import (
 // The monthly OpenAI API credit has a credit state of its own, of this type
 // and schema, at OpenAICreditsPath, judged from the OpenAI meter and the
 // OpenAI organizations' saved values. Its api_credits names its Provider,
-// ProviderOpenAIAPI, and its renewals are always empty. A reader loads and
-// judges each file alone, with the same functions.
+// ProviderOpenAIAPI, and its renewals are always empty. The Google Cloud
+// credit has one too, at GoogleCreditsPath, whose api_credits names
+// ProviderGoogleCloud and its GrantModel, CreditGrantModelStacking. A reader
+// loads and judges each file alone, with the same functions.
 
 // Credit state file limits.
 const (
@@ -108,7 +110,10 @@ const (
 // it and skip it. The last three, configMonthlyUsdInvalid, configRenewsInvalid
 // and adminKeyIgnored, are about quota-cache 0.1.x's claude-api-credits, which
 // this quota-cache ignores, so it never raises them; they stay in Quota
-// Glance's summary contract.
+// Glance's summary contract. costsFailing and costsOtherOrganization, from
+// quota-cache 0.10.0, are about OpenAI's cost report, and only an OpenAI
+// account has them; needsCredentials, needsReading and prepayEmpty, from the
+// same release, only a Google account.
 const (
 	CreditIssueMisconfigured           = "misconfigured"
 	CreditIssueCacheTooOld             = "cacheTooOld"
@@ -138,14 +143,43 @@ const (
 	CreditIssueAdminKeyIgnored         = "adminKeyIgnored"
 )
 
+// The issues of OpenAI's cost report, from quota-cache 0.10.0.
+const (
+	// CreditIssueCostsFailing: the last poll of OpenAI's cost report failed,
+	// so the days after the last report's are metered. It is not a bound.
+	CreditIssueCostsFailing = "costsFailing"
+	// CreditIssueCostsOtherOrganization: OpenAI's cost report is for no
+	// organization listed, or does not say which while more than one is, so
+	// no account uses it.
+	CreditIssueCostsOtherOrganization = "costsOtherOrganization"
+)
+
+// The issues of a Google Cloud credit account, from quota-cache 0.10.0.
+const (
+	// CreditIssueNeedsCredentials: the billing account lists no credential,
+	// so none of its traffic is counted. It is pending.
+	CreditIssueNeedsCredentials = "needsCredentials"
+	// CreditIssueNeedsReading: there is no AI Studio reading to roll the
+	// credit forward from. Google publishes no balance quota-cache can read
+	// and unused credit carries over, so the monthly credit alone gives no
+	// estimate. It needs settings.
+	CreditIssueNeedsReading = "needsReading"
+	// CreditIssuePrepayEmpty: Google refused a request with 402 after the
+	// reading, with no success since on any of the account's credentials: the
+	// billing account's Prepay balance is $0, so its credit is paused and its
+	// requests fail until funds are added. It neither zeroes left nor makes
+	// the account out: the credit is still there.
+	CreditIssuePrepayEmpty = "prepayEmpty"
+)
+
 // CreditIssueOrder is the order dataIssues lists the issues in.
 var CreditIssueOrder = []string{
-	CreditIssueMisconfigured, CreditIssueCacheTooOld, CreditIssueMeterMissing, CreditIssueOrgNotCounted,
-	CreditIssueNeedsCredit, CreditIssueNeedsRefillDate, CreditIssueRefused, CreditIssueRefusedNearlySpent,
-	CreditIssueStale, CreditIssueMeterStartedLate, CreditIssueMeterGap, CreditIssueMeterDropped, CreditIssueMeterFull,
+	CreditIssueMisconfigured, CreditIssueCacheTooOld, CreditIssueMeterMissing, CreditIssueOrgNotCounted, CreditIssueNeedsCredentials,
+	CreditIssueNeedsCredit, CreditIssueNeedsRefillDate, CreditIssueNeedsReading, CreditIssueRefused, CreditIssueRefusedNearlySpent,
+	CreditIssuePrepayEmpty, CreditIssueStale, CreditIssueMeterStartedLate, CreditIssueMeterGap, CreditIssueMeterDropped, CreditIssueMeterFull,
 	CreditIssueMeterUnattributed, CreditIssueMeterRejected, CreditIssueUnpricedModel, CreditIssueZeroCredit,
 	CreditIssueOverCredit, CreditIssueReadingAboveCredit, CreditIssueReadingOnRefillDay, CreditIssueReadingUnused,
-	CreditIssueClaudeCodeRefused, CreditIssueNoTraffic, CreditIssueConfigMonthlyUSDInvalid,
+	CreditIssueCostsFailing, CreditIssueCostsOtherOrganization, CreditIssueClaudeCodeRefused, CreditIssueNoTraffic, CreditIssueConfigMonthlyUSDInvalid,
 	CreditIssueConfigRenewsInvalid, CreditIssueAdminKeyIgnored,
 }
 
@@ -166,6 +200,21 @@ const (
 	// CreditSentenceOpenAIMeterGap is CreditSentenceMeterGap for an OpenAI
 	// account.
 	CreditSentenceOpenAIMeterGap = "Quota Cache was not counting for part of this period, for example while it was off or reloading, so some spend may be missing. Enter an API Platform reading to correct it."
+	// CreditSentenceGoogleMeterGap is CreditSentenceMeterGap for a Google
+	// account.
+	CreditSentenceGoogleMeterGap = "Quota Cache was not counting for part of this period, for example while it was off or reloading, so some spend may be missing. Enter an AI Studio reading to correct it."
+)
+
+// How a document's credit is granted: CreditDocument.GrantModel. "" is the
+// Claude and OpenAI credits' model, one grant a cycle that replaces the last.
+const (
+	// CreditGrantModelStacking is the Google Cloud credit's: a grant on the
+	// grant day each month, each valid for 12 months, the earliest to expire
+	// spent first, so unspent credit carries over and at most 12 grants are
+	// held. left is rolled forward from a reading, available is what the
+	// credit held after the latest grant, and the pool's next refill adds a
+	// grant rather than restoring what was used.
+	CreditGrantModelStacking = "stacking"
 )
 
 // Levels. The threshold lives here, not in CSS, so every client agrees.
@@ -205,6 +254,10 @@ const (
 	CreditReadingOtherOrganization = "otherOrganization"
 	CreditReadingTooOld            = "tooOld"
 	CreditReadingFuture            = "future"
+	// CreditReadingCredentialsChanged, from quota-cache 0.10.0, only a Google
+	// account has: its billing account's keys changed after the reading was
+	// entered, so what it counts now is not what the reading's was.
+	CreditReadingCredentialsChanged = "credentialsChanged"
 )
 
 // Why the values cannot be edited at all: CreditEditing.Reason. quota-cache
@@ -370,6 +423,9 @@ func (s *CreditState) fill() {
 	if r := d.Pool.NextRefill; r != nil {
 		r.AccountIDs = nonNil(r.AccountIDs)
 	}
+	if c := d.CostReport; c != nil {
+		c.Projects = nonNil(c.Projects)
+	}
 	for i := range d.Accounts {
 		a := &d.Accounts[i]
 		a.DataIssues, a.Unpriced = nonNil(a.DataIssues), nonNil(a.Unpriced)
@@ -399,7 +455,8 @@ func (s *CreditState) Current(now time.Time, maxAge time.Duration) bool {
 //     anchored gains the meterGap issue and becomes a lower bound.
 //  4. When 2 or 3 added the issue now first, the issue sentence becomes
 //     CreditSentenceStale or CreditSentenceMeterGap, or
-//     CreditSentenceOpenAIMeterGap in a ProviderOpenAIAPI document.
+//     CreditSentenceOpenAIMeterGap in a ProviderOpenAIAPI document and
+//     CreditSentenceGoogleMeterGap in a ProviderGoogleCloud one.
 //  5. The pool is a lower bound when any counted account is.
 //  6. The countdowns count down to now, never below zero.
 //
@@ -425,8 +482,11 @@ func CreditsAt(s *CreditState, now time.Time, staleAfter time.Duration) *CreditS
 	stale := expired || (staleAfter > 0 && d.Meter != nil && now.Sub(time.Unix(d.Meter.UpdatedAtEpoch, 0)) > staleAfter)
 	gap := d.Meter != nil && d.Meter.StoppedAtEpoch != nil && now.Sub(time.Unix(*d.Meter.StoppedAtEpoch, 0)) >= MeterBriefGap
 	gapSentence := CreditSentenceMeterGap
-	if d.Provider == ProviderOpenAIAPI {
+	switch d.Provider {
+	case ProviderOpenAIAPI:
 		gapSentence = CreditSentenceOpenAIMeterGap
+	case ProviderGoogleCloud:
+		gapSentence = CreditSentenceGoogleMeterGap
 	}
 	if stale && d.Meter != nil {
 		d.Meter.Stale = true
@@ -517,12 +577,19 @@ func (d *CreditDocument) clone() *CreditDocument {
 		meter.Gaps = slices.Clone(m.Gaps)
 		out.Meter = &meter
 	}
+	if c := d.CostReport; c != nil {
+		report := *c
+		report.FetchedAtEpoch, report.ThroughEpoch, report.LastAttemptEpoch = clonePointer(c.FetchedAtEpoch), clonePointer(c.ThroughEpoch), clonePointer(c.LastAttemptEpoch)
+		report.Projects = slices.Clone(c.Projects)
+		out.CostReport = &report
+	}
 	if r := d.Pool.NextRefill; r != nil {
 		refill := *r
 		refill.AccountIDs = slices.Clone(r.AccountIDs)
 		out.Pool.NextRefill = &refill
 	}
 	out.Pool.FullAtEpoch, out.Pool.FullInSeconds = clonePointer(d.Pool.FullAtEpoch), clonePointer(d.Pool.FullInSeconds)
+	out.Pool.Available = clonePointer(d.Pool.Available)
 	out.Accounts = slices.Clone(d.Accounts)
 	for i := range out.Accounts {
 		out.Accounts[i] = d.Accounts[i].clone()
@@ -532,9 +599,10 @@ func (d *CreditDocument) clone() *CreditDocument {
 }
 
 func (a CreditAccount) clone() CreditAccount {
-	a.SpentSinceEpoch = clonePointer(a.SpentSinceEpoch)
+	a.SpentSinceEpoch, a.Available = clonePointer(a.SpentSinceEpoch), clonePointer(a.Available)
 	a.CycleStartEpoch, a.RenewsAtEpoch, a.RenewsInSeconds = clonePointer(a.CycleStartEpoch), clonePointer(a.RenewsAtEpoch), clonePointer(a.RenewsInSeconds)
 	a.Reading = clonePointer(a.Reading)
+	a.CostReport = clonePointer(a.CostReport)
 	a.Unpriced = slices.Clone(a.Unpriced)
 	a.Refusals.LastAtEpoch, a.Refusals.ClaudeCodeLastAtEpoch = clonePointer(a.Refusals.LastAtEpoch), clonePointer(a.Refusals.ClaudeCodeLastAtEpoch)
 	a.MeterSinceEpoch, a.LastSeenEpoch = clonePointer(a.MeterSinceEpoch), clonePointer(a.LastSeenEpoch)
@@ -570,20 +638,31 @@ func clonePointer[T any](p *T) *T {
 //
 // In the OpenAI credit state (OpenAICreditsPath) it is the monthly OpenAI API
 // credit of every OpenAI organization quota-cache lists, in the same shape:
-// Provider says which one a document is.
+// Provider says which one a document is. In the Google credit state
+// (GoogleCreditsPath) it is the Google Cloud credit of every Cloud Billing
+// account quota-cache lists, with GrantModel CreditGrantModelStacking.
 type CreditDocument struct {
 	// Provider is "" for the Claude credit (api_credits has never carried one,
-	// so it is omitted) and ProviderOpenAIAPI in the OpenAI credit state.
+	// so it is omitted), ProviderOpenAIAPI in the OpenAI credit state and
+	// ProviderGoogleCloud in the Google one.
 	Provider string `json:"provider,omitempty"`
 	Title    string `json:"title"`
 	// Currency is ISO 4217; every amount below is in it.
 	Currency string        `json:"currency"`
 	Pricing  CreditPricing `json:"pricing"`
+	// GrantModel is how the credit is granted: CreditGrantModelStacking in the
+	// Google credit state, and absent ("") for the Claude and OpenAI credits'
+	// one grant a cycle.
+	GrantModel string `json:"grantModel,omitempty"`
 	// Meter is quota-cache's API meter, null when its file is missing or
 	// cannot be read.
-	Meter   *CreditMeter  `json:"meter"`
-	Editing CreditEditing `json:"editing"`
-	Pool    CreditPool    `json:"pool"`
+	Meter *CreditMeter `json:"meter"`
+	// CostReport is OpenAI's cost report as the openai-costs snapshot entry
+	// holds it, in an OpenAI document while openai-admin-key is configured,
+	// and absent otherwise. Absent from a quota-cache older than 0.10.0.
+	CostReport *CreditCostReport `json:"costReport,omitempty"`
+	Editing    CreditEditing     `json:"editing"`
+	Pool       CreditPool        `json:"pool"`
 	// Accounts lists every organization quota-cache lists, counted or not,
 	// sorted by order, then label, then id. Do not re-sort.
 	Accounts []CreditAccount `json:"accounts"`
@@ -602,8 +681,66 @@ type CreditPricing struct {
 	// Source is the pricing page it was read from.
 	Source string `json:"source"`
 	// CacheWrites is the cache-write rate every amount uses: "5m" for Claude,
-	// "30m" for OpenAI.
+	// "30m" for OpenAI, and "5m" for Google, whose Gemini 4 writes have a
+	// five-minute default and every other write is billed at the input rate.
 	CacheWrites string `json:"cacheWrites"`
+}
+
+// How a cost report was matched to an account: CreditAccountCostReport.MatchedBy.
+const (
+	// CreditCostReportMatchedHeader: the report's openai-organization header
+	// names the account's organization.
+	CreditCostReportMatchedHeader = "header"
+	// CreditCostReportMatchedOnly: the report names no organization, and the
+	// account's is the only one listed.
+	CreditCostReportMatchedOnly = "only"
+)
+
+// CreditCostReport is OpenAI's cost report as quota-cache last read it, for
+// the page to show. Every account that uses it says so in its own
+// CostReport.
+type CreditCostReport struct {
+	// FetchedAtEpoch is when the report in use was read, null before the
+	// first successful read.
+	FetchedAtEpoch *int64 `json:"fetchedAtEpoch"`
+	// Organization is the organization the report names, "" when it names
+	// none.
+	Organization string `json:"organization"`
+	// Projects is the project filter the report was read with, empty for the
+	// whole organization, and before the first successful read. Always an
+	// array.
+	Projects []string `json:"projects"`
+	// ThroughEpoch is 00:00 UTC after the report's last settled day: OpenAI's
+	// figures replace the meter's before it, back to the latest day missing.
+	// Null when the last settled day is itself missing, or no day is settled.
+	ThroughEpoch *int64 `json:"throughEpoch"`
+	// LastError is the cost-report entry's last_error, "" when its last poll
+	// succeeded or a first poll, or one after a success, is under way. A retry
+	// under way after a failed poll reads "quota fetch failed", since the
+	// entry's last_error then says only that a poll is pending.
+	LastError string `json:"lastError"`
+	// LastAttemptEpoch is when the cost report was last asked for, null
+	// before the first poll.
+	LastAttemptEpoch *int64 `json:"lastAttemptEpoch"`
+}
+
+// CreditAccountCostReport is the part of an account's estimated window that
+// OpenAI's cost report covers: [FromEpoch, ThroughEpoch), whole UTC days. The
+// account's spend counts OpenAI's figure for those days in place of the
+// meter's.
+type CreditAccountCostReport struct {
+	FromEpoch    int64 `json:"fromEpoch"`
+	ThroughEpoch int64 `json:"throughEpoch"`
+	// Spent is what the report says the organization spent on those days.
+	Spent     float64 `json:"spent"`
+	SpentText string  `json:"spentText"`
+	// Metered is what the meter priced the same days at, for comparison: a
+	// large difference means traffic that did not pass through CPA.
+	Metered     float64 `json:"metered"`
+	MeteredText string  `json:"meteredText"`
+	// MatchedBy is how the report was matched to the account: "header" or
+	// "only" (the CreditCostReportMatched constants).
+	MatchedBy string `json:"matchedBy"`
 }
 
 // CreditMeter is quota-cache's API meter as last saved.
@@ -661,7 +798,14 @@ type CreditPool struct {
 	LowerBound        bool    `json:"lowerBound"`
 	MonthlyCredit     float64 `json:"monthlyCredit"`
 	MonthlyCreditText string  `json:"monthlyCreditText"`
-	// Used is the part of MonthlyCredit spent: MonthlyCredit - Left.
+	// Available and AvailableText are, for a stacking credit, the sum of the
+	// counted accounts' available, which RemainingFraction is Left over, 0
+	// and critical when it is 0. Absent for every other credit, and while no
+	// account is counted.
+	Available     *float64 `json:"available,omitempty"`
+	AvailableText string   `json:"availableText,omitempty"`
+	// Used is the part of MonthlyCredit spent: MonthlyCredit - Left. For a
+	// stacking credit it is the sum of the accounts' used.
 	Used              float64 `json:"used"`
 	UsedText          string  `json:"usedText"`
 	Left              float64 `json:"left"`
@@ -672,10 +816,13 @@ type CreditPool struct {
 	RemainingPercent  int     `json:"remainingPercent"`
 	Level             string  `json:"level"`
 	// NextRefill is the soonest refill that gives anything back, and null
-	// when no counted account has used any credit.
+	// when no counted account has used any credit. For a stacking credit it
+	// is the soonest next grant that adds anything, among the counted
+	// accounts with a monthly credit and a grant date.
 	NextRefill *CreditRefill `json:"nextRefill"`
 	// FullAtEpoch is the latest refill among the counted accounts that have
 	// used any credit: when the pool reads full again if nothing more is spent.
+	// Always null for a stacking credit, which has no full to return to.
 	FullAtEpoch   *int64 `json:"fullAtEpoch"`
 	FullInSeconds *int64 `json:"fullInSeconds"`
 	// AccountCount == len(accounts) == CountedCount + MissingCount.
@@ -693,10 +840,16 @@ type CreditRefill struct {
 	RefillAtEpoch   int64    `json:"refillAtEpoch"`
 	RefillInSeconds int64    `json:"refillInSeconds"`
 	// Gain is the credit those accounts have used, which the refill restores.
+	// For a stacking credit it is what the grant adds: each account's monthly
+	// credit, or less where it would pass 12 grants.
 	Gain     float64 `json:"gain"`
 	GainText string  `json:"gainText"`
 	// GainFraction is Gain on the pool's 0-1 scale, 0 when the pool's credit
-	// is 0; GainPercent is the same figure as printed.
+	// is 0; GainPercent is the same figure as printed. A bar draws it after
+	// the pool's RemainingFraction. For a stacking credit the scale is the
+	// pool's Available, and since a grant can add more than has been used,
+	// the fraction is of the pool's Used at most: with RemainingFraction it
+	// fills the bar and never passes it.
 	GainFraction float64 `json:"gainFraction"`
 	GainPercent  int     `json:"gainPercent"`
 }
@@ -708,15 +861,18 @@ type CreditAccount struct {
 	// are keyed by it. "item-<n>", an item of quota-cache 0.1.x's
 	// configuration it could not link, stays in Quota Glance's summary
 	// contract; this quota-cache never lists one. An OpenAI account's is
-	// "oai-<12 hex>" from its organization (OpenAICreditOrgAccount).
+	// "oai-<12 hex>" from its organization (OpenAICreditOrgAccount), and a
+	// Google account's "gcb-<12 hex>" from its billing account
+	// (GoogleCreditAccount).
 	ID string `json:"id"`
 	// Label is the organization's label on quota-cache's page.
 	Label string `json:"label"`
 	// Order is the organization's position in that list.
 	Order int `json:"order"`
 	// OrganizationID is the Organization ID as NormalizeOrganizationID
-	// returns it, or for an OpenAI account the organization as
-	// NormalizeOpenAIOrganization returns it.
+	// returns it, for an OpenAI account the organization as
+	// NormalizeOpenAIOrganization returns it, and for a Google account the
+	// Cloud Billing account ID as NormalizeGoogleBillingAccount returns it.
 	OrganizationID string `json:"organizationId"`
 	// State is ok, stale, out, pending, needsSettings, misconfigured or
 	// cacheTooOld. Counted is true for ok, stale and out.
@@ -737,13 +893,25 @@ type CreditAccount struct {
 	// MonthlyCreditSource and RenewsSource say where the credit and the
 	// refill date come from: "dashboard" or "none". See CreditSourceConfig.
 	MonthlyCreditSource string `json:"monthlyCreditSource"`
-	// Spent is the metered spend since SpentSinceEpoch: the cycle's start,
-	// or without a cycle the reading's time. Null and "" without either.
+	// Available and AvailableText are, for a stacking credit with an
+	// estimate, what the credit held right after the latest grant since the
+	// reading, or the reading itself when no grant came since: what Used and
+	// RemainingFraction are taken against. Absent for every other credit, and
+	// without an estimate.
+	Available     *float64 `json:"available,omitempty"`
+	AvailableText string   `json:"availableText,omitempty"`
+	// Spent is the spend since SpentSinceEpoch: the cycle's start, or
+	// without a cycle the reading's time. Null and "" without either. It is
+	// metered, but for an OpenAI account whose estimated window OpenAI's cost
+	// report covers (CostReport), whose settled days are OpenAI's figures: an
+	// adjustment there can make it negative, and Left on the credit basis is
+	// then the whole monthly credit.
 	Spent           float64 `json:"spent"`
 	SpentText       string  `json:"spentText"`
 	SpentSinceEpoch *int64  `json:"spentSinceEpoch"`
 	// Used is the part of the monthly credit spent: MonthlyCredit - Left,
-	// clamped to the credit. "" when the credit is unknown.
+	// clamped to the credit. "" when the credit is unknown. For a stacking
+	// credit it is Available - Left.
 	Used     float64 `json:"used"`
 	UsedText string  `json:"usedText"`
 	Left     float64 `json:"left"`
@@ -753,7 +921,9 @@ type CreditAccount struct {
 	EstimateLeftText string  `json:"estimateLeftText"`
 	Overage          float64 `json:"overage"`
 	OverageText      string  `json:"overageText"`
-	// RemainingFraction is Left over MonthlyCredit, clamped to 0-1.
+	// RemainingFraction is Left over MonthlyCredit, clamped to 0-1, and for a
+	// stacking credit Left over Available, 0 when Available is 0, which
+	// leaves nothing: Level is then critical.
 	RemainingFraction float64 `json:"remainingFraction"`
 	RemainingPercent  int     `json:"remainingPercent"`
 	Level             string  `json:"level"`
@@ -765,6 +935,10 @@ type CreditAccount struct {
 	RenewsSource    string `json:"renewsSource"`
 	// Reading is the Console reading in use, and null when none is.
 	Reading *CreditReading `json:"reading"`
+	// CostReport is the part of the estimated window OpenAI's cost report
+	// covers, in an OpenAI account whose window it covers, and absent
+	// otherwise.
+	CostReport *CreditAccountCostReport `json:"costReport,omitempty"`
 	// CacheWriteExtra is how much more the estimated window would cost were
 	// every cache write a 1-hour one. CacheWriteExtraText is "" below $0.01.
 	CacheWriteExtra     float64 `json:"cacheWriteExtra"`
@@ -790,7 +964,8 @@ type CreditReading struct {
 	RemainingText  string  `json:"remainingText"`
 	AtEpoch        int64   `json:"atEpoch"`
 	EnteredAtEpoch int64   `json:"enteredAtEpoch"`
-	// SpentSince is the metered spend since the start of the reading's hour.
+	// SpentSince is the spend since the reading: after it when it was entered
+	// within 5 minutes of being taken, and else from the start of its hour.
 	SpentSince     float64 `json:"spentSince"`
 	SpentSinceText string  `json:"spentSinceText"`
 }
@@ -828,7 +1003,8 @@ type CreditSettings struct {
 	// Reading is the stored reading, used or not; null when there is none.
 	Reading *StoredReading `json:"reading"`
 	// ReadingUnusedReason says why a stored reading is not used: beforeRefill,
-	// otherOrganization, tooOld or future; "" when it is used or absent.
+	// otherOrganization, tooOld, future or credentialsChanged; "" when it is
+	// used or absent.
 	ReadingUnusedReason string `json:"readingUnusedReason"`
 	UpdatedAtEpoch      *int64 `json:"updatedAtEpoch"`
 }

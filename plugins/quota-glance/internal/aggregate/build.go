@@ -84,6 +84,12 @@ type Input struct {
 	// It decides the OpenAI API credit card and nothing else.
 	OpenAICredits      *qc.CreditState
 	OpenAICreditsError string
+	// GoogleCredits is Quota Cache's published Google Cloud credit state, from
+	// its own file beside the snapshot. It is used only while
+	// GoogleCreditsError, which takes the same values as CreditsError, is "".
+	// It decides the Google Cloud credit card and nothing else.
+	GoogleCredits      *qc.CreditState
+	GoogleCreditsError string
 }
 
 // remainingOf is the single conversion from quota-cache's USED percentage on
@@ -439,15 +445,16 @@ func Build(in Input, now time.Time) Document {
 	// same data at a whole second prints "1h 15m".
 	now = now.Truncate(time.Second)
 	doc := Document{
-		Warmup:           warmupOf(in.Warmup, now),
-		SchemaVersion:    SchemaVersion,
-		GeneratedAtEpoch: now.Unix(),
-		Credentials:      []Credential{},
-		Providers:        []Provider{},
-		Balances:         balancesOf(in, now),
-		APICredits:       apiCreditsOf(in, now),
-		OpenAIAPICredits: openAIAPICreditsOf(in, now),
-		RenewalOrphans:   renewalOrphansOf(in),
+		Warmup:             warmupOf(in.Warmup, now),
+		SchemaVersion:      SchemaVersion,
+		GeneratedAtEpoch:   now.Unix(),
+		Credentials:        []Credential{},
+		Providers:          []Provider{},
+		Balances:           balancesOf(in, now),
+		APICredits:         apiCreditsOf(in, now),
+		OpenAIAPICredits:   openAIAPICreditsOf(in, now),
+		GoogleCloudCredits: googleCloudCreditsOf(in, now),
+		RenewalOrphans:     renewalOrphansOf(in),
 	}
 	renewals := renewalsOf(in)
 
@@ -587,7 +594,7 @@ func Build(in Input, now time.Time) Document {
 }
 
 // WithCredits is doc with every part Quota Cache's published states decide
-// taken from fresh: both API credit cards, the renewal orphans, and each
+// taken from fresh: every API credit card, the renewal orphans, and each
 // credential's renewal. doc is a document served again while its source is
 // failing, and fresh is built from the same snapshot and roster with the
 // credit state as it is now, so a value entered on Quota Cache's page
@@ -598,6 +605,7 @@ func WithCredits(doc, fresh Document) Document {
 	doc.Warmup = fresh.Warmup
 	doc.APICredits = fresh.APICredits
 	doc.OpenAIAPICredits = fresh.OpenAIAPICredits
+	doc.GoogleCloudCredits = fresh.GoogleCloudCredits
 	doc.RenewalOrphans = fresh.RenewalOrphans
 	now := make(map[string]Credential, len(fresh.Credentials))
 	for _, credential := range fresh.Credentials {

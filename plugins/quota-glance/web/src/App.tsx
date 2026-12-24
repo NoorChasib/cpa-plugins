@@ -6,6 +6,7 @@ import { BalanceSections } from "./components/BalanceSections"
 import { Banners } from "./components/Banner"
 import { Footer } from "./components/Footer"
 import { Header } from "./components/Header"
+import { GoogleCreditsSection } from "./components/GoogleCreditsSection"
 import { OpenAICreditsSection } from "./components/OpenAICreditsSection"
 import { SignIn } from "./components/SignIn"
 import { ProviderSection } from "./components/ProviderSection"
@@ -82,6 +83,12 @@ function Body({
   // lists no OpenAI organization.
   const openAICredits = summary.openaiApiCredits ?? null
   const openAI = <OpenAICreditsSection credits={openAICredits} />
+  // The Google Cloud credit is no provider's either: its own section, after
+  // the OpenAI one. Never under a Google provider, whose credentials' quota is
+  // not this credit. Absent from an older plugin and while Quota Cache lists
+  // no Cloud Billing account.
+  const googleCredits = summary.googleCloudCredits ?? null
+  const google = <GoogleCreditsSection credits={googleCredits} />
   // Below the quota providers, and whether or not there are any: a prepaid
   // balance belongs to no CPA credential, so an install with none still has
   // one to show.
@@ -92,11 +99,12 @@ function Body({
     // it is an ordinary state on a fresh install.
     return (
       <>
-        <p className={`qg-empty ${held.length > 0 || creditsOnly || openAICredits ? "mb-[30px]" : ""}`}>
+        <p className={`qg-empty ${held.length > 0 || creditsOnly || openAICredits || googleCredits ? "mb-[30px]" : ""}`}>
           No credentials with a quota provider yet. Once quota-cache polls one, its windows appear here.
         </p>
         {creditsOnly}
         {openAI}
+        {google}
         {balances}
       </>
     )
@@ -115,6 +123,7 @@ function Body({
       ))}
       {creditsOnly}
       {openAI}
+      {google}
       {balances}
     </>
   )

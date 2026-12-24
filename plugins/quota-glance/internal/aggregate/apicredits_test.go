@@ -405,3 +405,139 @@ func TestWithCreditsCarriesTheOpenAICard(t *testing.T) {
 		t.Errorf("WithCredits kept a card whose state has gone: %s", jsonOf(t, got.OpenAIAPICredits))
 	}
 }
+
+// The Google Cloud credit card is Quota Cache's published Google state,
+// judged at now with quota-glance's stale-after and marked read-only exactly
+// as the other two are, under its own key, with its grant model and what is
+// available carried through. No card is built from another's state, and the
+// published state itself is never changed.
+func TestGoogleCloudCreditsCardIsQuotaCachesStateReadOnly(t *testing.T) {
+	state := fixtureGoogleCredits(t, "degraded-states")
+	before := jsonOf(t, state)
+	now := state.ComputedAt.Add(20 * time.Minute)
+	doc := Build(Input{GoogleCredits: state, StaleAfter: 45 * time.Minute}, now)
+	card := doc.GoogleCloudCredits
+	if card == nil {
+		t.Fatal("googleCloudCredits is absent")
+	}
+	judged := qc.CreditsAt(state, now, 45*time.Minute).APICredits
+	if got, want := jsonOf(t, readOnlyMasked(card, judged)), jsonOf(t, judged); got != want {
+		t.Errorf("the card differs from the published state outside the read-only fields:\n got %s\nwant %s", got, want)
+	}
+	if card.Provider != qc.ProviderGoogleCloud || card.Title != "Google Cloud Credit" || card.GrantModel != qc.CreditGrantModelStacking ||
+		card.Pool.Available == nil || card.Pool.AvailableText == "" || card.Pool.FullAtEpoch != nil {
+		t.Errorf("provider %q title %q grant model %q pool %s", card.Provider, card.Title, card.GrantModel, jsonOf(t, card.Pool))
+	}
+	if card.Editing != (APICreditEditing{Reason: qc.CreditEditingQuotaCache}) {
+		t.Errorf("editing = %+v", card.Editing)
+	}
+	for _, account := range card.Accounts {
+		if account.Settings.Editable || account.Settings.NotEditableReason != qc.CreditEditingQuotaCache {
+			t.Errorf("%s: editable %v reason %q", account.ID, account.Settings.Editable, account.Settings.NotEditableReason)
+		}
+	}
+	if jsonOf(t, state) != before {
+		t.Error("building the card changed the published state")
+	}
+
+	// The Google state is neither the Claude nor the OpenAI card's, and
+	// neither of theirs is the Google card's.
+	if doc.APICredits != nil || doc.OpenAIAPICredits != nil {
+		t.Errorf("a Google state alone built another card: %s %s", jsonOf(t, doc.APICredits), jsonOf(t, doc.OpenAIAPICredits))
+	}
+	others := Input{Snapshot: loadSnapshot(t, "degraded-states.json"), Credits: fixtureCredits(t, "degraded-states"),
+		OpenAICredits: fixtureOpenAICredits(t, "degraded-states"), StaleAfter: 45 * time.Minute}
+	alone := Build(others, now)
+	if alone.GoogleCloudCredits != nil {
+		t.Errorf("the Claude and OpenAI states alone built a Google card: %s", jsonOf(t, alone.GoogleCloudCredits))
+	}
+	all := others
+	all.GoogleCredits = state
+	with := Build(all, now)
+	if jsonOf(t, with.APICredits) != jsonOf(t, alone.APICredits) || jsonOf(t, with.OpenAIAPICredits) != jsonOf(t, alone.OpenAIAPICredits) {
+		t.Error("the Claude or OpenAI card changed with a Google state beside it")
+	}
+}
+
+// A stopped Google meter makes its anchored accounts lower bounds with
+// Google's own meter-gap sentence, never the Console's or OpenAI's.
+func TestGoogleCloudCardSaysAGoogleMeterGap(t *testing.T) {
+	state := fixtureGoogleCredits(t, "degraded-states")
+	stopped := state.APICredits.Meter.UpdatedAtEpoch
+	state.APICredits.Meter.StoppedAtEpoch = &stopped
+	card := Build(Input{GoogleCredits: state, StaleAfter: 45 * time.Minute}, state.ComputedAt.Add(20*time.Minute)).GoogleCloudCredits
+	gaps := 0
+	for _, account := range card.Accounts {
+		if !slices.Contains(account.DataIssues, qc.CreditIssueMeterGap) {
+			continue
+		}
+		gaps++
+		if !account.LowerBound || (account.DataIssues[0] == qc.CreditIssueMeterGap && account.Issue != qc.CreditSentenceGoogleMeterGap) {
+			t.Errorf("%s: lower bound %v, issue %q", account.ID, account.LowerBound, account.Issue)
+		}
+		if account.Issue == qc.CreditSentenceMeterGap || account.Issue == qc.CreditSentenceOpenAIMeterGap {
+			t.Errorf("%s: another provider's meter-gap sentence: %q", account.ID, account.Issue)
+		}
+	}
+	if gaps == 0 {
+		t.Fatal("no Google account saw the gap")
+	}
+}
+
+// Without a usable Google state there is no Google card, whatever the cause
+// and whatever the snapshot holds: no snapshot entry names a Cloud Billing
+// account, so there is nothing a fallback could list. The key is then absent
+// from the document, not null, and the other cards are as they would be.
+func TestNoGoogleCloudCardWithoutAUsableState(t *testing.T) {
+	published := fixtureGoogleCredits(t, "degraded-states")
+	snapshot := loadSnapshot(t, "seven-credentials.json")
+	for _, cause := range []string{CreditsMissing, CreditsUnreadable, CreditsAbandoned, ""} {
+		in := Input{Snapshot: snapshot, Identities: fixtureRoster(), StaleAfter: 45 * time.Minute, GoogleCreditsError: cause}
+		if cause == CreditsAbandoned {
+			// An abandoned file is loaded, and ignored.
+			in.GoogleCredits = published
+		}
+		doc := Build(in, at(t, 0))
+		if doc.GoogleCloudCredits != nil {
+			t.Errorf("%q: googleCloudCredits = %s", cause, jsonOf(t, doc.GoogleCloudCredits))
+		}
+		var keys map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(jsonOf(t, doc)), &keys); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := keys["googleCloudCredits"]; ok {
+			t.Errorf("%q: the document carries googleCloudCredits: %s", cause, keys["googleCloudCredits"])
+		}
+		if doc.APICredits == nil {
+			t.Errorf("%q: the Claude fallback card is gone", cause)
+		}
+	}
+
+	// A Quota Cache that lists no Cloud Billing account publishes none.
+	empty := fixtureGoogleCredits(t, "degraded-states")
+	empty.APICredits = nil
+	if card := Build(Input{GoogleCredits: empty}, at(t, 0)).GoogleCloudCredits; card != nil {
+		t.Errorf("an empty Google state built a card: %s", jsonOf(t, card))
+	}
+}
+
+// A document served again while its source fails takes the Google card from
+// the fresh build too, as it takes the other two, so a value entered on
+// Quota Cache's page meanwhile shows, and a state that has gone takes its
+// card with it.
+func TestWithCreditsCarriesTheGoogleCloudCard(t *testing.T) {
+	without := Build(Input{StaleAfter: 45 * time.Minute}, at(t, 0))
+	with := Build(Input{GoogleCredits: fixtureGoogleCredits(t, "degraded-states"), StaleAfter: 45 * time.Minute}, at(t, 0))
+	if with.GoogleCloudCredits == nil {
+		t.Fatal("the fixture built no Google card")
+	}
+	if got := WithCredits(without, with); got.GoogleCloudCredits != with.GoogleCloudCredits {
+		t.Errorf("WithCredits kept %v; want the fresh card", got.GoogleCloudCredits)
+	}
+	if without.GoogleCloudCredits != nil {
+		t.Error("WithCredits changed the document it was given")
+	}
+	if got := WithCredits(with, without); got.GoogleCloudCredits != nil {
+		t.Errorf("WithCredits kept a card whose state has gone: %s", jsonOf(t, got.GoogleCloudCredits))
+	}
+}
