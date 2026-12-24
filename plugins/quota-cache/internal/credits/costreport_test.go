@@ -266,6 +266,15 @@ func TestCostReportAdjustmentLeavesNoMoreThanTheCredit(t *testing.T) {
 		a.RemainingFraction != 1 || a.CostReport.SpentText != "-$10.00" || d.Pool.LeftText != "$500.00" {
 		t.Errorf("a -$10.00 day: %s, pool left %s", jsonOf(t, a), d.Pool.LeftText)
 	}
+	// Since a reading it stops at the credit too, or at a reading above it.
+	for _, tc := range []struct{ remaining, left string }{{"495.00", "$500.00"}, {"480.00", "$490.00"}, {"510.00", "$510.00"}} {
+		stored := openAIStored(t, "500", "2026-10-03")
+		stored.Reading = &settings.Reading{RemainingUSD: tc.remaining, At: instant(t, "2026-10-03T12:00:00Z"), EnteredAt: instant(t, "2026-10-03T12:00:00Z"),
+			OrganizationID: openAISlug, Baseline: settings.Baseline{DayStart: instant(t, "2026-10-03T00:00:00Z"), Until: instant(t, "2026-10-03T12:00:00Z"), Usage: []client.MeterUsage{}}}
+		if a := (costCase{org: org, stored: stored, costs: &OpenAICosts{Report: report}}).build(t); a.LeftText != tc.left || a.Reading.SpentSinceText != "-$10.00" {
+			t.Errorf("a -$10.00 day after a reading of %s: %s", tc.remaining, jsonOf(t, a))
+		}
+	}
 }
 
 // The report applies to the organization its header names, or with no
@@ -442,6 +451,11 @@ func TestCostReportFailingSentences(t *testing.T) {
 	a := costCase{org: costsOrg(t), stored: credit, costs: &OpenAICosts{Report: other, LastError: "quota fetch failed"}}.build(t)
 	if !slices.Equal(a.DataIssues, []string{client.CreditIssueCostsOtherOrganization}) {
 		t.Errorf("another organization's failing report: %v", a.DataIssues)
+	}
+	// Before the meter's first save the account is pending, and still says so.
+	d := costCase{org: costsOrg(t), stored: credit, costs: &OpenAICosts{Report: other}, meter: func(m *client.APIMeter) { delete(m.Organizations, openAISlug) }}.document(t)
+	if a := d.Accounts[0]; a.State != client.CreditStatePending || !slices.Contains(a.DataIssues, client.CreditIssueCostsOtherOrganization) {
+		t.Errorf("another organization's report before the meter counts: %s", jsonOf(t, a))
 	}
 }
 

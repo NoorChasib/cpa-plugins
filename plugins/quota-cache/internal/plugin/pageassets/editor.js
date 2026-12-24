@@ -2244,7 +2244,7 @@
       const progress = h('progress', {max: '100', 'aria-label': creditName(account) + ' credit used'});
       progress.value = percent;
       used = [h('span', {class: 'num'}, (account.lowerBound ? '≥ ' : '') + account.usedText + ' of ' + creditOf(account, p)), progress, secondary(left)];
-    } else if (typeof account.spentSinceEpoch === 'number' && account.spentText) used = [h('span', {class: 'num'}, account.spentText + ' metered'), secondary('no credit to count against')];
+    } else if (typeof account.spentSinceEpoch === 'number' && account.spentText) used = [h('span', {class: 'num'}, account.spentText + (object(account.costReport) ? ' spent' : ' metered')), secondary('no credit to count against')];
     else used = [muted('—')];
     // An OpenAI account's settled days, from OpenAI's cost report.
     const report = costReportText(account.costReport);
@@ -2447,6 +2447,7 @@
     else {
       line = [h('b', {class: 'num'}, moneyText(stored.remainingUsd)), ' ', reading.unusedReason === '' ? 'at ' + localDateTime(stored.atEpoch) + ' · ' + utcStamp(stored.atEpoch) : unusedText(reading.unusedReason, stored.atEpoch, p)];
       if (reading.unusedReason === '') line.push(sep(), link('Change', change, {id: idOf('reading-change'), disabled: busy, 'aria-label': 'Change the ' + p.readingNoun + ' for ' + creditName(account)}));
+      else line.push(sep(), link('Add', add, {id: idOf('reading-add'), disabled: busy, 'aria-label': 'Add ' + p.aReading + ' for ' + creditName(account)}));
       line.push(sep(), link('Clear', () => set({kind: 'clear'}, idOf('reading-undo')), {id: idOf('reading-clear'), disabled: busy, 'aria-label': 'Clear the ' + p.readingNoun + ' for ' + creditName(account)}));
     }
     return h('div', {class: 'field'}, h('span', {class: 'label'}, p.readingNoun), h('span', {class: 'cap'}, line), h('span', {class: 'caps', 'data-caps': 'reading'}));

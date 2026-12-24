@@ -1748,7 +1748,7 @@ the result now; `available` is what the credit held right after the latest
 grant since the reading, or the reading itself when none came since; `used` is
 `available - left`, and `remainingFraction` is `left / available`, 0 and
 `critical` when nothing is available. Spend past what was available is
-`overage`, which Google bills to the billing account's Prepay balance; it is
+`overage`, which Google bills to the billing account; it is
 everything spent past it since the reading, so it stays after a later grant
 adds to what is left, and an account with an `overage` can have money left,
 a `remainingFraction` above 0 and any level. The card reads it as spend past

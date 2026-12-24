@@ -132,9 +132,9 @@ func TestOpenAICostsSendsTheProjectFilter(t *testing.T) {
 // page are kept; the organization is the first page's.
 func TestOpenAICostsFollowsPages(t *testing.T) {
 	doer := &pagesDoer{responses: []protocol.HostHTTPResponse{
-		costsPage(`{"data":[{"start_time":1785024000,"results":[{"amount":{"value":"0.5","currency":"usd"}}]}],"has_more":true,"next_page":"page_AAAAAGdGxdEiJdKOAAAAAGcqsYA="}`, "acme-x1wegt"),
-		costsPage(`{"data":[{"start_time":1785110400,"results":[{"amount":{"value":0.25,"currency":"usd"}}]}],"has_more":true,"next_page":"page_2"}`, "side-k2m9qz"),
-		costsPage(`{"data":[{"start_time":1785196800,"results":[]}],"has_more":false,"next_page":null}`),
+		costsPage(`{"data":[{"start_time":1785024000,"end_time":1785110400,"results":[{"amount":{"value":"0.5","currency":"usd"}}]}],"has_more":true,"next_page":"page_AAAAAGdGxdEiJdKOAAAAAGcqsYA="}`, "acme-x1wegt"),
+		costsPage(`{"data":[{"start_time":1785110400,"end_time":1785196800,"results":[{"amount":{"value":0.25,"currency":"usd"}}]}],"has_more":true,"next_page":"page_2"}`, "side-k2m9qz"),
+		costsPage(`{"data":[{"start_time":1785196800,"end_time":1785283200,"results":[]}],"has_more":false,"next_page":null}`),
 	}}
 	observation, err := FetchOpenAICosts(context.Background(), doer, costsSecret, []string{"proj_x"}, now)
 	if err != nil {
@@ -198,22 +198,24 @@ func TestOpenAICostsRefusesWhatItCannotRead(t *testing.T) {
 		want      error
 		requests  int
 	}{
-		{"not usd", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"results":[{"amount":{"value":1,"currency":"eur"}}]}`)}, nil, ErrInvalidResponse, 1},
-		{"no currency", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"results":[{"amount":{"value":1}}]}`)}, nil, ErrInvalidResponse, 1},
-		{"no amount", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"results":[{"amount":null}]}`)}, nil, ErrInvalidResponse, 1},
-		{"no value", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"results":[{"amount":{"currency":"usd"}}]}`)}, nil, ErrInvalidResponse, 1},
-		{"a value that is no number", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"results":[{"amount":{"value":"lots","currency":"usd"}}]}`)}, nil, ErrInvalidResponse, 1},
-		{"an exponent past 64 places", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"results":[{"amount":{"value":1e-65,"currency":"usd"}}]}`)}, nil, ErrInvalidResponse, 1},
-		{"a huge exponent", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"results":[{"amount":{"value":1e999999999,"currency":"usd"}}]}`)}, nil, ErrInvalidResponse, 1},
-		{"a bucket not at midnight", []protocol.HostHTTPResponse{page(`{"start_time":1785027600,"results":[]}`)}, nil, ErrInvalidResponse, 1},
+		{"not usd", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785110400,"results":[{"amount":{"value":1,"currency":"eur"}}]}`)}, nil, ErrInvalidResponse, 1},
+		{"no currency", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785110400,"results":[{"amount":{"value":1}}]}`)}, nil, ErrInvalidResponse, 1},
+		{"no amount", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785110400,"results":[{"amount":null}]}`)}, nil, ErrInvalidResponse, 1},
+		{"no value", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785110400,"results":[{"amount":{"currency":"usd"}}]}`)}, nil, ErrInvalidResponse, 1},
+		{"a value that is no number", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785110400,"results":[{"amount":{"value":"lots","currency":"usd"}}]}`)}, nil, ErrInvalidResponse, 1},
+		{"an exponent past 64 places", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785110400,"results":[{"amount":{"value":1e-65,"currency":"usd"}}]}`)}, nil, ErrInvalidResponse, 1},
+		{"a huge exponent", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785110400,"results":[{"amount":{"value":1e999999999,"currency":"usd"}}]}`)}, nil, ErrInvalidResponse, 1},
+		{"a bucket not at midnight", []protocol.HostHTTPResponse{page(`{"start_time":1785027600,"end_time":1785114000,"results":[]}`)}, nil, ErrInvalidResponse, 1},
 		{"no results", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785110400}`)}, nil, ErrInvalidResponse, 1},
 		{"null results", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785110400,"results":null}`)}, nil, ErrInvalidResponse, 1},
 		{"a bucket of an hour", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785027600,"results":[]}`)}, nil, ErrInvalidResponse, 1},
 		{"a bucket of two days", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785196800,"results":[]}`)}, nil, ErrInvalidResponse, 1},
+		{"no end", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"results":[]}`)}, nil, ErrInvalidResponse, 1},
+		{"a null end", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":null,"results":[]}`)}, nil, ErrInvalidResponse, 1},
 		{"no start", []protocol.HostHTTPResponse{page(`{"results":[]}`)}, nil, ErrInvalidResponse, 1},
 		{"a repeated bucket", []protocol.HostHTTPResponse{
-			costsPage(`{"data":[{"start_time":1785024000,"results":[]}],"has_more":true,"next_page":"p"}`),
-			page(`{"start_time":1785024000,"results":[]}`)}, nil, ErrInvalidResponse, 2},
+			costsPage(`{"data":[{"start_time":1785024000,"end_time":1785110400,"results":[]}],"has_more":true,"next_page":"p"}`),
+			page(`{"start_time":1785024000,"end_time":1785110400,"results":[]}`)}, nil, ErrInvalidResponse, 2},
 		{"more without a cursor", []protocol.HostHTTPResponse{costsPage(`{"data":[],"has_more":true,"next_page":null}`)}, nil, ErrInvalidResponse, 1},
 		{"a fourth page", []protocol.HostHTTPResponse{more, more, more, page(``)}, nil, ErrInvalidResponse, 3},
 		{"no data", []protocol.HostHTTPResponse{costsPage(`{"object":"page","has_more":false}`)}, nil, ErrInvalidResponse, 1},
@@ -259,7 +261,7 @@ func TestOpenAICostsWithoutAKeySendsNothing(t *testing.T) {
 // carries the days, the organization and the filter, and nothing else of the
 // response, never the key.
 func TestOpenAICostsReportCarriesNothingElse(t *testing.T) {
-	body := `{"data":[{"start_time":1785024000,"results":[{"amount":{"value":1,"currency":"usd"},"line_item":"gpt-6.3-astra, input_tokens",` +
+	body := `{"data":[{"start_time":1785024000,"end_time":1785110400,"results":[{"amount":{"value":1,"currency":"usd"},"line_item":"gpt-6.3-astra, input_tokens",` +
 		`"project_id":"proj_secret","api_key_id":"key_secret","user_id":"user@example.com"}]}],"has_more":false}`
 	doer := &pagesDoer{responses: []protocol.HostHTTPResponse{costsPage(body)}}
 	observation, err := FetchOpenAICosts(context.Background(), doer, costsSecret, nil, now)

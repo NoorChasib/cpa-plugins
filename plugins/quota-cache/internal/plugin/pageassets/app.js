@@ -480,6 +480,7 @@
     const unused = other ? 'None: the report names an organization not listed, or none while several are'
       : !Number.isInteger(c.fetchedAtEpoch) ? 'Not yet: no report read yet'
       : accounts.length === 0 ? 'No organization listed'
+      : accounts.every(a => a.state === 'pending') ? 'Not yet: counting has not started for a listed organization'
       : 'Not yet: no settled day falls in a listed organization’s window';
     // The projects are the ones the report was read with, so an empty list
     // is the whole organization only once one has been read.

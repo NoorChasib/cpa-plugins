@@ -79,6 +79,8 @@ type APICreditItem struct {
 	// them from the item list the state was computed from; they never come
 	// from the request.
 	Credentials []string
+	// CredentialsChangedAt is when they were last set, filled with them.
+	CredentialsChangedAt time.Time
 }
 
 // ReadingInput is a Console, API Platform or AI Studio reading as the page

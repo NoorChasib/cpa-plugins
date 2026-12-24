@@ -146,8 +146,8 @@ func FetchOpenAICosts(ctx context.Context, doer Doer, key string, projects []str
 }
 
 // openAICostsPage is one page of the cost report, as much of it as is read.
-// Every other field is ignored, and a missing optional one is null: a bucket's
-// end_time is "" then, and its results nil.
+// Every other field is ignored. A bucket's start_time and end_time are "", and
+// its results nil, when they are missing or null.
 type openAICostsPage struct {
 	Data *[]struct {
 		StartTime json.Number `json:"start_time"`
@@ -182,7 +182,7 @@ func readOpenAICostsPage(body []byte, start time.Time, days map[int64]*big.Rat) 
 		if err != nil || at%86400 != 0 || bucket.Results == nil {
 			return "", ErrInvalidResponse
 		}
-		if end := bucket.EndTime.String(); end != "" && end != strconv.FormatInt(at+86400, 10) {
+		if bucket.EndTime.String() != strconv.FormatInt(at+86400, 10) {
 			return "", ErrInvalidResponse
 		}
 		sum := new(big.Rat)

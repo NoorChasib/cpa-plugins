@@ -560,15 +560,16 @@ func fillFromState(batch *settings.Batch, state *client.CreditState, roster []cl
 
 // fillCredentials gives each row of a lane whose organizations list
 // credentials the credentials its organization lists in the item list in
-// force, which the published state was computed from: a new reading's
-// baseline is their merged usage. Nothing of it comes from the request.
+// force, which the published state was computed from, and when they were set: a
+// new reading's baseline is their merged usage, and it is entered after them. Nothing of it comes from the request.
 func fillCredentials(batch *settings.Batch, items []creditItem) {
-	listed := map[string][]string{}
+	listed := map[string]creditItem{}
 	for _, item := range items {
-		listed[item.id] = item.credentials
+		listed[item.id] = item
 	}
 	for i, item := range batch.APICredits {
-		batch.APICredits[i].Credentials = slices.Clone(listed[item.ID])
+		batch.APICredits[i].Credentials = slices.Clone(listed[item.ID].credentials)
+		batch.APICredits[i].CredentialsChangedAt = listed[item.ID].credentialsChangedAt
 	}
 }
 

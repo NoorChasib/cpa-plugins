@@ -626,8 +626,8 @@ describe('which Google cards a status shows', () => {
     assert.ok(byId('qc-gcb-credit-6-monthly-caps').textContent.includes(GOOGLE.monthlyHelp) && byId('qc-gcb-credit-6-refill-caps').textContent.includes(GOOGLE.refillHelp))
     assert.ok(!byId('qc-gcb-credit-0-monthly-caps').textContent.includes(GOOGLE.monthlyHelp))
     assert.equal(byId('qc-gcb-credit-0-refill-label').textContent, 'Grant date, UTC')
-    // Old reading's is too old to use, so it offers only Clear.
-    assert.ok(!byId('qc-gcb-credit-4-reading-change') && byId('qc-gcb-credit-4-reading-clear'))
+    // Old reading's is too old to use, so it offers a new one, not a change.
+    assert.ok(!byId('qc-gcb-credit-4-reading-change') && byId('qc-gcb-credit-4-reading-add') && byId('qc-gcb-credit-4-reading-clear'))
     byId('qc-gcb-credit-5-reading-add').click()
     const amount = byId('qc-gcb-credit-5-amount')
     amount.value = 'lots'

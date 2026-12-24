@@ -46,7 +46,7 @@ func (h *costsHost) HTTPDo(_ context.Context, req protocol.HostHTTPRequest) (pro
 	}
 	day := client.MeterDayStart(time.Now().UTC()).Add(-2 * 24 * time.Hour).Unix()
 	body, _ := json.Marshal(map[string]any{"object": "page", "has_more": false, "data": []any{
-		map[string]any{"start_time": day, "results": []any{map[string]any{"amount": map[string]any{"value": 1.25, "currency": "usd"}}}},
+		map[string]any{"start_time": day, "end_time": day + 86400, "results": []any{map[string]any{"amount": map[string]any{"value": 1.25, "currency": "usd"}}}},
 	}})
 	return protocol.HostHTTPResponse{StatusCode: 200, Headers: map[string][]string{"Openai-Organization": {proSlug}}, Body: body}, nil
 }

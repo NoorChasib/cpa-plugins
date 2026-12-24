@@ -203,8 +203,8 @@ func TestGoogleLookup(t *testing.T) {
 			t.Errorf("%s: unpriced %v, want %q", tc.name, c.unpriced, tc.unpriced)
 		}
 	}
-	// (other) is left out without being listed.
-	if c := googlePriceDay(googleTableDay, []client.MeterUsage{{Model: client.MeterOtherModel, Input: million}}); c.at5m.Sign() != 0 || len(c.unpriced) != 0 {
+	// (other) is listed, with no model's name.
+	if c := googlePriceDay(googleTableDay, []client.MeterUsage{{Model: client.MeterOtherModel, Input: million}}); c.at5m.Sign() != 0 || c.unpriced["other models"] != million {
 		t.Errorf("(other): %s %v", moneyOf(c.at5m), c.unpriced)
 	}
 	for in, want := range map[string]string{" Models/Gemini-3.6-Flash ": "gemini-3.6-flash", "vertex/gemini-3.6-flash": "vertex/gemini-3.6-flash", "gemini-4-carbon": "gemini-4-carbon"} {

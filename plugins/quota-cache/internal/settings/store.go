@@ -509,7 +509,9 @@ func (p *Provider) newReading(item APICreditItem, meter *client.APIMeter, now ti
 	at, _ := parseStamp(item.Reading.At)
 	baseline := Baseline{DayStart: client.MeterDayStart(at), Until: client.MeterHourStart(at), Usage: []client.MeterUsage{}}
 	until := baseline.Until
-	if age := now.Sub(at); age >= 0 && age <= readingTakenNow {
+	// A reading dated ahead comes from a clock ahead of this one (Check allows
+	// 5 minutes): all the meter has came before it.
+	if now.Sub(at) <= readingTakenNow {
 		until = until.Add(time.Hour)
 	}
 	keys := []string{item.OrganizationID}
@@ -537,10 +539,17 @@ func (p *Provider) newReading(item APICreditItem, meter *client.APIMeter, now ti
 			baseline.Usage = capBaseline(p.loadable(merged))
 		}
 	}
+	// Stamps are to the second. A reading saved in the second its keys were set
+	// is after them, and says so: a change in the second a reading was saved in
+	// makes it unused.
+	entered := now
+	if changed := item.CredentialsChangedAt; !changed.IsZero() && !entered.After(changed) {
+		entered = changed.Add(time.Second)
+	}
 	return &Reading{
 		RemainingUSD:   item.Reading.RemainingUSD,
 		At:             at,
-		EnteredAt:      now,
+		EnteredAt:      entered,
 		OrganizationID: item.OrganizationID,
 		Baseline:       baseline,
 	}, true

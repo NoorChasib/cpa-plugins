@@ -288,7 +288,7 @@
         "dataIssues": [
           "overCredit"
         ],
-        "issue": "Spend is $4.50 past the credit. Google bills spend past the credit to the billing account's Prepay balance.",
+        "issue": "Spend is $4.50 past the credit. Google bills spend past the credit to the billing account.",
         "settings": {
           "editable": true,
           "notEditableReason": "",

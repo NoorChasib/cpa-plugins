@@ -180,7 +180,7 @@ func TestGoogleFixtureOutcomes(t *testing.T) {
 		if pro.State != client.CreditStateOK || pro.LeftText != "$0.00" || pro.AvailableText != "$3.00" || pro.UsedText != "$3.00" ||
 			pro.OverageText != "$4.50" || pro.Level != client.LevelCritical || pro.RemainingFraction != 0 ||
 			!reflect.DeepEqual(pro.DataIssues, []string{client.CreditIssueOverCredit}) ||
-			pro.Issue != "Spend is $4.50 past the credit. Google bills spend past the credit to the billing account's Prepay balance." {
+			pro.Issue != "Spend is $4.50 past the credit. Google bills spend past the credit to the billing account." {
 			t.Errorf("%s: Pro %s", name, jsonOf(t, pro))
 		}
 		// Prepay: paused, not spent: left stands and it is not out.
@@ -426,9 +426,9 @@ func TestGoogleOverCreditSentence(t *testing.T) {
 		left, level, sentence string
 	}{
 		{"past the credit, then a grant", []client.MeterBucket{flashDay(t, "2026-10-02", 9), flashDay(t, "2026-10-07", 3)}, "$7.00", client.LevelOK,
-			"Spend went $6.00 past the credit before a later grant. Google bills spend past the credit to the billing account's Prepay balance."},
+			"Spend went $6.00 past the credit before a later grant. Google bills spend past the credit to the billing account."},
 		{"past the credit now", []client.MeterBucket{flashDay(t, "2026-10-02", 6), flashDay(t, "2026-10-07", 15)}, "$0.00", client.LevelCritical,
-			"Spend is $8.00 past the credit. Google bills spend past the credit to the billing account's Prepay balance."},
+			"Spend is $8.00 past the credit. Google bills spend past the credit to the billing account."},
 	} {
 		got := googleCase{org: googleOrgWith(t, tc.days...), now: now, stored: googleStored(t, "10", "2026-10-05", "3.00", "2026-10-01T09:00:00Z")}.build(t)
 		if got.LeftText != tc.left || got.Level != tc.level || len(got.DataIssues) == 0 || got.DataIssues[0] != client.CreditIssueOverCredit || got.Issue != tc.sentence {
@@ -592,6 +592,13 @@ func TestGoogleRules(t *testing.T) {
 			t.Errorf("%s: state %s, issues %v, sentence %q; want %s, %s first, %q", tc.name, got.State, got.DataIssues, got.Issue, tc.state, tc.issue, tc.sentence)
 		}
 	}
+	// A billing account added and read within one minute missed nothing: the
+	// page's readings are to the minute.
+	added := healthy()
+	added.Since = full.Reading.At.Add(45 * time.Second)
+	if got := (googleCase{org: added, stored: full}).build(t); got.LowerBound || len(got.DataIssues) != 0 {
+		t.Errorf("added and read within a minute: %s", jsonOf(t, got))
+	}
 	// Each unused reading says why, and the reading of exactly 40 days ago is
 	// still used.
 	for at, want := range map[string]string{
@@ -665,7 +672,7 @@ func TestAReadingBeforeItsKeysChangedIsNotUsed(t *testing.T) {
 		t.Helper()
 		monthly, renews := "100", "2026-09-20"
 		item := settings.APICreditItem{ID: id, BaseRevision: settings.RevisionText(values.Current().APICredits[id].Rev), MonthlyUSD: &monthly, Renews: &renews,
-			Reading: &settings.ReadingInput{RemainingUSD: amount, At: when}, OrganizationID: googleBilling, Credentials: list.Current().Items[0].Credentials}
+			Reading: &settings.ReadingInput{RemainingUSD: amount, At: when}, OrganizationID: googleBilling, Credentials: list.Current().Items[0].Credentials, CredentialsChangedAt: list.Current().Items[0].CredentialsChangedAt}
 		if _, err := values.Apply(settings.Batch{Kind: settings.KindGoogleCloudCredits, APICredits: []settings.APICreditItem{item}}, meter, instant(t, when)); err != nil {
 			t.Fatal(err)
 		}
@@ -698,6 +705,20 @@ func TestAReadingBeforeItsKeysChangedIsNotUsed(t *testing.T) {
 	if got := account("2026-10-09T09:00:00Z", meterAt("2026-10-09T08:59:00Z", twelve, bucket(t, "2026-10-09T00:00:00Z", client.MeterUsage{Model: "gemini-3.6-flash", Requests: 1, Input: 4_000_000}))); got.State != client.CreditStateOK ||
 		got.Settings.ReadingUnusedReason != "" || got.LeftText != "$43.00" {
 		t.Errorf("a new reading: %s", jsonOf(t, got))
+	}
+
+	// Within one second, a reading saved after the keys were set counts, and one
+	// saved before does not.
+	const second = "2026-10-09T10:00:00Z"
+	change(second, settings.OrganizationOp{Op: settings.OpCredentials, ID: id, Credentials: []string{kept, taken}})
+	read("40.00", second, meterAt(second, twelve))
+	if got := account("2026-10-09T10:01:00Z", meterAt("2026-10-09T10:00:30Z", twelve)); got.Settings.ReadingUnusedReason != "" {
+		t.Errorf("a reading in the second its keys were set: %s", jsonOf(t, got))
+	}
+	read("39.00", "2026-10-09T10:05:00Z", meterAt("2026-10-09T10:05:00Z", twelve))
+	change("2026-10-09T10:05:00Z", settings.OrganizationOp{Op: settings.OpCredentials, ID: id, Credentials: []string{kept}})
+	if got := account("2026-10-09T10:06:00Z", meterAt("2026-10-09T10:05:30Z", twelve)); got.Settings.ReadingUnusedReason != client.CreditReadingCredentialsChanged {
+		t.Errorf("keys changed in the second the reading was saved: %s", jsonOf(t, got))
 	}
 }
 

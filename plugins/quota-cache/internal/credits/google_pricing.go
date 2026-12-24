@@ -255,14 +255,11 @@ func googleRatesOf(day time.Time, model, tier, prompt string) (rates, bool) {
 // googlePriceDay prices one day of usage as openAIPriceDay does, with
 // googleRatesOf on day, and at1h equal to at5m: every write is priced at the
 // one write rate, so there is no 1-hour difference to report. An unpriced
-// entry is listed under googleUnpricedLabel, and (other) is left out without
-// being listed.
+// entry is listed under googleUnpricedLabel, (other) included: a model name too
+// long for the meter, as a Vertex one can be, reaches it only as that.
 func googlePriceDay(day time.Time, usage []client.MeterUsage) costs {
 	c := noCosts()
 	for _, u := range usage {
-		if u.Model == client.MeterOtherModel {
-			continue
-		}
 		r, ok := googleRatesOf(day, u.Model, u.Tier, u.Prompt)
 		if !ok {
 			label := googleUnpricedLabel(u)
@@ -281,14 +278,18 @@ func googlePriceDay(day time.Time, usage []client.MeterUsage) costs {
 // googleUnpricedLabel names an unpriced entry: its meter model, then " " and
 // the tier when it is not Standard ("flex", "priority", or "unknown tier").
 // "vertex/gemini-2.5-pro", "gemini-robotics-er-2-preview flex",
-// "gemini-3.6-flash unknown tier". It has no parentheses: unpricedSentenceOf
-// adds the token count in them.
+// "gemini-3.6-flash unknown tier"; "other models" for (other). It has no
+// parentheses: unpricedSentenceOf adds the token count in them.
 func googleUnpricedLabel(u client.MeterUsage) string {
+	model := u.Model
+	if model == client.MeterOtherModel {
+		model = "other models"
+	}
 	switch u.Tier {
 	case "":
-		return u.Model
+		return model
 	case client.MeterTierUnknown:
-		return u.Model + " unknown tier"
+		return model + " unknown tier"
 	}
-	return u.Model + " " + u.Tier
+	return model + " " + u.Tier
 }

@@ -48,9 +48,9 @@ func googleSentenceOf(a *creditAccount, issue string) (string, bool) {
 		// after a later grant adds to what is left: with money left, it was
 		// past the credit before that grant, and is no longer.
 		if a.left != nil && a.left.Sign() > 0 {
-			return "Spend went " + out.OverageText + " past the credit before a later grant. Google bills spend past the credit to the billing account's Prepay balance.", true
+			return "Spend went " + out.OverageText + " past the credit before a later grant. Google bills spend past the credit to the billing account.", true
 		}
-		return "Spend is " + out.OverageText + " past the credit. Google bills spend past the credit to the billing account's Prepay balance.", true
+		return "Spend is " + out.OverageText + " past the credit. Google bills spend past the credit to the billing account.", true
 	case client.CreditIssueReadingOnRefillDay:
 		return "This AI Studio reading was taken on a grant day. If AI Studio did not show that day's grant yet, enter a new reading once it does.", true
 	case client.CreditIssueReadingUnused:

@@ -222,6 +222,7 @@ func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.T
 		a.flag(a.grant == nil, client.CreditIssueNeedsCredit)
 		a.flag(!a.cycle.OK && a.reading == nil, client.CreditIssueNeedsRefillDate)
 		a.flag(a.unused != "", client.CreditIssueReadingUnused)
+		a.flagCosts()
 		a.finish(c)
 		return
 	}
@@ -264,6 +265,14 @@ func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.T
 		remaining := exactDollars(a.reading.RemainingUSD)
 		out.Basis, anchor, window, part = client.CreditBasisReading, a.reading.At, &readingCosts, readingPart
 		a.left = nonNegative(new(big.Rat).Sub(remaining, readingCosts.at5m))
+		// As on the credit basis, an adjustment below zero never lifts the
+		// credit past its grant, or past a reading that was above it.
+		if most := a.grant; most != nil {
+			if remaining.Cmp(most) > 0 {
+				most = remaining
+			}
+			a.left = clampRat(a.left, most)
+		}
 		a.overage = nonNegative(new(big.Rat).Sub(readingCosts.at5m, remaining))
 		out.Reading = &client.CreditReading{
 			Remaining: floatOf(remaining), RemainingText: moneyOf(remaining),
@@ -318,7 +327,7 @@ func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.T
 	// whole days of the window.
 	if !anchor.IsZero() {
 		after := func(t *time.Time) bool { return t != nil && t.After(anchor) && meteredAt(*t, anchor, part) }
-		a.flag(org.Since.After(anchor) && (part == nil || anchor.Before(part.from) || org.Since.After(part.until)), client.CreditIssueMeterStartedLate)
+		a.flag(startedAfter(org, anchor) && (part == nil || anchor.Before(part.from) || org.Since.After(part.until)), client.CreditIssueMeterStartedLate)
 		a.flag(meterGapAfter(m, anchor, part, now), client.CreditIssueMeterGap)
 		a.flag(after(m.LastDroppedAt), client.CreditIssueMeterDropped)
 		a.flag(after(org.LastOverflowAt), client.CreditIssueMeterFull)
@@ -347,13 +356,7 @@ func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.T
 	a.flag(a.grant == nil, client.CreditIssueNeedsCredit)
 	a.flag(!a.cycle.OK && a.reading == nil, client.CreditIssueNeedsRefillDate)
 	a.flag(a.unused != "", client.CreditIssueReadingUnused)
-	// OpenAI's cost report: its last poll failed, so later days are metered,
-	// or it is for no organization this account can be matched to. Neither
-	// is a bound: the meter covers what the report does not.
-	if v := a.costs; v != nil {
-		a.flag(v.failing && (v.report == nil || a.matchedBy != ""), client.CreditIssueCostsFailing)
-		a.flag(v.report != nil && v.other, client.CreditIssueCostsOtherOrganization)
-	}
+	a.flagCosts()
 
 	// 10. The fraction and level, on the 5-minute figure.
 	if a.grant != nil {
@@ -498,6 +501,17 @@ func (a *creditAccount) issueSentenceOf(issue string, c *client.APICredit) strin
 	return a.sentenceOf(issue, c)
 }
 
+// flagCosts flags what is wrong with OpenAI's cost report: its last poll
+// failed, so later days are metered, or it is for no organization this account
+// can be matched to. Neither is a bound: the meter covers what the report does
+// not.
+func (a *creditAccount) flagCosts() {
+	if v := a.costs; v != nil {
+		a.flag(v.failing && (v.report == nil || a.matchedBy != ""), client.CreditIssueCostsFailing)
+		a.flag(v.report != nil && v.other, client.CreditIssueCostsOtherOrganization)
+	}
+}
+
 func (a *creditAccount) flag(set bool, issue string) {
 	if set {
 		a.issues[issue] = true
@@ -629,6 +643,13 @@ func boolToUint(b bool) uint64 {
 // formatUTCDate is a calendar day as UTC sees it, "Sep 30", as the page
 // prints refill dates.
 func formatUTCDate(t time.Time) string { return t.UTC().Format("Jan 2") }
+
+// startedAfter reports whether counting for org began after the anchor. The
+// page's readings are to the minute, so an organization added and read within
+// one minute has a reading dated just before its count, and missed nothing.
+func startedAfter(org client.MeterOrganization, anchor time.Time) bool {
+	return org.Since.Truncate(time.Minute).After(anchor)
+}
 
 // meterGapAfter reports whether the meter was not counting, for five minutes
 // or more, at some point after the anchor that the meter, not the part of

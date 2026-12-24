@@ -468,7 +468,7 @@ func TestAReadingFromBeforeItsKeysChangedIsPublishedUnused(t *testing.T) {
 		t.Fatal(err)
 	}
 	later := time.Now().UTC().Add(time.Minute)
-	changed := strings.Replace(string(raw), `"rev"`, `"credentials_changed_at": "`+later.Format("2006-01-02T15:04:05Z")+`", "rev"`, 1)
+	changed := regexp.MustCompile(`"credentials_changed_at": *"[^"]*"`).ReplaceAllString(string(raw), `"credentials_changed_at": "`+later.Format("2006-01-02T15:04:05Z")+`"`)
 	writeFile(t, path, []byte(changed))
 	p.googleParts().publisher.tick(time.Now().UTC())
 	if a := accountIn(t, p.googleCreditsFile(), ultraAccount); a.Settings.Reading == nil || a.Settings.ReadingUnusedReason != client.CreditReadingCredentialsChanged {
