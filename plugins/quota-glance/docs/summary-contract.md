@@ -1384,7 +1384,9 @@ its rules; they are written here because this is the contract a client reads.
   meter cannot see.
 
 So every amount is an estimate, and one that may be missing spend says so with
-`lowerBound`. Print `≈` before an estimate and `≤` / `≥` before a bound.
+`lowerBound`. Print `≈` before an estimate and `≤` / `≥` before a bound. On a
+stacking credit only `left` is a bound: spend missing from before a grant lowers
+what was `available` after it, so `used` stays `≈`.
 
 The organizations are the ones added on Quota Cache's page. Quota Cache 0.1.x
 read them, with their `monthly-usd` and `renews`, from `claude-api-credits` in

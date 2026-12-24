@@ -378,6 +378,7 @@ export function APICreditsCard({
   // credit now, as that account's row does.
   const over = pool.hasEstimate && pool.overage > 0 && (!words.stacking || accounts.some((account) => account.counted && pastCredit(account)))
   const approx = pool.lowerBound ? "≤" : "≈"
+  const atLeast = pool.lowerBound && !words.stacking ? "≥" : "≈"
   const of = poolOf(pool, words)
   const source = spendSource(accounts, formatUTCDate)
 
@@ -489,13 +490,13 @@ export function APICreditsCard({
             // credit, so the pool says how much was the credit and how much
             // was past it.
             <span>
-              {pool.lowerBound ? "≥" : "≈"} <b className="num">{pool.usedText}</b> of the{" "}
+              {atLeast} <b className="num">{pool.usedText}</b> of the{" "}
               <b className="num">{of}</b> {words.overOf} used,{" "}
               <b className="num text-crit">{pool.overageText}</b> past it
             </span>
           ) : (
             <span>
-              {pool.lowerBound ? "≥" : "≈"} <b className="num">{pool.usedText}</b> used of{" "}
+              {atLeast} <b className="num">{pool.usedText}</b> used of{" "}
               <b className="num">{of}</b> {words.usedOf}
             </span>
           )}

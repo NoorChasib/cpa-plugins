@@ -949,7 +949,13 @@ func (b OrganizationsBatch) apply(p *Provider, list []Organization, revision uin
 			case credentialsBeside(list, at)+len(credentials) > client.MaxGoogleCredentials:
 				return fail(CodeInvalidCredentials, "credentials")
 			case !slices.Equal(list[at].Credentials, credentials):
-				list[at].Credentials, list[at].CredentialsChangedAt, list[at].Rev, list[at].UpdatedAt = credentials, now, revision, now
+				// Always past the last change, to the second, and so not before
+				// a reading saved since it (newReading), however soon it came.
+				changed := now
+				if last := list[at].CredentialsChangedAt; !last.IsZero() && !changed.After(last) {
+					changed = last.Add(time.Second)
+				}
+				list[at].Credentials, list[at].CredentialsChangedAt, list[at].Rev, list[at].UpdatedAt = credentials, changed, revision, now
 				result.Credentials++
 			}
 		default:

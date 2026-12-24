@@ -11,7 +11,7 @@
 // refill, and publishes the result. The card says so once ("est." in the
 // column heads, ≈ on the pool's figure) and marks a figure that is only a
 // bound — some spend may be missing — with ≤ on what is left and ≥ on what is
-// used.
+// used, which on a stacking credit is no bound and stays ≈.
 //
 // Every amount printed is the server's text. Nothing here adds, subtracts or
 // rounds money: Quota Cache does that on exact rationals and hands over
@@ -298,7 +298,7 @@ export interface CreditFigures {
   /** The figure stands alone, with no credit to be a share of: "$106.00 left". */
   leftAlone: boolean
   used: string | null
-  /** "≥" on a bound: there may be more used. */
+  /** "≥" on a bound: there may be more used. Never on what a stacking credit used. */
   usedMark: "" | "≥"
   /** "used" of the credit, or "spent" when there is no credit for it to be a share of. */
   usedWord: "used" | "spent"
@@ -353,6 +353,9 @@ export function creditFigures(account: APICreditAccount): CreditFigures {
     left: account.leftText,
     of,
     used: account.usedText,
+    // Spend missing from before a stacking credit's grant lowers what was
+    // available after it, so what was used of that is no bound.
+    usedMark: account.availableText === undefined ? marks.usedMark : "",
     past: account.overage > 0 ? account.overageText : "",
   }
 }

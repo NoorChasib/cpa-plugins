@@ -398,6 +398,17 @@ describe('the Google Cloud credit card’s batches and readings', () => {
   const before = L.localInputValue(now - 16 * 3600)
   const at = L.localInputValue(now - 3600)
 
+  test('the same balance entered again within its minute is a new reading', () => {
+    const stored = {remainingUsd: '70.00', atEpoch: now}
+    const unused = {...settings, reading: stored, readingUnusedReason: 'credentialsChanged'}
+    const account = {id: 'gcb-be8f20d6e234', label: 'Ultra 20x', settings: unused}
+    const plan = when => L.creditPlan([account], L.editCredit(L.emptyDraft(), account, account.label, 'reading', {kind: 'set', amount: '70.00', at: L.newReadingAt(stored, when)}),
+      when, a => a.settings, {maxItems: 16, maxBytes: 4096}, GOOGLE.creditsKind, GOOGLE.words)
+    assert.deepEqual(JSON.parse(JSON.stringify(plan(now + 25).batch.items[0].reading)), {remainingUsd: '70.00', at: '2026-12-18T12:00:25Z'})
+    assert.equal(plan(now + 65).batch.items[0].reading.at, '2026-12-18T12:01:00Z')
+    assert.equal(L.newReadingAt(null, now + 25), L.localInputValue(now))
+  })
+
   test('its own kind, and a reading from before the latest grant is not refused: grants stack', () => {
     const account = {id: 'gcb-be8f20d6e234', label: 'Ultra 20x', settings}
     const draft = L.editCredit(L.emptyDraft(), account, account.label, 'reading', {kind: 'set', amount: '640.25', at: before})
@@ -461,8 +472,8 @@ describe('the Google Cloud credit’s words', () => {
     const doc = golden.api_credits
     const label = id => doc.accounts.find(account => account.id === id).label
     assert.equal(L.poolHint(doc, GOOGLE, label), '≤ $1,390.45 left of $1,415.75 available across 4 billing accounts · next grant Prepay Sep 12 adds $100.00')
-    // A bound: at least that much used, at most that much left, as the rows say them.
-    assert.deepEqual([...L.poolTotal(doc.pool, GOOGLE)], ['4 of 7 billing accounts counted:', ' ≥ $25.30 used of $1,415.75 available · ≤ $1,390.45 left · the next grant, Sep 12, adds $100.00'])
+    // A bound on what is left; what was used of a stacking credit is none.
+    assert.deepEqual([...L.poolTotal(doc.pool, GOOGLE)], ['4 of 7 billing accounts counted:', ' ≈ $25.30 used of $1,415.75 available · ≤ $1,390.45 left · the next grant, Sep 12, adds $100.00'])
     assert.equal(L.creditOf(doc.accounts[0], GOOGLE), '$732.75 available')
     assert.match(GOOGLE.creditsFoot('Dec 24'), /^Each month’s grant is added to what is left, up to 12 grants’ worth: left is out of what was available after the latest grant, and the next grant adds to it\. After a plan change, set the new monthly credit and enter an AI Studio reading after each grant for the next 12 months\./)
     assert.match(GOOGLE.creditsFoot('Dec 24'), /Gemini API’s list prices of Dec 24 \(Standard, Flex and Priority\)\. Vertex AI usage is counted but not priced/)

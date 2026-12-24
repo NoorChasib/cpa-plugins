@@ -354,6 +354,16 @@ describe('which OpenAI cards a status shows', () => {
     assert.equal(fetches.length, 0, 'opening a card sends nothing')
   })
 
+  test('spend with no monthly credit: metered, or spent where OpenAI’s report has some of it', () => {
+    for (const [costReport, want] of [[undefined, '$12.50 metered'], [{fromEpoch: 1790899200, throughEpoch: 1790985600, spentText: '$2.00', meteredText: '$1.90', matchedBy: 'header'}, '$12.50 spent']]) {
+      const {hooks, byId} = loadEditor()
+      const status = JSON.parse(JSON.stringify(published()))
+      Object.assign(status.openai_credits.api_credits.accounts[0], {hasEstimate: false, spentSinceEpoch: 1790899200, spentText: '$12.50', costReport})
+      hooks.render(status)
+      assert.ok(byId('openai-api-credits').textContent.includes(want), want)
+    }
+  })
+
   test('a picked organization’s empty label is not marked to fix until it is typed in or a save is tried', () => {
     for (const touch of ['typed', 'save']) {
       const {hooks, byId, fetches} = loadEditor()

@@ -163,6 +163,13 @@
     const pad = n => String(n).padStart(2, '0');
     return at.getFullYear() + '-' + pad(at.getMonth() + 1) + '-' + pad(at.getDate()) + 'T' + pad(at.getHours()) + ':' + pad(at.getMinutes());
   }
+  // When a reading entered now was taken: to the minute, or to the second when
+  // the stored reading is of this very minute, so the same amount again is a
+  // new reading and not the stored one sent back.
+  function newReadingAt(stored, now) {
+    const minute = localInputValue(now);
+    return stored && localInstant(minute) === stored.atEpoch ? minute + ':' + String(Math.floor(now) % 60).padStart(2, '0') : minute;
+  }
   // An instant as the plugin takes one: RFC 3339 in UTC, whole seconds.
   const rfc3339 = epoch => new Date(Math.floor(epoch) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
   const utcClock = epoch => new Date(epoch * 1000).toISOString().slice(11, 16) + ' UTC';
@@ -1141,10 +1148,12 @@
   }
   // The API credit card's total row: [what is counted, the figures]. On a
   // bound, used is at least what it says and left at most, as each row says
-  // them. A stacking credit is never full again, so it says what the next
-  // grant adds instead of when everything is refilled.
+  // them. Spend missing from before a stacking credit's grant lowers what was
+  // available after it, so what was used of that is no bound: only left is. It
+  // is never full again, so it says what the next grant adds instead of when
+  // everything is refilled.
   function poolTotal(pool, p) {
-    const atLeast = pool.lowerBound ? '≥' : '≈';
+    const atLeast = pool.lowerBound && !p.stacking ? '≥' : '≈';
     const approx = pool.lowerBound ? '≤' : '≈';
     const counted = (pool.countedCount === pool.accountCount ? 'All ' + plural(pool.accountCount, p.noun[0], p.noun[1]) : pool.countedCount + ' of ' + pool.accountCount + ' ' + p.noun[1] + ' counted') + ':';
     if (p.stacking) {
@@ -1211,7 +1220,7 @@
   // The rules above, for scripts/tests/editor.test.mjs, openai.test.mjs and
   // google.test.mjs.
   const logic = Object.freeze({
-    readMoney, moneyText, sameAmount, readDate, dateEpoch, utcDay, cycleOn, cycleText, refillRule, ordinal, localInstant, localInputValue, rfc3339, utcClock,
+    readMoney, moneyText, sameAmount, readDate, dateEpoch, utcDay, cycleOn, cycleText, refillRule, ordinal, localInstant, localInputValue, newReadingAt, rfc3339, utcClock,
     READING_MAX_AGE, READING_MAX_AHEAD, AMOUNT_MESSAGE, READING_AMOUNT_MESSAGE, READING_TIME_MESSAGE, READING_TIME_REFUSED, creditField, refillField, renewalField, readingField,
     creditRow, emptyDraft, editCredit, markRemoved, creditPlan, reconcileCredits, reconcileRenewals, editRenewal, renewalPlan, dropConflicts, dropRefused, refusedRowsText,
     liveOrphans, orphanAfterConflict, newerRevision,
@@ -2243,8 +2252,8 @@
       const left = out && account.estimateLeftText ? 'out · the estimate had ' + account.estimateLeftText + ' left' : (account.lowerBound ? '≤ ' : '≈ ') + account.leftText + ' left';
       const progress = h('progress', {max: '100', 'aria-label': creditName(account) + ' credit used'});
       progress.value = percent;
-      used = [h('span', {class: 'num'}, (account.lowerBound ? '≥ ' : '') + account.usedText + ' of ' + creditOf(account, p)), progress, secondary(left)];
-    } else if (typeof account.spentSinceEpoch === 'number' && account.spentText) used = [h('span', {class: 'num'}, account.spentText + (object(account.costReport) ? ' spent' : ' metered')), secondary('no credit to count against')];
+      used = [h('span', {class: 'num'}, (account.lowerBound && !p.stacking ? '≥ ' : '') + account.usedText + ' of ' + creditOf(account, p)), progress, secondary(left)];
+    } else if (typeof account.spentSinceEpoch === 'number' && account.spentText) used = [h('span', {class: 'num'}, account.spentText + (isObject(account.costReport) ? ' spent' : ' metered')), secondary('no credit to count against')];
     else used = [muted('—')];
     // An OpenAI account's settled days, from OpenAI's cost report.
     const report = costReportText(account.costReport);
@@ -2270,7 +2279,7 @@
     const account = accountsOf(creditDocumentOf(lane)).find(item => item.id === id);
     if (!account || editing()) return;
     startCreditsOf(lane);
-    credits.draft = editCredit(credits.draft, {id: account.id, settings: settingsIn(lane, account)}, creditName(account), 'reading', {kind: 'set', amount: '', at: localInputValue(nowSeconds())});
+    credits.draft = editCredit(credits.draft, {id: account.id, settings: settingsIn(lane, account)}, creditName(account), 'reading', {kind: 'set', amount: '', at: newReadingAt(settingsIn(lane, account).reading, nowSeconds())});
     renderAll();
     const index = accountsOf(creditDocumentOf(lane)).findIndex(item => item.id === account.id);
     focusLater(p.ids.credit + '-' + index + '-amount');
@@ -2440,7 +2449,7 @@
     }
     const stored = reading.stored;
     const change = () => { set({kind: 'set', amount: stored ? stored.remainingUsd : '', at: localInputValue(stored ? stored.atEpoch : nowSeconds())}); focusLater(idOf('amount')); };
-    const add = () => { set({kind: 'set', amount: '', at: localInputValue(nowSeconds())}); focusLater(idOf('amount')); };
+    const add = () => { set({kind: 'set', amount: '', at: newReadingAt(stored, nowSeconds())}); focusLater(idOf('amount')); };
     let line;
     if (reading.edit && reading.edit.kind === 'clear') line = [h('span', {class: 'dirty'}, 'cleared'), sep(), link('Undo', () => set(undefined, ...atRest), {id: idOf('reading-undo'), disabled: busy})];
     else if (!stored) line = [p.noReading, sep(), link('Add', add, {id: idOf('reading-add'), disabled: busy, 'aria-label': 'Add ' + p.aReading + ' for ' + creditName(account)})];

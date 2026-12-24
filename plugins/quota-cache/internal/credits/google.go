@@ -323,7 +323,7 @@ func (a *creditAccount) judgeStacking(in Input, editing client.CreditEditing, no
 	// 7. What could be missing since the reading makes every figure a bound.
 	if !anchor.IsZero() {
 		after := func(t *time.Time) bool { return t != nil && t.After(anchor) }
-		a.flag(startedAfter(org, anchor), client.CreditIssueMeterStartedLate)
+		a.flag(startedAfterReading(org, anchor), client.CreditIssueMeterStartedLate)
 		a.flag(meterGapAfter(m, anchor, nil, now), client.CreditIssueMeterGap)
 		a.flag(after(m.LastDroppedAt), client.CreditIssueMeterDropped)
 		a.flag(after(org.LastOverflowAt), client.CreditIssueMeterFull)

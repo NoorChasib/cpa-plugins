@@ -333,6 +333,13 @@ func TestCostReportOrganizationMatching(t *testing.T) {
 func TestCostReportLimitsLowerBoundsToTheMeter(t *testing.T) {
 	report := &OpenAICosts{Report: costsReport(t)}
 	credit := openAIStored(t, "500", "2026-10-03")
+	// A cycle starts at 00:00 UTC to the second: counting that began within its
+	// first minute missed the seconds before.
+	added := costsOrg(t)
+	added.Since = instant(t, "2026-10-03T00:00:55Z")
+	if a := (costCase{org: added, stored: credit}).build(t); !a.LowerBound || !slices.Contains(a.DataIssues, client.CreditIssueMeterStartedLate) {
+		t.Errorf("counting began 55 seconds into the cycle: %s", jsonOf(t, a))
+	}
 	gap := func(from, to string) func(*client.APIMeter) {
 		return func(m *client.APIMeter) {
 			m.Gaps = []client.MeterGap{{From: instant(t, from), To: instant(t, to), Reason: client.MeterStopShutdown}}

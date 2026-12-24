@@ -327,7 +327,11 @@ func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.T
 	// whole days of the window.
 	if !anchor.IsZero() {
 		after := func(t *time.Time) bool { return t != nil && t.After(anchor) && meteredAt(*t, anchor, part) }
-		a.flag(startedAfter(org, anchor) && (part == nil || anchor.Before(part.from) || org.Since.After(part.until)), client.CreditIssueMeterStartedLate)
+		late := org.Since.After(anchor)
+		if a.reading != nil {
+			late = startedAfterReading(org, anchor)
+		}
+		a.flag(late && (part == nil || anchor.Before(part.from) || org.Since.After(part.until)), client.CreditIssueMeterStartedLate)
 		a.flag(meterGapAfter(m, anchor, part, now), client.CreditIssueMeterGap)
 		a.flag(after(m.LastDroppedAt), client.CreditIssueMeterDropped)
 		a.flag(after(org.LastOverflowAt), client.CreditIssueMeterFull)
@@ -644,11 +648,12 @@ func boolToUint(b bool) uint64 {
 // prints refill dates.
 func formatUTCDate(t time.Time) string { return t.UTC().Format("Jan 2") }
 
-// startedAfter reports whether counting for org began after the anchor. The
-// page's readings are to the minute, so an organization added and read within
-// one minute has a reading dated just before its count, and missed nothing.
-func startedAfter(org client.MeterOrganization, anchor time.Time) bool {
-	return org.Since.Truncate(time.Minute).After(anchor)
+// startedAfterReading reports whether counting for org began after a reading
+// taken at. The page's readings are to the minute, so an organization added and
+// read within one minute has a reading dated just before its count, and missed
+// nothing.
+func startedAfterReading(org client.MeterOrganization, at time.Time) bool {
+	return org.Since.Truncate(time.Minute).After(at)
 }
 
 // meterGapAfter reports whether the meter was not counting, for five minutes

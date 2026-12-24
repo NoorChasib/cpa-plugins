@@ -463,6 +463,24 @@ func TestGoogleCredentialsChangedAt(t *testing.T) {
 	}
 }
 
+// Each change is stamped after the last one, so a reading saved between two
+// changes in one second, which is stamped after the first, is never after the
+// second.
+func TestGoogleCredentialsChangedInOneSecond(t *testing.T) {
+	s := OpenOrganizationsFor(Google, snapshotIn(t.TempDir()))
+	for i, ops := range [][]OrganizationOp{
+		{googleAdd("Ultra", billingMain, credOne, credTwo)}, {googleCredentials(billingMain, credOne)}, {googleCredentials(billingMain, credTwo)},
+	} {
+		if _, err := s.Apply(OrganizationsBatch{BaseRevision: RevisionText(s.Current().Revision), Ops: ops}, orgNow); err != nil {
+			t.Fatal(err)
+		}
+		item := s.Current().Items[0]
+		if want := orgNow.Add(time.Duration(i) * time.Second); !item.CredentialsChangedAt.Equal(want) || !item.UpdatedAt.Equal(orgNow) {
+			t.Errorf("change %d: %+v, want changed at %v", i, item, want)
+		}
+	}
+}
+
 func anyStrings(values []any) []string {
 	out := []string{}
 	for _, v := range values {

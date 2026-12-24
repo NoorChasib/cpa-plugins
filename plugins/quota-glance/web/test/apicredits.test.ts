@@ -1112,10 +1112,11 @@ describe("the Google Cloud credit: the same card in Google's words, granted each
       usedWord: "used",
       past: "",
     })
-    // A bound, and spend past what was available.
+    // A bound on what is left, never on what was used, and spend past what was
+    // available.
     assert.deepEqual(
-      [creditFigures(account(google, "Ultra 5x")).leftMark, creditFigures(account(google, "Ultra 5x")).of],
-      ["≤", "$480.00"],
+      [creditFigures(account(google, "Ultra 5x")).leftMark, creditFigures(account(google, "Ultra 5x")).of, creditFigures(account(google, "Ultra 5x")).usedMark],
+      ["≤", "$480.00", ""],
     )
     assert.deepEqual(creditFigures(account(google, "Pro")), {
       left: "$0.00",
