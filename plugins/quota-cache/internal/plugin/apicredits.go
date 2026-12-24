@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"slices"
+	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/internal/settings"
@@ -18,7 +19,9 @@ type creditItem struct {
 	credit client.APICredit
 	// credentials are a Google billing account's CPA auth indexes, which its
 	// lane's meter counts in its place; nil for every other item.
-	credentials []string
+	// credentialsChangedAt is when they were last set.
+	credentials          []string
+	credentialsChangedAt time.Time
 }
 
 // linkedOrganizations is what the meter counts: the organization of every
@@ -43,7 +46,7 @@ func linkedOrganizations(items []creditItem, credentials bool) []string {
 // is removed.
 // configItems is how many items claude-api-credits lists in the
 // configuration, which are ignored. provider names each item's account id,
-// and a Google item keeps its credentials.
+// and a Google item keeps its credentials and when they last changed.
 func itemsOf(orgs settings.Organizations, configItems int, provider *settings.Provider) ([]creditItem, client.CreditOrganizations) {
 	block := client.CreditOrganizations{State: orgs.State, Revision: settings.RevisionText(orgs.Revision), ConfigItemsIgnored: configItems}
 	if block.State == "" {
@@ -52,7 +55,7 @@ func itemsOf(orgs settings.Organizations, configItems int, provider *settings.Pr
 	items := make([]creditItem, 0, len(orgs.Items))
 	for i, item := range orgs.Items {
 		items = append(items, creditItem{id: provider.AccountOf(item), credit: client.APICredit{Label: item.Label, Position: i, OrganizationID: item.OrganizationID},
-			credentials: slices.Clone(item.Credentials)})
+			credentials: slices.Clone(item.Credentials), credentialsChangedAt: item.CredentialsChangedAt})
 	}
 	return items, block
 }

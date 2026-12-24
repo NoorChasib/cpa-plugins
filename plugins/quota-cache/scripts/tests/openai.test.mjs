@@ -396,7 +396,7 @@ describe('which OpenAI cards a status shows', () => {
     assert.equal(credits.hidden, false)
     const text = credits.shownText
     for (const want of ['OpenAI API credits', 'API Platform reading', 'Enter API Platform reading', golden.api_credits.accounts[1].issue, 'oai-c3a38df85b55',
-      'no longer listed under OpenAI organizations', 'OpenAI’s list prices of Dec 18', 'Quota Glance 0.11.0 or newer shows these figures; Reset Priority does not route on them.']) {
+      'no longer listed under OpenAI organizations', 'OpenAI’s list prices of Dec 24', 'Quota Glance 0.11.0 or newer shows these figures; Reset Priority does not route on them.']) {
       assert.ok(text.includes(want), want)
     }
     assert.doesNotMatch(byId('openai-organizations').shownText + text, /Console|Anthropic/)

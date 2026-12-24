@@ -35,8 +35,10 @@ const (
 // OpenAI documents no delay before a day's cost is final, and third parties
 // report the last one or two days as incomplete. So a day counts only once it
 // ended at least a day before the UTC day the report was read on, and only
-// while every day from the report's start to it is there: [from, until) is
-// what the report covers, and nothing when until is from.
+// while every day from it to the last such day is there: [from, until) is
+// the unbroken run of days that ends at the settled limit, which is what the
+// report covers, and nothing when until is from. A day missing costs the days
+// before it, not the report.
 type costView struct {
 	report      *client.OpenAICostReport
 	from, until time.Time
@@ -78,15 +80,14 @@ func costViewOf(in Input, provider *Provider, accounts []*creditAccount, now tim
 	if r == nil {
 		return v
 	}
-	v.from = r.StartingAt.UTC()
-	v.until = v.from
-	if v.from.Equal(client.MeterDayStart(v.from)) {
-		settled := client.MeterDayStart(r.FetchedAt).Add(-24 * time.Hour)
-		// A report read ahead of now, by a clock set back, settles nothing
-		// past today.
-		if today := client.MeterDayStart(now); settled.After(today) {
-			settled = today
-		}
+	v.until = client.MeterDayStart(r.FetchedAt).Add(-24 * time.Hour)
+	// A report read ahead of now, by a clock set back, settles no more than
+	// one read now would.
+	if limit := client.MeterDayStart(now).Add(-24 * time.Hour); v.until.After(limit) {
+		v.until = limit
+	}
+	v.from = v.until
+	if start := r.StartingAt.UTC(); start.Equal(client.MeterDayStart(start)) {
 		amounts, unusable := map[int64]*big.Rat{}, map[int64]bool{}
 		for _, day := range r.Days {
 			at := day.StartingAt.Unix()
@@ -97,14 +98,13 @@ func costViewOf(in Input, provider *Provider, accounts []*creditAccount, now tim
 			}
 			amounts[at] = amount
 		}
-		for !v.until.Add(24 * time.Hour).After(settled) {
-			at := v.until.Unix()
+		for day := v.until.Add(-24 * time.Hour); !day.Before(start); day = day.Add(-24 * time.Hour) {
+			at := day.Unix()
 			amount, ok := amounts[at]
 			if !ok || unusable[at] {
 				break
 			}
-			v.days[at] = amount
-			v.until = v.until.Add(24 * time.Hour)
+			v.days[at], v.from = amount, day
 		}
 	}
 	listed := map[string]bool{}
@@ -167,9 +167,9 @@ type reportPart struct {
 // is day, less what baseline, the usage before a reading on that day, comes
 // to when there is one. It is the meter's day buckets priced day by day,
 // except where OpenAI's cost report applies to the account and covers whole
-// days of the window: from the first 00:00 UTC at or after the anchor to the
-// end of its settled days, the window is OpenAI's figure, and the meter
-// prices the rest:
+// days of the window: from the first 00:00 UTC at or after the anchor, or the
+// report's first covered day when that is later, to the end of its settled
+// days, the window is OpenAI's figure, and the meter prices the rest:
 //
 //	meter[anchor, from) + report[from, until) + meter[until, now)
 //

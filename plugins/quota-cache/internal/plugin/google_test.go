@@ -351,13 +351,13 @@ func TestGoogleSaveRoute(t *testing.T) {
 	if reading == nil || reading.OrganizationID != ultraBilling || reading.RemainingUSD != "640.25" {
 		t.Fatalf("the stored reading %+v", reading)
 	}
-	// The baseline is both credentials' hours of the reading's day before its
-	// hour, merged, as the meter saved them; an hour ago is among them unless
-	// the day began since.
+	// The baseline is both credentials' hours of the reading's day through its
+	// own, since it is taken now, merged, as the meter saved them; an hour ago
+	// is among them unless the day began since.
 	meter := p.googleMeterFile()
 	want := []client.MeterUsage{}
 	for _, credential := range []string{geminiKeyA, geminiKeyB} {
-		usage, _ := meter.Organizations[credential].UsageInHours(client.MeterDayStart(at), client.MeterHourStart(at), meter.FlushedAt)
+		usage, _ := meter.Organizations[credential].UsageInHours(client.MeterDayStart(at), client.MeterHourStart(at).Add(time.Hour), meter.FlushedAt)
 		for _, u := range usage {
 			want = client.MergeMeterUsage(want, u)
 		}
@@ -365,7 +365,7 @@ func TestGoogleSaveRoute(t *testing.T) {
 	if !slices.Equal(reading.Baseline.Usage, want) {
 		t.Fatalf("the baseline %+v, want %+v", reading.Baseline.Usage, want)
 	}
-	if hour := client.MeterHourStart(sent); hour.Before(client.MeterHourStart(at)) && !hour.Before(client.MeterDayStart(at)) && len(want) != 2 {
+	if !client.MeterHourStart(sent).Before(client.MeterDayStart(at)) && len(want) != 2 {
 		t.Fatalf("an hour ago is not in the baseline: %+v", want)
 	}
 	account := accountIn(t, p.googleCreditsFile(), ultraAccount)
@@ -447,6 +447,32 @@ func TestFillCredentialsComesFromTheItemList(t *testing.T) {
 	}
 	if linked := linkedOrganizations([]creditItem{{credit: client.APICredit{OrganizationID: fakeOrgA}, credentials: []string{geminiKeyA}}}, false); !slices.Equal(linked, []string{fakeOrgA}) {
 		t.Fatalf("linked %v", linked)
+	}
+}
+
+// A billing account's credentials_changed_at reaches the credit state from the
+// organizations file: a reading entered before it is published as unused.
+func TestAReadingFromBeforeItsKeysChangedIsPublishedUnused(t *testing.T) {
+	p := newRoutePlugin(t)
+	p.googleOrganizationOps(googleAddOp("Ultra", ultraBilling, geminiKeyA))
+	p.googlePublished()
+	if code, body, _ := p.post(batchOf(settings.KindGoogleCloudCredits, creditRow(ultraAccount, "", "100", nil, readingOf("640.25", time.Now().UTC())))); code != http.StatusOK {
+		t.Fatalf("the reading: %d %v", code, body)
+	}
+	if a := accountIn(t, p.googleCreditsFile(), ultraAccount); a.Settings.Reading == nil || a.Settings.ReadingUnusedReason != "" {
+		t.Fatalf("published %+v", a.Settings)
+	}
+	path := client.GoogleOrganizationsPath(p.path)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := time.Now().UTC().Add(time.Minute)
+	changed := strings.Replace(string(raw), `"rev"`, `"credentials_changed_at": "`+later.Format("2006-01-02T15:04:05Z")+`", "rev"`, 1)
+	writeFile(t, path, []byte(changed))
+	p.googleParts().publisher.tick(time.Now().UTC())
+	if a := accountIn(t, p.googleCreditsFile(), ultraAccount); a.Settings.Reading == nil || a.Settings.ReadingUnusedReason != client.CreditReadingCredentialsChanged {
+		t.Fatalf("published %+v", a.Settings)
 	}
 }
 

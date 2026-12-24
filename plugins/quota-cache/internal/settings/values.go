@@ -93,8 +93,10 @@ type Reading struct {
 	OrganizationID string
 	// Baseline is the meter's usage from 00:00 UTC of the reading's day to the
 	// start of its hour, taken when it was saved, for a Google billing account
-	// its credentials' merged. What the organization spent since the reading
-	// is its daily usage from that day, less this.
+	// its credentials' merged. A reading saved within five minutes of being
+	// taken has the usage of its hour until the save in it too. What the
+	// organization spent since the reading is its daily usage from that day,
+	// less this.
 	Baseline Baseline
 }
 
@@ -102,8 +104,10 @@ type Reading struct {
 // it is priced by the same function as the meter it is subtracted from.
 type Baseline struct {
 	DayStart time.Time
-	Until    time.Time
-	Usage    []client.MeterUsage
+	// Until is the start of the reading's hour, whether or not Usage has that
+	// hour's usage too.
+	Until time.Time
+	Usage []client.MeterUsage
 }
 
 // Renewal is a Claude subscription's renewal date as the operator set it.

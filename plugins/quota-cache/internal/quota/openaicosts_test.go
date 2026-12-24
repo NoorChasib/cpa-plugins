@@ -206,6 +206,10 @@ func TestOpenAICostsRefusesWhatItCannotRead(t *testing.T) {
 		{"an exponent past 64 places", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"results":[{"amount":{"value":1e-65,"currency":"usd"}}]}`)}, nil, ErrInvalidResponse, 1},
 		{"a huge exponent", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"results":[{"amount":{"value":1e999999999,"currency":"usd"}}]}`)}, nil, ErrInvalidResponse, 1},
 		{"a bucket not at midnight", []protocol.HostHTTPResponse{page(`{"start_time":1785027600,"results":[]}`)}, nil, ErrInvalidResponse, 1},
+		{"no results", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785110400}`)}, nil, ErrInvalidResponse, 1},
+		{"null results", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785110400,"results":null}`)}, nil, ErrInvalidResponse, 1},
+		{"a bucket of an hour", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785027600,"results":[]}`)}, nil, ErrInvalidResponse, 1},
+		{"a bucket of two days", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785196800,"results":[]}`)}, nil, ErrInvalidResponse, 1},
 		{"no start", []protocol.HostHTTPResponse{page(`{"results":[]}`)}, nil, ErrInvalidResponse, 1},
 		{"a repeated bucket", []protocol.HostHTTPResponse{
 			costsPage(`{"data":[{"start_time":1785024000,"results":[]}],"has_more":true,"next_page":"p"}`),

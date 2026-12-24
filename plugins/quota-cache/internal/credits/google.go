@@ -112,9 +112,10 @@ func mergeBuckets(into, from []client.MeterBucket) []client.MeterBucket {
 }
 
 // stackingReadingUnusedReason is why a stored AI Studio reading cannot be
-// rolled forward, or "" when it can: it is for another billing account, it
-// is dated ahead, or it is older than the meter keeps. A stacking credit has
-// no refill that would make it stale.
+// rolled forward, or "" when it can: it is for another billing account, the
+// account's credentials changed after it was entered, so its baseline is not
+// their spend, it is dated ahead, or it is older than the meter keeps. A
+// stacking credit has no refill that would make it stale.
 func (a *creditAccount) stackingReadingUnusedReason(r *settings.Reading, now time.Time) string {
 	org := ""
 	if a.credit != nil {
@@ -123,6 +124,8 @@ func (a *creditAccount) stackingReadingUnusedReason(r *settings.Reading, now tim
 	switch {
 	case r.OrganizationID != org:
 		return client.CreditReadingOtherOrganization
+	case a.credentialsChangedAt.After(r.EnteredAt):
+		return client.CreditReadingCredentialsChanged
 	case r.At.After(now):
 		return client.CreditReadingFuture
 	case r.At.Before(now.Add(-stackingReadingMaxAge)):
@@ -202,7 +205,8 @@ func nextGrant(renews string, t time.Time) time.Time {
 //   - The account's meter organization is the merge of its credentials'
 //     (mergedOrganization). With none listed it is pending, needsCredentials.
 //   - The reading is required (needsReading, needsSettings without one), it
-//     is never before a refill, and it may be as old as the meter keeps.
+//     is never before a refill, it may be as old as the meter keeps, and it
+//     is unused once the account's credentials change after it was entered.
 //   - left is rolled forward from the reading through every grant since
 //     (rollForward); available, used and the fraction are taken against the
 //     balance after the latest grant.

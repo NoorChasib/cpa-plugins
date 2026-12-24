@@ -79,12 +79,12 @@ func TestEveryOpenAIPriceParses(t *testing.T) {
 	}
 }
 
-// The table's rows in force on 2026-12-18 as OpenAI's pricing page read that
+// The table's rows in force on 2026-12-24 as OpenAI's pricing page read that
 // day, row by row, in the page's own column order: input, output, cached
 // input, 30-minute write and 12-hour write, "" where the page prints "–" or
 // has no such column. The models shut down on 2026-12-11 keep the page's
 // figures of 2026-11-18, and so do the undated rows a dated row has replaced
-// by 2026-12-18, gpt-5.6-sol's promotion price. Rows dated after 2026-12-18
+// by 2026-12-24, gpt-5.6-sol's promotion price. Rows dated after 2026-12-24
 // are not on the page: TestOpenAIUltrafastIsSixTimesStandardFromMarch holds
 // them.
 func TestOpenAIPriceTableMatchesThePricingPage(t *testing.T) {
@@ -211,6 +211,8 @@ func TestOpenAIPriceTableMatchesThePricingPage(t *testing.T) {
 		{"gpt-6.2-astra", client.MeterTierUltrafast, over272K}: {"48.00", "180.00", "2.40", "60.00", "120.00"},
 		{"gpt-6.2-sol", client.MeterTierUltrafast, ""}:         {"6.00", "30.00", "0.30", "7.50", "15.00"},
 		{"gpt-6.2-sol", client.MeterTierUltrafast, over272K}:   {"12.00", "45.00", "0.60", "15.00", "30.00"},
+		{"gpt-6.2-cyber", "", ""}:                              {"40.00", "200.00", "2.00", "50.00", "100.00"},
+		{"gpt-6.2-cyber", "", over272K}:                        {"80.00", "300.00", "4.00", "100.00", "200.00"},
 		{"gpt-6-cyber", "", ""}:                                {"20.00", "100.00", "2.00", "25.00", "50.00"},
 		{"gpt-6-cyber", "", over272K}:                          {"40.00", "150.00", "4.00", "50.00", "100.00"},
 		{"gpt-5.6-cyber", "", ""}:                              {"12.50", "75.00", "1.25", "15.625", "31.25"},
@@ -223,6 +225,8 @@ func TestOpenAIPriceTableMatchesThePricingPage(t *testing.T) {
 		{"gpt-rosalind-research", "", over272K}:                {"", "", "", "", ""},
 		{"gpt-rosalind-discovery", "", ""}:                     {"5.00", "25.00", "0.50", "", ""},
 		{"gpt-rosalind-discovery", "", over272K}:               {"", "", "", "", ""},
+		{"gpt-6.3-astra-law", "", ""}:                          {"8.00", "40.00", "0.40", "10.00", "20.00"},
+		{"gpt-6.3-astra-law", "", over272K}:                    {"16.00", "60.00", "0.80", "20.00", "40.00"},
 		{"gpt-6.2-astra-law", "", ""}:                          {"8.00", "40.00", "0.40", "10.00", "20.00"},
 		{"gpt-6.2-astra-law", "", over272K}:                    {"16.00", "60.00", "0.80", "20.00", "40.00"},
 		{"gpt-6-astra-law", "", ""}:                            {"10.00", "50.00", "1.00", "", ""},
@@ -493,8 +497,8 @@ func TestOpenAILongContextModels(t *testing.T) {
 	want := []string{
 		"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol",
 		"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.5-pro", "gpt-5.4", "gpt-5.4-pro",
-		"gpt-6-cyber", "gpt-5.6-cyber", "gpt-5.5-cyber-preview", "gpt-6-rosalind", "gpt-rosalind-research",
-		"gpt-rosalind-discovery", "gpt-6.2-astra-law", "gpt-6-astra-law",
+		"gpt-6.2-cyber", "gpt-6-cyber", "gpt-5.6-cyber", "gpt-5.5-cyber-preview", "gpt-6-rosalind", "gpt-rosalind-research",
+		"gpt-rosalind-discovery", "gpt-6.3-astra-law", "gpt-6.2-astra-law", "gpt-6-astra-law",
 		"gpt-6.3-astra-healthcare", "gpt-6.2-astra-healthcare", "gpt-6.2-sol-healthcare", "gpt-6-astra-healthcare",
 		"gpt-6.1-sol-healthcare", "gpt-6.1-terra-healthcare", "gpt-6-luna-healthcare",
 	}
@@ -528,7 +532,7 @@ func TestOpenAICanonicalModel(t *testing.T) {
 
 // openAITableDay is the day the OpenAI table was read: every undated row is
 // in force, and no dated one yet.
-var openAITableDay = time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+var openAITableDay = time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
 
 // Which row prices an entry on the day the table was read, and what an
 // unpriced one is listed as.

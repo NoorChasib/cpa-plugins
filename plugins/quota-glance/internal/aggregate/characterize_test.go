@@ -65,7 +65,7 @@ func withoutEditing(t *testing.T, raw []byte) map[string]any {
 // date the card names differs.
 const (
 	characterizedPricingAsOf = "2026-10-09"
-	claudePricingAsOf        = "2026-12-18"
+	claudePricingAsOf        = "2026-12-24"
 )
 
 // repriced turns a characterization into the card at the price table Quota

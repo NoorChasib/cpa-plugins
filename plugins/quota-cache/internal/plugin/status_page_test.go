@@ -198,7 +198,7 @@ func TestStatusPageShowsOpenAIAPICredits(t *testing.T) {
 		t.Fatal("the page does not draw the OpenAI API meter panel after Claude's")
 	}
 	panel := script[strings.Index(script, "function openAIMeterPanel(s, now)"):strings.Index(script, "function render(")]
-	for _, rule := range []string{"const m = s.openai_meter;", "$('openai-meter-section').hidden = !object(m);", "$('openai-meter-gaps')", "$('openai-meter-unlinked')", "['Records received', String(m.received || 0)], ['Counted', String(m.counted || 0)]"} {
+	for _, rule := range []string{"const m = s.openai_meter;", "$('openai-meter-section').hidden = !object(m) && $('openai-costs').hidden;", "$('openai-meter-gaps')", "$('openai-meter-unlinked')", "['Records received', String(m.received || 0)], ['Counted', String(m.counted || 0)]"} {
 		if !strings.Contains(panel, rule) {
 			t.Fatalf("the OpenAI API meter panel lost %q", rule)
 		}
@@ -239,8 +239,14 @@ func TestStatusPageShowsOpenAICostReport(t *testing.T) {
 		t.Fatal("the cost report part is not in the OpenAI API meter panel, before its gaps")
 	}
 	script := sidebarApp
-	if !strings.Contains(script, "function costReportPart(s, now)") || !strings.Contains(script, "    $('openai-meter-unlinked-empty').hidden = unlinked.length > 0;\n    costReportPart(s, now);\n  }") {
-		t.Fatal("the OpenAI API meter panel does not draw the cost report")
+	// It is drawn, and keeps the section shown, before the panel stops for a
+	// meter with no file, which hides only the meter's own figures.
+	if !strings.Contains(script, "function costReportPart(s, now)") || !strings.Contains(script, "    const m = s.openai_meter;\n    costReportPart(s, now);\n"+
+		"    $('openai-meter-section').hidden = !object(m) && $('openai-costs').hidden;\n    $('openai-meter').hidden = $('openai-meter-lists').hidden = !object(m);\n    if (!object(m)) {") {
+		t.Fatal("the OpenAI API meter panel does not draw the cost report, with a meter file or without")
+	}
+	if !strings.Contains(sidebarHTML, `<div id="openai-meter-lists"><h3>Gaps</h3>`) {
+		t.Fatal("the OpenAI API meter's gaps and organizations are not in a part of their own")
 	}
 	part := script[strings.Index(script, "function costReportPart(s, now)"):strings.Index(script, "function googleMeterPanel(s, now)")]
 	for _, rule := range []string{
@@ -251,7 +257,8 @@ func TestStatusPageShowsOpenAICostReport(t *testing.T) {
 		// Used for no account, the part says why without saying no
 		// organization is listed when one is.
 		"['Used for', used.length ? used.join(', ') : unused]", ": 'Not yet: no settled day falls in a listed organization’s window';",
-		"['Projects', projects.length ? projects.join(', ') : 'The whole organization']",
+		// No project filter is known before a report has been read.
+		"['Projects', projects.length ? projects.join(', ') : Number.isInteger(c.fetchedAtEpoch) ? 'The whole organization' : 'Known once a report is read']",
 		"['Last read', time(at(c.fetchedAtEpoch), now)], ['Last attempt', time(at(c.lastAttemptEpoch), now)]", "['Last error', c.lastError || 'None']",
 		"document.createTextNode(value)",
 	} {

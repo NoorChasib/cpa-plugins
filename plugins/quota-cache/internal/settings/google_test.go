@@ -262,6 +262,36 @@ func TestGoogleOrganizationsFileLoadRules(t *testing.T) {
 	if _, err := decodeOrganizationsFor(Google, marshal(t, across)); err == nil {
 		t.Error("seventeen credentials across two billing accounts: loaded")
 	}
+	// credentials_changed_at may be absent, is in the one instant form, and is
+	// in no other provider's file.
+	if bytes.Contains(encoded, []byte("credentials_changed_at")) {
+		t.Errorf("an entry without it: %s", encoded)
+	}
+	for name, tc := range map[string]struct {
+		changed any
+		loads   bool
+	}{
+		"an instant":              {"2026-12-17T09:00:00Z", true},
+		"empty":                   {"", false},
+		"a date":                  {"2026-12-17", false},
+		"with a fraction":         {"2026-12-17T09:00:00.5Z", false},
+		"in another time zone":    {"2026-12-17T10:00:00+01:00", false},
+		"seconds since the epoch": {1797498000, false},
+	} {
+		f := googleOrganizations()
+		f["organizations"].([]any)[0].(map[string]any)["credentials_changed_at"] = tc.changed
+		o, err := decodeOrganizationsFor(Google, marshal(t, f))
+		if (err == nil) != tc.loads || (tc.loads && !o.Items[0].CredentialsChangedAt.Equal(at(t, "2026-12-17T09:00:00Z"))) {
+			t.Errorf("credentials_changed_at %s: %+v, %v", name, o.Items, err)
+		}
+	}
+	for _, p := range []*Provider{Claude, OpenAI} {
+		f := validOrganizations()
+		f["organizations"].([]any)[0].(map[string]any)["credentials_changed_at"] = "2026-12-17T09:00:00Z"
+		if _, err := decodeOrganizationsFor(p, marshal(t, f)); err == nil {
+			t.Errorf("%s's rules loaded credentials_changed_at", p.organizationsKind)
+		}
+	}
 	// A Claude or OpenAI file is not a Google file: no credentials key.
 	if _, err := decodeOrganizationsFor(Google, marshal(t, validOrganizations())); err == nil {
 		t.Error("the Google rules loaded the Claude file")
@@ -292,8 +322,8 @@ func TestGoogleOrganizationsBatch(t *testing.T) {
 		t.Fatalf("added %+v, %v", result, err)
 	}
 	want := []Organization{
-		{Label: "Ultra", OrganizationID: billingMain, Credentials: []string{credOne, credTwo}, Rev: orgFirst, UpdatedAt: orgNow},
-		{Label: "Side", OrganizationID: billingSide, Credentials: []string{}, Rev: orgFirst, UpdatedAt: orgNow},
+		{Label: "Ultra", OrganizationID: billingMain, Credentials: []string{credOne, credTwo}, CredentialsChangedAt: orgNow, Rev: orgFirst, UpdatedAt: orgNow},
+		{Label: "Side", OrganizationID: billingSide, Credentials: []string{}, CredentialsChangedAt: orgNow, Rev: orgFirst, UpdatedAt: orgNow},
 	}
 	if items := s.Current().Items; !reflect.DeepEqual(items, want) {
 		t.Fatalf("items\n%+v\nwant\n%+v", items, want)
@@ -347,8 +377,8 @@ func TestGoogleOrganizationsBatch(t *testing.T) {
 		t.Fatalf("moved %+v, %v", result, err)
 	}
 	want = []Organization{
-		{Label: "Ultra 20x", OrganizationID: billingMain, Credentials: []string{credOne}, Rev: orgFirst + 1, UpdatedAt: later},
-		{Label: "Side", OrganizationID: billingSide, Credentials: []string{credThree, credTwo}, Rev: orgFirst + 1, UpdatedAt: later},
+		{Label: "Ultra 20x", OrganizationID: billingMain, Credentials: []string{credOne}, CredentialsChangedAt: later, Rev: orgFirst + 1, UpdatedAt: later},
+		{Label: "Side", OrganizationID: billingSide, Credentials: []string{credThree, credTwo}, CredentialsChangedAt: later, Rev: orgFirst + 1, UpdatedAt: later},
 	}
 	if items := s.Current().Items; !reflect.DeepEqual(items, want) {
 		t.Fatalf("items\n%+v\nwant\n%+v", items, want)
@@ -391,6 +421,45 @@ func TestGoogleOrganizationsBatch(t *testing.T) {
 		if _, err := other.Apply(OrganizationsBatch{Ops: []OrganizationOp{{Op: OpCredentials, ID: "x", Credentials: []string{credOne}}}}, orgNow); !errors.As(err, &fail) || fail.Code != ErrInvalidRequest.Error() {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// credentials_changed_at is when an account's credentials were last set: its
+// add, or a credentials op that changed them, both accounts' when one moves. A
+// rename and the same credentials again leave it as it was, removing an
+// account and adding it back sets it anew, and it is kept in the file.
+func TestGoogleCredentialsChangedAt(t *testing.T) {
+	s := OpenOrganizationsFor(Google, snapshotIn(t.TempDir()))
+	now := orgNow
+	for _, step := range []struct {
+		name string
+		ops  []OrganizationOp
+		// main and side are the minutes after orgNow each account's
+		// credentials were set.
+		main, side int
+	}{
+		{"the add", []OrganizationOp{googleAdd("Ultra", billingMain, credOne, credTwo), googleAdd("Side", billingSide)}, 0, 0},
+		{"a rename", []OrganizationOp{{Op: OpRename, ID: googleAccount, Label: "Ultra 20x"}}, 0, 0},
+		{"the same credentials, and a rename", []OrganizationOp{googleCredentials(billingMain, credTwo, credOne), {Op: OpRename, ID: googleAccount, Label: "Ultra"}}, 0, 0},
+		{"a move", []OrganizationOp{googleCredentials(billingMain, credOne), googleCredentials(billingSide, credTwo)}, 3, 3},
+		{"one more on one", []OrganizationOp{googleCredentials(billingSide, credTwo, credThree)}, 3, 4},
+		{"a rename after it", []OrganizationOp{{Op: OpRename, ID: googleAccount, Label: "Ultra 20x"}}, 3, 4},
+		{"removed and added back", []OrganizationOp{{Op: OpRemove, ID: client.GoogleCreditAccount(billingSide)}, googleAdd("Side", billingSide, credTwo)}, 3, 6},
+	} {
+		if _, err := s.Apply(OrganizationsBatch{BaseRevision: RevisionText(s.Current().Revision), Ops: step.ops}, now); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		o := s.Current()
+		for i, minutes := range []int{step.main, step.side} {
+			want := orgNow.Add(time.Duration(minutes) * time.Minute)
+			if got := o.Items[i].CredentialsChangedAt; !got.Equal(want) {
+				t.Errorf("%s: %s changed at %v, want %v", step.name, o.Items[i].Label, got, want)
+			}
+		}
+		if again := LoadOrganizationsFor(Google, s.Path()); !reflect.DeepEqual(again, o) {
+			t.Errorf("%s: loaded %+v", step.name, again)
+		}
+		now = now.Add(time.Minute)
 	}
 }
 

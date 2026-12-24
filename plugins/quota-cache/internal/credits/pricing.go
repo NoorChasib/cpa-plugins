@@ -14,7 +14,7 @@ import (
 // The price table's provenance, emitted in the document so a reader can see
 // how old the prices behind every estimate are.
 const (
-	pricingAsOf   = "2026-12-18"
+	pricingAsOf   = "2026-12-24"
 	pricingSource = "https://platform.claude.com/docs/en/about-claude/pricing"
 	// pricingCacheWrites is the cache-write rate every amount uses. CPA does
 	// not say whether a write was for 5 minutes or an hour, and 5 minutes is
@@ -34,7 +34,7 @@ type priceRow struct {
 	input, write5m, write1h, read, out string
 }
 
-// priceTable is the pricing page on 2026-12-18, and model ids from the model
+// priceTable is the pricing page on 2026-12-24, and model ids from the model
 // deprecations page and the models overview the same day. Retired models stay,
 // so a meter still holding their usage prices it: claude-3-5-haiku, retired on
 // 2026-02-19, is no longer on the page and keeps the price the page gave it on
@@ -44,7 +44,8 @@ type priceRow struct {
 // at standard prices across the full context window, except Haiku 5.5, which
 // counts every input token, cache reads and writes included, toward its
 // 100,000-token tier. It lists no tier for Sonnet 4.5 or Sonnet 4, nor for
-// Fable 5.2 or Mythos 5.2, which launched on 2026-11-09.
+// Fable 5.2 or Mythos 5.2, which launched on 2026-11-09, nor for Opus 5.6 or
+// Sonnet 5.6, which the page of 2026-12-24 added.
 var priceTable = []priceRow{
 	{model: "claude-fable-5-2", input: "8", write5m: "10", write1h: "16", read: "0.20", out: "40"},
 	{model: "claude-mythos-5-2", input: "8", write5m: "10", write1h: "16", read: "0.20", out: "40"},
@@ -52,6 +53,7 @@ var priceTable = []priceRow{
 	{model: "claude-mythos-5-1", input: "10", write5m: "12.50", write1h: "20", read: "0.25", out: "50"},
 	{model: "claude-fable-5", input: "10", write5m: "12.50", write1h: "20", read: "1", out: "50"},
 	{model: "claude-mythos-5", input: "10", write5m: "12.50", write1h: "20", read: "1", out: "50"},
+	{model: "claude-opus-5-6", input: "4", write5m: "5", write1h: "8", read: "0.20", out: "20"},
 	{model: "claude-opus-5-5", input: "4", write5m: "5", write1h: "8", read: "0.20", out: "20"},
 	{model: "claude-opus-5", input: "5", write5m: "6.25", write1h: "10", read: "0.50", out: "25"},
 	{model: "claude-opus-4-8", input: "5", write5m: "6.25", write1h: "10", read: "0.50", out: "25"},
@@ -60,6 +62,7 @@ var priceTable = []priceRow{
 	{model: "claude-opus-4-5", input: "5", write5m: "6.25", write1h: "10", read: "0.50", out: "25"},
 	{model: "claude-opus-4-1", input: "15", write5m: "18.75", write1h: "30", read: "1.50", out: "75"},
 	{model: "claude-opus-4", input: "15", write5m: "18.75", write1h: "30", read: "1.50", out: "75"},
+	{model: "claude-sonnet-5-6", input: "2", write5m: "2.50", write1h: "4", read: "0.10", out: "10"},
 	{model: "claude-sonnet-5-5", input: "2", write5m: "2.50", write1h: "4", read: "0.10", out: "10"},
 	{model: "claude-sonnet-5", input: "2", write5m: "2.50", write1h: "4", read: "0.20", out: "10"},
 	{model: "claude-sonnet-4-6", input: "3", write5m: "3.75", write1h: "6", read: "0.30", out: "15"},

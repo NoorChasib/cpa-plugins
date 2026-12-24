@@ -254,6 +254,10 @@ const (
 	CreditReadingOtherOrganization = "otherOrganization"
 	CreditReadingTooOld            = "tooOld"
 	CreditReadingFuture            = "future"
+	// CreditReadingCredentialsChanged, from quota-cache 0.10.0, only a Google
+	// account has: its billing account's keys changed after the reading was
+	// entered, so what it counts now is not what the reading's was.
+	CreditReadingCredentialsChanged = "credentialsChanged"
 )
 
 // Why the values cannot be edited at all: CreditEditing.Reason. quota-cache
@@ -703,10 +707,12 @@ type CreditCostReport struct {
 	// none.
 	Organization string `json:"organization"`
 	// Projects is the project filter the report was read with, empty for the
-	// whole organization. Always an array.
+	// whole organization, and before the first successful read. Always an
+	// array.
 	Projects []string `json:"projects"`
 	// ThroughEpoch is 00:00 UTC after the report's last settled day: OpenAI's
-	// figures replace the meter's before it. Null when no day is settled.
+	// figures replace the meter's before it, back to the latest day missing.
+	// Null when the last settled day is itself missing, or no day is settled.
 	ThroughEpoch *int64 `json:"throughEpoch"`
 	// LastError is the cost-report entry's last_error, "" when its last poll
 	// succeeded or a first poll, or one after a success, is under way. A retry
@@ -729,8 +735,7 @@ type CreditAccountCostReport struct {
 	Spent     float64 `json:"spent"`
 	SpentText string  `json:"spentText"`
 	// Metered is what the meter priced the same days at, for comparison: a
-	// large difference means traffic that did not pass through CPA, or a
-	// report with OpenAI's credit grants already drawn.
+	// large difference means traffic that did not pass through CPA.
 	Metered     float64 `json:"metered"`
 	MeteredText string  `json:"meteredText"`
 	// MatchedBy is how the report was matched to the account: "header" or
@@ -898,7 +903,9 @@ type CreditAccount struct {
 	// Spent is the spend since SpentSinceEpoch: the cycle's start, or
 	// without a cycle the reading's time. Null and "" without either. It is
 	// metered, but for an OpenAI account whose estimated window OpenAI's cost
-	// report covers (CostReport), whose settled days are OpenAI's figures.
+	// report covers (CostReport), whose settled days are OpenAI's figures: an
+	// adjustment there can make it negative, and Left on the credit basis is
+	// then the whole monthly credit.
 	Spent           float64 `json:"spent"`
 	SpentText       string  `json:"spentText"`
 	SpentSinceEpoch *int64  `json:"spentSinceEpoch"`
@@ -957,7 +964,8 @@ type CreditReading struct {
 	RemainingText  string  `json:"remainingText"`
 	AtEpoch        int64   `json:"atEpoch"`
 	EnteredAtEpoch int64   `json:"enteredAtEpoch"`
-	// SpentSince is the metered spend since the start of the reading's hour.
+	// SpentSince is the spend since the reading: after it when it was entered
+	// within 5 minutes of being taken, and else from the start of its hour.
 	SpentSince     float64 `json:"spentSince"`
 	SpentSinceText string  `json:"spentSinceText"`
 }
@@ -995,7 +1003,8 @@ type CreditSettings struct {
 	// Reading is the stored reading, used or not; null when there is none.
 	Reading *StoredReading `json:"reading"`
 	// ReadingUnusedReason says why a stored reading is not used: beforeRefill,
-	// otherOrganization, tooOld or future; "" when it is used or absent.
+	// otherOrganization, tooOld, future or credentialsChanged; "" when it is
+	// used or absent.
 	ReadingUnusedReason string `json:"readingUnusedReason"`
 	UpdatedAtEpoch      *int64 `json:"updatedAtEpoch"`
 }

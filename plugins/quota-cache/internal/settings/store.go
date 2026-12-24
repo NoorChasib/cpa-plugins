@@ -478,8 +478,19 @@ func (w *writeLog) allows(now time.Time) bool {
 	return len(*w) < writeLimit
 }
 
+// readingTakenNow is how long before its save a reading may have been taken and
+// still count as taken now. All the usage of its hour the meter has then came
+// before the save, so before the reading to within these minutes, and goes
+// into its baseline.
+const readingTakenNow = 5 * time.Minute
+
 // newReading is a reading as first saved: the account's organization, and
-// its baseline from the meter. With no meter, or the organization not in it,
+// its baseline from the meter: the usage of the reading's day up to its hour,
+// and with the hour when the reading is taken now (readingTakenNow). The
+// baseline of an older one stops at the start of its hour, since the meter
+// cannot tell what in that hour came before it, so the whole hour counts as
+// spent after it. Until is the start of the hour either way, as the file's
+// load rules require. With no meter, or the organization not in it,
 // the baseline is empty, which stays consistent: what was not counted then is
 // not in the daily buckets either. For a provider whose organizations list
 // credentials, the baseline is the merged usage of the item's credentials, as
@@ -497,6 +508,10 @@ func (w *writeLog) allows(now time.Time) bool {
 func (p *Provider) newReading(item APICreditItem, meter *client.APIMeter, now time.Time) (*Reading, bool) {
 	at, _ := parseStamp(item.Reading.At)
 	baseline := Baseline{DayStart: client.MeterDayStart(at), Until: client.MeterHourStart(at), Usage: []client.MeterUsage{}}
+	until := baseline.Until
+	if age := now.Sub(at); age >= 0 && age <= readingTakenNow {
+		until = until.Add(time.Hour)
+	}
 	keys := []string{item.OrganizationID}
 	if p.credentials {
 		keys = item.Credentials
@@ -509,7 +524,7 @@ func (p *Provider) newReading(item APICreditItem, meter *client.APIMeter, now ti
 				continue
 			}
 			found = true
-			usage, _ := org.UsageInHours(baseline.DayStart, baseline.Until, meter.FlushedAt)
+			usage, _ := org.UsageInHours(baseline.DayStart, until, meter.FlushedAt)
 			for _, u := range usage {
 				merged = client.MergeMeterUsage(merged, u)
 			}

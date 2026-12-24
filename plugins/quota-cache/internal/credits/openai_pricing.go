@@ -14,7 +14,7 @@ import (
 
 // The OpenAI price table's provenance, emitted in the OpenAI credit document.
 const (
-	openAIPricingAsOf   = "2026-12-18"
+	openAIPricingAsOf   = "2026-12-24"
 	openAIPricingSource = "https://developers.openai.com/api/docs/pricing"
 	// openAIPricingCacheWrites is the cache-write rate every OpenAI amount
 	// uses. CPA's record does not split writes by retention, its
@@ -56,7 +56,7 @@ type openAIPriceRow struct {
 // over272K is the prompt class of the table's long-context rows.
 const over272K = client.MeterPromptOver272K
 
-// openAIPriceTable is the pricing page on 2026-12-18, every tier a request
+// openAIPriceTable is the pricing page on 2026-12-24, every tier a request
 // through CPA can be served at. Batch is left out, since the Batch API does
 // not pass through CPA, and so are image, audio, realtime, transcription and
 // embedding models, whose usage the meter has no columns for, and fine-tuned
@@ -124,6 +124,8 @@ var openAIPriceTable = []openAIPriceRow{
 	{model: "o3", input: "2.00", cached: "0.50", output: "8.00"},
 
 	// Standard, specialized models.
+	{model: "gpt-6.2-cyber", input: "40.00", cached: "2.00", write30m: "50.00", write12h: "100.00", output: "200.00"},
+	{model: "gpt-6.2-cyber", prompt: over272K, input: "80.00", cached: "4.00", write30m: "100.00", write12h: "200.00", output: "300.00"},
 	{model: "gpt-6-cyber", input: "20.00", cached: "2.00", write30m: "25.00", write12h: "50.00", output: "100.00"},
 	{model: "gpt-6-cyber", prompt: over272K, input: "40.00", cached: "4.00", write30m: "50.00", write12h: "100.00", output: "150.00"},
 	{model: "gpt-5.6-cyber", input: "12.50", cached: "1.25", write30m: "15.625", write12h: "31.25", output: "75.00"},
@@ -136,6 +138,10 @@ var openAIPriceTable = []openAIPriceRow{
 	{model: "gpt-rosalind-research", prompt: over272K},
 	{model: "gpt-rosalind-discovery", input: "5.00", cached: "0.50", output: "25.00"},
 	{model: "gpt-rosalind-discovery", prompt: over272K},
+	// gpt-6.3-astra-law is at its promotion price, which runs through
+	// 2027-03-31; no price is published for after it.
+	{model: "gpt-6.3-astra-law", input: "8.00", cached: "0.40", write30m: "10.00", write12h: "20.00", output: "40.00"},
+	{model: "gpt-6.3-astra-law", prompt: over272K, input: "16.00", cached: "0.80", write30m: "20.00", write12h: "40.00", output: "60.00"},
 	{model: "gpt-6.2-astra-law", input: "8.00", cached: "0.40", write30m: "10.00", write12h: "20.00", output: "40.00"},
 	{model: "gpt-6.2-astra-law", prompt: over272K, input: "16.00", cached: "0.80", write30m: "20.00", write12h: "40.00", output: "60.00"},
 	{model: "gpt-6-astra-law", input: "10.00", cached: "1.00", output: "50.00"},
@@ -284,7 +290,7 @@ var openAIPriceTable = []openAIPriceRow{
 	{model: "gpt-6.2-sol", tier: client.MeterTierUltrafast, prompt: over272K, from: "2027-03-01", input: "24.00", cached: "1.20", write30m: "30.00", write12h: "60.00", output: "90.00"},
 
 	// gpt-5.6-sol from 2026-12-01, at its list price, as the page of
-	// 2026-12-18 prints it. Its undated rows above are the promotion price
+	// 2026-12-24 prints it. Its undated rows above are the promotion price
 	// the page of 2026-11-18 printed, with "GPT-5.6 Sol's promotional pricing
 	// is available until November 30, 2026", so a day the meter still holds
 	// from before 2026-12-01 stays at the promotion price. That page named no

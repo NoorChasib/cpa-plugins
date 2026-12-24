@@ -57,12 +57,14 @@ type creditAccount struct {
 	matchedBy string
 
 	// credentials are, for a Google billing account, the CPA credentials it
-	// lists, whose meter organizations are merged into its own. renews is the
-	// grant date in force, and available what a stacking credit held after
-	// its latest grant.
-	credentials []string
-	renews      string
-	available   *big.Rat
+	// lists, whose meter organizations are merged into its own, and
+	// credentialsChangedAt when they were last set.
+	// renews is the grant date in force, and available what a stacking credit
+	// held after its latest grant.
+	credentials          []string
+	credentialsChangedAt time.Time
+	renews               string
+	available            *big.Rat
 }
 
 // apiCreditsOf pools every item quota-cache lists, and is nil when there is
@@ -79,7 +81,8 @@ func apiCreditsOf(in Input, now time.Time) *client.CreditDocument {
 	accounts := []*creditAccount{}
 	for _, item := range in.Items {
 		entry := client.Entry{Provider: provider.entryProvider, AuthIndex: item.ID, APICredit: item.Credit}
-		accounts = append(accounts, &creditAccount{provider: provider, entry: entry, credit: entry.APICredit, issues: map[string]bool{}, credentials: item.Credentials})
+		accounts = append(accounts, &creditAccount{provider: provider, entry: entry, credit: entry.APICredit, issues: map[string]bool{},
+			credentials: item.Credentials, credentialsChangedAt: item.CredentialsChangedAt})
 	}
 	if len(accounts) == 0 {
 		return nil
@@ -271,7 +274,9 @@ func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.T
 		a.flag(a.cycle.OK && a.reading.At.Before(a.cycle.Start.Add(24*time.Hour)), client.CreditIssueReadingOnRefillDay)
 	case a.grant != nil && a.cycle.OK:
 		out.Basis = client.CreditBasisCredit
-		a.left = nonNegative(new(big.Rat).Sub(a.grant, cycleCosts.at5m))
+		// An adjustment below zero in OpenAI's cost report can make the spend
+		// negative; the credit never holds more than its grant.
+		a.left = clampRat(new(big.Rat).Sub(a.grant, cycleCosts.at5m), a.grant)
 		a.overage = nonNegative(new(big.Rat).Sub(cycleCosts.at5m, a.grant))
 	}
 	if a.left != nil {

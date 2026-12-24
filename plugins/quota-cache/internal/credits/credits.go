@@ -43,6 +43,10 @@ type Item struct {
 	// lists on the page, whose meter organizations make up its own; nil for
 	// every other provider's item.
 	Credentials []string
+	// CredentialsChangedAt is when Credentials were last set on the page, the
+	// add of the billing account included; zero for every other provider's
+	// item. A reading entered before it is not used.
+	CredentialsChangedAt time.Time
 }
 
 // Input is everything Compute needs. It holds no clock and no file handle: the

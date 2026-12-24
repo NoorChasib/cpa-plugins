@@ -221,7 +221,7 @@ def google_state():
             'inputs': {'snapshot_written_at': iso(now), 'meter_flushed_at': iso(now - timedelta(minutes=2)), 'meter_error': '', 'settings_revision': '6'},
             'settings': {'state': 'ok', 'editable': True, 'revision': '6'},
             'api_credits': {'provider': 'google-cloud', 'title': 'Google Cloud Credit', 'currency': 'USD',
-                'pricing': {'asOf': '2026-12-18', 'source': 'https://ai.google.dev/gemini-api/docs/pricing', 'cacheWrites': '5m'}, 'grantModel': 'stacking',
+                'pricing': {'asOf': '2026-12-24', 'source': 'https://ai.google.dev/gemini-api/docs/pricing', 'cacheWrites': '5m'}, 'grantModel': 'stacking',
                 'meter': None, 'editing': {'available': True, 'reason': ''},
                 'pool': {'hasEstimate': True, 'lowerBound': False, 'monthlyCredit': 0, 'monthlyCreditText': '$100.00', 'available': 732.75, 'availableText': '$732.75',
                     'used': 0, 'usedText': '$18.20', 'left': 0, 'leftText': '$714.55', 'overage': 0, 'overageText': '$0.00', 'remainingFraction': .98, 'remainingPercent': 98, 'level': 'ok',
@@ -1380,7 +1380,7 @@ def google_editor_checks(screenshot, audit):
     check("(t => t.includes('2 Cloud Billing accounts · their Google Cloud credit is counted below') && t.includes('Billing account ID') && t.includes(%s) && t.includes(%s) && t.includes('None assigned') && t.includes('Seen in traffic') && t.includes(%s) && !t.includes('Console'))(%s)"
           % (json.dumps(GOOGLE_ULTRA), json.dumps(short_key(GOOGLE_KEY)), json.dumps(seen + '·4 requests·last seen'), text_of('#google-billing-accounts')))
     check("document.querySelector('#google-billing-accounts .seen span.num').title === %s" % json.dumps(GOOGLE_SEEN))
-    check("(t => t.includes('≈ $714.55 left of $732.75 available across 1 billing account · next grant Ultra 20x') && t.includes('adds $100.00') && t.includes('Next grant (UTC)') && t.includes('$18.20 of $732.75 available') && t.includes('AI Studio reading') && t.includes('Needs reading') && t.includes('Enter AI Studio reading') && t.includes('Gemini API’s list prices of Dec 18') && !t.includes('Console') && !t.includes('API Platform') && !t.includes('this cycle'))(%s)" % text_of('#google-cloud-credits'))
+    check("(t => t.includes('≈ $714.55 left of $732.75 available across 1 billing account · next grant Ultra 20x') && t.includes('adds $100.00') && t.includes('Next grant (UTC)') && t.includes('$18.20 of $732.75 available') && t.includes('AI Studio reading') && t.includes('Needs reading') && t.includes('Enter AI Studio reading') && t.includes('Gemini API’s list prices of Dec 24') && !t.includes('Console') && !t.includes('API Platform') && !t.includes('this cycle'))(%s)" % text_of('#google-cloud-credits'))
     check("(t => t.includes('Records received') && t.includes('60') && t.includes('shutdown') && t.includes('Keys not assigned') && t.includes(%s) && t.includes('4 requests') && !t.includes('Foreign') && !t.includes('Unattributed'))(%s)" % (json.dumps(seen), text_of('#google-meter-section')))
     check("document.querySelector('#google-meter-unlinked span.num').title === %s" % json.dumps(GOOGLE_SEEN))
     screenshot('google-rest.png')
@@ -1559,7 +1559,13 @@ def cost_report_checks(screenshot, audit):
     # A key configured whose report was never read: nothing to use yet.
     doc['costReport'].update(fetchedAtEpoch=None, projects=[])
     refreshed()
-    check("(t => t.includes('Used forNot yet: no report read yet') && t.includes('Last errorquota fetch failed'))(%s)" % text_of('#openai-costs'))
+    check("(t => t.includes('Used forNot yet: no report read yet') && t.includes('ProjectsKnown once a report is read') && t.includes('Last errorquota fetch failed'))(%s)" % text_of('#openai-costs'))
+    # The same with no OpenAI traffic seen yet, so no meter file: the report's
+    # part stays, and only the meter's own figures are hidden.
+    del editor['openai_meter']
+    refreshed()
+    check("['#openai-meter-section', '#openai-costs'].every(id => !document.querySelector(id).hidden) && ['#openai-meter', '#openai-meter-lists'].every(id => document.querySelector(id).hidden) && %s === 'No meter file yet'" % text_of('#openai-meter-status'))
+    audit('cost-report-no-meter')
     assert browser('errors').get('errors', []) == [], 'the page threw'
 
 try:

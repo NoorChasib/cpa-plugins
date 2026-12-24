@@ -178,8 +178,11 @@ func TestCostReportReplacesSettledDays(t *testing.T) {
 }
 
 // A day counts once it ended a whole day before the UTC day the report was
-// read on, and only while every day from the report's start up to it is
-// there, with an amount that reads.
+// read on, and only while every day from it to the last such day is there,
+// with an amount that reads. A day missing costs the days before it, which
+// are metered, and not those after it; without the last such day itself
+// nothing counts. from and through are the days an account whose cycle began
+// on Oct 3 takes from the report.
 func TestCostReportSettledDays(t *testing.T) {
 	edit := func(f func(r *client.OpenAICostReport)) *client.OpenAICostReport {
 		r := costsReport(t)
@@ -201,27 +204,29 @@ func TestCostReportSettledDays(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		name    string
-		report  *client.OpenAICostReport
-		through string
+		name          string
+		report        *client.OpenAICostReport
+		from, through string
 	}{
-		{"read in the morning", costsReport(t), "2026-10-08"},
-		{"read at midnight", edit(func(r *client.OpenAICostReport) { r.FetchedAt = instant(t, "2026-10-09T00:00:00Z") }), "2026-10-08"},
-		{"read just before midnight", edit(func(r *client.OpenAICostReport) { r.FetchedAt = instant(t, "2026-10-08T23:59:59Z") }), "2026-10-07"},
-		{"read days ago", edit(func(r *client.OpenAICostReport) { r.FetchedAt = instant(t, "2026-10-04T12:00:00Z") }), "2026-10-03"},
-		{"a day missing", edit(drop("2026-10-04")), "2026-10-04"},
-		{"the first day missing", edit(drop("2026-08-30")), ""},
-		{"no days", edit(func(r *client.OpenAICostReport) { r.Days = nil }), ""},
-		{"an amount that does not read", edit(set("2026-10-06", "1/2")), "2026-10-06"},
-		{"an empty amount", edit(set("2026-10-05", "")), "2026-10-05"},
+		{"read in the morning", costsReport(t), "2026-10-03", "2026-10-08"},
+		{"read at midnight", edit(func(r *client.OpenAICostReport) { r.FetchedAt = instant(t, "2026-10-09T00:00:00Z") }), "2026-10-03", "2026-10-08"},
+		{"read just before midnight", edit(func(r *client.OpenAICostReport) { r.FetchedAt = instant(t, "2026-10-08T23:59:59Z") }), "2026-10-03", "2026-10-07"},
+		{"read days ago", edit(func(r *client.OpenAICostReport) { r.FetchedAt = instant(t, "2026-10-04T12:00:00Z") }), "", "2026-10-03"},
+		{"a day missing", edit(drop("2026-10-04")), "2026-10-05", "2026-10-08"},
+		{"the first day missing", edit(drop("2026-08-30")), "2026-10-03", "2026-10-08"},
+		{"the last settled day missing", edit(drop("2026-10-07")), "", ""},
+		{"a day not settled missing", edit(drop("2026-10-08")), "2026-10-03", "2026-10-08"},
+		{"no days", edit(func(r *client.OpenAICostReport) { r.Days = nil }), "", ""},
+		{"an amount that does not read", edit(set("2026-10-06", "1/2")), "2026-10-07", "2026-10-08"},
+		{"an empty amount", edit(set("2026-10-05", "")), "2026-10-06", "2026-10-08"},
 		{"a repeated day", edit(func(r *client.OpenAICostReport) {
 			r.Days = append(r.Days, client.OpenAICostDay{StartingAt: instant(t, "2026-10-06T00:00:00Z"), USD: "1"})
-		}), "2026-10-06"},
-		{"days out of order", edit(func(r *client.OpenAICostReport) { slices.Reverse(r.Days) }), "2026-10-08"},
-		{"a start not at midnight", edit(func(r *client.OpenAICostReport) { r.StartingAt = r.StartingAt.Add(time.Hour) }), ""},
-		// A report read ahead of now, by a clock set back, settles nothing
-		// past today.
-		{"read ahead of now", edit(func(r *client.OpenAICostReport) { r.FetchedAt = instant(t, "2026-10-12T06:00:00Z") }), "2026-10-09"},
+		}), "2026-10-07", "2026-10-08"},
+		{"days out of order", edit(func(r *client.OpenAICostReport) { slices.Reverse(r.Days) }), "2026-10-03", "2026-10-08"},
+		{"a start not at midnight", edit(func(r *client.OpenAICostReport) { r.StartingAt = r.StartingAt.Add(time.Hour) }), "", ""},
+		// A report read ahead of now, by a clock set back, settles no more
+		// than one read now.
+		{"read ahead of now", edit(func(r *client.OpenAICostReport) { r.FetchedAt = instant(t, "2026-10-12T06:00:00Z") }), "2026-10-03", "2026-10-08"},
 	} {
 		d := costCase{org: costsOrg(t), stored: openAIStored(t, "500", "2026-10-03"), costs: &OpenAICosts{Report: tc.report}}.document(t)
 		var want *int64
@@ -231,6 +236,35 @@ func TestCostReportSettledDays(t *testing.T) {
 		if d.CostReport == nil || !reflect.DeepEqual(d.CostReport.ThroughEpoch, want) {
 			t.Errorf("%s: through %s, want %s", tc.name, jsonOf(t, d.CostReport), tc.through)
 		}
+		part := d.Accounts[0].CostReport
+		if (part == nil) != (tc.from == "") || (part != nil && (part.FromEpoch != dayEpoch(t, tc.from) || part.ThroughEpoch != *want)) {
+			t.Errorf("%s: the account's part %s, want from %s", tc.name, jsonOf(t, part), tc.from)
+		}
+	}
+	// Without Oct 4 the cycle is metered on Oct 3 and 4, $2.00, then the
+	// report's $2.75 for Oct 5 to 7, then metered since, $6.00.
+	hole := costCase{org: costsOrg(t), stored: openAIStored(t, "500", "2026-10-03"), costs: &OpenAICosts{Report: edit(drop("2026-10-04"))}}.build(t)
+	if hole.SpentText != "$10.75" || hole.LeftText != "$489.25" {
+		t.Errorf("a day missing: spent %s, left %s", hole.SpentText, hole.LeftText)
+	}
+}
+
+// An adjustment can make a cycle's spend negative. Left is then the whole
+// monthly credit, never more than it, and spent says what the report does.
+func TestCostReportAdjustmentLeavesNoMoreThanTheCredit(t *testing.T) {
+	report := costsReport(t)
+	for i := range report.Days {
+		report.Days[i].USD = "0"
+		if report.Days[i].StartingAt.Equal(instant(t, "2026-10-04T00:00:00Z")) {
+			report.Days[i].USD = "-10"
+		}
+	}
+	org := costsOrg(t)
+	org.Days = nil
+	d := costCase{org: org, stored: openAIStored(t, "500", "2026-10-03"), costs: &OpenAICosts{Report: report}}.document(t)
+	if a := d.Accounts[0]; a.SpentText != "-$10.00" || a.Spent != -10 || a.LeftText != "$500.00" || a.UsedText != "$0.00" || a.OverageText != "$0.00" ||
+		a.RemainingFraction != 1 || a.CostReport.SpentText != "-$10.00" || d.Pool.LeftText != "$500.00" {
+		t.Errorf("a -$10.00 day: %s, pool left %s", jsonOf(t, a), d.Pool.LeftText)
 	}
 }
 

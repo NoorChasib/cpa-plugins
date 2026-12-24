@@ -647,9 +647,10 @@ func (m *Meter) attributeLocked(e event) string {
 // other headerless record is ignored, a success on a known auth included, and
 // is counted as neither foreign nor unattributed: openai-compatibility
 // entries also serve upstreams that never send the header, CPA records
-// OpenAI's headers on every success, and CPA keys an auth by base URL and key
-// alone, so behind a gateway that mixes upstreams a headerless success is
-// another upstream's and would be priced at OpenAI's rates.
+// OpenAI's headers on every success, and CPA keys an auth by the entry, not by
+// the upstream that answered, so behind a gateway that mixes upstreams a
+// headerless success is another upstream's and would be priced at OpenAI's
+// rates.
 func (m *Meter) attributeOpenAILocked(e event) string {
 	if e.org != "" {
 		if e.authIndex != "" {

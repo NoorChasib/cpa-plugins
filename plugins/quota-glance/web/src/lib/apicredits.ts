@@ -609,39 +609,67 @@ export function costReportThrough(accounts: Pick<APICreditAccount, "costReport">
 }
 
 /**
+ * The accounts OpenAI's cost report covers, by name, when the card has others
+ * too, whose spend is all metered; "" when it covers every one, or none.
+ */
+function reportedOnly(accounts: Pick<APICreditAccount, "id" | "label" | "costReport">[]): string {
+  const covered = accounts.filter((account) => costReportPart(account) !== null)
+  return covered.length < accounts.length ? listNames(covered.map(creditName)) : ""
+}
+
+/**
  * Where the card's spend comes from, as its head and its big figure's hover
  * say it: estimated from CPA traffic, or, where OpenAI's cost report covers
- * it, OpenAI's figure through its last settled day and metered since. `day`
- * prints a UTC calendar day.
+ * it, OpenAI's figure through its last settled day and the rest metered: the
+ * days since, any before a day the report lacks, and the accounts it does not
+ * cover, so it names those it does when the card has others. `day` prints a
+ * UTC calendar day.
  */
-export function spendSource(accounts: Pick<APICreditAccount, "costReport">[], day: (epoch: number) => string): string {
+export function spendSource(
+  accounts: Pick<APICreditAccount, "id" | "label" | "costReport">[],
+  day: (epoch: number) => string,
+): string {
   const through = costReportThrough(accounts)
-  return through === null ? "Estimated from CPA traffic" : `From OpenAI's cost report through ${day(through)}, metered since`
+  if (through === null) return "Estimated from CPA traffic"
+  const only = reportedOnly(accounts)
+  return `From OpenAI's cost report${only && ` for ${only}`} through ${day(through)}, the rest metered`
 }
 
 /**
  * The foot's clause on the spend: what it is estimated at, `pricedOn` being
  * the day the price table was read, and where OpenAI's cost report covers
- * it, that the days through its last settled one are OpenAI's figure.
+ * it, that the days it covers, through its last settled one, are OpenAI's
+ * figure, for the accounts it covers when the card has others.
  */
 export function spendFoot(
-  accounts: Pick<APICreditAccount, "costReport">[],
+  accounts: Pick<APICreditAccount, "id" | "label" | "costReport">[],
   copy: Pick<CreditCopy, "prices">,
   pricedOn: string,
   day: (epoch: number) => string,
 ): string {
   const through = costReportThrough(accounts)
   const estimated = `estimated from CPA traffic at ${copy.prices} of ${pricedOn}`
-  return through === null
-    ? `spend is ${estimated}`
-    : `spend through ${day(through)} is from OpenAI's cost report, and after it is ${estimated}`
+  if (through === null) return `spend is ${estimated}`
+  const only = reportedOnly(accounts)
+  return `spend${only && ` for ${only}`} on the days OpenAI's cost report covers, through ${day(through)}, is its figure, and all other spend is ${estimated}`
+}
+
+/**
+ * The foot's sentence on what the estimate leaves out or counts as billed.
+ * OpenAI's cost report has what the meter leaves out, so where it covers some
+ * of the spend the sentence is said of the metered part.
+ */
+export function notCountedText(accounts: Pick<APICreditAccount, "costReport">[], copy: Pick<CreditCopy, "notCounted">): string {
+  const text = copy.notCounted
+  return text && costReportThrough(accounts) !== null ? `In the metered part, ${text.charAt(0).toLowerCase()}${text.slice(1)}` : text
 }
 
 /**
  * Where the estimate starts from, for the bar's hover: a Console reading, or
- * the monthly credit. A stacking credit's reading has each grant since added
- * to it (`grants`), and the spend since either may count OpenAI's cost report
- * for the days it covers (`costReport`). Each is there only when it applies:
+ * the monthly credit. A stacking credit's reading is rolled forward through
+ * each grant since (`grants`), and the spend since either may count OpenAI's
+ * cost report for the days it covers (`costReport`). Each is there only when
+ * it applies:
  * `grants` once a grant has been added since the reading, which takes a
  * monthly credit above $0 and a grant date, and a latest grant after it.
  */
@@ -689,7 +717,10 @@ export function creditBasis(account: APICreditAccount): CreditBasis | null {
  * The bar's hover, in `copy`'s words: what the estimate starts from, less
  * what was spent since, and, where OpenAI's cost report covers part of it,
  * how much of that is OpenAI's figure and what the meter made of the same
- * days. `at` prints the reading's instant; `day` a UTC calendar day.
+ * days. A stacking credit's grants are not put as a sum: spend past what was
+ * held when a grant came was billed, not taken from it, and at most 12 grants
+ * are held, so what is left is not the reading and the grants less the spend.
+ * `at` prints the reading's instant; `day` a UTC calendar day.
  */
 export function basisText(
   account: APICreditAccount,
@@ -704,8 +735,10 @@ export function basisText(
     ? `: ${report.spentText} of it from OpenAI's cost report through ${day(report.lastDayEpoch)}, which the meter priced at ${report.meteredText}, and metered since`
     : ""
   if (basis.kind === "reading") {
-    const grants = basis.grants ? "plus each grant since, " : ""
-    return `From your ${copy.readingNoun} of ${basis.remainingText} on ${at(basis.atEpoch)}, ${grants}less ≈ ${basis.spentSinceText} since${reported}`
+    const from = `From your ${copy.readingNoun} of ${basis.remainingText} on ${at(basis.atEpoch)}`
+    return basis.grants
+      ? `${from}, rolled forward: ≈ ${basis.spentSinceText} spent since, and each grant added when it arrives, at most 12 held`
+      : `${from}, less ≈ ${basis.spentSinceText} since${reported}`
   }
   return report
     ? `Monthly credit ${basis.monthlyCreditText} less ≈ ${basis.spentText} this cycle${reported}`
@@ -782,7 +815,7 @@ export function dateEpoch(value: string): number {
  * it, naming the date it lacks in `words` and the reading in `copy`'s.
  */
 function leftOutReason(
-  account: Pick<APICreditAccount, "state" | "dataIssues">,
+  account: Pick<APICreditAccount, "state" | "dataIssues" | "settings">,
   words: Pick<GrantWords, "date">,
   copy: Pick<CreditCopy, "readingNoun">,
 ): string {
@@ -792,7 +825,11 @@ function leftOutReason(
       const refill = has(account, "needsRefillDate")
       if (credit && refill) return `set its monthly credit and ${words.date}`
       if (refill) return `set its ${words.date}`
-      if (!credit && has(account, "needsReading")) return `enter its ${copy.readingNoun}`
+      if (!credit && has(account, "needsReading")) {
+        return account.settings.readingUnusedReason === "credentialsChanged"
+          ? `its keys changed after its ${copy.readingNoun}, so enter a new one`
+          : `enter its ${copy.readingNoun}`
+      }
       return "set its monthly credit"
     }
     case "pending":

@@ -661,7 +661,12 @@ export interface APICreditSettings {
   configRenews: string
   configRenewsInvalid: boolean
   reading: StoredReading | null
-  readingUnusedReason: Open<"" | "beforeRefill" | "otherOrganization" | "tooOld" | "future">
+  /**
+   * Why the stored reading is not used, "" when it is or there is none.
+   * `credentialsChanged`, on a Google billing account only: its keys changed
+   * after the reading was entered.
+   */
+  readingUnusedReason: Open<"" | "beforeRefill" | "otherOrganization" | "tooOld" | "future" | "credentialsChanged">
   updatedAtEpoch: number | null
 }
 
@@ -780,7 +785,7 @@ export interface APICreditCostReport {
   fetchedAtEpoch: number | null
   /** The organization the report names, "" when it names none. */
   organization: string
-  /** The project filter it was read with, empty for the whole organization. */
+  /** The project filter it was read with, empty for the whole organization, and before the first good read. */
   projects: string[]
   /** 00:00 UTC after the report's last settled day, null when no day is settled. */
   throughEpoch: number | null

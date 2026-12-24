@@ -19,7 +19,7 @@
     "title": "Monthly OpenAI API Credit",
     "currency": "USD",
     "pricing": {
-      "asOf": "2026-12-18",
+      "asOf": "2026-12-24",
       "source": "https://developers.openai.com/api/docs/pricing",
       "cacheWrites": "30m"
     },

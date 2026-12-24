@@ -13,7 +13,7 @@ import (
 
 // The Gemini price table's provenance, emitted in the Google credit document.
 const (
-	googlePricingAsOf = "2026-12-18"
+	googlePricingAsOf = "2026-12-24"
 	// googlePricingSource is the Gemini Developer API's pricing page. It is
 	// now served at https://aistudio.google.com/docs/pricing, to which it
 	// redirects.
@@ -52,7 +52,7 @@ type googlePriceRow struct {
 // over200K is the prompt class of the table's long-prompt rows.
 const over200K = client.MeterPromptOver200K
 
-// googlePriceTable is the pricing page on 2026-12-18, Standard, Flex and
+// googlePriceTable is the pricing page on 2026-12-24, Standard, Flex and
 // Priority, the tiers a request through CPA can be served at. Batch is left
 // out, since the Batch API does not pass through CPA; so is the Contributor
 // tier, which is invite-only and printed for two models alone. So are image,
@@ -74,7 +74,10 @@ const over200K = client.MeterPromptOver200K
 // UTC.
 var googlePriceTable = []googlePriceRow{
 	// Gemini 4, implicit caching only. The 1.25x writes from 2027-01-12 are
-	// below.
+	// below. gemini-helium is one of them: the caching page lists it with
+	// Gemini 4's 95% discount, and Google displays the id gemini-4-helium as
+	// "Gemini 4 Helium". The API answers a request for gemini-4-helium as
+	// gemini-helium, the id the page prints.
 	{model: "gemini-4-carbon", input: "4.00", cached: "0.20", output: "20.00"},
 	{model: "gemini-4-carbon", tier: client.MeterTierFlex, input: "2.00", cached: "0.10", output: "10.00"},
 	{model: "gemini-4-carbon", tier: client.MeterTierPriority, input: "7.20", cached: "0.36", output: "36.00"},
@@ -84,6 +87,9 @@ var googlePriceTable = []googlePriceRow{
 	{model: "gemini-4-hydrogen", input: "1.50", cached: "0.075", output: "7.50"},
 	{model: "gemini-4-hydrogen", tier: client.MeterTierFlex, input: "0.75", cached: "0.0375", output: "3.75"},
 	{model: "gemini-4-hydrogen", tier: client.MeterTierPriority, input: "2.70", cached: "0.135", output: "13.50"},
+	{model: "gemini-helium", input: "1.50", cached: "0.075", output: "7.50"},
+	{model: "gemini-helium", tier: client.MeterTierFlex, input: "0.75", cached: "0.0375", output: "3.75"},
+	{model: "gemini-helium", tier: client.MeterTierPriority, input: "2.70", cached: "0.135", output: "13.50"},
 
 	// Gemini 3.8 and 3.6 Flash, through 2026-12-31; from 2027-01-01 below.
 	{model: "gemini-3.8-flash", input: "0.75", cached: "0.075", output: "3.75"},
@@ -148,6 +154,9 @@ var googlePriceTable = []googlePriceRow{
 	{model: "gemini-4-hydrogen", from: "2027-01-12", input: "1.50", cached: "0.075", write: "1.875", output: "7.50"},
 	{model: "gemini-4-hydrogen", tier: client.MeterTierFlex, from: "2027-01-12", input: "0.75", cached: "0.0375", write: "0.9375", output: "3.75"},
 	{model: "gemini-4-hydrogen", tier: client.MeterTierPriority, from: "2027-01-12", input: "2.70", cached: "0.135", write: "3.375", output: "13.50"},
+	{model: "gemini-helium", from: "2027-01-12", input: "1.50", cached: "0.075", write: "1.875", output: "7.50"},
+	{model: "gemini-helium", tier: client.MeterTierFlex, from: "2027-01-12", input: "0.75", cached: "0.0375", write: "0.9375", output: "3.75"},
+	{model: "gemini-helium", tier: client.MeterTierPriority, from: "2027-01-12", input: "2.70", cached: "0.135", write: "3.375", output: "13.50"},
 }
 
 type googlePriceKey struct{ model, tier, prompt string }

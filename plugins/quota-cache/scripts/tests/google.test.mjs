@@ -384,7 +384,7 @@ describe('the billing accounts card’s batches', () => {
     // request (meter.setLinkedLocked marks it dormant).
     assert.equal(L.KEY_LEFT_UNASSIGNED, 'A key saved on no billing account is not counted, and is listed under Seen in traffic again only after its next request through CPA.')
     assert.equal(GOOGLE.orgsEditHelp, 'Save applies every change together, or none of them. A billing account ID cannot be changed: a different ID is a different billing account, so remove this one, add the other, and assign it the keys in the same save. ' +
-      'To move a key, remove it from one billing account and assign it to the other before saving, then enter a new AI Studio reading for both: the spend counted on the key moves with it.')
+      'To move a key, remove it from one billing account and assign it to the other before saving, then enter a new AI Studio reading for both: a reading entered before a billing account’s keys changed is not used.')
     assert.equal(L.removeQuestion('Ultra 20x', GOOGLE.sameOrganization) + GOOGLE.removeNote, 'Remove Ultra 20x? Its amounts and readings entered here stay as an orphan you can clear below, and adding the same billing account ID again brings them back. ' +
       'Assign its keys to another billing account before saving to keep counting them. ' + L.KEY_LEFT_UNASSIGNED)
     for (const text of [GOOGLE.orgsEditHelp, GOOGLE.removeNote, L.fieldMessage('duplicate_credential')]) assert.doesNotMatch(text, /and save, then assign|until you assign them again/, text)
@@ -437,7 +437,7 @@ describe('the Google Cloud credit’s words', () => {
     const words = []
     const collect = value => {
       if (typeof value === 'string') words.push(value)
-      else if (typeof value === 'function') { words.push(value(true), value(false), value('Dec 18'), value('snapshot.google-organizations.json')) }
+      else if (typeof value === 'function') { words.push(value(true), value(false), value('Dec 24'), value('snapshot.google-organizations.json')) }
       else if (value && typeof value === 'object') Object.values(value).forEach(collect)
     }
     collect(GOOGLE)
@@ -451,6 +451,8 @@ describe('the Google Cloud credit’s words', () => {
     assert.match(GOOGLE.monthlyHelp, /Ultra 20x \$100, Ultra 5x \$40, Pro \$10\.$/)
     assert.match(GOOGLE.refillHelp, /^The monthly anniversary of your first claim, shown in AI Studio Billing/)
     assert.match(GOOGLE.readingHelp, /^From AI Studio → Billing: the promotional credit it says is left\./)
+    // The credit is counted in US dollars, whatever the billing account's currency.
+    assert.ok(GOOGLE.readingHelp.endsWith(' Enter US dollars: on a billing account in another currency, add up each grant’s Percentage remaining in Cloud console → Billing → Credits times its US dollar amount (one untouched $100 grant is $100.00).'), GOOGLE.readingHelp)
     assert.equal(GOOGLE.readingNoun, 'AI Studio reading')
     assert.equal(GOOGLE.shortId('010101-F0FFF0-10XX01'), '010101-F0FFF0-10XX01', 'an ID is shown whole')
   })
@@ -462,8 +464,8 @@ describe('the Google Cloud credit’s words', () => {
     // A bound: at least that much used, at most that much left, as the rows say them.
     assert.deepEqual([...L.poolTotal(doc.pool, GOOGLE)], ['4 of 7 billing accounts counted:', ' ≥ $25.30 used of $1,415.75 available · ≤ $1,390.45 left · the next grant, Sep 12, adds $100.00'])
     assert.equal(L.creditOf(doc.accounts[0], GOOGLE), '$732.75 available')
-    assert.match(GOOGLE.creditsFoot('Dec 18'), /^Each month’s grant is added to what is left, up to 12 grants’ worth: left is out of what was available after the latest grant, and the next grant adds to it\. After a plan change, set the new monthly credit and enter an AI Studio reading after each grant for the next 12 months\./)
-    assert.match(GOOGLE.creditsFoot('Dec 18'), /Gemini API’s list prices of Dec 18 \(Standard, Flex and Priority\)\. Vertex AI usage is counted but not priced/)
+    assert.match(GOOGLE.creditsFoot('Dec 24'), /^Each month’s grant is added to what is left, up to 12 grants’ worth: left is out of what was available after the latest grant, and the next grant adds to it\. After a plan change, set the new monthly credit and enter an AI Studio reading after each grant for the next 12 months\./)
+    assert.match(GOOGLE.creditsFoot('Dec 24'), /Gemini API’s list prices of Dec 24 \(Standard, Flex and Priority\)\. Vertex AI usage is counted but not priced/)
     // Claude's are unchanged.
     const claude = {pool: {hasEstimate: true, lowerBound: false, leftText: '$10.00', monthlyCreditText: '$20.00', countedCount: 1, usedText: '$10.00', accountCount: 1,
       nextRefill: {accountIds: ['org-a'], refillAtEpoch: Date.parse('2026-12-20T00:00:00Z') / 1000, gainText: '$10.00'}, fullAtEpoch: Date.parse('2026-12-20T00:00:00Z') / 1000}, accounts: []}
@@ -501,9 +503,14 @@ describe('the Google Cloud credit’s words', () => {
     assert.equal(L.costReportThrough([{costReport: report}, {costReport: {...report, throughEpoch: report.fromEpoch + 86400}}, {}]), 'Dec 16')
     assert.equal(L.costReportThrough([{}, {costReport: {...report, throughEpoch: report.fromEpoch}}]), '')
     const OPENAI = L.PROVIDERS.openai
-    assert.match(OPENAI.creditsFoot('Dec 18', 'Dec 16'), /^Spend through Dec 16 \(UTC\) is OpenAI’s cost report; after it, spend is metered from openai-compatibility traffic and priced at OpenAI’s list prices of Dec 18 \(/)
-    assert.match(OPENAI.creditsFoot('Dec 18', ''), /^Spend is metered from openai-compatibility traffic and priced at OpenAI’s list prices of Dec 18 \(/)
-    assert.equal(OPENAI.creditsFoot('Dec 18'), OPENAI.creditsFoot('Dec 18', ''))
+    assert.match(OPENAI.creditsFoot('Dec 24', 'Dec 16'), /^Spend on the days OpenAI’s cost report covers, through Dec 16 \(UTC\), is its figure; all other spend is metered from openai-compatibility traffic and priced at OpenAI’s list prices of Dec 24 \(/)
+    assert.match(OPENAI.creditsFoot('Dec 24', ''), /^Spend is metered from openai-compatibility traffic and priced at OpenAI’s list prices of Dec 24 \(/)
+    assert.equal(OPENAI.creditsFoot('Dec 24'), OPENAI.creditsFoot('Dec 24', ''))
+    // With others on the card, it names the ones the report covers.
+    assert.match(OPENAI.creditsFoot('Dec 24', 'Dec 16', 'Pro'), /^For Pro, spend on the days OpenAI’s cost report covers, through Dec 16 \(UTC\), is its figure; all other spend is metered from openai-compatibility traffic and priced at /)
+    // What the meter leaves out, the report has.
+    assert.match(OPENAI.creditsFoot('Dec 24', 'Dec 16'), /\)\. In the metered part, built-in tool calls, storage and the 10% regional-processing uplift are not counted; /)
+    assert.match(OPENAI.creditsFoot('Dec 24', ''), /\)\. Built-in tool calls, storage and the 10% regional-processing uplift are not counted; /)
   })
 })
 
@@ -582,7 +589,7 @@ describe('which Google cards a status shows', () => {
     for (const want of ['Google Cloud credits', '≤ $1,390.45 left of $1,415.75 available across 4 billing accounts · next grant Prepay Sep 12 adds $100.00',
       'Billing account', 'Next grant (UTC)', 'AI Studio reading', '$18.20 of $732.75 available', '≈ $714.55 left', 'Needs reading', 'over 40 days old; not used', 'None yet',
       golden.api_credits.accounts[3].issue, golden.api_credits.accounts[5].issue, 'Saved values for a billing account no longer listed under Google billing accounts: gcb-97f814783f30',
-      '4 of 7 billing accounts counted:', 'the next grant, Sep 12, adds $100.00', 'Gemini API’s list prices of Dec 18', 'Quota Glance 0.15.0 or newer shows these figures; Reset Priority does not route on them.']) {
+      '4 of 7 billing accounts counted:', 'the next grant, Sep 12, adds $100.00', 'Gemini API’s list prices of Dec 24', 'Quota Glance 0.15.0 or newer shows these figures; Reset Priority does not route on them.']) {
       assert.ok(shown.includes(want), want)
     }
     assert.doesNotMatch(text + shown, /Console|API Platform|this cycle/)
@@ -595,6 +602,17 @@ describe('which Google cards a status shows', () => {
     assert.ok(row('No keys').textContent.includes('$40.00entered here'), row('No keys').textContent)
     assert.ok(credits.querySelector('[aria-label="Enter AI Studio reading for Old reading"]'))
     assert.equal(credits.querySelector('.table-wrap').getAttribute('aria-label'), 'Google Cloud credits by billing account')
+  })
+
+  test('a reading entered before the billing account’s keys changed is not used, and a new one is asked for', () => {
+    const {hooks, byId} = loadEditor()
+    const status = published()
+    status.google_credits.api_credits.accounts[4].settings.readingUnusedReason = 'credentialsChanged'
+    hooks.render(status)
+    const row = byId('google-cloud-credits').querySelectorAll('tr').find(tr => tr.textContent.startsWith('Old reading'))
+    assert.ok(row.textContent.includes('$500.00on Jul 20, entered before its keys changed; not used'), row.textContent)
+    assert.equal(row.querySelector('.pill').textContent, 'Needs reading')
+    assert.ok(row.querySelector('[aria-label="Enter AI Studio reading for Old reading"]'))
   })
 
   test('editing the Google Cloud credits: what to enter under an empty field, and the grant date', () => {
@@ -767,9 +785,15 @@ describe('OpenAI’s cost report on the OpenAI API credits card', () => {
     const text = byId('openai-api-credits').shownText
     assert.ok(text.includes('Dec 1 – Dec 16 (UTC) from OpenAI’s cost report: $12.34, where the meter had $11.90; metered since'), text)
     assert.equal(text.split('from OpenAI’s cost report').length, 2, 'only the account it covers')
-    // The foot says the same days are OpenAI's figure, and the rest metered.
+    // The foot says the same days are OpenAI's figure for that account, and
+    // all other spend, the other accounts' included, is metered.
     const foot = byId('openai-api-credits').querySelector('.card-foot').textContent
-    assert.ok(foot.includes('Spend through Dec 16 (UTC) is OpenAI’s cost report; after it, spend is metered from openai-compatibility traffic'), foot)
+    assert.ok(foot.includes('For ' + covered.label + ', spend on the days OpenAI’s cost report covers, through Dec 16 (UTC), is its figure; all other spend is metered from openai-compatibility traffic'), foot)
+    // On its own, the card's spend is that account's.
+    const alone = {...state, api_credits: {...state.api_credits, accounts: [covered]}}
+    hooks.render({...withoutGoogle(), openai_credits: alone, openai_editor: editorKey({organizations: {available: true, reason: '', revision: '3', max_items: 16, max_ops: 16, items: items.filter(item => item.id === covered.id)}})})
+    const one = byId('openai-api-credits').querySelector('.card-foot').textContent
+    assert.ok(one.includes('Spend on the days OpenAI’s cost report covers, through Dec 16 (UTC), is its figure; all other spend is metered from openai-compatibility traffic'), one)
     // Without it, the foot says what it always said.
     hooks.render({...withoutGoogle(), openai_credits: openaiGolden, openai_editor: editorKey({organizations: {available: true, reason: '', revision: '3', max_items: 16, max_ops: 16, items}})})
     const plain = byId('openai-api-credits').querySelector('.card-foot').textContent

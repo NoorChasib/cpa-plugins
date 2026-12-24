@@ -25,7 +25,8 @@ import (
 //
 // Verified against OpenAI's API reference on 2026-12-18
 // (developers.openai.com/api/reference/resources/admin/subresources/
-// organization/subresources/usage/methods/costs.md):
+// organization/subresources/usage/methods/costs.md), and against the live API
+// on 2026-12-24:
 //
 //	GET https://api.openai.com/v1/organization/costs
 //	    ?start_time=<Unix seconds, inclusive>&bucket_width=1d&limit=<1-180>
@@ -34,13 +35,13 @@ import (
 //	    -> {object:"page", data:[{start_time, end_time, results:[{amount:
 //	       {value, currency:"usd"}, ...}]}], has_more, next_page}
 //
-// The reference's own curl example repeats an array parameter
-// (group_by=line_item&group_by=completion_window), so project_ids is
-// repeated without brackets. Buckets are whole UTC days: OpenAI's cookbook
-// capture shows the first bucket starting at 00:00 UTC and the day in
-// progress returned too. The openai-organization response header OpenAI
-// documents for every request names the organization; no capture from an
-// admin endpoint shows it, so the report may name none.
+// project_ids is repeated without brackets, as the reference's own curl
+// example repeats an array parameter, and filters as sent. Buckets are whole
+// UTC days, and every day of the window comes back, days without spend
+// included; OpenAI's cookbook capture shows the day in progress too. The
+// openai-organization response header names the organization as its other API
+// responses do. Usage paid from credit grants is reported at its price, so
+// the amounts are before credits are applied.
 const (
 	OpenAICostsProvider = client.ProviderOpenAICosts
 	openAICostsURL      = "https://api.openai.com/v1/organization/costs"
@@ -62,10 +63,11 @@ const (
 //
 // Every bucket's amounts are summed exactly, adjustments below zero
 // included, and kept as a decimal string; the currency must be usd. A bucket
-// that does not start at 00:00 UTC, a repeated bucket, a page past the third,
-// a body over the response limit, or anything that is not the documented
-// shape fails the poll with ErrInvalidResponse, and the last good report
-// stays up, marked failed.
+// with an empty results is a day with no spend, but one with no results at
+// all says nothing about its day. That, a bucket that is not one UTC day from
+// 00:00, a repeated bucket, a page past the third, a body over the response
+// limit, or anything that is not the documented shape fails the poll with
+// ErrInvalidResponse, and the last good report stays up, marked failed.
 //
 // Like OpenRouter's, the legacy ObservedAt is left zero: there is no weekly
 // window, and quota.observed_at dates the observation.
@@ -144,11 +146,13 @@ func FetchOpenAICosts(ctx context.Context, doer Doer, key string, projects []str
 }
 
 // openAICostsPage is one page of the cost report, as much of it as is read.
-// Every other field is ignored, and a missing optional one is null.
+// Every other field is ignored, and a missing optional one is null: a bucket's
+// end_time is "" then, and its results nil.
 type openAICostsPage struct {
 	Data *[]struct {
 		StartTime json.Number `json:"start_time"`
-		Results   []struct {
+		EndTime   json.Number `json:"end_time"`
+		Results   *[]struct {
 			Amount *struct {
 				Value    json.Number `json:"value"`
 				Currency string      `json:"currency"`
@@ -175,11 +179,14 @@ func readOpenAICostsPage(body []byte, start time.Time, days map[int64]*big.Rat) 
 	}
 	for _, bucket := range *page.Data {
 		at, err := strconv.ParseInt(bucket.StartTime.String(), 10, 64)
-		if err != nil || at%86400 != 0 {
+		if err != nil || at%86400 != 0 || bucket.Results == nil {
+			return "", ErrInvalidResponse
+		}
+		if end := bucket.EndTime.String(); end != "" && end != strconv.FormatInt(at+86400, 10) {
 			return "", ErrInvalidResponse
 		}
 		sum := new(big.Rat)
-		for _, result := range bucket.Results {
+		for _, result := range *bucket.Results {
 			if result.Amount == nil || !strings.EqualFold(result.Amount.Currency, "usd") {
 				return "", ErrInvalidResponse
 			}

@@ -2,6 +2,7 @@ package credits
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -170,7 +171,7 @@ func TestAPICreditsWorkedExample(t *testing.T) {
 	credits := buildCredits(t, workedInput(t, "api-credits"), now)
 
 	if credits.Title != "Monthly API Credit" || credits.Currency != "USD" ||
-		credits.Pricing != (client.CreditPricing{AsOf: "2026-12-18", Source: "https://platform.claude.com/docs/en/about-claude/pricing", CacheWrites: "5m"}) ||
+		credits.Pricing != (client.CreditPricing{AsOf: "2026-12-24", Source: "https://platform.claude.com/docs/en/about-claude/pricing", CacheWrites: "5m"}) ||
 		credits.Editing != (client.CreditEditing{Available: true}) {
 		t.Errorf("card: %s", jsonOf(t, credits))
 	}
@@ -525,6 +526,60 @@ func TestReadingRules(t *testing.T) {
 	if alone.Basis != client.CreditBasisReading || alone.State != client.CreditStateOK || *alone.SpentSinceEpoch != instant(t, "2026-10-09T09:00:00Z").Unix() ||
 		alone.CycleStartEpoch != nil || alone.LeftText != "$190.00" {
 		t.Errorf("no refill date: %s", jsonOf(t, alone))
+	}
+}
+
+// A reading saved within five minutes of being taken counts only what is spent
+// after it, in every lane: the spend of its own hour the meter already has is
+// taken as before it. One saved later counts its whole hour again. $3.00 is
+// spent at 15:05, and the reading says $97.00 is left.
+func TestAReadingSavedAsItIsTakenCountsOnlyWhatFollows(t *testing.T) {
+	for _, lane := range []struct {
+		name         string
+		provider     *Provider
+		store        *settings.Provider
+		kind         string
+		id, org, key string
+		three        client.MeterUsage
+		credentials  []string
+	}{
+		{"Claude", Claude, settings.Claude, settings.KindAPICredits, client.APICreditOrgAccount(fakeOrg("a")), fakeOrg("a"), fakeOrg("a"),
+			client.MeterUsage{Model: "claude-sonnet-5-5", Requests: 1, Input: 1_500_000}, nil},
+		{"OpenAI", OpenAI, settings.OpenAI, settings.KindOpenAIAPICredits, client.OpenAICreditOrgAccount(openAISlug), openAISlug, openAISlug,
+			client.MeterUsage{Model: "gpt-6-sol", Requests: 1, Input: 1_500_000}, nil},
+		{"Google", Google, settings.Google, settings.KindGoogleCloudCredits, client.GoogleCreditAccount(googleBilling), googleBilling, googleCredential,
+			client.MeterUsage{Model: "gemini-3.6-flash", Requests: 1, Input: 4_000_000}, []string{googleCredential}},
+	} {
+		for _, tc := range []struct {
+			name, at, saved, now string
+			// after is another $3.00 spent at 16:01.
+			after bool
+			left  string
+		}{
+			{"saved as it is taken", "2026-12-17T15:30:00Z", "2026-12-17T15:30:00Z", "2026-12-17T15:40:00Z", false, "$97.00"},
+			{"saved half an hour later", "2026-12-17T15:30:00Z", "2026-12-17T16:00:00Z", "2026-12-17T16:10:00Z", false, "$94.00"},
+			{"saved past the end of its hour", "2026-12-17T15:58:00Z", "2026-12-17T16:02:00Z", "2026-12-17T16:10:00Z", true, "$94.00"},
+		} {
+			hours := []client.MeterBucket{bucket(t, "2026-12-17T15:00:00Z", lane.three)}
+			days := bucket(t, "2026-12-17T00:00:00Z", lane.three)
+			if tc.after {
+				hours = append(hours, bucket(t, "2026-12-17T16:00:00Z", lane.three))
+				days = bucket(t, "2026-12-17T00:00:00Z", lane.three, lane.three)
+			}
+			meter := meterOf(instant(t, tc.saved), map[string]client.MeterOrganization{lane.key: {
+				Since: instant(t, "2026-12-01T00:00:00Z"), LastSeenAt: ptrAt(t, "2026-12-17T15:05:00Z"), Days: []client.MeterBucket{days}, Hours: hours}})
+			store := settings.OpenFor(lane.store, filepath.Join(t.TempDir(), "snapshot.json"))
+			monthly, renews := "100", "2026-12-10"
+			if _, err := store.Apply(settings.Batch{Kind: lane.kind, APICredits: []settings.APICreditItem{{ID: lane.id, MonthlyUSD: &monthly, Renews: &renews,
+				Reading: &settings.ReadingInput{RemainingUSD: "97.00", At: tc.at}, OrganizationID: lane.org, Credentials: lane.credentials}}}, meter, instant(t, tc.saved)); err != nil {
+				t.Fatalf("%s, %s: %v", lane.name, tc.name, err)
+			}
+			got := Compute(Input{Provider: lane.provider, Now: instant(t, tc.now), Meter: meter, Settings: store.Current(), SettingsState: client.CreditSettingsOK,
+				Items: []Item{{ID: lane.id, Credit: &client.APICredit{Label: "alpha", OrganizationID: lane.org}, Credentials: lane.credentials}}}).APICredits.Accounts[0]
+			if got.Basis != client.CreditBasisReading || got.LeftText != tc.left {
+				t.Errorf("%s, %s: %s left on %q, want %s", lane.name, tc.name, got.LeftText, got.Basis, tc.left)
+			}
+		}
 	}
 }
 

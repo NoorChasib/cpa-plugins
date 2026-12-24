@@ -1468,16 +1468,20 @@ is exact to them.
    payment, so Console may still have shown the old cycle's remainder.
 4. **Spend.** The cycle's spend is the meter's usage from the cycle's start,
    priced. The spend since a reading is the meter's usage from 00:00 UTC of the
-   reading's day, less the baseline stored with the reading (that day's usage
-   up to the start of the reading's hour), priced. A reading anchors at the
-   start of its hour: spend earlier in that hour Console already reflected is
-   counted twice, which understates what is left by at most an hour's spend.
+   reading's day, less the baseline stored with the reading, priced. From
+   Quota Cache 0.10.0, a reading entered within 5 minutes of being taken has
+   that day's usage up to then as its baseline, so only what comes after it
+   counts, to within those minutes and the meter's last save. An older one's
+   stops at the start of the reading's hour: spend earlier in that hour Console
+   already reflected is counted twice, which understates what is left by at
+   most an hour's spend.
    `spent` is the cycle's spend with a cycle, the spend since the reading
    without one, and `spentSinceEpoch` says which.
 5. **Basis and left.** With a used reading of `R`: `basis: "reading"`, `left =
    max(0, R - spent since)`. Else with a credit and a cycle: `basis: "credit"`,
-   `left = max(0, credit - cycle's spend)`. Else no basis and no `left`. `used`
-   is `credit - left`, clamped to the credit. Spend past the basis is `overage`
+   `left = max(0, credit - cycle's spend)`, never more than the credit, which a
+   negative adjustment in OpenAI's cost report could pass. Else no basis and no
+   `left`. `used` is `credit - left`, clamped to the credit. Spend past the basis is `overage`
    and adds `overCredit`: credit is spent first, so it is likely purchased
    credit. A reading above the credit adds `readingAboveCredit`.
 6. **Refusals.** Since the anchor (the reading's time, else the cycle's start),
@@ -1614,7 +1618,7 @@ such refill. `accountCount == countedCount + missingCount`.
 | `monthlyUsd`, `renews` | The values entered on Quota Cache's page, `""` when none. |
 | `configMonthlyUsd`, `configMonthlyUsdInvalid`, `configRenews`, `configRenewsInvalid` | Values from Quota Cache's configuration, always present; `configRenews` is `YYYY-MM-DD`. Quota Cache 0.2.0 leaves them `""` and `false`; without a usable state they are what a Quota Cache older than 0.2.0 wrote into the snapshot. |
 | `reading` | The stored reading, used or not, `{remainingUsd, atEpoch, enteredAtEpoch}`, or `null`. |
-| `readingUnusedReason` | `beforeRefill`, `otherOrganization`, `tooOld`, `future`, or `""`. |
+| `readingUnusedReason` | `beforeRefill`, `otherOrganization`, `tooOld`, `future`, or `""`; `credentialsChanged` on a Google billing account only ([Google Cloud](#api-credits--google-cloud-billing-accounts)). |
 | `updatedAtEpoch` | When the entry was last saved, or `null`. |
 
 ### What the estimate cannot see
@@ -1665,7 +1669,7 @@ Priority never reads it and routes nothing by it.
 | `accounts[].organizationId`, `unlinked[].organizationId` | The organization as OpenAI's `openai-organization` response header names it, case kept: `user-` and 24 letters and digits for a personal organization, or the organization's name and a suffix. It is not the `org-…` Organization ID API Platform's settings show. |
 | `accounts[].refusals` | `claudeCodeTotal` is always `0` and `claudeCodeLastAtEpoch` always `null`. A refusal is a request OpenAI refused with `credit_balance_exhausted`. |
 | `accounts[].issue` | Quota Cache's sentence for the first issue, in OpenAI's words: "API Platform reading" where the Claude sentences say "Console reading", and, for `refused`, "OpenAI refused a request with credit_balance_exhausted, so this credit is spent." |
-| `costReport` | OpenAI's cost report as Quota Cache 0.10.0 and newer last read it, after `meter`, while its `openai-admin-key` is set, and absent otherwise: `{fetchedAtEpoch, organization, projects, throughEpoch, lastError, lastAttemptEpoch}`. `fetchedAtEpoch` is when the report in use was read and `lastAttemptEpoch` when it was last asked for, each `null` before the first; `organization` is the organization the report names, `""` when it names none; `projects` is the project filter it was read with, `[]` for the whole organization; `throughEpoch` is 00:00 UTC after its last settled day, `null` when none is settled; `lastError` is `""` unless the last poll failed. |
+| `costReport` | OpenAI's cost report as Quota Cache 0.10.0 and newer last read it, after `meter`, while its `openai-admin-key` is set, and absent otherwise: `{fetchedAtEpoch, organization, projects, throughEpoch, lastError, lastAttemptEpoch}`. `fetchedAtEpoch` is when the report in use was read and `lastAttemptEpoch` when it was last asked for, each `null` before the first; `organization` is the organization the report names, `""` when it names none; `projects` is the project filter it was read with, `[]` for the whole organization, and until a report has been read; `throughEpoch` is 00:00 UTC after its last settled day, `null` when none is settled; `lastError` is `""` unless the last poll failed. |
 | `accounts[].costReport` | The whole UTC days of the account's estimated window the report covers, `[fromEpoch, throughEpoch)`, after `reading`, and absent when it covers none: `{fromEpoch, throughEpoch, spent, spentText, metered, meteredText, matchedBy}`. `spent` is what the report says was spent on those days, and the account's `spent`, `used`, `left` and `reading.spentSince` count it in place of the meter's; `metered` is what the meter priced the same days at, for comparison; `matchedBy` is `header` when the report names the account's organization, `only` when it names none and the account's is the only one listed. Lower-bound issues count only for the days the meter covers. |
 | `accounts[].dataIssues` | Two more codes, between `readingUnused` and `claudeCodeRefused`: `costsFailing`, the report's last poll failed, so spend after its last settled day is metered, and `costsOtherOrganization`, the report is for no organization listed or does not say which while more than one is. Neither makes a figure a bound. |
 
@@ -1690,17 +1694,23 @@ data-sharing tokens are counted as if billed. Its links open Quota Cache's page
 at `#openai-api-credits`. Its fold is kept under `openai-api:@api-credits`.
 Where OpenAI's cost report covers an account's spend, the card says where that
 spend comes from in place of "Estimated from CPA traffic": its head and its
-figure's hover say "From OpenAI's cost report through Sep 8, metered since",
+figure's hover say "From OpenAI's cost report through Sep 8, the rest metered",
 the last of the report's days (`accounts[].costReport.throughEpoch` less a
-day, a UTC date), the foot says spend through that day is from OpenAI's cost
-report and after it is estimated from CPA traffic, and the bar's hover says how
-much of the account's spend is the report's figure and what the meter priced
-the same days at. The pool's lines about the meter, a stretch it was not
-counting and records it dropped, could not match or could not read, judge
-each counted account as Quota Cache does: a stretch inside the report's days
-has not touched the account's figures, nor has a record lost in them while
-the meter counts none of the account's window before them, so neither is
-said for it.
+day, a UTC date), the foot says spend on the days the report covers, through
+that day, is its figure and all other spend is estimated from CPA traffic, and
+the bar's hover says how much of the account's spend is the report's figure and
+what the meter priced the same days at. The rest is the days since and, when
+the report lacks a settled day, the days up to it: `costReport.fromEpoch` is
+then later than the window's first day. With organizations on the card that the
+report does not cover, the head says "From OpenAI's cost report for Pro through
+Sep 8, the rest metered", and the foot names the one it covers the same way.
+Wherever the report covers any spend, the foot's sentence on what is not
+counted is said of the metered part only. The
+pool's lines about the meter, a stretch it was not counting and records it
+dropped, could not match or could not read, judge each counted account as
+Quota Cache does: a stretch inside the report's days has not touched the
+account's figures, nor has a record lost in them while the meter counts none
+of the account's window before them, so neither is said for it.
 
 ## API credits — Google Cloud billing accounts
 
@@ -1762,7 +1772,7 @@ is in its [Google Cloud credit notes](../../quota-cache/docs/google-credits.md).
 | `accounts[].cycleStartEpoch`, `renewsAtEpoch`, `renewsInSeconds` | The latest grant day and the next, from the grant date entered on Quota Cache's page (`renews`). |
 | `accounts[].reading` | The AI Studio reading in use. `spentSince` is everything counted since it, which the grants since are added to. |
 | `accounts[].refusals` | `claudeCodeTotal` is always `0` and `claudeCodeLastAtEpoch` always `null`. A refusal is a request Google answered with 402 Payment Required. |
-| `accounts[].settings.readingUnusedReason` | `otherOrganization`, `tooOld` (over 40 days old, older than Quota Cache's meter keeps) or `future`; never `beforeRefill`, since every grant after a reading is added to it. |
+| `accounts[].settings.readingUnusedReason` | `otherOrganization`, `tooOld` (over 40 days old, older than Quota Cache's meter keeps), `future` or `credentialsChanged` (the billing account's keys changed after the reading was entered, so its spend is no longer counted from the same keys); never `beforeRefill`, since every grant after a reading is added to it. |
 | `accounts[].dataIssues` | Three more codes: `needsCredentials`, after `orgNotCounted`, no credential is assigned to the billing account, so it is `pending`; `needsReading`, after `needsRefillDate`, there is no usable AI Studio reading, so it is `needsSettings`; and `prepayEmpty`, after `refusedNearlySpent`, Google refused a request with 402 since the reading with no success since on any of its credentials, so its Prepay balance is $0, its credit is paused and its requests fail. `prepayEmpty` neither zeroes `left` nor makes the account `out`. `zeroCredit` leaves `left` and the level as they are: a grant of $0 adds nothing, and what the reading held is still there. |
 | `accounts[].issue` | Quota Cache's sentence for the first issue, in Google's words: "AI Studio reading" where the Claude sentences say "Console reading", "billing account" for organization, and "grant date" for refill date. |
 | `unlinked[].organizationId` | A credential CPA sent Gemini or Vertex traffic through that no billing account lists: CPA's auth index, 16 lower-case hex digits. |
@@ -1784,13 +1794,16 @@ credit: "left of $1,415.75", the column heads "Left of available (est.)",
 "Used (est.)" and "Next grant", and the pool's line "used of $1,415.75
 available". The next refill reads "next grant adds +$100.00 to Prepay in 2d",
 and a row's next grant date reads "granted today" on the grant day. The
-bar's hover says "From your AI Studio reading of … plus each grant since, less
-≈ … since", without "plus each grant since" when no grant has been added
-since the reading: with a monthly credit of $0, no grant date, or a latest
-grant (`cycleStartEpoch`) not after the reading. An account past its credit
-draws an empty bar and says "past credit" only while nothing is left; with
-money left after a later grant, its bar and level are Quota Cache's, and the
-overage stays beside what is used. The pool's line for an unlinked credential
+bar's hover says "From your AI Studio reading of …, rolled forward: ≈ … spent
+since, and each grant added when it arrives, at most 12 held", which is not a
+sum: spend past what was held when a grant came does not come out of it. It
+says "less ≈ … since" instead when no grant has been added since the reading:
+with a monthly credit of $0, no grant date, or a latest grant
+(`cycleStartEpoch`) not after the reading. The pool's line for one account left
+out because its keys changed after its reading says so and asks for a new one.
+An account past its credit draws an empty bar and says "past credit" only
+while nothing is left; with money left after a later grant, its bar and level
+are Quota Cache's, and the overage stays beside what is used. The pool's line for an unlinked credential
 names it "Google key", as Quota Cache's page calls it, its auth index
 shortened to its first and last 4 hex digits (`c0ff…00ff`), and says to
 assign it on Quota Cache's page; and the foot names

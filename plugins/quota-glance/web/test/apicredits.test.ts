@@ -47,6 +47,7 @@ import {
   meterLine,
   meterStopped,
   moneyText,
+  notCountedText,
   notEditableText,
   OPENAI_COPY,
   pastCredit,
@@ -1224,6 +1225,13 @@ describe("the Google Cloud credit: the same card in Google's words, granted each
     const only = (label: string) => ({ ...google, accounts: google.accounts.filter((item) => item.counted || item.label === label) })
     assert.equal(poolNotes(only("Old reading"), NOW, [], GOOGLE_COPY)[0]!.text, "counts 4 of 7 accounts · Old reading is left out: enter its AI Studio reading")
     assert.equal(poolNotes(only("No keys"), NOW, [], GOOGLE_COPY)[0]!.text, "counts 4 of 7 accounts · No keys is left out: no key is assigned to it")
+    const rekeyed = only("Old reading").accounts.map((item) =>
+      item.label === "Old reading" ? { ...item, settings: { ...item.settings, readingUnusedReason: "credentialsChanged" } } : item,
+    )
+    assert.equal(
+      poolNotes({ ...google, accounts: rekeyed }, NOW, [], GOOGLE_COPY)[0]!.text,
+      "counts 4 of 7 accounts · Old reading is left out: its keys changed after its AI Studio reading, so enter a new one",
+    )
     const undated = { ...only("Old reading"), accounts: only("Old reading").accounts.map((item) => (item.label === "Old reading" ? { ...item, dataIssues: ["needsRefillDate"] } : item)) }
     assert.equal(poolNotes(undated, NOW, [], GOOGLE_COPY)[0]!.text, "counts 4 of 7 accounts · Old reading is left out: set its grant date")
   })
@@ -1244,7 +1252,7 @@ describe("the Google Cloud credit: the same card in Google's words, granted each
   test("the bar's hover rolls the AI Studio reading forward through each grant", () => {
     assert.equal(
       basisText(account(google, "Ultra 20x"), GOOGLE_COPY, day, day),
-      "From your AI Studio reading of $640.25 on 2026-08-18, plus each grant since, less ≈ $25.70 since",
+      "From your AI Studio reading of $640.25 on 2026-08-18, rolled forward: ≈ $25.70 spent since, and each grant added when it arrives, at most 12 held",
     )
     assert.deepEqual(creditBasis(account(google, "Ultra 20x")), {
       kind: "reading",
@@ -1324,8 +1332,8 @@ describe("the Google Cloud credit: the same card in Google's words, granted each
     assert.equal(costReportThrough(google.accounts), null)
     assert.equal(spendSource(google.accounts, day), "Estimated from CPA traffic")
     assert.equal(
-      spendFoot(google.accounts, GOOGLE_COPY, "Dec 18, 2026", day),
-      "spend is estimated from CPA traffic at the Gemini API's list prices of Dec 18, 2026",
+      spendFoot(google.accounts, GOOGLE_COPY, "Dec 24, 2026", day),
+      "spend is estimated from CPA traffic at the Gemini API's list prices of Dec 24, 2026",
     )
   })
 })
@@ -1351,8 +1359,8 @@ describe("OpenAI's cost report: where the card's spend through its last settled 
     assert.equal(costReportThrough(openAI.accounts), null)
     assert.equal(spendSource(openAI.accounts, day), "Estimated from CPA traffic")
     assert.equal(
-      spendFoot(openAI.accounts, OPENAI_COPY, "Dec 18, 2026", day),
-      "spend is estimated from CPA traffic at OpenAI's list prices of Dec 18, 2026",
+      spendFoot(openAI.accounts, OPENAI_COPY, "Dec 24, 2026", day),
+      "spend is estimated from CPA traffic at OpenAI's list prices of Dec 24, 2026",
     )
     assert.equal(basisText(account(openAI, "Pro"), OPENAI_COPY, day, day), "Monthly credit $200.00 less ≈ $44.26 metered this cycle")
   })
@@ -1370,12 +1378,26 @@ describe("OpenAI's cost report: where the card's spend through its last settled 
     assert.equal(costReportPart(account(openAI, "Business")), null)
   })
 
-  test("the head, the big figure's hover and the foot say the report's days are OpenAI's figure, metered since", () => {
-    assert.equal(spendSource(covered, day), "From OpenAI's cost report through 2026-09-08, metered since")
+  test("the head, the big figure's hover and the foot say the report's days are OpenAI's figure, and the rest is metered", () => {
+    assert.equal(spendSource([pro], day), "From OpenAI's cost report through 2026-09-08, the rest metered")
     assert.equal(
-      spendFoot(covered, OPENAI_COPY, "Dec 18, 2026", day),
-      "spend through 2026-09-08 is from OpenAI's cost report, and after it is estimated from CPA traffic at OpenAI's list prices of Dec 18, 2026",
+      spendFoot([pro], OPENAI_COPY, "Dec 24, 2026", day),
+      "spend on the days OpenAI's cost report covers, through 2026-09-08, is its figure, and all other spend is estimated from CPA traffic at OpenAI's list prices of Dec 24, 2026",
     )
+  })
+
+  test("with other organizations on the card, they say whose spend the report gives", () => {
+    assert.equal(spendSource(covered, day), "From OpenAI's cost report for Pro through 2026-09-08, the rest metered")
+    assert.equal(
+      spendFoot(covered, OPENAI_COPY, "Dec 24, 2026", day),
+      "spend for Pro on the days OpenAI's cost report covers, through 2026-09-08, is its figure, and all other spend is estimated from CPA traffic at OpenAI's list prices of Dec 24, 2026",
+    )
+  })
+
+  test("what the meter leaves out is said of the metered part once the report covers some of the spend", () => {
+    assert.equal(notCountedText(openAI.accounts, OPENAI_COPY), OPENAI_COPY.notCounted)
+    assert.match(notCountedText(covered, OPENAI_COPY), /^In the metered part, built-in tool calls, storage and the 10% regional-processing uplift are not counted; /)
+    assert.equal(notCountedText([pro], CLAUDE_COPY), "")
   })
 
   test("the bar's hover says how much of the spend is the report's, and what the meter made of the same days", () => {

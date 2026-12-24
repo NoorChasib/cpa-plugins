@@ -27,6 +27,7 @@ import {
   type GrantWords,
   grantWords,
   meterLine,
+  notCountedText,
   pastCredit,
   poolNotes,
   poolOf,
@@ -397,6 +398,7 @@ export function APICreditsCard({
   const pricedOn = /^\d{4}-\d{2}-\d{2}$/.test(credits.pricing.asOf)
     ? formatUTCDate(dateEpoch(credits.pricing.asOf))
     : credits.pricing.asOf
+  const notCounted = notCountedText(accounts, copy)
   const trouble = editingTrouble(editing)
 
   return (
@@ -553,10 +555,10 @@ export function APICreditsCard({
                 )}
                 {copy.foot}
                 {pricedOn && <> · {spendFoot(accounts, copy, pricedOn, formatUTCDate)}</>}
-                {copy.notCounted && (
+                {notCounted && (
                   <>
                     <br />
-                    {copy.notCounted}
+                    {notCounted}
                   </>
                 )}
                 {trouble && (

@@ -468,7 +468,7 @@ func TestOpenAIStateHasNoClaudeOnlyIssues(t *testing.T) {
 func TestOpenAIDocumentNamesItsProvider(t *testing.T) {
 	d := Compute(openAIInputOf(t)).APICredits
 	if d.Provider != client.ProviderOpenAIAPI || d.Title != "Monthly OpenAI API Credit" || d.Currency != "USD" ||
-		d.Pricing != (client.CreditPricing{AsOf: "2026-12-18", Source: "https://developers.openai.com/api/docs/pricing", CacheWrites: "30m"}) {
+		d.Pricing != (client.CreditPricing{AsOf: "2026-12-24", Source: "https://developers.openai.com/api/docs/pricing", CacheWrites: "30m"}) {
 		t.Errorf("document: provider %q title %q pricing %+v", d.Provider, d.Title, d.Pricing)
 	}
 	if raw := jsonOf(t, d); !strings.HasPrefix(raw, `{"provider":"openai-api","title":`) {

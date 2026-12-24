@@ -313,7 +313,7 @@ func (p *publisher) compute(now time.Time) (*client.CreditState, bool) {
 	}
 	for _, item := range items {
 		credit := item.credit
-		in.Items = append(in.Items, credits.Item{ID: item.id, Credit: &credit, Credentials: item.credentials})
+		in.Items = append(in.Items, credits.Item{ID: item.id, Credit: &credit, Credentials: item.credentials, CredentialsChangedAt: item.credentialsChangedAt})
 	}
 	return credits.Compute(in), true
 }

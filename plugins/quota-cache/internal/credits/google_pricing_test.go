@@ -46,7 +46,7 @@ func TestEveryGooglePriceParses(t *testing.T) {
 }
 
 // The table's rows as the Gemini Developer API's pricing page read on
-// 2026-12-18, Paid tier, row by row: input (text, image and video), output
+// 2026-12-24, Paid tier, row by row: input (text, image and video), output
 // (thinking included), cached input, and the cache write, which only the
 // Gemini 4 rows from 2027-01-12 print, as 1.25x their input. A dated row is
 // keyed by its first day.
@@ -75,6 +75,12 @@ func TestGooglePriceTableMatchesThePricingPage(t *testing.T) {
 		{"gemini-4-hydrogen", flex, "", "2027-01-12"}: {"0.75", "3.75", "0.0375", "0.9375"},
 		{"gemini-4-hydrogen", priority, "", "2027-01-12"}: {
 			"2.70", "13.50", "0.135", "3.375"},
+		{"gemini-helium", "", "", ""}:                      {"1.50", "7.50", "0.075", ""},
+		{"gemini-helium", flex, "", ""}:                    {"0.75", "3.75", "0.0375", ""},
+		{"gemini-helium", priority, "", ""}:                {"2.70", "13.50", "0.135", ""},
+		{"gemini-helium", "", "", "2027-01-12"}:            {"1.50", "7.50", "0.075", "1.875"},
+		{"gemini-helium", flex, "", "2027-01-12"}:          {"0.75", "3.75", "0.0375", "0.9375"},
+		{"gemini-helium", priority, "", "2027-01-12"}:      {"2.70", "13.50", "0.135", "3.375"},
 		{"gemini-3.8-flash", "", "", ""}:                   {"0.75", "3.75", "0.075", ""},
 		{"gemini-3.8-flash", flex, "", ""}:                 {"0.375", "1.875", "0.0375", ""},
 		{"gemini-3.8-flash", priority, "", ""}:             {"1.35", "6.75", "0.135", ""},
@@ -152,7 +158,7 @@ func TestGooglePriceTableMatchesThePricingPage(t *testing.T) {
 }
 
 // googleTableDay is the day the Gemini table was read.
-var googleTableDay = time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+var googleTableDay = time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
 
 // One million of each kind of token, priced on a day: the rows in force,
 // writes at the input rate where the page prints none, a model priced by

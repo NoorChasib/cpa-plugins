@@ -423,12 +423,16 @@
   // The OpenAI API meter file, as last saved, the same way. It counts no
   // record as foreign or unattributed, so it has no rows for them, and its
   // organizations not listed are the ones the OpenAI organizations card
-  // offers to add. The section stays hidden while there is no file, which
-  // the meter writes only once it has seen an OpenAI organization.
+  // offers to add. The meter writes its file only once it has seen an
+  // OpenAI organization: until then its own figures stay hidden, and the
+  // section with them unless OpenAI's cost report, read without the meter,
+  // has its part to show.
   function openAIMeterPanel(s, now) {
     const m = s.openai_meter;
-    $('openai-meter-section').hidden = !object(m);
-    if (!object(m)) return;
+    costReportPart(s, now);
+    $('openai-meter-section').hidden = !object(m) && $('openai-costs').hidden;
+    $('openai-meter').hidden = $('openai-meter-lists').hidden = !object(m);
+    if (!object(m)) { $('openai-meter-status').textContent = 'No meter file yet'; return; }
     const stopped = node('span');
     if (m.stopped_at) { stopped.append(time(m.stopped_at, now)); stopped.append(node('span', m.stop_reason || 'reason not recorded', 'secondary')); } else stopped.textContent = 'Counting';
     const rows = [
@@ -454,7 +458,6 @@
       $('openai-meter-unlinked').append(item);
     }
     $('openai-meter-unlinked-empty').hidden = unlinked.length > 0;
-    costReportPart(s, now);
   }
   // OpenAI's cost report as the OpenAI credit state last used it, while
   // openai-admin-key is configured: its last settled day, the organization it
@@ -478,12 +481,14 @@
       : !Number.isInteger(c.fetchedAtEpoch) ? 'Not yet: no report read yet'
       : accounts.length === 0 ? 'No organization listed'
       : 'Not yet: no settled day falls in a listed organization’s window';
+    // The projects are the ones the report was read with, so an empty list
+    // is the whole organization only once one has been read.
     const projects = Array.isArray(c.projects) ? c.projects.filter(id => typeof id === 'string') : [];
     const rows = [
       ['Settled through (UTC)', Number.isInteger(c.throughEpoch) ? utcDay(at(c.throughEpoch - 86400)) : 'No day settled yet'],
       ['Organization in the report', c.organization || 'Not named'],
       ['Used for', used.length ? used.join(', ') : unused],
-      ['Projects', projects.length ? projects.join(', ') : 'The whole organization'],
+      ['Projects', projects.length ? projects.join(', ') : Number.isInteger(c.fetchedAtEpoch) ? 'The whole organization' : 'Known once a report is read'],
       ['Last read', time(at(c.fetchedAtEpoch), now)], ['Last attempt', time(at(c.lastAttemptEpoch), now)],
       ['Last error', c.lastError || 'None'],
     ];

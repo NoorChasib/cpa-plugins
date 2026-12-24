@@ -176,12 +176,10 @@ const ProviderOpenAICosts = "openai-costs"
 // entry. Like an entry's Quota it is replaced whole by the next successful
 // poll and kept, under last_error, by a failed one.
 //
-// Its amounts are OpenAI's own billed cost of each UTC day, after discounts.
-// OpenAI does not say whether they are before or after its credit grants are
-// drawn; its help center says a reported cost "is not necessarily the cash
-// charged after credits are applied", which reads as before. quota-cache
-// uses only the settled days of a report, and only for the organization it
-// names; see docs/openai-credits.md.
+// Its amounts are OpenAI's own billed cost of each UTC day, after discounts
+// and before credits are applied: usage paid from credit grants is reported at
+// its price. quota-cache uses only the settled days of a report, and only for
+// the organization it names; see docs/openai-credits.md.
 type OpenAICostReport struct {
 	// Organization is the organization the report is for, as the
 	// openai-organization response header named it and

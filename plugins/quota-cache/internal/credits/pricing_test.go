@@ -24,7 +24,7 @@ func TestEveryPriceParses(t *testing.T) {
 	}
 }
 
-// The table as the pricing page read on 2026-12-18, row by row, and
+// The table as the pricing page read on 2026-12-24, row by row, and
 // claude-3-5-haiku as it read on 2026-10-09, the page having dropped the
 // retired model since.
 func TestPriceTableMatchesThePricingPage(t *testing.T) {
@@ -36,6 +36,7 @@ func TestPriceTableMatchesThePricingPage(t *testing.T) {
 		{"claude-mythos-5-1", ""}:                        {"10", "12.50", "20", "0.25", "50"},
 		{"claude-fable-5", ""}:                           {"10", "12.50", "20", "1", "50"},
 		{"claude-mythos-5", ""}:                          {"10", "12.50", "20", "1", "50"},
+		{"claude-opus-5-6", ""}:                          {"4", "5", "8", "0.20", "20"},
 		{"claude-opus-5-5", ""}:                          {"4", "5", "8", "0.20", "20"},
 		{"claude-opus-5", ""}:                            {"5", "6.25", "10", "0.50", "25"},
 		{"claude-opus-4-8", ""}:                          {"5", "6.25", "10", "0.50", "25"},
@@ -44,6 +45,7 @@ func TestPriceTableMatchesThePricingPage(t *testing.T) {
 		{"claude-opus-4-5", ""}:                          {"5", "6.25", "10", "0.50", "25"},
 		{"claude-opus-4-1", ""}:                          {"15", "18.75", "30", "1.50", "75"},
 		{"claude-opus-4", ""}:                            {"15", "18.75", "30", "1.50", "75"},
+		{"claude-sonnet-5-6", ""}:                        {"2", "2.50", "4", "0.10", "10"},
 		{"claude-sonnet-5-5", ""}:                        {"2", "2.50", "4", "0.10", "10"},
 		{"claude-sonnet-5", ""}:                          {"2", "2.50", "4", "0.20", "10"},
 		{"claude-sonnet-4-6", ""}:                        {"3", "3.75", "6", "0.30", "15"},
@@ -159,7 +161,7 @@ func TestUnpricedAndOther(t *testing.T) {
 // The table's provenance is in the published state.
 func TestPricingIsEmitted(t *testing.T) {
 	pricing := computeFixture(t, "seven-credentials").APICredits.Pricing
-	if pricing.AsOf != "2026-12-18" || pricing.Source != "https://platform.claude.com/docs/en/about-claude/pricing" || pricing.CacheWrites != "5m" {
+	if pricing.AsOf != "2026-12-24" || pricing.Source != "https://platform.claude.com/docs/en/about-claude/pricing" || pricing.CacheWrites != "5m" {
 		t.Errorf("pricing = %+v", pricing)
 	}
 }

@@ -917,6 +917,42 @@ func TestANewReadingTakesItsBaseline(t *testing.T) {
 	}
 }
 
+// A reading saved within five minutes of being taken takes its own hour's
+// usage into its baseline too, all of it from before the save, and no later
+// hour's. Until stays the start of the hour, so the file loads as before.
+func TestAReadingTakenNowTakesItsHoursUsage(t *testing.T) {
+	hours := []client.MeterBucket{}
+	for i, start := range []string{"2026-10-09T14:00:00Z", "2026-10-09T15:00:00Z", "2026-10-09T16:00:00Z", "2026-10-09T23:00:00Z", "2026-10-10T00:00:00Z"} {
+		hours = append(hours, client.MeterBucket{Start: at(t, start), Usage: []client.MeterUsage{{Model: "claude-sonnet-5-5", Input: []uint64{1, 20, 300, 4000, 50000}[i]}}})
+	}
+	for name, tc := range map[string]struct {
+		at, saved, until string
+		want             uint64
+	}{
+		"as it is saved":        {"2026-10-09T15:30:00Z", "2026-10-09T15:30:00Z", "2026-10-09T15:00:00Z", 21},
+		"five minutes before":   {"2026-10-09T15:30:00Z", "2026-10-09T15:35:00Z", "2026-10-09T15:00:00Z", 21},
+		"a second more":         {"2026-10-09T15:30:00Z", "2026-10-09T15:35:01Z", "2026-10-09T15:00:00Z", 1},
+		"ahead of the save":     {"2026-10-09T15:31:00Z", "2026-10-09T15:30:00Z", "2026-10-09T15:00:00Z", 1},
+		"in the hour before":    {"2026-10-09T15:58:00Z", "2026-10-09T16:02:00Z", "2026-10-09T15:00:00Z", 21},
+		"on the hour":           {"2026-10-09T16:00:00Z", "2026-10-09T16:02:00Z", "2026-10-09T16:00:00Z", 321},
+		"late the day before":   {"2026-10-09T23:58:00Z", "2026-10-10T00:02:00Z", "2026-10-09T23:00:00Z", 4321},
+		"at the day's midnight": {"2026-10-10T00:00:00Z", "2026-10-10T00:01:00Z", "2026-10-10T00:00:00Z", 50000},
+	} {
+		s, _ := newStore(t)
+		if _, err := s.Apply(Batch{Kind: KindAPICredits, APICredits: []APICreditItem{creditItem(accountA, "", nil, nil, &ReadingInput{RemainingUSD: "97.00", At: tc.at})}},
+			meterFor(t, tc.saved, hours...), at(t, tc.saved)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		got := s.Current().APICredits[accountA].Reading.Baseline
+		if !got.Until.Equal(at(t, tc.until)) || len(got.Usage) != 1 || got.Usage[0].Input != tc.want {
+			t.Errorf("%s: baseline %+v, want %d tokens until %s", name, got, tc.want, tc.until)
+		}
+		if again := Open(snapshotIn(s.Dir())).Current(); !reflect.DeepEqual(again, s.Current()) {
+			t.Errorf("%s: reopened %+v", name, again)
+		}
+	}
+}
+
 // A meter that does not cover the baseline's hours refuses the reading.
 func TestAnUncoveredBaselineIsRefused(t *testing.T) {
 	s, _ := newStore(t)

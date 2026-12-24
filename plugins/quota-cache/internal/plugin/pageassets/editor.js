@@ -1049,12 +1049,16 @@
       refillHelp: 'The day your ChatGPT subscription renews; only the day of the month is used.',
       creditsEditHelp: 'A refill date repeats on that day every month, at 00:00 UTC. Labels and organizations are edited under OpenAI organizations.',
       creditsFootIntro: 'You set monthly credits, refill dates and API Platform readings here, and organizations above. ',
-      // Where OpenAI's cost report gives an organization's settled days,
-      // through (a UTC day), they are its figure and the days after are
-      // metered.
-      creditsFoot: (pricedOn, through) => (through ? 'Spend through ' + through + ' (UTC) is OpenAI’s cost report; after it, spend' : 'Spend') +
+      // Where OpenAI's cost report gives an organization's settled days, the
+      // last of them through (a UTC day), they are its figure and every
+      // other day is metered: those after, and those before a day the report
+      // lacks. covers names the organizations it covers when the card lists
+      // others, whose spend is all metered. What the meter leaves out is in
+      // the report, so it is then said of the metered part.
+      creditsFoot: (pricedOn, through, covers) => (!through ? 'Spend'
+        : (covers ? 'For ' + covers + ', spend' : 'Spend') + ' on the days OpenAI’s cost report covers, through ' + through + ' (UTC), is its figure; all other spend') +
         ' is metered from openai-compatibility traffic and priced at OpenAI’s list prices' + (pricedOn ? ' of ' + pricedOn : '') +
-        ' (Standard, Flex, Fast and Ultrafast; long context over 272K input tokens). Built-in tool calls, storage and the 10% regional-processing uplift are not counted; complimentary data-sharing tokens are counted as if billed. ' +
+        ' (Standard, Flex, Fast and Ultrafast; long context over 272K input tokens). ' + (through ? 'In the metered part, built-in' : 'Built-in') + ' tool calls, storage and the 10% regional-processing uplift are not counted; complimentary data-sharing tokens are counted as if billed. ' +
         'Quota Glance 0.11.0 or newer shows these figures; Reset Priority does not route on them.',
       creditsSaved: '. Quota Glance 0.11.0 or newer shows them from its next read of the cache.',
       statusLink: 'Enter API Platform reading',
@@ -1085,7 +1089,7 @@
       orgsFoot: 'Assign each billing account the keys whose projects bill to it, under Seen in traffic; a key belongs to one billing account at most. Set each one’s monthly credit, grant date and AI Studio reading in Google Cloud credits below. ' +
         'Renaming a billing account keeps its values and keys. Removing one keeps its values as an orphan you can clear there.',
       orgsEditHelp: 'Save applies every change together, or none of them. A billing account ID cannot be changed: a different ID is a different billing account, so remove this one, add the other, and assign it the keys in the same save. ' +
-        'To move a key, remove it from one billing account and assign it to the other before saving, then enter a new AI Studio reading for both: the spend counted on the key moves with it.',
+        'To move a key, remove it from one billing account and assign it to the other before saving, then enter a new AI Studio reading for both: a reading entered before a billing account’s keys changed is not used.',
       sameOrganization: 'the same billing account ID',
       removeNote: ' Assign its keys to another billing account before saving to keep counting them. ' + KEY_LEFT_UNASSIGNED,
       orgsUnreadable: file => 'Quota Cache cannot read its Google organizations file, so no billing account is listed, no key is counted, and editing them here is unavailable. Fix the file’s owner or permissions, or move ' +
@@ -1100,7 +1104,8 @@
       creditsLabel: 'Google Cloud credits by billing account',
       creditsFormLabel: 'Monthly credits, grant dates and AI Studio readings',
       readingNoun: 'AI Studio reading', aReading: 'an AI Studio reading', readingLeft: 'Left in AI Studio',
-      readingHelp: 'From AI Studio → Billing: the promotional credit it says is left. Google’s credit carries over from month to month, so the estimate starts from a reading and adds each grant after it.',
+      readingHelp: 'From AI Studio → Billing: the promotional credit it says is left. Google’s credit carries over from month to month, so the estimate starts from a reading and adds each grant after it. ' +
+        'Enter US dollars: on a billing account in another currency, add up each grant’s Percentage remaining in Cloud console → Billing → Credits times its US dollar amount (one untouched $100 grant is $100.00).',
       refillDay: 'Today is a grant day. If AI Studio does not show today’s grant yet, enter the reading once it does.',
       words: Object.freeze({amount: 'Enter the amount AI Studio shows, like 143.20.', empty: 'Enter the amount AI Studio shows.', stacking: true}),
       otherOrganization: 'for another billing account; not used',
@@ -2209,6 +2214,9 @@
       case 'beforeRefill': return 'on ' + utcDay(at) + ', before the last refill; not used';
       case 'otherOrganization': return p.otherOrganization;
       case 'tooOld': return p.tooOld;
+      // Google's only: the keys its spend is counted from are no longer the
+      // ones the reading was entered with.
+      case 'credentialsChanged': return 'on ' + utcDay(at) + ', entered before its keys changed; not used';
       case 'future': return 'dated in the future; not used';
       default: return 'on ' + utcDay(at) + '; not used';
     }
@@ -2331,10 +2339,14 @@
       })),
       total);
     const pricedOn = doc.pricing && /^\d{4}-\d{2}-\d{2}$/.test(doc.pricing.asOf) ? utcDay(dateEpoch(doc.pricing.asOf)) : doc.pricing ? doc.pricing.asOf : '';
+    // The accounts OpenAI's cost report covers, which the foot names when
+    // there are others.
+    const covered = accounts.filter(account => costReportText(account.costReport) !== null);
+    const covers = covered.length < accounts.length ? covered.map(creditName).join(', ') : '';
     settle(section, [head, ...alerts, h('div', {class: 'card'}, h('div', {id: credits.key + '-table', class: 'table-wrap', tabindex: '0', role: 'region', 'aria-label': p.creditsLabel}, table), orphanLines, heldLines,
       h('div', {class: 'card-foot'}, h('p', null, p.creditsFootIntro +
         (accounts.some(account => account.monthlyCreditSource === 'dashboard' || account.renewsSource === 'dashboard') ? '● marks a value entered here. ' : '') +
-        p.creditsFoot(pricedOn, costReportThrough(accounts)))))]);
+        p.creditsFoot(pricedOn, costReportThrough(accounts), covers))))]);
   }
   // One line per held value, with nothing to press: clearing one could delete
   // values an organization in the unreadable file still uses.

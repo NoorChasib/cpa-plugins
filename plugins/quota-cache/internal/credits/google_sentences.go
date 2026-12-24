@@ -71,6 +71,8 @@ func googleReadingUnusedSentenceOf(reason string) string {
 		return "Your AI Studio reading is over 40 days old, older than the meter keeps, so it is not used."
 	case client.CreditReadingFuture:
 		return "Your AI Studio reading is dated in the future, so it is not used."
+	case client.CreditReadingCredentialsChanged:
+		return "This billing account's keys changed after your AI Studio reading, so it is not used. Enter a new one."
 	}
 	return "Your AI Studio reading is not used."
 }

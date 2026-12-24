@@ -635,6 +635,72 @@ func namesAnotherProvider(sentence string) bool {
 	return false
 }
 
+// A reading taken before a billing account's keys changed is not used: its
+// baseline is the old keys' spend, and what the account counts now is the new
+// keys'. $70.00 is read with $30.00 already spent that day on one of two keys,
+// that key is taken off an hour later, and the other spends $12.00 the next
+// day: rolled forward, the $30.00 would hide the $12.00. A rename keeps the
+// reading, and a reading entered after the change counts.
+func TestAReadingBeforeItsKeysChangedIsNotUsed(t *testing.T) {
+	kept, taken := googleCredential, "a213c14d9f327e2e"
+	id := client.GoogleCreditAccount(googleBilling)
+	dir := t.TempDir()
+	list := settings.OpenOrganizationsFor(settings.Google, filepath.Join(dir, "snapshot.json"))
+	values := settings.OpenFor(settings.Google, filepath.Join(dir, "snapshot.json"))
+	meterAt := func(flushed string, keptDays ...client.MeterBucket) *client.APIMeter {
+		thirty := client.MeterUsage{Model: "gemini-3.6-flash", Requests: 1, Input: 40_000_000}
+		return meterOf(instant(t, flushed), map[string]client.MeterOrganization{
+			kept: {Since: instant(t, "2026-10-01T00:00:00Z"), LastSeenAt: ptrAt(t, "2026-10-07T09:00:00Z"), Days: keptDays},
+			taken: {Since: instant(t, "2026-10-01T00:00:00Z"), LastSeenAt: ptrAt(t, "2026-10-07T09:00:00Z"),
+				Days: []client.MeterBucket{bucket(t, "2026-10-07T00:00:00Z", thirty)}, Hours: []client.MeterBucket{bucket(t, "2026-10-07T09:00:00Z", thirty)}},
+		})
+	}
+	change := func(when string, ops ...settings.OrganizationOp) {
+		t.Helper()
+		if _, err := list.Apply(settings.OrganizationsBatch{BaseRevision: settings.RevisionText(list.Current().Revision), Ops: ops}, instant(t, when)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(amount, when string, meter *client.APIMeter) {
+		t.Helper()
+		monthly, renews := "100", "2026-09-20"
+		item := settings.APICreditItem{ID: id, BaseRevision: settings.RevisionText(values.Current().APICredits[id].Rev), MonthlyUSD: &monthly, Renews: &renews,
+			Reading: &settings.ReadingInput{RemainingUSD: amount, At: when}, OrganizationID: googleBilling, Credentials: list.Current().Items[0].Credentials}
+		if _, err := values.Apply(settings.Batch{Kind: settings.KindGoogleCloudCredits, APICredits: []settings.APICreditItem{item}}, meter, instant(t, when)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	account := func(now string, meter *client.APIMeter) client.CreditAccount {
+		o := list.Current().Items[0]
+		return Compute(Input{Provider: Google, Now: instant(t, now), Meter: meter, Settings: values.Current(), SettingsState: client.CreditSettingsOK,
+			Items: []Item{{ID: id, Credit: &client.APICredit{Label: o.Label, OrganizationID: o.OrganizationID}, Credentials: o.Credentials, CredentialsChangedAt: o.CredentialsChangedAt}}}).APICredits.Accounts[0]
+	}
+
+	change("2026-10-06T09:00:00Z", settings.OrganizationOp{Op: settings.OpAdd, Label: "Ultra", OrganizationID: googleBilling, Credentials: []string{kept, taken}})
+	read("70.00", "2026-10-07T12:00:00Z", meterAt("2026-10-07T12:00:00Z"))
+	change("2026-10-07T12:30:00Z", settings.OrganizationOp{Op: settings.OpRename, ID: id, Label: "Ultra 20x"})
+	if got := account("2026-10-07T12:40:00Z", meterAt("2026-10-07T12:39:00Z")); got.LeftText != "$70.00" || got.Settings.ReadingUnusedReason != "" || got.State != client.CreditStateOK {
+		t.Fatalf("after a rename: %s", jsonOf(t, got))
+	}
+
+	change("2026-10-07T13:00:00Z", settings.OrganizationOp{Op: settings.OpCredentials, ID: id, Credentials: []string{kept}})
+	twelve := bucket(t, "2026-10-08T00:00:00Z", client.MeterUsage{Model: "gemini-3.6-flash", Requests: 1, Input: 16_000_000})
+	got := account("2026-10-08T15:00:00Z", meterAt("2026-10-08T14:59:00Z", twelve))
+	if got.LeftText != "" || got.HasEstimate || got.State != client.CreditStateNeedsSettings || got.Settings.ReadingUnusedReason != client.CreditReadingCredentialsChanged ||
+		got.Settings.Reading == nil || !slices.Equal(got.DataIssues, []string{client.CreditIssueNeedsReading, client.CreditIssueReadingUnused}) {
+		t.Errorf("after the change: %s", jsonOf(t, got))
+	}
+	if sentence := googleReadingUnusedSentenceOf(got.Settings.ReadingUnusedReason); sentence != "This billing account's keys changed after your AI Studio reading, so it is not used. Enter a new one." {
+		t.Errorf("the sentence %q", sentence)
+	}
+
+	read("58.00", "2026-10-08T15:00:00Z", meterAt("2026-10-08T15:00:00Z", twelve))
+	if got := account("2026-10-09T09:00:00Z", meterAt("2026-10-09T08:59:00Z", twelve, bucket(t, "2026-10-09T00:00:00Z", client.MeterUsage{Model: "gemini-3.6-flash", Requests: 1, Input: 4_000_000}))); got.State != client.CreditStateOK ||
+		got.Settings.ReadingUnusedReason != "" || got.LeftText != "$43.00" {
+		t.Errorf("a new reading: %s", jsonOf(t, got))
+	}
+}
+
 // googleNeverIssues are the issues a Google account never has: no Google
 // refusal spends the credit or comes from a Claude Code-based client, the
 // Google meter never leaves a failure unattributed, a reading is never above
@@ -658,7 +724,7 @@ func TestGoogleSentencesNameAIStudio(t *testing.T) {
 			continue
 		}
 		for _, basis := range []string{"", client.CreditBasisReading} {
-			for _, unused := range []string{"", client.CreditReadingOtherOrganization, client.CreditReadingTooOld, client.CreditReadingFuture} {
+			for _, unused := range []string{"", client.CreditReadingOtherOrganization, client.CreditReadingTooOld, client.CreditReadingFuture, client.CreditReadingCredentialsChanged} {
 				for _, flags := range [][]string{nil, {client.CreditIssueNeedsRefillDate}, {client.CreditIssueNeedsReading}, {client.CreditIssueNeedsRefillDate, client.CreditIssueNeedsReading}} {
 					a := &creditAccount{provider: Google, issues: map[string]bool{}, unused: unused}
 					for _, flag := range flags {
@@ -806,7 +872,7 @@ func TestStackingNextGrantFractionStaysOnTheBar(t *testing.T) {
 func TestGoogleDocumentNamesItsProvider(t *testing.T) {
 	d := Compute(googleInputOf(t)).APICredits
 	if d.Provider != client.ProviderGoogleCloud || d.Title != "Google Cloud Credit" || d.Currency != "USD" || d.GrantModel != client.CreditGrantModelStacking ||
-		d.Pricing != (client.CreditPricing{AsOf: "2026-12-18", Source: "https://ai.google.dev/gemini-api/docs/pricing", CacheWrites: "5m"}) {
+		d.Pricing != (client.CreditPricing{AsOf: "2026-12-24", Source: "https://ai.google.dev/gemini-api/docs/pricing", CacheWrites: "5m"}) {
 		t.Errorf("document: %q %q %q %+v", d.Provider, d.Title, d.GrantModel, d.Pricing)
 	}
 	if raw := jsonOf(t, d); !strings.HasPrefix(raw, `{"provider":"google-cloud","title":`) || !strings.Contains(raw, `"grantModel":"stacking","meter":`) {
