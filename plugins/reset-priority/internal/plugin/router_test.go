@@ -33,16 +33,20 @@ var routingAt = time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
 // alpha is out with $20.00 of its estimate left, and charlie is out at $0.00.
 // Their keys are …0a to …0d, all proven; …0e is foreign and …10 unmapped.
 // "openai-credits" and "openai-meter" are the OpenAI API credit state and
-// meter of Quota Cache's degraded-states fixture, files the router must never
-// read.
+// meter of Quota Cache's degraded-states fixture, and "google-credits",
+// "google-meter" and "google-settings" its Google Cloud credit state, meter
+// and saved values, files the router must never read.
 func quotaCacheFixture(t *testing.T, name string) []byte {
 	t.Helper()
 	dir := filepath.Join("..", "..", "..", "quota-cache", "internal", "credits", "testdata")
 	path := map[string]string{
-		"credits":        filepath.Join(dir, "golden", "api-credits-routing.credits.json"),
-		"meter":          filepath.Join(dir, "snapshots", "api-credits-routing.meter.json"),
-		"openai-credits": filepath.Join(dir, "golden", "degraded-states.openai-credits.json"),
-		"openai-meter":   filepath.Join(dir, "snapshots", "degraded-states.openai-meter.json"),
+		"credits":         filepath.Join(dir, "golden", "api-credits-routing.credits.json"),
+		"meter":           filepath.Join(dir, "snapshots", "api-credits-routing.meter.json"),
+		"openai-credits":  filepath.Join(dir, "golden", "degraded-states.openai-credits.json"),
+		"openai-meter":    filepath.Join(dir, "snapshots", "degraded-states.openai-meter.json"),
+		"google-credits":  filepath.Join(dir, "golden", "degraded-states.google-credits.json"),
+		"google-meter":    filepath.Join(dir, "snapshots", "degraded-states.google-meter.json"),
+		"google-settings": filepath.Join(dir, "settings", "degraded-states.google-settings.json"),
 	}[name]
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -505,6 +509,37 @@ func TestOpenAICreditFilesLeaveTheTableIdentical(t *testing.T) {
 	for _, o := range got.Orgs {
 		if strings.HasPrefix(o.ID, qc.OpenAICreditAccountPrefix) {
 			t.Errorf("the table lists OpenAI account %s (%s)", o.ID, o.Label)
+		}
+	}
+}
+
+// Quota Cache 0.10.0 keeps the Google Cloud credit in files of its own beside
+// the snapshot too, and the router reads none of them: the credit is shown by
+// Quota Glance and never routed. A router that finds a Google credit state
+// published at the same moment, its meter and its saved values beside the
+// Claude ones shows exactly the status of one that finds only the Claude
+// ones, with no Google account among its organizations.
+func TestGoogleCreditFilesLeaveTheTableIdentical(t *testing.T) {
+	claude := newRoutingRig(t, "route-api-credits: true\n")
+	both := newRoutingRig(t, "route-api-credits: true\n")
+	state := decodeObject(t, quotaCacheFixture(t, "google-credits"))
+	state["computed_at"] = routingAt.Format(time.RFC3339)
+	both.write(t, qc.GoogleCreditsPath(both.path), state)
+	both.write(t, qc.GoogleMeterPath(both.path), quotaCacheFixture(t, "google-meter"))
+	both.write(t, qc.GoogleSettingsPath(both.path), quotaCacheFixture(t, "google-settings"))
+	claude.clk.Advance(routerEvery)
+	both.clk.Advance(routerEvery)
+
+	want, got := claude.status(t), both.status(t)
+	if !want.Active || len(want.Orgs) != 4 {
+		t.Fatalf("the Claude files alone do not route, so there is nothing to compare: %+v", want)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("beside Quota Cache's Google files the router is %+v; want %+v", got, want)
+	}
+	for _, o := range got.Orgs {
+		if strings.HasPrefix(o.ID, qc.GoogleCreditAccountPrefix) {
+			t.Errorf("the table lists Google account %s (%s)", o.ID, o.Label)
 		}
 	}
 }

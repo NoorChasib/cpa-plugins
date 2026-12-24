@@ -152,6 +152,7 @@ def editor_state():
             'renewal_orphans': [orphan_renewal], 'api_credit_orphans': [], 'held_api_credits': [],
             'organizations': {'available': True, 'reason': '', 'revision': '4', 'max_items': 16, 'max_ops': 16, 'items': organizations}},
         **openai_state(),
+        **google_state(),
     }
 # The OpenAI API credit's part of the editor's status, as Quota Cache 0.6.0
 # publishes it: one OpenAI organization listed and counted, and one its meter
@@ -193,6 +194,56 @@ def openai_state():
                 'hours': [{'start': iso(this_hour), 'usage': [{'model': 'gpt-6-sol', 'tier': 'flex', 'requests': 30, 'input': 9000, 'output': 900}]}]}},
             'unlinked': [{'organization_id': OPENAI_SEEN, 'first_seen_at': iso(now - timedelta(days=1)), 'last_seen_at': iso(seen_at), 'requests': 7}],
             'auths': {'fedcba9876543210': {'organization_id': OPENAI_LISTED, 'seen_at': iso(now - timedelta(minutes=5))}}, 'auth_ids': {}},
+    }
+# The Google Cloud credit's part of the editor's status, as Quota Cache 0.10.0
+# publishes it: two Cloud Billing accounts listed, Ultra 20x counted with one
+# key and Pro waiting for an AI Studio reading with none, and one key its
+# meter saw in traffic that neither lists, which the Google billing accounts
+# card offers to assign. The billing account IDs and keys are placeholders;
+# a key is CPA's auth index, and an account is gcb- and 12 hex digits of the
+# SHA-256 of the billing account ID.
+GOOGLE_ULTRA, GOOGLE_PRO = '010101-F0FFF0-10XX01', '0A1B2C-3D4E5F-6A7B8C'
+GOOGLE_KEY, GOOGLE_SEEN = '3a2459eb8a461103', 'c0ffee00000000ff'
+short_key = lambda key: key[:4] + '…' + key[-4:]
+gcb_account = lambda billing: 'gcb-' + hashlib.sha256(billing.strip().upper().encode()).hexdigest()[:12]
+def google_account(order, label, billing, state_, **values):
+    return dict(account(order, label, billing, state_, **values), id=gcb_account(billing))
+def google_state():
+    reading_at = epoch(now - timedelta(days=6))
+    ultra = google_account(0, 'Ultra 20x', GOOGLE_ULTRA, 'ok', monthly='100', renews='2026-08-20', revision='6', used='$18.20', left='$714.55', credit='$100.00', remaining=98,
+                           reading={'remainingUsd': '640.25', 'atEpoch': reading_at, 'enteredAtEpoch': reading_at})
+    ultra.update(available=732.75, availableText='$732.75')
+    pro = google_account(1, 'Pro', GOOGLE_PRO, 'needsSettings', monthly='10', renews='2026-08-28', revision='3', estimate=False, issues=['needsReading'], credit='$10.00', used='',
+                         issue="Enter an AI Studio reading of the credit left. Google's credit carries over from month to month, so it cannot be worked out from the monthly credit alone.")
+    seen_at = now - timedelta(minutes=12)
+    return {
+        'google_credits': {'schema': 1, 'quota_cache_version': '0.10.0', 'computed_at': iso(now), 'valid_until': None,
+            'inputs': {'snapshot_written_at': iso(now), 'meter_flushed_at': iso(now - timedelta(minutes=2)), 'meter_error': '', 'settings_revision': '6'},
+            'settings': {'state': 'ok', 'editable': True, 'revision': '6'},
+            'api_credits': {'provider': 'google-cloud', 'title': 'Google Cloud Credit', 'currency': 'USD',
+                'pricing': {'asOf': '2026-12-18', 'source': 'https://ai.google.dev/gemini-api/docs/pricing', 'cacheWrites': '5m'}, 'grantModel': 'stacking',
+                'meter': None, 'editing': {'available': True, 'reason': ''},
+                'pool': {'hasEstimate': True, 'lowerBound': False, 'monthlyCredit': 0, 'monthlyCreditText': '$100.00', 'available': 732.75, 'availableText': '$732.75',
+                    'used': 0, 'usedText': '$18.20', 'left': 0, 'leftText': '$714.55', 'overage': 0, 'overageText': '$0.00', 'remainingFraction': .98, 'remainingPercent': 98, 'level': 'ok',
+                    'nextRefill': {'accountIds': [ultra['id']], 'refillAtEpoch': ultra['renewsAtEpoch'], 'refillInSeconds': 0, 'gain': 100, 'gainText': '$100.00', 'gainFraction': .02, 'gainPercent': 2},
+                    'fullAtEpoch': None, 'fullInSeconds': None, 'accountCount': 2, 'countedCount': 1, 'missingCount': 1},
+                'accounts': [ultra, pro],
+                'unlinked': [{'organizationId': GOOGLE_SEEN, 'firstSeenEpoch': epoch(now - timedelta(days=1)), 'lastSeenEpoch': epoch(seen_at), 'requests': 4, 'reason': 'notConfigured'}],
+                'orphans': []},
+            'renewals': {}, 'organizations': {'state': 'ok', 'revision': '7', 'config_items_ignored': 0}},
+        'google_editor': {'available': True, 'reason': '', 'revision': '6', 'max_api_credit_items': 16, 'max_renewal_items': 0, 'max_batch_bytes': 4096,
+            'credentials': [], 'renewal_orphans': [], 'api_credit_orphans': [], 'held_api_credits': [],
+            'organizations': {'available': True, 'reason': '', 'revision': '7', 'max_items': 16, 'max_ops': 16,
+                'items': [{'id': ultra['id'], 'label': 'Ultra 20x', 'organization_id': GOOGLE_ULTRA, 'credentials': [GOOGLE_KEY]},
+                          {'id': pro['id'], 'label': 'Pro', 'organization_id': GOOGLE_PRO, 'credentials': []}]}},
+        'google_meter': {'schema': 1, 'since': iso(now - timedelta(days=3)), 'started_at': iso(now - timedelta(hours=2)), 'flushed_at': iso(now - timedelta(minutes=2)),
+            'restarts': 1, 'received': 60, 'counted': 40, 'rejected': 0,
+            'gaps': [{'from': iso(now - timedelta(hours=3)), 'to': iso(now - timedelta(hours=2)), 'reason': 'shutdown'}],
+            'organizations': {GOOGLE_KEY: {'since': iso(now - timedelta(days=3)), 'last_seen_at': iso(now - timedelta(minutes=5)), 'last_success_at': iso(now - timedelta(minutes=5)),
+                'days': [{'start': iso(midnight), 'usage': [{'model': 'gemini-3.8-flash', 'requests': 40, 'input': 9000, 'output': 900}]}],
+                'hours': [{'start': iso(this_hour), 'usage': [{'model': 'gemini-3.8-flash', 'requests': 40, 'input': 9000, 'output': 900}]}]}},
+            'unlinked': [{'organization_id': GOOGLE_SEEN, 'first_seen_at': iso(now - timedelta(days=1)), 'last_seen_at': iso(seen_at), 'requests': 4}],
+            'auths': {}, 'auth_ids': {}},
     }
 editor = editor_state()
 plans = {'5f2b8c41d09e7a36': 'max_20x', '0a1b2c3d4e5f6071': 'team'}
@@ -259,6 +310,37 @@ def saved(raw):
                                                   issue='Set the monthly credit and refill date.', issues=['needsCredit', 'needsRefillDate']))
             doc['unlinked'] = [u for u in doc['unlinked'] if u['organizationId'] != op['organizationId']]
         doc['pool']['accountCount'] = len(doc['accounts'])
+        organizations['revision'] = str(int(organizations['revision'] or '0') + 1)
+        return 200, {'ok': True, 'unchanged': False, 'revision': organizations['revision'], 'organizations': organizations['items']}
+    if body['kind'] == 'googleCloudCredits':
+        blocks = {}
+        for item in body['items']:
+            for found in editor['google_credits']['api_credits']['accounts']:
+                if found['id'] == item['id']:
+                    found['settings'].update(monthlyUsd=item['monthlyUsd'] or '', renews=item['renews'] or '', revision='7')
+                    if item['reading']:
+                        found['settings']['reading'] = {'remainingUsd': item['reading']['remainingUsd'], 'atEpoch': calendar.timegm(time.strptime(item['reading']['at'], '%Y-%m-%dT%H:%M:%SZ')), 'enteredAtEpoch': epoch(now)}
+                    blocks[item['id']] = found['settings']
+        return 200, {'ok': True, 'unchanged': False, 'revision': '7', 'settings': blocks}
+    if body['kind'] == 'googleOrganizations':
+        # Adds and credentials ops, as the plugin applies them: a billing
+        # account added is listed at once, and a key assigned is no longer
+        # seen unassigned.
+        organizations = editor['google_editor']['organizations']
+        if body['baseRevision'] != organizations['revision']:
+            return 409, {'error': 'conflict', 'revision': organizations['revision'], 'organizations': organizations['items']}
+        doc = (editor['google_credits'] or {}).get('api_credits')
+        for op in body['ops']:
+            if op['op'] == 'add':
+                organizations['items'].append({'id': gcb_account(op['organizationId']), 'label': op['label'], 'organization_id': op['organizationId'], 'credentials': sorted(op.get('credentials', []))})
+            elif op['op'] == 'credentials':
+                for item in organizations['items']:
+                    if item['id'] == op['id']: item['credentials'] = sorted(op['credentials'])
+        listed = {key for item in organizations['items'] for key in item['credentials']}
+        if doc:
+            doc['unlinked'] = [u for u in doc['unlinked'] if u['organizationId'] not in listed]
+        if 'google_meter' in editor:
+            editor['google_meter']['unlinked'] = [u for u in editor['google_meter']['unlinked'] if u['organization_id'] not in listed]
         organizations['revision'] = str(int(organizations['revision'] or '0') + 1)
         return 200, {'ok': True, 'unchanged': False, 'revision': organizations['revision'], 'organizations': organizations['items']}
     organizations = editor['editor']['organizations']
@@ -1178,6 +1260,8 @@ def editor_checks():
     assert browser('errors').get('errors', []) == [], 'the page threw'
     assert len(state['posts']) == 28 and all(p['auth'] == 'Bearer synthetic-sidebar-key' and p['type'] == 'application/json' for p in state['posts']), state['posts']
     openai_editor_checks(screenshot, audit)
+    google_editor_checks(screenshot, audit)
+    cost_report_checks(screenshot, audit)
 
 def openai_editor_checks(screenshot, audit):
     """The OpenAI API credit's cards and meter panel, against the editor status."""
@@ -1278,6 +1362,205 @@ def openai_editor_checks(screenshot, audit):
     press('#openai-organizations .edit-foot', 'Cancel')
     assert browser('errors').get('errors', []) == [], 'the page threw'
     assert len(state['posts']) == posts + 2 and all(p['auth'] == 'Bearer synthetic-sidebar-key' and p['type'] == 'application/json' for p in state['posts']), state['posts']
+
+def google_editor_checks(screenshot, audit):
+    """The Google Cloud credit's cards and meter panel, against the editor status."""
+    global editor
+    editor = editor_state()
+    browser('set', 'viewport', '1280', '900')
+    browser('set', 'media', 'light')
+    state.update(mode='editor', escaped=False, answers=[])
+    posts = len(state['posts'])
+    ultra, pro, seen = gcb_account(GOOGLE_ULTRA), gcb_account(GOOGLE_PRO), short_key(GOOGLE_SEEN)
+    refreshed()
+    # Both cards and the meter panel, after OpenAI's, in Google's words: each
+    # billing account with its keys, the key seen in traffic with Assign, and
+    # the stacking credit's left of available.
+    check("!document.querySelector('#google-billing-accounts').hidden && !document.querySelector('#google-cloud-credits').hidden && !document.querySelector('#google-meter-section').hidden")
+    check("(t => t.includes('2 Cloud Billing accounts · their Google Cloud credit is counted below') && t.includes('Billing account ID') && t.includes(%s) && t.includes(%s) && t.includes('None assigned') && t.includes('Seen in traffic') && t.includes(%s) && !t.includes('Console'))(%s)"
+          % (json.dumps(GOOGLE_ULTRA), json.dumps(short_key(GOOGLE_KEY)), json.dumps(seen + '·4 requests·last seen'), text_of('#google-billing-accounts')))
+    check("document.querySelector('#google-billing-accounts .seen span.num').title === %s" % json.dumps(GOOGLE_SEEN))
+    check("(t => t.includes('≈ $714.55 left of $732.75 available across 1 billing account · next grant Ultra 20x') && t.includes('adds $100.00') && t.includes('Next grant (UTC)') && t.includes('$18.20 of $732.75 available') && t.includes('AI Studio reading') && t.includes('Needs reading') && t.includes('Enter AI Studio reading') && t.includes('Gemini API’s list prices of Dec 18') && !t.includes('Console') && !t.includes('API Platform') && !t.includes('this cycle'))(%s)" % text_of('#google-cloud-credits'))
+    check("(t => t.includes('Records received') && t.includes('60') && t.includes('shutdown') && t.includes('Keys not assigned') && t.includes(%s) && t.includes('4 requests') && !t.includes('Foreign') && !t.includes('Unattributed'))(%s)" % (json.dumps(seen), text_of('#google-meter-section')))
+    check("document.querySelector('#google-meter-unlinked span.num').title === %s" % json.dumps(GOOGLE_SEEN))
+    screenshot('google-rest.png')
+    audit('google-rest')
+    # Quota Glance links to either Google card by its fragment.
+    browser('set', 'viewport', '1280', '600')
+    for section in ('google-billing-accounts', 'google-cloud-credits'):
+        browser('eval', "scrollTo(0, 0); history.replaceState(null, '', location.pathname + '#%s')" % section)
+        browser('reload')
+        check("!document.querySelector('#content').hidden && scrollY > 0 && document.querySelector('#%s').getBoundingClientRect().top < innerHeight / 2" % section)
+    browser('eval', "history.replaceState(null, '', location.pathname); scrollTo(0, 0)")
+    browser('set', 'viewport', '1280', '900')
+
+    # Assign, with two billing accounts listed, opens the card on where the
+    # key is assigned, with neither picked; picking Pro sends a credentials op
+    # with Pro's whole list.
+    press('#google-billing-accounts', 'Assign key ' + seen)
+    check("document.querySelector('#google-billing-accounts form') && document.activeElement === document.querySelector('#qc-gcb-org-seen-0-to') && document.activeElement.value === '' && %s.includes('no changes')" % text_of('#google-billing-accounts .edit-foot'))
+    browser('select', '#qc-gcb-org-seen-0-to', pro)
+    check("document.querySelector('#qc-gcb-org-seen-0-to').value === %s && document.activeElement === document.querySelector('#qc-gcb-org-seen-0-to') && %s.includes('1 change')" % (json.dumps(pro), text_of('#google-billing-accounts .edit-foot')))
+    check("(t => t.includes(%s) && t.includes('assigning'))(document.querySelector('#qc-gcb-org-1-label').closest('.org-edit').textContent)" % json.dumps(seen))
+    screenshot('google-assign.png')
+    audit('google-assign')
+    press('#google-billing-accounts', 'Save')
+    post = posted(posts + 1, 'the Google billing accounts save was not sent once')
+    assert post['body'] == {'kind': 'googleOrganizations', 'baseRevision': '7', 'ops': [{'op': 'credentials', 'id': pro, 'credentials': [GOOGLE_SEEN]}]}, post['body']
+    check("!document.querySelector('#google-billing-accounts form') && %s.includes('Saved 1 change. Google Cloud credits below lists them from the next view update.')" % text_of('#google-billing-accounts'))
+    check("(t => t.includes('Every key seen in traffic is assigned.') && t.includes(%s))(%s)" % (json.dumps(seen), text_of('#google-billing-accounts')))
+
+    # A key taken off its billing account, and the plugin's two refusals of
+    # keys, each said under the keys it was about.
+    state['answers'] = [(400, {'error': 'duplicate_credential', 'op': 0, 'field': 'credentials'}, {}),
+                        (400, {'error': 'invalid_credentials', 'op': 0, 'field': 'credentials'}, {})]
+    press('#google-billing-accounts', 'Edit billing accounts')
+    press('#google-billing-accounts', 'Remove key %s from Ultra 20x' % short_key(GOOGLE_KEY))
+    check("document.activeElement === document.querySelector('#qc-gcb-org-0-key-0-undo') && document.querySelector('#qc-gcb-org-0-label').closest('.org-edit').textContent.includes('taking off')")
+    press('#google-billing-accounts', 'Save')
+    post = posted(posts + 2, 'a save the plugin refused a key of was not sent once')
+    assert post['body'] == {'kind': 'googleOrganizations', 'baseRevision': '8', 'ops': [{'op': 'credentials', 'id': ultra, 'credentials': []}]}, post['body']
+    keys_of_ultra = "document.querySelector('#qc-gcb-org-0-label').closest('.org-edit').querySelector('.keys').textContent"
+    check("%s.includes('Not saved. Fix the marked field.') && %s.includes('A key belongs to one billing account at most')" % (text_of('#google-billing-accounts .edit-foot'), keys_of_ultra))
+    audit('google-refused')
+    press('#google-billing-accounts', 'Try again')
+    posted(posts + 3, 'trying again was not sent once')
+    check("%s.includes('Quota Cache refused these keys: each must be a CPA auth index of 16 lower-case hex digits')" % keys_of_ultra)
+    press('#google-billing-accounts .edit-foot', 'Cancel')
+    check("!document.querySelector('#google-billing-accounts form')")
+
+    # A key moved in one save: taken off Ultra 20x and assigned to Pro where
+    # it was taken off, which sends Ultra 20x's op before Pro's.
+    press('#google-billing-accounts', 'Edit billing accounts')
+    press('#google-billing-accounts', 'Remove key %s from Ultra 20x' % short_key(GOOGLE_KEY))
+    check("%s.includes(%s)" % (keys_of_ultra, json.dumps('A key saved on no billing account is not counted, and is listed under Seen in traffic again only after its next request through CPA.')))
+    browser('select', '#qc-gcb-org-0-key-0-to', pro)
+    check("document.querySelector('#qc-gcb-org-0-key-0-to').value === %s && (t => t.includes(%s) && t.includes('assigning'))(document.querySelector('#qc-gcb-org-1-label').closest('.org-edit').textContent) && %s.includes('2 changes') && !%s.includes('Seen in traffic again')"
+          % (json.dumps(pro), json.dumps(short_key(GOOGLE_KEY)), text_of('#google-billing-accounts .edit-foot'), keys_of_ultra))
+    audit('google-move')
+    press('#google-billing-accounts', 'Save')
+    post = posted(posts + 4, 'the move was not sent once')
+    assert post['body'] == {'kind': 'googleOrganizations', 'baseRevision': '8', 'ops': [{'op': 'credentials', 'id': ultra, 'credentials': []}, {'op': 'credentials', 'id': pro, 'credentials': [GOOGLE_KEY, GOOGLE_SEEN]}]}, post['body']
+    check("!document.querySelector('#google-billing-accounts form') && %s.includes('Saved 2 changes. Google Cloud credits below lists them from the next view update.')" % text_of('#google-billing-accounts'))
+
+    # Pro's AI Studio reading, from its row's link, saved on the Google Cloud
+    # credits card with the credit and grant date it keeps.
+    press('#google-cloud-credits', 'Enter AI Studio reading for Pro')
+    check("document.activeElement === document.querySelector('#qc-gcb-credit-1-amount')")
+    check("(t => t.includes('Left in AI Studio') && t.includes('From AI Studio → Billing: the promotional credit it says is left.') && t.includes('Grant date, UTC') && !t.includes('Console'))(%s)" % text_of('#google-cloud-credits'))
+    browser('fill', '#qc-gcb-credit-1-amount', '9.50')
+    screenshot('google-credits.png')
+    audit('google-credits')
+    press('#google-cloud-credits', 'Save')
+    post = posted(posts + 5, 'the Google Cloud credit save was not sent once')
+    item = post['body']['items'][0]
+    assert post['body']['kind'] == 'googleCloudCredits' and len(post['body']['items']) == 1, post['body']
+    assert (item['id'], item['baseRevision'], item['monthlyUsd'], item['renews'], item['reading']['remainingUsd']) == (pro, '3', '10', '2026-08-28', '9.50'), item
+    check("!document.querySelector('#google-cloud-credits form') && %s.includes('Quota Glance 0.15.0 or newer shows them from its next read of the cache.')" % text_of('#google-cloud-credits'))
+    # What to enter is said under a row's field while it has no value yet.
+    editor['google_credits']['api_credits']['accounts'][1]['settings'].update(monthlyUsd='', renews='')
+    refreshed()
+    press('#google-cloud-credits', 'Edit credits and dates')
+    check("(t => t.includes('Ultra 20x $100, Ultra 5x $40, Pro $10.') && t.includes('The monthly anniversary of your first claim, shown in AI Studio Billing'))(%s + %s)" % (text_of('#qc-gcb-credit-1-monthly-caps'), text_of('#qc-gcb-credit-1-refill-caps')))
+    check("!%s.includes('Ultra 20x $100')" % text_of('#qc-gcb-credit-0-monthly-caps'))
+    press('#google-cloud-credits .edit-foot', 'Cancel')
+
+    # Watching: no billing account listed and nothing published, so the credit
+    # card waits, and the key seen is offered for a new billing account,
+    # which opens with the key on its add row and nothing marked to fix.
+    editor = editor_state()
+    editor['google_credits'] = None
+    editor['google_editor']['organizations'].update(items=[], revision='')
+    refreshed()
+    check("document.querySelector('#google-cloud-credits').hidden && (t => t.includes('No Google billing accounts yet. Add the Cloud Billing account') && t.includes('Seen in traffic') && t.includes(%s) && t.includes('Add billing account'))(%s)"
+          % (json.dumps(seen), text_of('#google-billing-accounts')))
+    screenshot('google-watching.png')
+    audit('google-watching')
+    press('#google-billing-accounts', 'Add billing account for key ' + seen)
+    check("document.querySelector('#google-billing-accounts form') && document.activeElement === document.querySelector('#qc-gcb-org-add-label') && document.querySelector('#qc-gcb-org-add-label').getAttribute('aria-invalid') !== 'true' && document.querySelector('#qc-gcb-org-add-id').getAttribute('aria-invalid') !== 'true'")
+    check("(t => t.includes(%s) && t.includes('assigning'))(document.querySelector('#google-billing-accounts .org-add').textContent) && %s.includes('My Billing Accounts')" % (json.dumps(seen), text_of('#qc-gcb-org-add-id-caps')))
+    browser('fill', '#qc-gcb-org-add-label', 'Ultra 20x')
+    browser('fill', '#qc-gcb-org-add-id', 'billingAccounts/010101-F0FFF0-10XX01')
+    check("%s.includes('Enter the billing account ID as the Google Cloud console shows it') && document.querySelector('#google-billing-accounts button.save').disabled" % text_of('#qc-gcb-org-add-id-caps'))
+    browser('fill', '#qc-gcb-org-add-id', '010101-f0fff0-10xx01')
+    check("%s.includes('Will be saved as 010101-F0FFF0-10XX01') && %s.includes('2 changes')" % (text_of('#qc-gcb-org-add-id-caps'), text_of('#google-billing-accounts .edit-foot')))
+    screenshot('google-add.png')
+    audit('google-add')
+    press('#google-billing-accounts', 'Save')
+    post = posted(posts + 6, 'the new billing account was not sent once')
+    assert post['body'] == {'kind': 'googleOrganizations', 'baseRevision': '', 'ops': [{'op': 'add', 'label': 'Ultra 20x', 'organizationId': GOOGLE_ULTRA, 'credentials': [GOOGLE_SEEN]}]}, post['body']
+    check("!document.querySelector('#google-billing-accounts form') && %s.includes('Saved 2 changes. Google Cloud credits below lists them from the next view update.')" % text_of('#google-billing-accounts'))
+    # Nothing seen yet: no meter file.
+    del editor['google_meter']
+    editor['google_editor']['organizations'].update(items=[], revision='')
+    refreshed()
+    check("document.querySelector('#google-meter-section').hidden && %s.includes('Nothing seen yet.')" % text_of('#google-billing-accounts'))
+
+    # Dark and narrow.
+    editor = editor_state()
+    refreshed()
+    browser('set', 'media', 'dark')
+    screenshot('google-dark.png')
+    audit('google-dark')
+    browser('set', 'viewport', '390', '844')
+    check('document.documentElement.scrollWidth <= innerWidth')
+    browser('eval', "document.querySelector('#google-billing-accounts').scrollIntoView()")
+    screenshot('google-mobile.png')
+    press('#google-billing-accounts', 'Assign key ' + seen)
+    check('document.documentElement.scrollWidth <= innerWidth')
+    screenshot('google-mobile-edit.png')
+    press('#google-billing-accounts .edit-foot', 'Cancel')
+    assert browser('errors').get('errors', []) == [], 'the page threw'
+    assert len(state['posts']) == posts + 6 and all(p['auth'] == 'Bearer synthetic-sidebar-key' and p['type'] == 'application/json' for p in state['posts']), state['posts']
+
+def cost_report_checks(screenshot, audit):
+    """OpenAI's cost report on the OpenAI API meter panel and the OpenAI API credits card."""
+    global editor
+    editor = editor_state()
+    browser('set', 'viewport', '1280', '900')
+    browser('set', 'media', 'light')
+    state.update(mode='editor', escaped=False, answers=[])
+    refreshed()
+    # Without openai-admin-key the OpenAI credit state carries no report.
+    check("document.querySelector('#openai-costs').hidden && !%s.includes('cost report')" % text_of('#openai-api-credits'))
+    # A report read nine minutes ago, through the day before yesterday, for
+    # the listed organization, which covers Pro's last few days.
+    doc = editor['openai_credits']['api_credits']
+    through = midnight - timedelta(days=1)
+    doc['costReport'] = {'fetchedAtEpoch': epoch(now - timedelta(minutes=9)), 'organization': OPENAI_LISTED, 'projects': [], 'throughEpoch': epoch(through),
+                         'lastError': '', 'lastAttemptEpoch': epoch(now - timedelta(minutes=9))}
+    doc['accounts'][0]['costReport'] = {'fromEpoch': epoch(midnight - timedelta(days=5)), 'throughEpoch': epoch(through), 'spent': 12.34, 'spentText': '$12.34',
+                                        'metered': 11.9, 'meteredText': '$11.90', 'matchedBy': 'header'}
+    refreshed()
+    check("!document.querySelector('#openai-costs').hidden && (t => t.includes('OpenAI’s cost report') && t.includes('Settled through (UTC)' + %s) && t.includes('Organization in the report' + %s) && t.includes('Used forPro (named by the report)') && t.includes('ProjectsThe whole organization') && t.includes('Last errorNone'))(%s)"
+          % (json.dumps((through - timedelta(days=1)).strftime('%Y-%m-%d')), json.dumps(OPENAI_LISTED), text_of('#openai-costs')))
+    check("%s.includes(' (UTC) from OpenAI’s cost report: $12.34, where the meter had $11.90; metered since')" % text_of('#openai-api-credits'))
+    screenshot('cost-report.png')
+    audit('cost-report')
+    # A failing poll of a report read for two projects that names an
+    # organization not listed, with no day settled: no account uses it, and
+    # each is told so (costsOtherOrganization), not that the poll fails,
+    # since the report is not theirs.
+    doc['costReport'].update(organization=OPENAI_SEEN, projects=['proj_smoke', 'proj_other'], throughEpoch=None, lastError='quota fetch failed')
+    del doc['accounts'][0]['costReport']
+    doc['accounts'][0]['dataIssues'] = ['costsOtherOrganization']
+    refreshed()
+    check("(t => t.includes('No day settled yet') && t.includes('Organization in the report' + %s) && t.includes('Used forNone: the report names an organization not listed, or none while several are') && t.includes('proj_smoke, proj_other') && t.includes('Last errorquota fetch failed'))(%s)"
+          % (json.dumps(OPENAI_SEEN), text_of('#openai-costs')))
+    check("!%s.includes('from OpenAI’s cost report')" % text_of('#openai-api-credits'))
+    audit('cost-report-failing')
+    # The same report naming no organization, with Pro the only one listed:
+    # it is Pro's (matched as the only one), and its poll's failure is
+    # Pro's (costsFailing), but no day of it is settled, so Pro uses none yet.
+    doc['costReport'].update(organization='')
+    doc['accounts'][0]['dataIssues'] = ['costsFailing']
+    refreshed()
+    check("(t => t.includes('Organization in the reportNot named') && t.includes('Used forNot yet: no settled day falls in a listed organization’s window') && !t.includes('No organization'))(%s)" % text_of('#openai-costs'))
+    # A key configured whose report was never read: nothing to use yet.
+    doc['costReport'].update(fetchedAtEpoch=None, projects=[])
+    refreshed()
+    check("(t => t.includes('Used forNot yet: no report read yet') && t.includes('Last errorquota fetch failed'))(%s)" % text_of('#openai-costs'))
+    assert browser('errors').get('errors', []) == [], 'the page threw'
 
 try:
     if args.serve_only:
@@ -1479,7 +1762,7 @@ try:
     check("!document.querySelector('#content').hidden && document.querySelector('#error').hidden")
     editor_checks()
     assert state['keyless'] == 0, 'the page sent a management request without a key'
-    print('PASS: native sidebar, strict session reading, no keyless requests, refusal and lockout stop with a persistent record (kept per CPA prefix, and in the tab when the origin storage is full), no automatic retry after a request gets no answer, provider filters, Claude API credits, cooldown/history, empty/error states, safe text rendering, light/dark/mobile, cache-only view refresh; editor: organizations, API credits, renewal dates, saves only from a press with the remembered key, no retry after a refusal or a lost answer, conflicts (organizations across a newer status too), fields judged by the page and never blocked by the browser, a field Quota Cache refused marked on the field and read with it, focus on opening every card, keyboard focus never hidden under a pinned foot, caption links kept while focus moves and the window takes focus again, escaped strings; OpenAI API credit: both cards and the meter panel, Seen in traffic with Add, watching with none listed, its two saves')
+    print('PASS: native sidebar, strict session reading, no keyless requests, refusal and lockout stop with a persistent record (kept per CPA prefix, and in the tab when the origin storage is full), no automatic retry after a request gets no answer, provider filters, Claude API credits, cooldown/history, empty/error states, safe text rendering, light/dark/mobile, cache-only view refresh; editor: organizations, API credits, renewal dates, saves only from a press with the remembered key, no retry after a refusal or a lost answer, conflicts (organizations across a newer status too), fields judged by the page and never blocked by the browser, a field Quota Cache refused marked on the field and read with it, focus on opening every card, keyboard focus never hidden under a pinned foot, caption links kept while focus moves and the window takes focus again, escaped strings; OpenAI API credit: both cards and the meter panel, Seen in traffic with Add, watching with none listed, its two saves; Google Cloud credit: both cards and the meter panel, each billing account with its keys, a key seen in traffic assigned to a listed billing account or a new one, a key taken off, a key moved to another billing account in one save, the plugin\'s two refusals of keys said under them, an AI Studio reading, the stacking credit\'s left of available; OpenAI\'s cost report on the OpenAI API meter panel and credit card, settled, for an organization not listed, and not yet used')
 finally:
     if not args.serve_only:
         subprocess.run([binary,'--session',session,'close'],stdout=subprocess.DEVNULL,check=False,timeout=30)

@@ -46,11 +46,21 @@ def account_of(org):
 
 # A placeholder OpenAI API organization, named as OpenAI's responses name a
 # personal one, and its account id as quota-cache keys it: "oai-" and 12 hex
-# digits of the SHA-256 of the name. Nothing is ever sent to OpenAI.
+# digits of the SHA-256 of the name. The smoke sets no openai-admin-key, so
+# nothing is ever sent to OpenAI.
 OPENAI_ORG = 'user-SmokeSmokeSmokeSmokeSmok'
 
 def openai_account_of(org):
     return 'oai-' + hashlib.sha256(org.strip().encode()).hexdigest()[:12]
+
+# A placeholder Cloud Billing account, Google's own example ID, and its
+# account id as quota-cache keys it: "gcb-" and 12 hex digits of the SHA-256
+# of the ID, upper-cased. No key is assigned to it and nothing is ever sent
+# to Google.
+GOOGLE_BILLING = '010101-F0FFF0-10XX01'
+
+def google_account_of(billing):
+    return 'gcb-' + hashlib.sha256(billing.strip().upper().encode()).hexdigest()[:12]
 
 # Placeholder Claude credentials for the refresh leg. Their files carry no
 # token, so each poll fails before it makes a request: nothing reaches a
@@ -420,6 +430,61 @@ plugins:
             assert not list(data.glob('snapshot.openai-*.json')), sorted(path.name for path in data.glob('snapshot.openai-*.json'))
             api_credits = (published() or {}).get('api_credits')
             assert not api_credits or 'provider' not in api_credits, api_credits
+        # Quota Cache 0.10.0 also keeps the Google Cloud credit, in files of
+        # its own beside the snapshot, under the same rules as the OpenAI leg:
+        # only a loaded 0.10.0 or newer is asked, every save carries the key,
+        # and a refused key fails the run at once.
+        google = openai and tuple(map(int, records['quota-cache']['metadata']['version'].split('.'))) >= (0, 10, 0)
+        if google:
+            # The Google meter runs from the first configure, before any
+            # billing account is listed, and writes no file until it sees a
+            # Gemini API-key or Vertex credential: this roster has none, so
+            # there is no Google file at all yet.
+            assert 'quota-cache Google meter counting Gemini API-key traffic' in run('docker','logs',container)
+            assert not list(data.glob('snapshot.google-*.json')), sorted(path.name for path in data.glob('snapshot.google-*.json'))
+            status = get('plugins/quota-cache/status')
+            assert 'google_meter' not in status and status['google_credits'] is None, (status.get('google_meter'), status['google_credits'])
+            assert status['google_editor']['organizations']['items'] == [] and status['google_editor']['organizations']['revision'] == '', status['google_editor']
+            # The Claude and OpenAI files, which a Google save must not touch.
+            others = {name: (data/name).read_bytes() for name in ('snapshot.organizations.json', 'snapshot.openai-organizations.json')}
+            before = {name: accounts_of(json.loads((data/name).read_text())) for name in ('snapshot.credits.json', 'snapshot.openai-credits.json')}
+            # A billing account added on the page, its ID typed in lower case:
+            # the Google organizations file appears with it and no key, and
+            # the Google credit state is published before the answer.
+            code, answer = save({'kind': 'googleOrganizations', 'baseRevision': '',
+                                 'ops': [{'op': 'add', 'label': 'smoke-google', 'organizationId': GOOGLE_BILLING.lower()}]})
+            assert code not in (401, 403), f'the management key was refused ({code}); not retried'
+            gcb = google_account_of(GOOGLE_BILLING)
+            assert code == 200 and answer['ok'] and answer['organizations'] == [{'id': gcb, 'label': 'smoke-google', 'organization_id': GOOGLE_BILLING, 'credentials': []}], (code, answer)
+            organizations = json.loads((data/'snapshot.google-organizations.json').read_text())
+            assert [(o['label'], o['organization_id'], o['credentials']) for o in organizations['organizations']] == [('smoke-google', GOOGLE_BILLING, [])], organizations
+            def google_published():
+                path = data/'snapshot.google-credits.json'
+                state = json.loads(path.read_text()) if path.is_file() else None
+                return state if state and state.get('api_credits') else None
+            state = wait_until(google_published, 15, 'the Google credit state was not published')
+            assert (state['api_credits']['provider'], state['api_credits']['grantModel']) == ('google-cloud', 'stacking'), state['api_credits']
+            listed = accounts_of(state)
+            assert list(listed) == [gcb] and listed[gcb]['state'] == 'pending' and 'needsCredentials' in listed[gcb]['dataIssues'], listed
+            # A key that is not an auth index is refused with the op and
+            # field the page marks, and nothing changes.
+            code, refused = save({'kind': 'googleOrganizations', 'baseRevision': answer['revision'],
+                                  'ops': [{'op': 'credentials', 'id': gcb, 'credentials': ['not-an-auth-index']}]})
+            assert (code, refused) == (400, {'error': 'invalid_credentials', 'op': 0, 'field': 'credentials'}), (code, refused)
+            # No key is assigned and none was seen, so the meter still writes
+            # no file; the Claude and OpenAI files and states are as they were.
+            assert not (data/'snapshot.google-meter.json').exists(), 'the Google meter wrote a file with nothing seen'
+            for name, raw in others.items():
+                assert (data/name).read_bytes() == raw, f'a Google save changed {name}'
+            for name, accounts in before.items():
+                after = json.loads((data/name).read_text())
+                assert accounts_of(after).keys() == accounts.keys() and not [id for id in accounts_of(after) if id.startswith('gcb-')], (name, list(accounts_of(after)))
+            assert 'provider' not in published()['api_credits'] and json.loads((data/'snapshot.openai-credits.json').read_text())['api_credits']['provider'] == 'openai-api'
+            print(f'  google        the meter counting before any billing account and no Google file yet; one billing account added on the page '
+                  f'as {gcb} and published beside the snapshot; invalid_credentials as specified; Claude\'s and OpenAI\'s files and states unchanged')
+        else:
+            # A Quota Cache that does not keep it writes none of its files.
+            assert not list(data.glob('snapshot.google-*.json')), sorted(path.name for path in data.glob('snapshot.google-*.json'))
         # Quota Cache 0.2.0 refreshes every account after Quota Glance spends a
         # banked reset. Placeholder Claude credentials give it accounts to
         # poll: CPA picks the files up from its auth directory, and Quota
@@ -547,7 +612,7 @@ plugins:
         (ROOT/'dist').mkdir(exist_ok=True)
         (ROOT/'dist'/'quota-preview-evidence.json').write_text(json.dumps(evidence,indent=2)+'\n')
         evidence['api_meter'] = 'file, shutdown stop and gap verified' if metered else 'not configured'
-        print('PASS: pinned CPA v8.0.4 loads every native plugin; authenticated status routes, cache reads, default-volume SQLite/cache, restart' + (', the API meter file with its shutdown gap' if metered else '') + (', organizations, save route and published credit state' if publishing else '') + (', the OpenAI API credit\'s organizations and published state' if openai else '') + ' verified with an empty synthetic roster' + ('; the refresh after a banked reset with three tokenless placeholder credentials' if refreshing else ''))
+        print('PASS: pinned CPA v8.0.4 loads every native plugin; authenticated status routes, cache reads, default-volume SQLite/cache, restart' + (', the API meter file with its shutdown gap' if metered else '') + (', organizations, save route and published credit state' if publishing else '') + (', the OpenAI API credit\'s organizations and published state' if openai else '') + (', the Google Cloud credit\'s billing accounts and published state' if google else '') + ' verified with an empty synthetic roster' + ('; the refresh after a banked reset with three tokenless placeholder credentials' if refreshing else ''))
     except Exception:
         # This container uses only synthetic configuration and an empty auth directory.
         print(run('docker','logs',container)[-6000:])

@@ -63,6 +63,19 @@ func fixtureOpenAICredits(t *testing.T, name string) *qc.CreditState {
 	return state
 }
 
+// fixtureGoogleCredits is Quota Cache's published Google Cloud credit state
+// for a snapshot fixture: its committed golden output for the Google lane,
+// read where Quota Cache keeps it, as fixtureOpenAICredits reads the OpenAI
+// one. Only degraded-states has one, and nothing here reads the Google meter.
+func fixtureGoogleCredits(t *testing.T, name string) *qc.CreditState {
+	t.Helper()
+	state, err := qc.LoadCredits(filepath.Join(quotaCacheTestdata, "golden", name+".google-credits.json"))
+	if err != nil {
+		t.Fatalf("Quota Cache's Google credit state for %s: %v", name, err)
+	}
+	return state
+}
+
 // The credit states above are Quota Cache's output for its copies of these
 // fixtures, so each snapshot and meter here must be byte for byte its copy.
 func TestSnapshotFixturesMatchQuotaCache(t *testing.T) {
@@ -1063,6 +1076,7 @@ func buildDegraded(t *testing.T) Document {
 		BalanceWarnBelow: 5,
 		Credits:          fixtureCredits(t, "degraded-states"),
 		OpenAICredits:    fixtureOpenAICredits(t, "degraded-states"),
+		GoogleCredits:    fixtureGoogleCredits(t, "degraded-states"),
 	}, at(t, 0))
 }
 

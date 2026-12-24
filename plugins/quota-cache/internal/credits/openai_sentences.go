@@ -42,6 +42,16 @@ func openAISentenceOf(a *creditAccount, issue string) (string, bool) {
 		return openAIReadingUnusedSentenceOf(a.unused, out.Settings.Reading), true
 	case client.CreditIssueNoTraffic:
 		return "No traffic from this organization has reached CPA through an openai-compatibility entry since counting began.", true
+	case client.CreditIssueCostsFailing:
+		if v := a.costs; v != nil && v.report != nil && v.covers() {
+			return "Quota Cache could not read OpenAI's cost report at its last try, so spend after " + formatUTCDate(v.until.Add(-24*time.Hour)) + " is metered.", true
+		}
+		return "Quota Cache could not read OpenAI's cost report, so spend is metered.", true
+	case client.CreditIssueCostsOtherOrganization:
+		if v := a.costs; v != nil && v.report != nil && v.report.Organization == "" {
+			return "OpenAI's cost report does not say which organization it is for, and more than one is listed, so spend is metered.", true
+		}
+		return "OpenAI's cost report is for an organization not listed here, so spend is metered.", true
 	}
 	return "", false
 }

@@ -123,7 +123,7 @@ func TestStatusPageShowsClaudeAPICredits(t *testing.T) {
 		"'anthropic-api': 'Claude API credits'",
 		"'anthropic-api': 'CPA usage meter (no requests)'",
 		"item.api_credit.label",
-		"const noWeekly = ['openrouter', 'anthropic-api'];",
+		"const noWeekly = ['openrouter', 'openai-costs', 'anthropic-api'];",
 		"const label = credit ? 'Metered' :",
 		"const polled = all.filter(e => e.provider !== 'anthropic-api');",
 		"addCell(row, credit ? '—' :",
@@ -210,15 +210,156 @@ func TestStatusPageShowsOpenAIAPICredits(t *testing.T) {
 	}
 	editor := sidebarEditor
 	for _, rule := range []string{
-		"/^#(organizations|api-credits|renewals|openai-organizations|openai-api-credits)$/",
+		"/^#(organizations|api-credits|renewals|openai-organizations|openai-api-credits|google-billing-accounts|google-cloud-credits)$/",
 		"stateKey: 'openai_credits', editorKey: 'openai_editor', meterKey: 'openai_meter',",
 		"orgsSection: 'openai-organizations', orgsHeading: 'OpenAI organizations',",
 		"creditsSection: 'openai-api-credits', creditsHeading: 'OpenAI API credits',",
 		"const OPENAI_RULES = Object.freeze({kind: 'openaiOrganizations', normalize: normalizeOpenAIOrganization,",
 		"rules: OPENAI_RULES, creditsKind: 'openaiApiCredits',",
 		"const openaiLane = {p: PROVIDERS.openai, orgs: openaiOrgs, credits: openaiCredits};",
-		"const cards = [orgs, credits, renewals, openaiOrgs, openaiCredits];",
+		"const cards = [orgs, credits, renewals, openaiOrgs, openaiCredits, googleOrgs, googleCredits];",
 		"'Nothing seen yet.'",
+	} {
+		if !strings.Contains(editor, rule) {
+			t.Fatalf("the editor lost %q", rule)
+		}
+	}
+}
+
+// OpenAI's cost report, read with openai-admin-key, is shown on the OpenAI
+// API meter panel from the OpenAI credit document's costReport, and each
+// account's part of it on the OpenAI API credits card: printed as published,
+// never added up, and never read from the snapshot's openai_costs entry.
+func TestStatusPageShowsOpenAICostReport(t *testing.T) {
+	if !strings.Contains(sidebarHTML, `<div id="openai-costs" hidden><h3>OpenAI’s cost report</h3><dl id="openai-costs-detail" class="detail-grid"></dl></div>`) {
+		t.Fatal("the OpenAI API meter panel lost its cost report part")
+	}
+	// The part sits in the OpenAI API meter panel, before its gaps.
+	if panel := sidebarHTML[strings.Index(sidebarHTML, `id="openai-meter-section"`):strings.Index(sidebarHTML, `id="google-meter-section"`)]; strings.Index(panel, `id="openai-costs"`) < 0 || strings.Index(panel, `id="openai-costs"`) > strings.Index(panel, `id="openai-meter-gaps"`) {
+		t.Fatal("the cost report part is not in the OpenAI API meter panel, before its gaps")
+	}
+	script := sidebarApp
+	if !strings.Contains(script, "function costReportPart(s, now)") || !strings.Contains(script, "    $('openai-meter-unlinked-empty').hidden = unlinked.length > 0;\n    costReportPart(s, now);\n  }") {
+		t.Fatal("the OpenAI API meter panel does not draw the cost report")
+	}
+	part := script[strings.Index(script, "function costReportPart(s, now)"):strings.Index(script, "function googleMeterPanel(s, now)")]
+	for _, rule := range []string{
+		"const doc = object(s.openai_credits) && object(s.openai_credits.api_credits) ? s.openai_credits.api_credits : null;",
+		"const c = doc && object(doc.costReport) ? doc.costReport : null;", "$('openai-costs').hidden = !c;",
+		"['Settled through (UTC)', Number.isInteger(c.throughEpoch) ? utcDay(at(c.throughEpoch - 86400)) : 'No day settled yet']",
+		"['Organization in the report', c.organization || 'Not named']", "a.costReport.matchedBy === 'only'", "a.dataIssues.includes('costsOtherOrganization')",
+		// Used for no account, the part says why without saying no
+		// organization is listed when one is.
+		"['Used for', used.length ? used.join(', ') : unused]", ": 'Not yet: no settled day falls in a listed organization’s window';",
+		"['Projects', projects.length ? projects.join(', ') : 'The whole organization']",
+		"['Last read', time(at(c.fetchedAtEpoch), now)], ['Last attempt', time(at(c.lastAttemptEpoch), now)]", "['Last error', c.lastError || 'None']",
+		"document.createTextNode(value)",
+	} {
+		if !strings.Contains(part, rule) {
+			t.Fatalf("the cost report part lost %q", rule)
+		}
+	}
+	for _, gone := range []string{"Number(", "parseFloat", "reduce(", "+= ", "openai_costs", "innerHTML"} {
+		if strings.Contains(part, gone) {
+			t.Fatalf("the cost report part has %q", gone)
+		}
+	}
+	editor := sidebarEditor
+	for _, rule := range []string{
+		"function costReportText(report) {",
+		"return days + ' (UTC) from OpenAI’s cost report: ' + report.spentText + ', where the meter had ' + report.meteredText + '; metered since';",
+		"const report = costReportText(account.costReport);\n    if (report) used.push(secondary(report));",
+	} {
+		if !strings.Contains(editor, rule) {
+			t.Fatalf("the editor lost %q", rule)
+		}
+	}
+}
+
+// The Google Cloud credit has cards and a meter panel of its own after
+// OpenAI's, and a link from Quota Glance scrolls to either card. Its billing
+// accounts card lists each billing account's keys and offers the keys seen in
+// traffic to assign; both cards read the status's Google keys and save the
+// Google kinds, the credentials op among them. The meter panel prints the
+// meter's counts as counted, and has no Foreign or Unattributed row.
+func TestStatusPageShowsGoogleCloudCredits(t *testing.T) {
+	for _, rule := range []string{
+		`<section id="google-billing-accounts" class="section" aria-labelledby="google-billing-accounts-heading" hidden></section>`,
+		`<section id="google-cloud-credits" class="section" aria-labelledby="google-cloud-credits-heading" hidden></section>`,
+		`<section id="google-meter-section"`, `>Google meter</h2>`, `<span id="google-meter-status" class="hint">`,
+		`<dl id="google-meter"`, `<ul id="google-meter-gaps"`, `<p id="google-meter-gaps-empty"`, `<h3>Keys not assigned</h3>`, `<ul id="google-meter-unlinked"`, `<p id="google-meter-unlinked-empty"`,
+		"The Google meter counts the tokens of Gemini API-key and Vertex traffic CPA serves, per key by its CPA auth index, from CPA's usage records, and sends nothing to Google.",
+		"Console, API Platform and AI Studio readings",
+	} {
+		if !strings.Contains(sidebarHTML, rule) {
+			t.Fatalf("the page lost %q", rule)
+		}
+	}
+	// The Google cards follow OpenAI's, before Accounts, and the Google meter
+	// panel follows OpenAI's.
+	order := []int{strings.Index(sidebarHTML, `id="openai-api-credits"`), strings.Index(sidebarHTML, `id="google-billing-accounts"`), strings.Index(sidebarHTML, `id="google-cloud-credits"`), strings.Index(sidebarHTML, `id="accounts-heading"`),
+		strings.Index(sidebarHTML, `id="openai-meter-section"`), strings.Index(sidebarHTML, `id="google-meter-section"`), strings.Index(sidebarHTML, `id="history-heading"`)}
+	for i := 1; i < len(order); i++ {
+		if order[i] <= order[i-1] {
+			t.Fatalf("the Google sections are out of order: %v", order)
+		}
+	}
+	script := sidebarApp
+	if !strings.Contains(script, "function googleMeterPanel(s, now)") || !strings.Contains(script, "meterPanel(s, now);\n    openAIMeterPanel(s, now);\n    googleMeterPanel(s, now);") {
+		t.Fatal("the page does not draw the Google meter panel after OpenAI's")
+	}
+	panel := script[strings.Index(script, "function googleMeterPanel(s, now)"):strings.Index(script, "function render(")]
+	for _, rule := range []string{"const m = s.google_meter;", "$('google-meter-section').hidden = !object(m);", "$('google-meter-gaps')", "$('google-meter-unlinked')",
+		"['Records received', String(m.received || 0)], ['Counted', String(m.counted || 0)]", "id.slice(0, 4) + '…' + id.slice(-4)", "key.title = id;"} {
+		if !strings.Contains(panel, rule) {
+			t.Fatalf("the Google meter panel lost %q", rule)
+		}
+	}
+	for _, gone := range []string{"Number(", "parseFloat", "reduce(", " + Number", "+= ", "Foreign", "Unattributed", "api_meter", "openai_meter"} {
+		if strings.Contains(panel, gone) {
+			t.Fatalf("the Google meter panel has %q", gone)
+		}
+	}
+	editor := sidebarEditor
+	for _, rule := range []string{
+		"stateKey: 'google_credits', editorKey: 'google_editor', meterKey: 'google_meter',",
+		"orgsSection: 'google-billing-accounts', orgsHeading: 'Google billing accounts',",
+		"creditsSection: 'google-cloud-credits', creditsHeading: 'Google Cloud credits',",
+		"const GOOGLE_RULES = Object.freeze({kind: 'googleOrganizations', normalize: normalizeGoogleBillingAccount, credentials: true, maxCredentials: MAX_GOOGLE_CREDENTIALS,",
+		"rules: GOOGLE_RULES, creditsKind: 'googleCloudCredits',",
+		"const googleLane = {p: PROVIDERS.google, orgs: googleOrgs, credits: googleCredits};",
+		"const lanes = [claudeLane, openaiLane, googleLane];",
+		"renderOrganizationsOf(googleLane);\n    renderCreditsOf(googleLane);",
+		"if (!googleOrgs.editing) renderOrganizationsOf(googleLane);\n    if (!googleCredits.editing) renderCreditsOf(googleLane);",
+		"if (googleOrgs.editing) updateOrganizationsOf(googleLane); if (googleCredits.editing) updateCreditsOf(googleLane);",
+		// client.NormalizeGoogleBillingAccount and client.ValidGoogleCredential, ported.
+		"const GOOGLE_BILLING_ACCOUNT = /^[0-9A-Z]{6}-[0-9A-Z]{6}-[0-9A-Z]{6}$/;",
+		"const GOOGLE_CREDENTIAL = /^[0-9a-f]{16}$/;", "const MAX_GOOGLE_CREDENTIALS = 16;",
+		// The keys an account lists are replaced whole, by the credentials op,
+		// every key taken off before any is assigned, so a key moves in one save.
+		"if (staying.length < before.length) leaving.push({op: 'credentials', id: item.id, credentials: staying.slice().sort()});",
+		"if (on.length > 0) joining.push({op: 'credentials', id: item.id, credentials: after});",
+		"return {ops: leaving.concat(joining), changes, errors, add};",
+		"const held = new Set(kept.flatMap(keysOf).filter(key => !freed.has(key)));",
+		"if (keys && keys.add.length > 0) add.credentials = keys.add;",
+		"'invalid_credentials', 'duplicate_credential']);",
+		// The words the page uses where it asks for each value.
+		"idHelp: () => 'From the Google Cloud console → Billing → My Billing Accounts: 18 characters, like 010101-F0FFF0-10XX01, in any case. It is not a secret.',",
+		"monthlyHelp: 'What your Google AI plan grants each month: Ultra 20x $100, Ultra 5x $40, Pro $10.',",
+		"refillHelp: 'The monthly anniversary of your first claim, shown in AI Studio Billing:",
+		"readingNoun: 'AI Studio reading',",
+		"words: Object.freeze({amount: 'Enter the amount AI Studio shows, like 143.20.', empty: 'Enter the amount AI Studio shows.', stacking: true}),",
+		"'Every key seen in traffic is assigned.' : 'Nothing seen yet.'",
+	} {
+		if !strings.Contains(editor, rule) {
+			t.Fatalf("the editor lost %q", rule)
+		}
+	}
+	// A key is named by its auth index, shortened, with the whole of it in a
+	// title, never put into markup.
+	for _, rule := range []string{
+		"h('span', {id: p.ids.org + '-seen-' + index + '-key', class: 'num', title: one.organizationId}, shortCredentialID(one.organizationId))",
+		"h('span', {class: 'num', title: key}, shortCredentialID(key))",
 	} {
 		if !strings.Contains(editor, rule) {
 			t.Fatalf("the editor lost %q", rule)
@@ -422,10 +563,11 @@ func TestEditorSavesOnlyFromAPressWithTheConsoleKey(t *testing.T) {
 			t.Fatalf("the editor lost %q", rule)
 		}
 	}
-	// The OpenAI API credit's cards hold unsaved edits as Claude's do.
+	// The OpenAI API credit's and the Google Cloud credit's cards hold unsaved
+	// edits as Claude's do, and follow the console's session the same way.
 	unload := script[strings.Index(script, "window.addEventListener('beforeunload'"):]
 	unload = unload[:strings.Index(unload, "\n  });\n")]
-	for _, rule := range []string{"(openaiOrgs.editing && ", "(openaiCredits.editing && "} {
+	for _, rule := range []string{"(openaiOrgs.editing && ", "(openaiCredits.editing && ", "(googleOrgs.editing && organizationsPlanNowOf(googleLane)", "(googleCredits.editing && creditsPlanNowOf(googleLane)"} {
 		if !strings.Contains(unload, rule) {
 			t.Fatalf("leaving the page no longer asks about %q", rule)
 		}

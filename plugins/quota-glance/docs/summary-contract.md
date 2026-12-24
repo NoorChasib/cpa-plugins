@@ -15,7 +15,7 @@ guarantees it can rely on. Two committed examples live under `testdata/golden/`:
 | File | What it shows |
 | --- | --- |
 | `summary.json` | Seven healthy credentials, an OpenRouter balance, and five Claude API credit organizations as Quota Cache 0.2.0 publishes them for this snapshot (its committed `seven-credentials.credits.json`, computed from `seven-credentials.meter.json` and the settings it keeps, every credit and refill date entered on its page): on the monthly credit, on a Console reading, low, one with a cache-write difference worth showing, and one on Haiku 5.5's long-prompt tier refilled at midnight, plus an organization the meter saw that nothing names. Every one is read-only here (`editing.reason: "quotaCache"`). A Claude credential under a CPA-style auth index carries a renewal date entered on Quota Cache's page equal to the build's own day, so it reads next month's. The layout the design was drawn against, with banked resets on Codex and Claude (two Codex credits, each dated on its own in `expiries`; one Claude account holding a full reset and two Fable resets, the Fable kind with its own `notLimited` hold; and one whose grants predate kinds, so a single full entry, with a `notLimited` hold), Codex credits and a renewal date, estimated Claude renewals (a month-end start clamped to a 30-day month, an annual plan, and a plan whose billing period was never read), and Grok prepaid credits. Claude's Fable row counts each account at no more than its weekly has left, so two entries print one figure and count another (`pooledPercent`), and the row reads 36% where the Fable figures alone average 43%. |
-| `summary-degraded.json` | Every degraded state a real deployment produces — stale, failed, never-polled, disabled, unavailable, unsupported, entries with no reading, per-model rows, an unmapped window, a Grok product window folded into its credits, a reset in the past, a window with no reset at all, and a low OpenRouter balance whose last poll failed and has gone stale. A Claude account whose weekly is spent: held out of the session mean (`heldOut`, `heldOutCount`) while its idle session still prints 98%, its session reset the soonest on the card yet not the recovery the card announces, and counted as 0% on Fable while its own Fable figure reads 60%. Also the edge shapes of the credential extras: a Claude account in CPA cooldown still offering its full reset with a dated `cooldown` hold on every kind, beside a reset of a kind this build cannot name (`unknown`, counted and never offered), a cooldown already over on an entry from a Quota Cache too old to say which kind each reset is (`kinds: []`, the count with no button), a disabled account's Fable reset without its button, three Codex resets of which only two are dated (`expiries` shorter than `availableCount`), unlimited Codex credits, a renewal already past, an estimated renewal for an annual plan begun on Feb 29, a subscription start still ahead of the build that gives no estimate, and an empty Grok balance. Claude API credits in every account state but `ok`, against a meter that has gone stale after a `shutdown` gap: out after a refusal, a lower bound because counting began after the cycle did, needing settings (one missing only its refill date, one missing its credit with an unpriced model), pending, an unlinked organization nothing names, an orphaned API credit setting and an orphaned renewal date, all as Quota Cache publishes them for this snapshot and read-only here. Beside them are values only the items of Quota Cache 0.1.x's `claude-api-credits` gave rise to, which 0.2.0 never publishes (Where the figures come from, below): misconfigured (`organization_id_invalid`), written by Quota Cache 0.1.13, an `item-<n>` for each reason one cannot be edited anywhere, and an over-limit unlinked organization. They stay so that the golden covers the whole contract. It is also the one golden with [`openaiApiCredits`](#api-credits--openai-api-organizations), as Quota Cache 0.6.0 publishes it for this snapshot (its committed `degraded-states.openai-credits.json`): a Pro organization `ok` on its monthly credit, a Business one `out` after OpenAI refused a request with `credit_balance_exhausted` and with an image model left unpriced, one `pending`, an organization OpenAI's responses named that nothing lists, and an orphaned setting. |
+| `summary-degraded.json` | Every degraded state a real deployment produces — stale, failed, never-polled, disabled, unavailable, unsupported, entries with no reading, per-model rows, an unmapped window, a Grok product window folded into its credits, a reset in the past, a window with no reset at all, and a low OpenRouter balance whose last poll failed and has gone stale. A Claude account whose weekly is spent: held out of the session mean (`heldOut`, `heldOutCount`) while its idle session still prints 98%, its session reset the soonest on the card yet not the recovery the card announces, and counted as 0% on Fable while its own Fable figure reads 60%. Also the edge shapes of the credential extras: a Claude account in CPA cooldown still offering its full reset with a dated `cooldown` hold on every kind, beside a reset of a kind this build cannot name (`unknown`, counted and never offered), a cooldown already over on an entry from a Quota Cache too old to say which kind each reset is (`kinds: []`, the count with no button), a disabled account's Fable reset without its button, three Codex resets of which only two are dated (`expiries` shorter than `availableCount`), unlimited Codex credits, a renewal already past, an estimated renewal for an annual plan begun on Feb 29, a subscription start still ahead of the build that gives no estimate, and an empty Grok balance. Claude API credits in every account state but `ok`, against a meter that has gone stale after a `shutdown` gap: out after a refusal, a lower bound because counting began after the cycle did, needing settings (one missing only its refill date, one missing its credit with an unpriced model), pending, an unlinked organization nothing names, an orphaned API credit setting and an orphaned renewal date, all as Quota Cache publishes them for this snapshot and read-only here. Beside them are values only the items of Quota Cache 0.1.x's `claude-api-credits` gave rise to, which 0.2.0 never publishes (Where the figures come from, below): misconfigured (`organization_id_invalid`), written by Quota Cache 0.1.13, an `item-<n>` for each reason one cannot be edited anywhere, and an over-limit unlinked organization. They stay so that the golden covers the whole contract. It is also the one golden with [`openaiApiCredits`](#api-credits--openai-api-organizations), as Quota Cache 0.6.0 publishes it for this snapshot (its committed `degraded-states.openai-credits.json`): a Pro organization `ok` on its monthly credit, a Business one `out` after OpenAI refused a request with `credit_balance_exhausted` and with an image model left unpriced, one `pending`, an organization OpenAI's responses named that nothing lists, and an orphaned setting. And the one with [`googleCloudCredits`](#api-credits--google-cloud-billing-accounts), as Quota Cache 0.10.0 publishes it for this snapshot (its committed `degraded-states.google-credits.json`): billing accounts on Ultra 20x and Ultra 5x credits rolled forward from AI Studio readings through the grants since, the second a lower bound for a Vertex model it leaves unpriced; a Pro one whose spend passed what was available; one whose Prepay balance is empty (`prepayEmpty`) and whose next grant is the pool's; one with no usable reading, one with no key assigned and one not counted yet; a credential CPA sent traffic from that no billing account lists; and an orphaned setting. |
 
 Both are byte-identical to what the route serves and are regenerated with
 `make golden`. CI fails if a build stops reproducing them, so a change to either
@@ -956,7 +956,7 @@ save error; reloading it fixes that.
 snapshot (`snapshot_written_at`, `snapshot_next_request`), the build
 (`built_at`, `stale`, `stale_reason`, `last_error`), the watcher, two
 objects about the API credit card, and the same two about the OpenAI API
-credit card (below):
+credit card and about the Google Cloud credit card (below):
 
 - `credit_state`, Quota Cache's published credit state:
   `{path, last_error, computed_at, valid_until, settings_state,
@@ -977,6 +977,12 @@ credit card (below):
   `snapshot.openai-credits.json`, and its `snapshot.openai-meter.json` as that
   state describes it. `"missing"` in both is the ordinary value on an install
   that lists no OpenAI organization, or with a Quota Cache older than 0.6.0.
+- `google_credit_state` and `google_meter`, the same objects for the
+  [Google Cloud credit](#api-credits--google-cloud-billing-accounts): Quota
+  Cache's `snapshot.google-credits.json`, and its `snapshot.google-meter.json`
+  as that state describes it. `"missing"` in both is the ordinary value on an
+  install that lists no Cloud Billing account, or with a Quota Cache older
+  than 0.10.0. Neither is present from a Quota Glance older than 0.15.0.
 
 `last_error` is `"summary document could not be rebuilt"` after a rebuild that
 failed outright, on a fault in the plugin rather than in what it reads. The
@@ -1641,7 +1647,8 @@ It is **absent rather than `null`**. The key is left out when Quota Cache
 lists no OpenAI organization, when there is no usable OpenAI state (no file,
 one that cannot be read, or one abandoned by the same 5-minute rule as the
 Claude state's), and from a Quota Glance older than 0.11.0. There is no
-fallback card: no snapshot entry names an OpenAI organization, so without a
+fallback card: no snapshot entry is an OpenAI organization's (the
+`openai-costs` entry is OpenAI's cost report, not an account), so without a
 usable state there is nothing to list, and `/health` says why
 (`openai_credit_state`, above). Like `apiCredits` it takes part in nothing
 above: it is not in `credentials[]` or `providers[]`, so the menu bar neither
@@ -1658,6 +1665,9 @@ Priority never reads it and routes nothing by it.
 | `accounts[].organizationId`, `unlinked[].organizationId` | The organization as OpenAI's `openai-organization` response header names it, case kept: `user-` and 24 letters and digits for a personal organization, or the organization's name and a suffix. It is not the `org-…` Organization ID API Platform's settings show. |
 | `accounts[].refusals` | `claudeCodeTotal` is always `0` and `claudeCodeLastAtEpoch` always `null`. A refusal is a request OpenAI refused with `credit_balance_exhausted`. |
 | `accounts[].issue` | Quota Cache's sentence for the first issue, in OpenAI's words: "API Platform reading" where the Claude sentences say "Console reading", and, for `refused`, "OpenAI refused a request with credit_balance_exhausted, so this credit is spent." |
+| `costReport` | OpenAI's cost report as Quota Cache 0.10.0 and newer last read it, after `meter`, while its `openai-admin-key` is set, and absent otherwise: `{fetchedAtEpoch, organization, projects, throughEpoch, lastError, lastAttemptEpoch}`. `fetchedAtEpoch` is when the report in use was read and `lastAttemptEpoch` when it was last asked for, each `null` before the first; `organization` is the organization the report names, `""` when it names none; `projects` is the project filter it was read with, `[]` for the whole organization; `throughEpoch` is 00:00 UTC after its last settled day, `null` when none is settled; `lastError` is `""` unless the last poll failed. |
+| `accounts[].costReport` | The whole UTC days of the account's estimated window the report covers, `[fromEpoch, throughEpoch)`, after `reading`, and absent when it covers none: `{fromEpoch, throughEpoch, spent, spentText, metered, meteredText, matchedBy}`. `spent` is what the report says was spent on those days, and the account's `spent`, `used`, `left` and `reading.spentSince` count it in place of the meter's; `metered` is what the meter priced the same days at, for comparison; `matchedBy` is `header` when the report names the account's organization, `only` when it names none and the account's is the only one listed. Lower-bound issues count only for the days the meter covers. |
+| `accounts[].dataIssues` | Two more codes, between `readingUnused` and `claudeCodeRefused`: `costsFailing`, the report's last poll failed, so spend after its last settled day is metered, and `costsOtherOrganization`, the report is for no organization listed or does not say which while more than one is. Neither makes a figure a bound. |
 
 Quota Cache never publishes these in it: the issues `claudeCodeRefused`,
 `refusedNearlySpent`, `cacheTooOld`, `misconfigured` and `meterUnattributed`;
@@ -1678,3 +1688,116 @@ foot names OpenAI's list prices and says that built-in tool calls, storage and
 the 10% regional-processing uplift are not counted, and that complimentary
 data-sharing tokens are counted as if billed. Its links open Quota Cache's page
 at `#openai-api-credits`. Its fold is kept under `openai-api:@api-credits`.
+Where OpenAI's cost report covers an account's spend, the card says where that
+spend comes from in place of "Estimated from CPA traffic": its head and its
+figure's hover say "From OpenAI's cost report through Sep 8, metered since",
+the last of the report's days (`accounts[].costReport.throughEpoch` less a
+day, a UTC date), the foot says spend through that day is from OpenAI's cost
+report and after it is estimated from CPA traffic, and the bar's hover says how
+much of the account's spend is the report's figure and what the meter priced
+the same days at. The pool's lines about the meter, a stretch it was not
+counting and records it dropped, could not match or could not read, judge
+each counted account as Quota Cache does: a stretch inside the report's days
+has not touched the account's figures, nor has a record lost in them while
+the meter counts none of the account's window before them, so neither is
+said for it.
+
+## API credits — Google Cloud billing accounts
+
+`googleCloudCredits` is the monthly Google Cloud credit a Google AI Pro or
+Ultra plan grants one Cloud Billing account through the Google Developer
+Program, for every billing account Quota Cache 0.10.0 and newer lists on its
+page, **estimated** from the Gemini API-key and Vertex traffic CPA serves on
+the credentials assigned to it, and pooled. It is the same object as
+[`apiCredits`](#api-credits--claude-console-organizations), read the same way:
+Quota Cache publishes it, as `api_credits` in its own
+`snapshot.google-credits.json` beside the snapshot, and Quota Glance judges it
+at the build instant with its own `stale-after` and shows it read-only (Read
+from Quota Cache, above). It differs in how the credit is granted: Google
+grants it on the monthly anniversary of the first claim, each grant is valid
+for 12 months, and grants stack, so what is left carries over. What follows is
+only how it differs.
+
+It is **absent rather than `null`**, for the same reasons as
+[`openaiApiCredits`](#api-credits--openai-api-organizations): the key is left
+out when Quota Cache lists no billing account, when there is no usable Google
+state (no file, one that cannot be read, or one abandoned by the same 5-minute
+rule), and from a Quota Glance older than 0.15.0. There is no fallback card,
+and `/health` says why (`google_credit_state`, above). It takes part in
+nothing above either: it is not in `credentials[]` or `providers[]`, so the
+menu bar neither offers nor colours it, it is not counted in `counters`, and
+it moves no header instant or `staleReason`. Adding it did not bump
+`schemaVersion`. Reset Priority never reads it and routes nothing by it.
+
+**The estimate rolls a reading forward.** An AI Studio reading entered on
+Quota Cache's page is required: Google publishes no balance, and unused credit
+carries over, so the monthly credit alone gives no figure. From the reading,
+at 00:00 UTC on the grant day each month, Quota Cache takes off what was spent
+since, then adds the monthly credit, never past 12 grants' worth. `left` is
+the result now; `available` is what the credit held right after the latest
+grant since the reading, or the reading itself when none came since; `used` is
+`available - left`, and `remainingFraction` is `left / available`, 0 and
+`critical` when nothing is available. Spend past what was available is
+`overage`, which Google bills to the billing account's Prepay balance; it is
+everything spent past it since the reading, so it stays after a later grant
+adds to what is left, and an account with an `overage` can have money left,
+a `remainingFraction` above 0 and any level. The card reads it as spend past
+the credit now only while `left` is 0. How
+Quota Cache counts and prices the traffic, and what its estimate cannot see,
+is in its [Google Cloud credit notes](../../quota-cache/docs/google-credits.md).
+
+| Field | In `googleCloudCredits` |
+| --- | --- |
+| `provider` | `google-cloud`, its first key. |
+| `title` | `Google Cloud Credit`. |
+| `pricing` | `{asOf, source, cacheWrites}`: the day the Gemini API's pricing page was read, the page, and `"5m"`. Gemini 4 writes have a five-minute default and every other write is billed at the input rate, so `cacheWriteExtra` is always `0` and `cacheWriteExtraText` always `""`. |
+| `grantModel` | `stacking`, after `pricing`. `apiCredits` and `openaiApiCredits` do not carry it. |
+| `pool.available`, `pool.availableText` | The counted accounts' `available`, summed: what `pool.used` and `pool.remainingFraction` are taken against. Absent while nothing is counted, and from the other two cards. `pool.monthlyCredit` is still the monthly grants summed. |
+| `pool.nextRefill` | The soonest next grant that adds anything, among the counted accounts with a monthly credit and a grant date: every account granted at that second, and what the grant adds, each account's monthly credit or less where it would pass 12 grants' worth. `gainFraction` is that over `pool.available`, but never more than `pool.used` over it: a grant can add more than has been used, and the bar ends at what is available, so `remainingFraction + gainFraction` is at most 1 and the grant's stretch fills the bar. `gainPercent` is the same, printed; `gainText` is what the grant adds. |
+| `pool.fullAtEpoch`, `pool.fullInSeconds` | Always `null`: there is no full to return to. |
+| `accounts[].id` | `gcb-<12 hex>`, from the billing account. |
+| `accounts[].organizationId` | The Cloud Billing account ID, upper-cased: three groups of six letters or digits joined by dashes, such as `010101-F0FFF0-10XX01`. |
+| `accounts[].available`, `availableText` | As above, with an estimate; absent without one. |
+| `accounts[].basis` | `reading` with an estimate, else `""`: never `credit`. |
+| `accounts[].cycleStartEpoch`, `renewsAtEpoch`, `renewsInSeconds` | The latest grant day and the next, from the grant date entered on Quota Cache's page (`renews`). |
+| `accounts[].reading` | The AI Studio reading in use. `spentSince` is everything counted since it, which the grants since are added to. |
+| `accounts[].refusals` | `claudeCodeTotal` is always `0` and `claudeCodeLastAtEpoch` always `null`. A refusal is a request Google answered with 402 Payment Required. |
+| `accounts[].settings.readingUnusedReason` | `otherOrganization`, `tooOld` (over 40 days old, older than Quota Cache's meter keeps) or `future`; never `beforeRefill`, since every grant after a reading is added to it. |
+| `accounts[].dataIssues` | Three more codes: `needsCredentials`, after `orgNotCounted`, no credential is assigned to the billing account, so it is `pending`; `needsReading`, after `needsRefillDate`, there is no usable AI Studio reading, so it is `needsSettings`; and `prepayEmpty`, after `refusedNearlySpent`, Google refused a request with 402 since the reading with no success since on any of its credentials, so its Prepay balance is $0, its credit is paused and its requests fail. `prepayEmpty` neither zeroes `left` nor makes the account `out`. `zeroCredit` leaves `left` and the level as they are: a grant of $0 adds nothing, and what the reading held is still there. |
+| `accounts[].issue` | Quota Cache's sentence for the first issue, in Google's words: "AI Studio reading" where the Claude sentences say "Console reading", "billing account" for organization, and "grant date" for refill date. |
+| `unlinked[].organizationId` | A credential CPA sent Gemini or Vertex traffic through that no billing account lists: CPA's auth index, 16 lower-case hex digits. |
+
+Quota Cache never publishes these in it: the issues `refused`,
+`refusedNearlySpent`, `claudeCodeRefused`, `meterUnattributed`,
+`readingAboveCredit`, `costsFailing`, `costsOtherOrganization`, `cacheTooOld`
+and `misconfigured`; the state `out`; a `notEditableReason` of
+`noOrganization`, `duplicateOrganization`, `overLimit` or `cacheTooOld`; and
+an unlinked credential whose `reason` is `overLimit`.
+
+**On the page.** The card is the API credit card in Google's words, in a
+section of its own headed **Google Cloud**, after the OpenAI API section and
+before the prepaid balances. It is under none of the Google providers' sections
+(`gemini`, `gemini-cli`, `gemini-interactions`, `vertex`, `aistudio`,
+`antigravity`), whose credentials' quota is not this credit. Its heading is the
+`title` above. Its figures are of what is available rather than of a monthly
+credit: "left of $1,415.75", the column heads "Left of available (est.)",
+"Used (est.)" and "Next grant", and the pool's line "used of $1,415.75
+available". The next refill reads "next grant adds +$100.00 to Prepay in 2d",
+and a row's next grant date reads "granted today" on the grant day. The
+bar's hover says "From your AI Studio reading of … plus each grant since, less
+≈ … since", without "plus each grant since" when no grant has been added
+since the reading: with a monthly credit of $0, no grant date, or a latest
+grant (`cycleStartEpoch`) not after the reading. An account past its credit
+draws an empty bar and says "past credit" only while nothing is left; with
+money left after a later grant, its bar and level are Quota Cache's, and the
+overage stays beside what is used. The pool's line for an unlinked credential
+names it "Google key", as Quota Cache's page calls it, its auth index
+shortened to its first and last 4 hex digits (`c0ff…00ff`), and says to
+assign it on Quota Cache's page; and the foot names
+the Gemini API's list prices and says that grounding, context-cache storage
+and anything else the billing account pays for outside CPA are not counted,
+and that Vertex AI is counted but not priced. Its links open Quota Cache's
+page at `#google-cloud-credits`, but for the line under a billing account
+with no key assigned, whose link, "Assign keys in Quota Cache", opens it at
+`#google-billing-accounts`, where keys are assigned. Its fold is kept under
+`google-cloud:@api-credits`.

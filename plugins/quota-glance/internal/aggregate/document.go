@@ -161,6 +161,14 @@ type Document struct {
 	// the document as it always has. Like APICredits it takes part in no
 	// counter or header instant, and adding it did not bump SchemaVersion.
 	OpenAIAPICredits *APICredits `json:"openaiApiCredits,omitempty"`
+	// GoogleCloudCredits is the Google Cloud credit of the Cloud Billing
+	// accounts Quota Cache lists, as it publishes it in
+	// snapshot.google-credits.json, read-only: the same shape as APICredits,
+	// with provider "google-cloud" and grantModel "stacking". Absent rather
+	// than null when Quota Cache lists none or there is no usable Google
+	// state, for the same reasons as OpenAIAPICredits, and adding it did not
+	// bump SchemaVersion either.
+	GoogleCloudCredits *APICredits `json:"googleCloudCredits,omitempty"`
 	// RenewalOrphans are renewal dates Quota Cache stores for credentials the
 	// roster no longer lists, oldest updatedAt first. Always an array.
 	RenewalOrphans []RenewalOrphan `json:"renewalOrphans"`

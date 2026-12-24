@@ -354,3 +354,54 @@ func TestReadsTheOpenAICreditState(t *testing.T) {
 		t.Fatalf("abandoned OpenAI state: error %q state %v, Claude error %q", got.OpenAICreditsError, got.OpenAICredits, got.CreditsError)
 	}
 }
+
+// The Google Cloud credit state is its own file beside the snapshot too, read
+// on every read and judged as the other two are: missing, which an install
+// listing no Cloud Billing account always is, unreadable, shown, or abandoned
+// and kept only for health. It never makes the snapshot a source failure,
+// and no state decides another's error.
+func TestReadsTheGoogleCreditState(t *testing.T) {
+	path := write(t, `{"schema":1,"written_at":"2026-10-09T12:00:00Z","entries":{},"provider_cooldown":{}}`)
+	googlePath := filepath.Join(filepath.Dir(path), "snapshot.google-credits.json")
+	for _, name := range []string{"snapshot.credits.json", "snapshot.openai-credits.json"} {
+		if err := os.WriteFile(filepath.Join(filepath.Dir(path), name), []byte(creditsBody("2026-10-09T12:00:00Z")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got := Read(context.Background(), fakeHost{}, path)
+	if got.Reason != "" || got.GoogleCredits != nil || got.GoogleCreditsError != aggregate.CreditsMissing || got.CreditsError != "" || got.OpenAICreditsError != "" {
+		t.Fatalf("no Google state: reason %q state %v error %q, Claude error %q, OpenAI error %q", got.Reason, got.GoogleCredits, got.GoogleCreditsError, got.CreditsError, got.OpenAICreditsError)
+	}
+
+	for name, body := range map[string]string{"corrupt": `{"schema":1,`, "schema 2": `{"schema":2}`} {
+		if err := os.WriteFile(googlePath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got = Read(context.Background(), fakeHost{}, path)
+		if got.Reason != "" || got.GoogleCredits != nil || got.GoogleCreditsError != aggregate.CreditsUnreadable || got.CreditsError != "" || got.Credits == nil ||
+			got.OpenAICreditsError != "" || got.OpenAICredits == nil {
+			t.Fatalf("%s Google state: reason %q state %v error %q, Claude error %q, OpenAI error %q", name, got.Reason, got.GoogleCredits, got.GoogleCreditsError, got.CreditsError, got.OpenAICreditsError)
+		}
+	}
+
+	body := strings.Replace(creditsBody("2026-10-09T11:59:30Z"), `"quota_cache_version":"0.2.0"`, `"quota_cache_version":"0.10.0"`, 1)
+	if err := os.WriteFile(googlePath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got = Read(context.Background(), fakeHost{}, path)
+	if got.GoogleCreditsError != "" || got.GoogleCredits == nil || got.GoogleCredits.QuotaCacheVersion != "0.10.0" || got.Credits.QuotaCacheVersion != "0.2.0" ||
+		got.OpenAICredits.QuotaCacheVersion != "0.2.0" {
+		t.Fatalf("Google state = %+v, error %q", got.GoogleCredits, got.GoogleCreditsError)
+	}
+
+	// Abandoned by its own computed_at, as after a rollback below 0.10.0: the
+	// Claude and OpenAI states beside it are still current.
+	if err := os.WriteFile(googlePath, []byte(creditsBody("2026-10-09T11:54:59Z")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got = Read(context.Background(), fakeHost{}, path)
+	if got.GoogleCreditsError != aggregate.CreditsAbandoned || got.GoogleCredits == nil || got.CreditsError != "" || got.OpenAICreditsError != "" {
+		t.Fatalf("abandoned Google state: error %q state %v, Claude error %q, OpenAI error %q", got.GoogleCreditsError, got.GoogleCredits, got.CreditsError, got.OpenAICreditsError)
+	}
+}

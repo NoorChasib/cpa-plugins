@@ -63,7 +63,7 @@ const ID = "quota-glance"
 // route and data-directory name.
 const PluginName = "Quota Glance"
 
-var Version = "0.14.0"
+var Version = "0.15.0"
 
 // rawManagementSchema is the first RPC schema at which CPA hands this plugin's
 // management JSON to the browser as it is. Below it, CPA HTML-escapes every
@@ -412,6 +412,7 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 		Path:              cachePath,
 		CreditsPath:       qc.CreditsPath(cachePath),
 		OpenAICreditsPath: qc.OpenAICreditsPath(cachePath),
+		GoogleCreditsPath: qc.GoogleCreditsPath(cachePath),
 		WarmupPath:        qc.WarmupPath(cachePath),
 		OnChange:          p.Rebuild,
 		Logf:              func(message string) { p.log("warn", message, nil) },
@@ -535,6 +536,8 @@ func (p *Plugin) rebuild() {
 		CreditsError:       result.CreditsError,
 		OpenAICredits:      result.OpenAICredits,
 		OpenAICreditsError: result.OpenAICreditsError,
+		GoogleCredits:      result.GoogleCredits,
+		GoogleCreditsError: result.GoogleCreditsError,
 	}
 
 	p.stateMu.Lock()
@@ -598,6 +601,8 @@ func (p *Plugin) rebuild() {
 		CreditState:         creditStateHealthOf(qc.CreditsPath(settings.cachePath), result.Credits, result.CreditsError),
 		OpenAIMeter:         meterHealthOf(qc.OpenAIMeterPath(settings.cachePath), result.OpenAICredits, result.OpenAICreditsError),
 		OpenAICreditState:   creditStateHealthOf(qc.OpenAICreditsPath(settings.cachePath), result.OpenAICredits, result.OpenAICreditsError),
+		GoogleMeter:         meterHealthOf(qc.GoogleMeterPath(settings.cachePath), result.GoogleCredits, result.GoogleCreditsError),
+		GoogleCreditState:   creditStateHealthOf(qc.GoogleCreditsPath(settings.cachePath), result.GoogleCredits, result.GoogleCreditsError),
 	}
 	if watcher != nil {
 		state := watcher.State()
@@ -616,8 +621,8 @@ func (p *Plugin) rebuild() {
 // with no organization listed, the state's inputs; and why there is none.
 // stateError is the state's source error. Without a usable state nothing is
 // known of the meter, which is reported missing unless the state itself could
-// not be read. The same for the Claude and the OpenAI API meter, each from
-// its own state.
+// not be read. The same for the Claude, the OpenAI API and the Google meter,
+// each from its own state.
 func meterHealthOf(path string, state *qc.CreditState, stateError string) api.MeterHealth {
 	health := api.MeterHealth{Path: path}
 	if stateError != "" || state == nil {

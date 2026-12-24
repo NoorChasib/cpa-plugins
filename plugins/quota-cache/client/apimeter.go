@@ -29,6 +29,13 @@ import (
 // and limits, counting OpenAI API organizations named as
 // NormalizeOpenAIOrganization returns them. Its usage entries may carry a
 // Tier; its Foreign and Unattributed are always 0, and it records no AuthIDs.
+//
+// The Google meter (GoogleMeterPath) is a third, counting Gemini API-key and
+// Vertex traffic per credential: its "organizations" are CPA auth indexes
+// (ValidGoogleCredential), which the Google organizations file assigns to
+// Cloud Billing accounts. Like the OpenAI meter's, its entries may carry a
+// Tier, its Foreign and Unattributed are always 0, it records no AuthIDs, and
+// its Auths are always empty: a credential is its own organization.
 
 // Meter file limits. They bound the file to MaxMeterBytes whatever traffic
 // CPA carries; quota-cache enforces them and a reader may rely on them.
@@ -69,9 +76,9 @@ const (
 	// was removed from quota-cache's page, or whose organizations file became
 	// unreadable. quota-cache 0.1.x wrote it when claude-api-credits was left
 	// with no items. A quota-cache that starts with no organization opens no
-	// meter, so the file keeps the reason its last run wrote. The OpenAI meter
-	// never records it: with no OpenAI organization listed it keeps running,
-	// noting the organizations it sees.
+	// meter, so the file keeps the reason its last run wrote. The OpenAI and
+	// Google meters never record it: with nothing listed each keeps running,
+	// noting the organizations or credentials it sees.
 	MeterStopNoItems = "no_items"
 	MeterStopFailed  = "failed" // the meter stopped itself after an internal error
 	// MeterGapUncleanStop is the reason of a gap whose meter never said it
@@ -176,8 +183,8 @@ type APIMeter struct {
 	// MaxMeterGaps. Never null.
 	Gaps []MeterGap `json:"gaps"`
 	// Organizations is keyed by organization id: lower-cased in the Claude
-	// meter, and as NormalizeOpenAIOrganization returns it, case kept, in the
-	// OpenAI meter. Never null.
+	// meter, as NormalizeOpenAIOrganization returns it, case kept, in the
+	// OpenAI meter, and by CPA auth index in the Google meter. Never null.
 	Organizations map[string]MeterOrganization `json:"organizations"`
 	// Unlinked lists organizations that sent traffic no linked item names,
 	// newest LastSeenAt first, at most MaxMeterUnlinked. Never null.
@@ -287,10 +294,11 @@ type MeterBucket struct {
 // Every count saturates at math.MaxUint64.
 type MeterUsage struct {
 	Model  string `json:"model"`            // a NormalizeMeterModel result, or MeterOtherModel
-	Prompt string `json:"prompt,omitempty"` // "", MeterPromptOver100K (Claude) or MeterPromptOver272K (OpenAI)
+	Prompt string `json:"prompt,omitempty"` // "", MeterPromptOver100K (Claude), MeterPromptOver272K (OpenAI) or MeterPromptOver200K (Google)
 	// Tier is OpenAI's service tier: "", MeterTierFlex, MeterTierFast,
-	// MeterTierUltrafast or MeterTierUnknown. Always "" for Claude, so a
-	// Claude entry encodes as it always has.
+	// MeterTierUltrafast or MeterTierUnknown; or Google's: "", MeterTierFlex,
+	// MeterTierPriority or MeterTierUnknown. Always "" for Claude, so a Claude
+	// entry encodes as it always has.
 	Tier     string `json:"tier,omitempty"`
 	Requests uint64 `json:"requests,omitempty"` // successful attempts
 	Failed   uint64 `json:"failed,omitempty"`   // failed attempts, refusals included
@@ -299,7 +307,7 @@ type MeterUsage struct {
 	Input      uint64 `json:"input,omitempty"`
 	Output     uint64 `json:"output,omitempty"`
 	CacheRead  uint64 `json:"cache_read,omitempty"`
-	CacheWrite uint64 `json:"cache_write,omitempty"` // every write together: Anthropic's 5-minute and 1-hour, OpenAI's 30-minute and 12-hour
+	CacheWrite uint64 `json:"cache_write,omitempty"` // every write together: Anthropic's 5-minute and 1-hour, OpenAI's 30-minute and 12-hour, Google's
 }
 
 // MeterUnlinked is an organization that sent Claude API-key traffic through

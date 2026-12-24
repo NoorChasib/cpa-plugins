@@ -25,6 +25,22 @@ plugins:
       # https://openrouter.ai/settings/management-keys and give it an expiry:
       # it can also create and delete your API keys. Empty disables it.
       # openrouter-management-key: sk-or-v1-...
+      # Optional, from 0.10.0. An OpenAI Admin API key (sk-admin-...) of the
+      # OpenAI API organization whose monthly credit Quota Cache tracks,
+      # created by an organization Owner at
+      # https://platform.openai.com/settings/organization/admin-keys with
+      # Usage API read access. Quota Cache then reads the organization's daily
+      # costs from OpenAI's cost report and uses OpenAI's figure for each
+      # settled day; see docs/openai-credits.md. Empty disables it, and then
+      # nothing is sent to OpenAI. Quota Cache 0.9.0 and older refuse a
+      # configuration with either of these two keys: remove both before
+      # rolling back.
+      # openai-admin-key: sk-admin-...
+      # Optional. The project IDs the cost report counts, separated by commas,
+      # at most 16; empty counts the whole organization. Leave out a project
+      # whose keys Codex uses: the credit does not cover Codex usage through
+      # API keys.
+      # openai-admin-projects: proj_abc123,proj_def456
       # Claude API credits: since 0.2.0, the Claude Console organizations are
       # added on Quota Cache's own page in CPA's sidebar, with their monthly
       # credits, refill dates and Console readings; Edit config does not

@@ -78,6 +78,18 @@ func openAIAPICreditsOf(in Input, now time.Time) *APICredits {
 	return readOnly(qc.CreditsAt(in.OpenAICredits, now, in.StaleAfter))
 }
 
+// googleCloudCreditsOf is the Google Cloud credit card: Quota Cache's
+// published Google state judged at now with this plugin's stale-after, and
+// marked read-only, as openAIAPICreditsOf's is. There is no fallback card
+// either: no snapshot entry names a Cloud Billing account. Nil without a
+// usable state, and while Quota Cache lists no billing account.
+func googleCloudCreditsOf(in Input, now time.Time) *APICredits {
+	if in.GoogleCreditsError != "" || in.GoogleCredits == nil {
+		return nil
+	}
+	return readOnly(qc.CreditsAt(in.GoogleCredits, now, in.StaleAfter))
+}
+
 // structuralReasons are the reasons an account could not be edited anywhere,
 // Quota Cache's page included. They are kept; every other reason becomes why
 // it is not edited here.

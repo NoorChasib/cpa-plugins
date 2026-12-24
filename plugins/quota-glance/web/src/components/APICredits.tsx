@@ -5,16 +5,17 @@ import { Flags, FoldButton } from "./Fold"
 import { PoolBar } from "./WindowCard"
 import {
   anySetHere,
+  basisText,
   CLAUDE_COPY,
   type CreditCopy,
   type CreditLink,
   type CreditNote,
   creditBar,
-  creditBasis,
   creditCondition,
   conditionKey,
   conditionsSaidOnce,
   creditFigures,
+  creditFigureTitle,
   creditFlags,
   creditLevel,
   creditName,
@@ -23,13 +24,19 @@ import {
   editingOffText,
   editingTrouble,
   ENTERED_HERE,
+  type GrantWords,
+  grantWords,
   meterLine,
+  pastCredit,
   poolNotes,
+  poolOf,
   type RefillWhen,
   refillWhen,
   setHereTitles,
   type SharedIssue,
   sharedIssues,
+  spendFoot,
+  spendSource,
 } from "../lib/apicredits"
 import { useNowSeconds } from "../lib/now"
 import { recoveryNames } from "../lib/pool"
@@ -81,11 +88,12 @@ function refillDistance(when: RefillWhen): string {
 }
 
 /**
- * When the account's credit refills: the date and how far off it is,
- * "refilled today" on the first day of a cycle, or a dash with no date. A
- * date entered on Quota Cache's page carries the dot.
+ * When the account's credit refills, or on a stacking credit when its next
+ * grant comes (`words`): the date and how far off it is, "refilled today" on
+ * the first day of a cycle, or a dash with no date. A date entered on Quota
+ * Cache's page carries the dot.
  */
-function Refill({ account, now }: { account: APICreditAccount; now: number }) {
+function Refill({ account, now, words }: { account: APICreditAccount; now: number; words: GrantWords }) {
   const when = refillWhen(account.renewsAtEpoch, account.cycleStartEpoch, now)
   const dot = setHereTitles(account, formatUTCDate).refill
   if (when.kind === "refilledToday") {
@@ -93,9 +101,9 @@ function Refill({ account, now }: { account: APICreditAccount; now: number }) {
     return (
       <span
         className="text-accent"
-        title={account.renewsAtEpoch !== null ? `Next refill ${formatUTCDate(account.renewsAtEpoch)}` : undefined}
+        title={account.renewsAtEpoch !== null ? `${words.nextTitle} ${formatUTCDate(account.renewsAtEpoch)}` : undefined}
       >
-        refilled today
+        {words.today}
         {dot && <SetHereDot title={dot} />}
       </span>
     )
@@ -103,14 +111,14 @@ function Refill({ account, now }: { account: APICreditAccount; now: number }) {
   if (when.kind === "none" || account.renewsAtEpoch === null) {
     return (
       <>
-        <span className="qg-short">refills </span>
+        <span className="qg-short">{words.next} </span>
         <span className="text-ink-4">—</span>
       </>
     )
   }
   return (
     <>
-      <span className="qg-short">refills </span>
+      <span className="qg-short">{words.next} </span>
       <b>{formatUTCDate(account.renewsAtEpoch)}</b>
       {dot && <SetHereDot title={dot} />}
       {when.kind === "due" ? (
@@ -126,39 +134,54 @@ function Refill({ account, now }: { account: APICreditAccount; now: number }) {
   )
 }
 
-/** What a line's link to Quota Cache's page says: a reading in `copy`'s words, or a setting. */
+/** What a line's link to Quota Cache's page says: a reading in `copy`'s words, a billing account's keys, or a setting. */
 function linkText(link: CreditLink, copy: CreditCopy): string {
-  return link === "reading" ? copy.readingLink : "Set in Quota Cache"
+  if (link === "reading") return copy.readingLink
+  return link === "keys" ? "Assign keys in Quota Cache" : "Set in Quota Cache"
+}
+
+/**
+ * Quota Cache's page where a line's link goes: its keys card for a billing
+ * account's keys (`links.keys`), else the card's own section (`links.card`).
+ * Null where no link may be drawn.
+ */
+interface CreditLinks {
+  card: string | null
+  keys?: string | null
+}
+
+function linkURL(links: CreditLinks, link: CreditLink): string | null {
+  return link === "keys" && links.keys !== undefined ? links.keys : links.card
 }
 
 /**
  * A line under a row or the pool, its tone a dot ahead of the words. A
- * refusal's time follows the sentence; a line that asks for a reading or a
- * setting ends with a link to Quota Cache's page, where it is entered, while
- * this browser may follow one (`link`).
+ * refusal's time follows the sentence; a line that asks for a reading, a
+ * setting or a billing account's keys ends with a link to Quota Cache's page,
+ * where it is entered, while this browser may follow one (`links`).
  */
-function Note({ note, now, link, copy }: { note: CreditNote; now: number; link: string | null; copy: CreditCopy }) {
+function Note({ note, now, links, copy }: { note: CreditNote; now: number; links: CreditLinks; copy: CreditCopy }) {
+  const url = note.link ? linkURL(links, note.link) : null
   return (
     <p className={`qg-cnote is-${note.tone}`}>
       {noteText(note, now)}
       {note.at !== undefined && ` · ${dateTime(note.at)}`}
-      {note.link && link !== null && (
+      {note.link && url !== null && (
         <>
           {" "}
-          <QuotaCacheLink url={link}>{linkText(note.link, copy)}</QuotaCacheLink>
+          <QuotaCacheLink url={url}>{linkText(note.link, copy)}</QuotaCacheLink>
         </>
       )}
     </p>
   )
 }
 
-/** The bar's hover: what the estimate starts from. */
+/**
+ * The bar's hover: what the estimate starts from, with a reading's instant in
+ * the reader's zone and in UTC, and any day in UTC, as the meter counts days.
+ */
 function basisTitle(account: APICreditAccount, copy: CreditCopy): string | undefined {
-  const basis = creditBasis(account)
-  if (!basis) return undefined
-  return basis.kind === "reading"
-    ? `From your ${copy.readingNoun} of ${basis.remainingText} on ${dateTime(basis.atEpoch)} (${formatUTCDate(basis.atEpoch)}, ${formatUTCClock(basis.atEpoch)}), less ≈ ${basis.spentSinceText} since`
-    : `Monthly credit ${basis.monthlyCreditText} less ≈ ${basis.spentText} metered this cycle`
+  return basisText(account, copy, (epoch) => `${dateTime(epoch)} (${formatUTCDate(epoch)}, ${formatUTCClock(epoch)})`, formatUTCDate)
 }
 
 /**
@@ -178,25 +201,27 @@ function CreditRow({
   shared,
   saidOnce,
   now,
-  link,
+  links,
   copy,
+  words,
 }: {
   account: APICreditAccount
   meter: APICredits["meter"]
   shared: SharedIssue[]
   saidOnce: Set<string>
   now: number
-  /** Quota Cache's page, for a line's link; null for none. */
-  link: string | null
+  /** Quota Cache's page, for a line's link. */
+  links: CreditLinks
   copy: CreditCopy
+  words: GrantWords
 }) {
   const level = creditLevel(account)
   const marked = creditCondition(account, meter)
   const condition = marked && !saidOnce.has(conditionKey(marked)) ? marked : null
   const notes = creditNotes(account, shared)
-  const bar = creditBar(account)
+  const bar = creditBar(account, words)
   const figures = creditFigures(account)
-  const dot = setHereTitles(account, formatUTCDate).credit
+  const dot = creditFigureTitle(account, formatUTCDate)
   const aged = account.state === "stale"
   return (
     <div className={`qg-arow qg-crow ${aged ? "is-aged" : ""}`}>
@@ -221,7 +246,7 @@ function CreditRow({
           aria-label={
             figures.left !== null
               ? `${figures.leftMark ? "at most " : "about "}${figures.left} left${figures.of ? ` of ${figures.of}` : ""}${
-                  figures.past ? `, ${figures.past} past it` : ""
+                  figures.past ? `, ${figures.past} past the credit` : ""
                 }`
               : "no estimate"
           }
@@ -271,11 +296,11 @@ function CreditRow({
       </span>
 
       <span className="qg-crnw">
-        <Refill account={account} now={now} />
+        <Refill account={account} now={now} words={words} />
       </span>
 
       {notes.map((note, index) => (
-        <Note key={index} note={note} now={now} link={link} copy={copy} />
+        <Note key={index} note={note} now={now} links={links} copy={copy} />
       ))}
     </div>
   )
@@ -286,7 +311,12 @@ function CreditRow({
  * Console organization, pooled across every organization Quota Cache meters;
  * or, in `copy`'s words, the OpenAI API credit a ChatGPT Pro or Business plan
  * grants an OpenAI API organization, which is the same figures in the same
- * shape (OPENAI_COPY).
+ * shape (OPENAI_COPY), or the Google Cloud credit a Google AI plan grants a
+ * Cloud Billing account (GOOGLE_COPY). That one stacks: each month's grant is
+ * added to what is left, so its figures are of what was available after the
+ * latest grant, and its next grant adds rather than restores (grantWords).
+ * Where OpenAI's cost report covers the spend, the card says so in place of
+ * "estimated from CPA traffic".
  *
  * Drawn like a window card — what is left, what the next refill restores,
  * when — because it is read the same way, but in money, and marked as an
@@ -296,14 +326,16 @@ function CreditRow({
  *
  * Read-only. The credits, refill dates and Console readings are entered on
  * Quota Cache's page, and the foot links there (`link`) where this browser
- * may follow one; a line that asks for a value links there too. Without a
- * link the words stay, and say where.
+ * may follow one; a line that asks for a value links there too, and one that
+ * asks for a Google billing account's keys to the card they are assigned on
+ * (`keysLink`). Without a link the words stay, and say where.
  */
 export function APICreditsCard({
   credits,
   open,
   onToggle,
   link,
+  keysLink,
   copy = CLAUDE_COPY,
 }: {
   credits: APICredits
@@ -311,9 +343,12 @@ export function APICreditsCard({
   onToggle: () => void
   /** Quota Cache's page at its API credit section, or null where no link may be drawn. */
   link: string | null
+  /** Quota Cache's page at the card where a billing account's keys are assigned; the section's (`link`) when absent. */
+  keysLink?: string | null
   /** The words that depend on whose credit it is; the Claude credit's by default. */
   copy?: CreditCopy
 }) {
+  const links: CreditLinks = keysLink === undefined ? { card: link } : { card: link, keys: keysLink }
   const now = useNowSeconds()
   const bodyID = useId()
   const titleID = useId()
@@ -329,21 +364,31 @@ export function APICreditsCard({
   const when = refill ? refillWhen(refill.refillAtEpoch, null, now) : null
   const distance = when && when.kind !== "due" ? refillDistance(when) : ""
   const whenText = distance ? `in ${distance}` : "now"
+  const words = grantWords(credits)
   const shared = sharedIssues(accounts)
   const notes = poolNotes(credits, now, shared, copy)
   const saidOnce = conditionsSaidOnce(accounts, meter, shared)
   const flags = creditFlags(accounts, meter, (since) => formatDuration(now - since))
-  const source = meterLine(meter, now)
+  const meterNow = meterLine(meter, now)
   // The far end, when it is not the same instant as the next refill.
   const fullBy = pool.fullAtEpoch !== null && pool.fullAtEpoch !== refill?.refillAtEpoch ? pool.fullAtEpoch : null
-  const over = pool.hasEstimate && pool.overage > 0
+  // A stacking pool's overage can all be past, billed before a later grant
+  // added to what is left: it says so only while an account is past its
+  // credit now, as that account's row does.
+  const over = pool.hasEstimate && pool.overage > 0 && (!words.stacking || accounts.some((account) => account.counted && pastCredit(account)))
   const approx = pool.lowerBound ? "≤" : "≈"
+  const of = poolOf(pool, words)
+  const source = spendSource(accounts, formatUTCDate)
 
   const barLabel = [
-    `${pool.lowerBound ? "At most" : "About"} ${pool.leftText} left of ${pool.monthlyCreditText}${
+    `${pool.lowerBound ? "At most" : "About"} ${pool.leftText} left of ${of}${
       pool.countedCount > 1 ? ` across ${plural(pool.countedCount, "account")}` : ""
     }, estimated.`,
-    refill && who ? `Plus ${refill.gainText} when ${who.who} ${who.plural ? "refill" : "refills"} ${whenText}.` : "",
+    refill && who
+      ? words.stacking
+        ? `The next grant adds ${refill.gainText} to ${who.who} ${whenText}.`
+        : `Plus ${refill.gainText} when ${who.who} ${who.plural ? "refill" : "refills"} ${whenText}.`
+      : "",
   ]
     .filter(Boolean)
     .join(" ")
@@ -360,24 +405,24 @@ export function APICreditsCard({
         <h3 id={titleID} className="qg-wtitle">
           {copy.heading}
         </h3>
-        <span className={`qg-src ${source.kind === "stale" || source.kind === "stopped" ? "text-warn" : ""}`}>
-          Estimated from CPA traffic
-          {source.kind === "updated" && (
+        <span className={`qg-src ${meterNow.kind === "stale" || meterNow.kind === "stopped" ? "text-warn" : ""}`}>
+          {source}
+          {meterNow.kind === "updated" && (
             <>
               {" · updated "}
-              <span className="num">{formatDuration(now - source.since)}</span> ago
+              <span className="num">{formatDuration(now - meterNow.since)}</span> ago
             </>
           )}
-          {source.kind === "stale" && (
+          {meterNow.kind === "stale" && (
             <>
               {" · not updated for "}
-              <span className="num">{formatDuration(now - source.since)}</span>
+              <span className="num">{formatDuration(now - meterNow.since)}</span>
             </>
           )}
-          {source.kind === "stopped" && (
+          {meterNow.kind === "stopped" && (
             <>
               {" · counting stopped "}
-              <span className="num">{formatDuration(now - source.since)}</span> ago
+              <span className="num">{formatDuration(now - meterNow.since)}</span> ago
             </>
           )}
         </span>
@@ -390,7 +435,7 @@ export function APICreditsCard({
           level={pool.level}
           fraction={pool.remainingFraction}
           gain={refill?.gainFraction ?? 0}
-          gainTitle="back at the next refill"
+          gainTitle={words.gainTitle}
           label={barLabel}
         />
       )}
@@ -401,7 +446,7 @@ export function APICreditsCard({
         {pool.hasEstimate ? (
           <span
             className={`qg-big ${LEVEL_CLASS[pool.level] ?? ""}`}
-            title={pool.lowerBound ? "At most this much: some spend may be missing" : "Estimated from CPA traffic"}
+            title={pool.lowerBound ? "At most this much: some spend may be missing" : source}
           >
             <span className="qg-approx">{approx}</span>
             <span className="num">{pool.leftText}</span>
@@ -414,8 +459,16 @@ export function APICreditsCard({
         )}
         {refill && who && (
           <p className="qg-rec" aria-hidden="true">
-            <b className="qg-gain num">+{refill.gainText}</b> when <b className="qg-who">{who.who}</b>{" "}
-            {who.plural ? "refill" : "refills"}{" "}
+            {words.stacking ? (
+              <>
+                next grant adds <b className="qg-gain num">+{refill.gainText}</b> to <b className="qg-who">{who.who}</b>{" "}
+              </>
+            ) : (
+              <>
+                <b className="qg-gain num">+{refill.gainText}</b> when <b className="qg-who">{who.who}</b>{" "}
+                {who.plural ? "refill" : "refills"}{" "}
+              </>
+            )}
             {distance ? (
               <>
                 in <b className="num">{distance}</b>
@@ -435,13 +488,13 @@ export function APICreditsCard({
             // was past it.
             <span>
               {pool.lowerBound ? "≥" : "≈"} <b className="num">{pool.usedText}</b> of the{" "}
-              <b className="num">{pool.monthlyCreditText}</b> credit used,{" "}
+              <b className="num">{of}</b> {words.overOf} used,{" "}
               <b className="num text-crit">{pool.overageText}</b> past it
             </span>
           ) : (
             <span>
               {pool.lowerBound ? "≥" : "≈"} <b className="num">{pool.usedText}</b> used of{" "}
-              <b className="num">{pool.monthlyCreditText}</b> this cycle
+              <b className="num">{of}</b> {words.usedOf}
             </span>
           )}
           {fullBy !== null && (
@@ -453,7 +506,7 @@ export function APICreditsCard({
       )}
 
       {notes.map((note, index) => (
-        <Note key={index} note={note} now={now} link={link} copy={copy} />
+        <Note key={index} note={note} now={now} links={links} copy={copy} />
       ))}
 
       <FoldButton open={open} controls={bodyID} labelledBy={`${titleID} ${countID}`} onToggle={onToggle}>
@@ -470,9 +523,9 @@ export function APICreditsCard({
               * carries its own word instead. */}
             <div className="qg-chead" aria-hidden="true">
               <span>Account</span>
-              <span>Left of monthly credit (est.)</span>
-              <span>Used this cycle (est.)</span>
-              <span>Credit refills</span>
+              <span>{words.heads.left}</span>
+              <span>{words.heads.used}</span>
+              <span>{words.heads.next}</span>
             </div>
             {/* Pre-sorted in Quota Cache's order; not re-sorted here. */}
             {accounts.map((account) => (
@@ -483,8 +536,9 @@ export function APICreditsCard({
                 shared={shared}
                 saidOnce={saidOnce}
                 now={now}
-                link={link}
+                links={links}
                 copy={copy}
+                words={words}
               />
             ))}
             <div className="qg-afoot">
@@ -498,7 +552,7 @@ export function APICreditsCard({
                   </>
                 )}
                 {copy.foot}
-                {pricedOn && <> · spend is estimated from CPA traffic at {copy.prices} of {pricedOn}</>}
+                {pricedOn && <> · {spendFoot(accounts, copy, pricedOn, formatUTCDate)}</>}
                 {copy.notCounted && (
                   <>
                     <br />

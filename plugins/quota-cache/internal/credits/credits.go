@@ -4,7 +4,8 @@
 // credit state quota-cache publishes beside its snapshot (client.CreditState).
 // It works out the monthly OpenAI API credit of the OpenAI API organizations
 // quota-cache lists the same way, into a credit state of its own
-// (Input.Provider OpenAI).
+// (Input.Provider OpenAI), and the Google Cloud credit of the Cloud Billing
+// accounts it lists, whose grants stack, into a third (Input.Provider Google).
 //
 // Everything here is pure: Compute takes the current instant as an input and
 // nothing in this package calls time.Now(). That is what makes the golden
@@ -25,11 +26,12 @@ import (
 // Item is one Claude Console organization quota-cache lists: its account id
 // and the organization, as the anthropic-api snapshot entry for it carries
 // them. Its credit and refill date are the settings file's, never the item's.
-// An OpenAI API organization is an item the same way, though no snapshot
-// entry carries it.
+// An OpenAI API organization or a Google Cloud Billing account is an item the
+// same way, though no snapshot entry carries it.
 type Item struct {
-	// ID is client.APICreditOrgAccount of the organization, or for an OpenAI
-	// organization client.OpenAICreditOrgAccount of its slug.
+	// ID is client.APICreditOrgAccount of the organization, for an OpenAI
+	// organization client.OpenAICreditOrgAccount of its slug, and for a
+	// billing account client.GoogleCreditAccount of its ID.
 	ID string
 	// Credit is the organization's label, position and Organization ID, from
 	// the page's list, so quota-cache always sets it, with an Organization ID
@@ -37,6 +39,10 @@ type Item struct {
 	// one with no Organization ID is cacheTooOld: the contract's states for
 	// what quota-cache 0.1.x listed from its configuration.
 	Credit *client.APICredit
+	// Credentials are, for a Google billing account, the CPA credentials it
+	// lists on the page, whose meter organizations make up its own; nil for
+	// every other provider's item.
+	Credentials []string
 }
 
 // Input is everything Compute needs. It holds no clock and no file handle: the
@@ -75,6 +81,10 @@ type Input struct {
 	// reader's judgement, with client.CreditsAt. A test sets it to compare a
 	// published state judged later with one computed then.
 	StaleAfter time.Duration
+	// OpenAICosts is OpenAI's cost report, from the snapshot's openai-costs
+	// entry, and nil when there is none: no openai-admin-key is configured.
+	// Only the OpenAI provider reads it.
+	OpenAICosts *OpenAICosts
 }
 
 // Compute works out the credit state at in.Now. It is pure and deterministic:
@@ -136,7 +146,8 @@ func renewalsOf(v settings.Values) map[string]client.RenewalSetting {
 //
 //   - the end of an account's cycle, when the next one begins;
 //   - for an account with no cycle, a used reading's time plus 31 days, when
-//     it grows too old to use;
+//     it grows too old to use, and for a stacking credit's account, cycle or
+//     not, its time plus client.MeterDays days;
 //   - a stored reading's time, while it is unused because it is dated ahead.
 //
 // Every other rule that reads the clock is one client.CreditsAt re-applies.
@@ -160,7 +171,10 @@ func validUntilOf(d *client.CreditDocument) *time.Time {
 		}
 		switch a.Settings.ReadingUnusedReason {
 		case "":
-			if a.RenewsAtEpoch == nil {
+			switch {
+			case d.GrantModel == client.CreditGrantModelStacking:
+				consider(time.Unix(stored.AtEpoch, 0).UTC().Add(stackingReadingMaxAge))
+			case a.RenewsAtEpoch == nil:
 				consider(time.Unix(stored.AtEpoch, 0).UTC().Add(readingWithoutCycle))
 			}
 		case client.CreditReadingFuture:

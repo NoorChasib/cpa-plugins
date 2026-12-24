@@ -73,6 +73,12 @@ type Health struct {
 	// 0.6.0.
 	OpenAIMeter       MeterHealth       `json:"openai_meter"`
 	OpenAICreditState CreditStateHealth `json:"openai_credit_state"`
+	// GoogleMeter and GoogleCreditState are the same for the Google Cloud
+	// credit, from its own state. "missing" is their ordinary value on an
+	// install that lists no Cloud Billing account, or a Quota Cache older
+	// than 0.10.0.
+	GoogleMeter       MeterHealth       `json:"google_meter"`
+	GoogleCreditState CreditStateHealth `json:"google_credit_state"`
 }
 
 // MeterHealth is quota-cache's API meter as its published credit state

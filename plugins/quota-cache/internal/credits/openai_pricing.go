@@ -5,14 +5,16 @@ import (
 	"fmt"
 	"math/big"
 	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
 )
 
 // The OpenAI price table's provenance, emitted in the OpenAI credit document.
 const (
-	openAIPricingAsOf   = "2026-11-18"
+	openAIPricingAsOf   = "2026-12-18"
 	openAIPricingSource = "https://developers.openai.com/api/docs/pricing"
 	// openAIPricingCacheWrites is the cache-write rate every OpenAI amount
 	// uses. CPA's record does not split writes by retention, its
@@ -30,8 +32,9 @@ const (
 // page prices by context length. Otherwise cached input and cache writes
 // marked "–" are billed at the input rate: GPT-5.5 and earlier have no
 // cache-write charge, and a model without caching reports no cached tokens.
-// gpt-6-astra-law prints no write rate at all, so its writes are understated
-// if OpenAI charges them.
+// gpt-6-astra-law, gpt-6-astra-healthcare and gpt-6.1-sol-healthcare print no
+// write rate at all, and the page's Fast table of specialized models has no
+// write columns, so those writes are understated if OpenAI charges them.
 type openAIPriceRow struct {
 	// model is the canonical id openAICanonicalModel reduces a request's model
 	// to.
@@ -41,22 +44,37 @@ type openAIPriceRow struct {
 	tier string
 	// prompt is "" for the page's short context, at most 272K input tokens,
 	// or over272K for its long context, more than that.
-	prompt                                    string
+	prompt string
+	// from, when set, is the first UTC day the row prices, "2027-03-01": the
+	// meter's day buckets from 00:00 UTC that day on are priced at it instead
+	// of the undated row of the same model, tier and prompt. A dated row must
+	// be priced.
+	from                                      string
 	input, cached, write30m, write12h, output string
 }
 
 // over272K is the prompt class of the table's long-context rows.
 const over272K = client.MeterPromptOver272K
 
-// openAIPriceTable is the pricing page on 2026-11-18, every tier a request
+// openAIPriceTable is the pricing page on 2026-12-18, every tier a request
 // through CPA can be served at. Batch is left out, since the Batch API does
 // not pass through CPA, and so are image, audio, realtime, transcription and
 // embedding models, whose usage the meter has no columns for, and fine-tuned
 // models, which fine-tuning closed to new users and which bill at rates of
-// their own: their usage is listed unpriced. Ultrafast GPT-6.2 is the
-// promotion price, 3x Standard through 2027-02-28.
+// their own: their usage is listed unpriced. The page prints no date a price
+// took effect, so a row is undated unless the page announced a change:
+// gpt-5.6-sol's promotion ending on 2026-11-30 and GPT-6.2's Ultrafast rate
+// rising on 2027-03-01 are dated rows at the end.
+//
+// gpt-5, gpt-5-mini, gpt-5-nano, gpt-5-pro, o3 and o3-pro shut down on
+// 2026-12-11 (the deprecations page) and are no longer on the pricing page;
+// their rows are the page's of 2026-11-18. They stay, with gpt-5.2-codex, for
+// as long as the meter can hold their usage: it keeps client.MeterDays days,
+// and earlier traffic must stay priced.
 var openAIPriceTable = []openAIPriceRow{
 	// Standard, priced by context length.
+	{model: "gpt-6.3-astra", input: "8.00", cached: "0.40", write30m: "10.00", write12h: "20.00", output: "40.00"},
+	{model: "gpt-6.3-astra", prompt: over272K, input: "16.00", cached: "0.80", write30m: "20.00", write12h: "40.00", output: "60.00"},
 	{model: "gpt-6.2-astra", input: "8.00", cached: "0.40", write30m: "10.00", write12h: "20.00", output: "40.00"},
 	{model: "gpt-6.2-astra", prompt: over272K, input: "16.00", cached: "0.80", write30m: "20.00", write12h: "40.00", output: "60.00"},
 	{model: "gpt-6.2-sol", input: "2.00", cached: "0.10", write30m: "2.50", write12h: "5.00", output: "10.00"},
@@ -71,6 +89,8 @@ var openAIPriceTable = []openAIPriceRow{
 	{model: "gpt-6-luna", prompt: over272K, input: "0.20", cached: "0.02", write30m: "0.25", write12h: "0.50", output: "0.75"},
 	{model: "gpt-6-sol", input: "2.00", cached: "0.20", write30m: "2.50", write12h: "5.00", output: "10.00"},
 	{model: "gpt-6-sol", prompt: over272K, input: "4.00", cached: "0.40", write30m: "5.00", write12h: "10.00", output: "15.00"},
+	// gpt-5.6-sol at its promotion price, every tier and context, and at its
+	// list price from 2026-12-01, below.
 	{model: "gpt-5.6-sol", input: "4.00", cached: "0.40", write30m: "5.00", write12h: "10.00", output: "20.00"},
 	{model: "gpt-5.6-sol", prompt: over272K, input: "8.00", cached: "0.80", write30m: "10.00", write12h: "20.00", output: "30.00"},
 	{model: "gpt-5.6-terra", input: "2.00", cached: "0.20", write30m: "2.50", write12h: "5.00", output: "12.00"},
@@ -105,9 +125,7 @@ var openAIPriceTable = []openAIPriceRow{
 
 	// Standard, specialized models.
 	{model: "gpt-6-cyber", input: "20.00", cached: "2.00", write30m: "25.00", write12h: "50.00", output: "100.00"},
-	// The page prints no long-context write rates; openAIDerivedWrites gives
-	// them.
-	{model: "gpt-6-cyber", prompt: over272K, input: "40.00", cached: "4.00", output: "150.00"},
+	{model: "gpt-6-cyber", prompt: over272K, input: "40.00", cached: "4.00", write30m: "50.00", write12h: "100.00", output: "150.00"},
 	{model: "gpt-5.6-cyber", input: "12.50", cached: "1.25", write30m: "15.625", write12h: "31.25", output: "75.00"},
 	{model: "gpt-5.6-cyber", prompt: over272K},
 	{model: "gpt-5.5-cyber-preview", input: "12.50", cached: "1.25", output: "75.00"},
@@ -122,6 +140,22 @@ var openAIPriceTable = []openAIPriceRow{
 	{model: "gpt-6.2-astra-law", prompt: over272K, input: "16.00", cached: "0.80", write30m: "20.00", write12h: "40.00", output: "60.00"},
 	{model: "gpt-6-astra-law", input: "10.00", cached: "1.00", output: "50.00"},
 	{model: "gpt-6-astra-law", prompt: over272K, input: "20.00", cached: "2.00", output: "75.00"},
+	// Healthcare model configurations, at their promotion prices, which run
+	// at least through 2026-12-31.
+	{model: "gpt-6.3-astra-healthcare", input: "8.00", cached: "0.40", write30m: "10.00", write12h: "20.00", output: "40.00"},
+	{model: "gpt-6.3-astra-healthcare", prompt: over272K, input: "16.00", cached: "0.80", write30m: "20.00", write12h: "40.00", output: "60.00"},
+	{model: "gpt-6.2-astra-healthcare", input: "8.00", cached: "0.40", write30m: "10.00", write12h: "20.00", output: "40.00"},
+	{model: "gpt-6.2-astra-healthcare", prompt: over272K, input: "16.00", cached: "0.80", write30m: "20.00", write12h: "40.00", output: "60.00"},
+	{model: "gpt-6.2-sol-healthcare", input: "2.00", cached: "0.10", write30m: "2.50", write12h: "5.00", output: "10.00"},
+	{model: "gpt-6.2-sol-healthcare", prompt: over272K, input: "4.00", cached: "0.20", write30m: "5.00", write12h: "10.00", output: "15.00"},
+	{model: "gpt-6-astra-healthcare", input: "10.00", cached: "1.00", output: "50.00"},
+	{model: "gpt-6-astra-healthcare", prompt: over272K, input: "20.00", cached: "2.00", output: "75.00"},
+	{model: "gpt-6.1-sol-healthcare", input: "2.00", cached: "0.10", output: "10.00"},
+	{model: "gpt-6.1-sol-healthcare", prompt: over272K, input: "4.00", cached: "0.20", output: "15.00"},
+	{model: "gpt-6.1-terra-healthcare", input: "1.00", cached: "0.05", write30m: "1.25", write12h: "2.50", output: "5.00"},
+	{model: "gpt-6.1-terra-healthcare", prompt: over272K, input: "2.00", cached: "0.10", write30m: "2.50", write12h: "5.00", output: "7.50"},
+	{model: "gpt-6-luna-healthcare", input: "0.10", cached: "0.01", write30m: "0.125", write12h: "0.25", output: "0.50"},
+	{model: "gpt-6-luna-healthcare", prompt: over272K, input: "0.20", cached: "0.02", write30m: "0.25", write12h: "0.50", output: "0.75"},
 	{model: "chat-latest", input: "5.00", cached: "0.50", output: "30.00"},
 	{model: "gpt-5.3-codex", input: "1.75", cached: "0.175", output: "14.00"},
 	// Not on the pricing page: the comparison table on gpt-5.3-codex's model
@@ -170,6 +204,8 @@ var openAIPriceTable = []openAIPriceRow{
 	{model: "o3", tier: client.MeterTierFlex, input: "1.00", cached: "0.25", output: "4.00"},
 
 	// Fast, priced by context length.
+	{model: "gpt-6.3-astra", tier: client.MeterTierFast, input: "16.00", cached: "0.80", write30m: "20.00", write12h: "40.00", output: "80.00"},
+	{model: "gpt-6.3-astra", tier: client.MeterTierFast, prompt: over272K, input: "32.00", cached: "1.60", write30m: "40.00", write12h: "80.00", output: "120.00"},
 	{model: "gpt-6.2-astra", tier: client.MeterTierFast, input: "16.00", cached: "0.80", write30m: "20.00", write12h: "40.00", output: "80.00"},
 	{model: "gpt-6.2-astra", tier: client.MeterTierFast, prompt: over272K, input: "32.00", cached: "1.60", write30m: "40.00", write12h: "80.00", output: "120.00"},
 	{model: "gpt-6.2-sol", tier: client.MeterTierFast, input: "4.00", cached: "0.20", write30m: "5.00", write12h: "10.00", output: "20.00"},
@@ -208,7 +244,26 @@ var openAIPriceTable = []openAIPriceRow{
 	{model: "o3", tier: client.MeterTierFast, input: "3.50", cached: "0.875", output: "14.00"},
 	{model: "gpt-5.3-codex", tier: client.MeterTierFast, input: "3.50", cached: "0.35", output: "28.00"},
 
-	// Ultrafast, priced by context length.
+	// Fast, specialized models, priced by context length. The page's table
+	// has input, output and cached input only.
+	{model: "gpt-6.3-astra-healthcare", tier: client.MeterTierFast, input: "16.00", cached: "0.80", output: "80.00"},
+	{model: "gpt-6.3-astra-healthcare", tier: client.MeterTierFast, prompt: over272K, input: "32.00", cached: "1.60", output: "120.00"},
+	{model: "gpt-6.2-astra-healthcare", tier: client.MeterTierFast, input: "16.00", cached: "0.80", output: "80.00"},
+	{model: "gpt-6.2-astra-healthcare", tier: client.MeterTierFast, prompt: over272K, input: "32.00", cached: "1.60", output: "120.00"},
+	{model: "gpt-6.2-sol-healthcare", tier: client.MeterTierFast, input: "4.00", cached: "0.20", output: "20.00"},
+	{model: "gpt-6.2-sol-healthcare", tier: client.MeterTierFast, prompt: over272K, input: "8.00", cached: "0.40", output: "30.00"},
+	{model: "gpt-6-astra-healthcare", tier: client.MeterTierFast, input: "20.00", cached: "2.00", output: "100.00"},
+	{model: "gpt-6-astra-healthcare", tier: client.MeterTierFast, prompt: over272K, input: "40.00", cached: "4.00", output: "150.00"},
+	{model: "gpt-6.1-sol-healthcare", tier: client.MeterTierFast, input: "4.00", cached: "0.20", output: "20.00"},
+	{model: "gpt-6.1-sol-healthcare", tier: client.MeterTierFast, prompt: over272K, input: "8.00", cached: "0.40", output: "30.00"},
+	{model: "gpt-6.1-terra-healthcare", tier: client.MeterTierFast, input: "2.00", cached: "0.10", output: "10.00"},
+	{model: "gpt-6.1-terra-healthcare", tier: client.MeterTierFast, prompt: over272K, input: "4.00", cached: "0.20", output: "15.00"},
+	{model: "gpt-6-luna-healthcare", tier: client.MeterTierFast, input: "0.20", cached: "0.02", output: "1.00"},
+	{model: "gpt-6-luna-healthcare", tier: client.MeterTierFast, prompt: over272K, input: "0.40", cached: "0.04", output: "1.50"},
+
+	// Ultrafast, priced by context length. GPT-6.2 Astra and Sol are at the
+	// promotion price, 3x Standard, which the page says ends on 2027-02-28
+	// (Pacific time).
 	{model: "gpt-6-astra", tier: client.MeterTierUltrafast, input: "60.00", cached: "6.00", write30m: "75.00", write12h: "150.00", output: "300.00"},
 	{model: "gpt-6-astra", tier: client.MeterTierUltrafast, prompt: over272K, input: "120.00", cached: "12.00", write30m: "150.00", write12h: "300.00", output: "450.00"},
 	{model: "gpt-6.1-sol", tier: client.MeterTierUltrafast, input: "12.00", cached: "0.60", write30m: "15.00", write12h: "30.00", output: "60.00"},
@@ -217,62 +272,99 @@ var openAIPriceTable = []openAIPriceRow{
 	{model: "gpt-6.2-astra", tier: client.MeterTierUltrafast, prompt: over272K, input: "48.00", cached: "2.40", write30m: "60.00", write12h: "120.00", output: "180.00"},
 	{model: "gpt-6.2-sol", tier: client.MeterTierUltrafast, input: "6.00", cached: "0.30", write30m: "7.50", write12h: "15.00", output: "30.00"},
 	{model: "gpt-6.2-sol", tier: client.MeterTierUltrafast, prompt: over272K, input: "12.00", cached: "0.60", write30m: "15.00", write12h: "30.00", output: "45.00"},
-}
 
-// openAIDerivedWrites are write rates the page leaves "–" where the model's
-// own short-context rates and the page's long-context rule (2x input and
-// cache) give them: gpt-6-cyber's long-context writes. Each fills only the
-// row's "–" cells, 30-minute then 12-hour.
-var openAIDerivedWrites = map[openAIPriceKey][2]string{
-	{"gpt-6-cyber", "", over272K}: {"50.00", "100.00"},
+	// Ultrafast GPT-6.2 Astra and Sol from 2027-03-01, derived: the page says
+	// "Starting March 1, Ultrafast costs 6x the Standard rate for these
+	// models" and prints no figures, so each cell is 6x the model's Standard
+	// cell. The meter's days are UTC, so the first eight hours of 2027-03-01,
+	// still 2027-02-28 in Pacific time, are priced at 6x too: overstated.
+	{model: "gpt-6.2-astra", tier: client.MeterTierUltrafast, from: "2027-03-01", input: "48.00", cached: "2.40", write30m: "60.00", write12h: "120.00", output: "240.00"},
+	{model: "gpt-6.2-astra", tier: client.MeterTierUltrafast, prompt: over272K, from: "2027-03-01", input: "96.00", cached: "4.80", write30m: "120.00", write12h: "240.00", output: "360.00"},
+	{model: "gpt-6.2-sol", tier: client.MeterTierUltrafast, from: "2027-03-01", input: "12.00", cached: "0.60", write30m: "15.00", write12h: "30.00", output: "60.00"},
+	{model: "gpt-6.2-sol", tier: client.MeterTierUltrafast, prompt: over272K, from: "2027-03-01", input: "24.00", cached: "1.20", write30m: "30.00", write12h: "60.00", output: "90.00"},
+
+	// gpt-5.6-sol from 2026-12-01, at its list price, as the page of
+	// 2026-12-18 prints it. Its undated rows above are the promotion price
+	// the page of 2026-11-18 printed, with "GPT-5.6 Sol's promotional pricing
+	// is available until November 30, 2026", so a day the meter still holds
+	// from before 2026-12-01 stays at the promotion price. That page named no
+	// time zone for the end: if it was Pacific time, as the Ultrafast
+	// promotion's is, the first eight hours of 2026-12-01 UTC are priced at
+	// the list price too: overstated.
+	{model: "gpt-5.6-sol", from: "2026-12-01", input: "5.00", cached: "0.50", write30m: "6.25", write12h: "12.50", output: "30.00"},
+	{model: "gpt-5.6-sol", prompt: over272K, from: "2026-12-01", input: "10.00", cached: "1.00", write30m: "12.50", write12h: "25.00", output: "45.00"},
+	{model: "gpt-5.6-sol", tier: client.MeterTierFlex, from: "2026-12-01", input: "2.50", cached: "0.25", write30m: "3.125", write12h: "6.25", output: "15.00"},
+	{model: "gpt-5.6-sol", tier: client.MeterTierFlex, prompt: over272K, from: "2026-12-01", input: "5.00", cached: "0.50", write30m: "6.25", write12h: "12.50", output: "22.50"},
+	{model: "gpt-5.6-sol", tier: client.MeterTierFast, from: "2026-12-01", input: "10.00", cached: "1.00", write30m: "12.50", write12h: "25.00", output: "60.00"},
+	{model: "gpt-5.6-sol", tier: client.MeterTierFast, prompt: over272K, from: "2026-12-01", input: "20.00", cached: "2.00", write30m: "25.00", write12h: "50.00", output: "90.00"},
 }
 
 type openAIPriceKey struct{ model, tier, prompt string }
 
-// openAIPrices is openAIPriceTable parsed once, and openAILongContextModels
-// every model it has a long-context row for, priced or not. A string that
-// does not parse leaves its row out and is reported in openAIPricesErr, which
-// a test requires to be nil, as pricesErr is.
-var openAIPrices, openAILongContextModels, openAIPricesErr = parseOpenAIPrices(openAIPriceTable, openAIDerivedWrites)
+// openAIPrices is openAIPriceTable's undated rows parsed once,
+// openAIDatedPrices its dated rows, oldest first for each key, and
+// openAILongContextModels every model it has a long-context row for, priced
+// or not. A string or date that does not parse leaves its row out and is
+// reported in openAIPricesErr, which a test requires to be nil, as pricesErr
+// is.
+var openAIPrices, openAIDatedPrices, openAILongContextModels, openAIPricesErr = parseOpenAIPrices(openAIPriceTable)
 
-func parseOpenAIPrices(table []openAIPriceRow, derived map[openAIPriceKey][2]string) (map[openAIPriceKey]rates, map[string]bool, error) {
+func parseOpenAIPrices(table []openAIPriceRow) (map[openAIPriceKey]rates, map[openAIPriceKey][]datedRates, map[string]bool, error) {
 	parsed := make(map[openAIPriceKey]rates, len(table))
+	dated := map[openAIPriceKey][]datedRates{}
 	longContext := map[string]bool{}
 	var failed []string
 	for _, row := range table {
 		key := openAIPriceKey{row.model, row.tier, row.prompt}
+		name := fmt.Sprint(key)
+		if row.from != "" {
+			name += " from " + row.from
+		}
 		if row.prompt == over272K {
 			longContext[row.model] = true
 		}
-		if row.input == "" && row.output == "" {
+		from, okFrom := pricedFrom(row.from)
+		if row.from != "" && !okFrom {
+			failed = append(failed, name)
 			continue
 		}
-		write30m, write12h := row.write30m, row.write12h
-		if d, ok := derived[key]; ok {
-			if write30m == "" {
-				write30m = d[0]
+		if row.input == "" && row.output == "" {
+			if row.from != "" {
+				failed = append(failed, name)
 			}
-			if write12h == "" {
-				write12h = d[1]
-			}
+			continue
 		}
 		input, okInput := openAIRateOf(row.input, "")
 		out, okOut := openAIRateOf(row.output, "")
 		read, okRead := openAIRateOf(row.cached, row.input)
-		write, okWrite := openAIRateOf(write30m, row.input)
+		write, okWrite := openAIRateOf(row.write30m, row.input)
 		// The 12-hour rate is never priced, but a cell that does not parse
 		// is still a row read wrong.
-		_, ok12h := openAIRateOf(write12h, row.input)
+		_, ok12h := openAIRateOf(row.write12h, row.input)
 		if !okInput || !okOut || !okRead || !okWrite || !ok12h {
-			failed = append(failed, fmt.Sprint(key))
+			failed = append(failed, name)
 			continue
 		}
-		parsed[key] = rates{input: input, write5m: write, write1h: write, read: read, out: out}
+		r := rates{input: input, write5m: write, write1h: write, read: read, out: out}
+		if row.from == "" {
+			parsed[key] = r
+			continue
+		}
+		dated[key] = append(dated[key], datedRates{from: from, rates: r})
+	}
+	for key, rows := range dated {
+		sort.Slice(rows, func(i, j int) bool { return rows[i].from.Before(rows[j].from) })
+		for i := 1; i < len(rows); i++ {
+			if rows[i].from.Equal(rows[i-1].from) {
+				failed = append(failed, fmt.Sprint(key)+" twice from "+rows[i].from.Format(time.DateOnly))
+			}
+		}
 	}
 	if len(failed) > 0 {
-		return parsed, longContext, errors.New("OpenAI price table rows do not parse: " + strings.Join(failed, ", "))
+		sort.Strings(failed)
+		return parsed, dated, longContext, errors.New("OpenAI price table rows do not parse: " + strings.Join(failed, ", "))
 	}
-	return parsed, longContext, nil
+	return parsed, dated, longContext, nil
 }
 
 // openAIRateOf is one cell as dollars per token, the cell standing in for a
@@ -297,38 +389,45 @@ func openAICanonicalModel(model string) string {
 	return openAIDateSuffix.ReplaceAllString(strings.ToLower(strings.TrimSpace(model)), "")
 }
 
-// openAIRatesOf finds the row for one usage entry: the entry's tier at its
-// prompt class. A model the page prices at one rate whatever the length
-// falls back to that tier's short-context row; a model the page prices by
-// length (openAILongContextModels) does not, so a long-context request in a
-// tier the page gives no long figures for is unpriced. A tier with no row
-// for the model at all is unpriced, and no tier falls back to Standard. ok is
-// false when unpriced.
-func openAIRatesOf(model, tier, prompt string) (rates, bool) {
+// openAIRowOn is key's row in force on day: its newest dated row from on or
+// before day, else its undated row. ok is false when it has neither.
+func openAIRowOn(day time.Time, key openAIPriceKey) (rates, bool) {
+	r, ok := openAIPrices[key]
+	return ratesOn(day, openAIDatedPrices[key], r, ok)
+}
+
+// openAIRatesOf finds the row for one usage entry on day: the entry's tier at
+// its prompt class, at the rates in force that day. A model the page prices
+// at one rate whatever the length falls back to that tier's short-context
+// row; a model the page prices by length (openAILongContextModels) does not,
+// so a long-context request in a tier the page gives no long figures for is
+// unpriced. A tier with no row for the model at all is unpriced, and no tier
+// falls back to Standard. ok is false when unpriced.
+func openAIRatesOf(day time.Time, model, tier, prompt string) (rates, bool) {
 	canonical := openAICanonicalModel(model)
-	if r, ok := openAIPrices[openAIPriceKey{canonical, tier, prompt}]; ok {
+	if r, ok := openAIRowOn(day, openAIPriceKey{canonical, tier, prompt}); ok {
 		return r, true
 	}
 	if prompt == over272K && !openAILongContextModels[canonical] {
-		r, ok := openAIPrices[openAIPriceKey{canonical, tier, ""}]
-		return r, ok
+		return openAIRowOn(day, openAIPriceKey{canonical, tier, ""})
 	}
 	return rates{}, false
 }
 
-// openAIPriceUsage prices a window as priceUsage does, with openAIRatesOf,
-// and at1h equal to at5m: every write is priced at the 30-minute rate, so
-// there is no 1-hour difference to report. An unpriced entry is listed under
-// openAIUnpricedLabel, and (other) is left out without being listed.
-func openAIPriceUsage(usage []client.MeterUsage) costs {
-	c := costs{at5m: new(big.Rat), unpriced: map[string]uint64{}}
+// openAIPriceDay prices one day of usage as priceUsage does, with
+// openAIRatesOf on day, and at1h equal to at5m: every write is priced at the
+// 30-minute rate, so there is no 1-hour difference to report. An unpriced
+// entry is listed under openAIUnpricedLabel, and (other) is left out without
+// being listed.
+func openAIPriceDay(day time.Time, usage []client.MeterUsage) costs {
+	c := noCosts()
 	for _, u := range usage {
 		if u.Model == client.MeterOtherModel {
 			continue
 		}
-		r, ok := openAIRatesOf(u.Model, u.Tier, u.Prompt)
+		r, ok := openAIRatesOf(day, u.Model, u.Tier, u.Prompt)
 		if !ok {
-			label := openAIUnpricedLabel(u)
+			label := openAIUnpricedLabel(day, u)
 			c.unpriced[label] = addTokens(c.unpriced[label], tokensOf(u))
 			continue
 		}
@@ -344,10 +443,11 @@ func openAIPriceUsage(usage []client.MeterUsage) costs {
 // openAIUnpricedLabel names an unpriced entry: its meter model; then " " and
 // the tier when it is not Standard ("flex", "fast", "ultrafast", or "unknown
 // tier"); then " over 272K" when the prompt is over_272k and the tier has a
-// short-context row for the model, so the long row is what is missing.
-// "gpt-5.6-sol ultrafast", "gpt-5.5 fast over 272K", "gpt-6-sol unknown tier".
-// It has no parentheses: unpricedSentenceOf adds the token count in them.
-func openAIUnpricedLabel(u client.MeterUsage) string {
+// short-context row for the model on day, so the long row is what is
+// missing. "gpt-5.6-sol ultrafast", "gpt-5.5 fast over 272K", "gpt-6-sol
+// unknown tier". It has no parentheses: unpricedSentenceOf adds the token
+// count in them.
+func openAIUnpricedLabel(day time.Time, u client.MeterUsage) string {
 	label := u.Model
 	switch u.Tier {
 	case "":
@@ -357,7 +457,7 @@ func openAIUnpricedLabel(u client.MeterUsage) string {
 		label += " " + u.Tier
 	}
 	if u.Prompt == over272K {
-		if _, short := openAIPrices[openAIPriceKey{openAICanonicalModel(u.Model), u.Tier, ""}]; short {
+		if _, short := openAIRowOn(day, openAIPriceKey{openAICanonicalModel(u.Model), u.Tier, ""}); short {
 			label += " over 272K"
 		}
 	}

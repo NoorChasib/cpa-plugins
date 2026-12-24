@@ -12,13 +12,16 @@ import (
 
 // The kinds of request the save route takes: one batch per card, and the
 // organizations card's batch. The OpenAI cards' batches have exactly the
-// shapes and bounds of their Claude twins.
+// shapes and bounds of their Claude twins, and so has the Google Cloud credit
+// card's; the Google billing accounts card's ops also carry credentials.
 const (
 	KindAPICredits          = "apiCredits"
 	KindRenewals            = "renewals"
 	KindOrganizations       = "organizations"
 	KindOpenAIAPICredits    = "openaiApiCredits"
 	KindOpenAIOrganizations = "openaiOrganizations"
+	KindGoogleOrganizations = "googleOrganizations"
+	KindGoogleCloudCredits  = "googleCloudCredits"
 )
 
 // Batch bounds: one card's rows. Sixteen API credit rows is every
@@ -71,9 +74,15 @@ type APICreditItem struct {
 	// account, which a new reading stores. The caller fills it from the
 	// publisher's last computed state; it never comes from the request.
 	OrganizationID string
+	// Credentials are, for a Google billing account, the credentials it
+	// lists, whose merged usage is a new reading's baseline. The caller fills
+	// them from the item list the state was computed from; they never come
+	// from the request.
+	Credentials []string
 }
 
-// ReadingInput is a Console or API Platform reading as the page sends it.
+// ReadingInput is a Console, API Platform or AI Studio reading as the page
+// sends it.
 type ReadingInput struct {
 	RemainingUSD string
 	At           string
@@ -190,7 +199,7 @@ func ParseBatch(raw []byte) (Batch, error) {
 		return true
 	}
 	switch b.Kind {
-	case KindAPICredits, KindOpenAIAPICredits:
+	case KindAPICredits, KindOpenAIAPICredits, KindGoogleCloudCredits:
 		var items []struct {
 			ID           required     `json:"id"`
 			BaseRevision required     `json:"baseRevision"`
@@ -281,6 +290,8 @@ const (
 // first failure, or nil. stored is what the store holds now: a reading resent
 // unchanged, the same amount at the same instant, is not checked against the
 // clock again, so a credit can be changed on a row whose reading is a week old.
+// A Google Cloud credit reading is never before a refill: its grants stack,
+// and the reading is what every later grant is added to.
 func (b Batch) Check(stored Values, now time.Time) *FieldError {
 	for _, item := range b.APICredits {
 		fail := func(code, field string) *FieldError { return &FieldError{Code: code, ID: item.ID, Field: field} }
@@ -306,7 +317,7 @@ func (b Batch) Check(stored Values, now time.Time) *FieldError {
 		if !ok || at.Before(now.Add(-readingMaxAge)) || at.After(now.Add(readingMaxAhead)) {
 			return fail(CodeReadingTime, "reading.at")
 		}
-		if item.Renews == nil {
+		if item.Renews == nil || b.Kind == KindGoogleCloudCredits {
 			continue
 		}
 		if cycle, err := client.CreditCycleAt(*item.Renews, now); err == nil && at.Before(cycle.Start) {

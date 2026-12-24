@@ -468,7 +468,7 @@ func TestOpenAIStateHasNoClaudeOnlyIssues(t *testing.T) {
 func TestOpenAIDocumentNamesItsProvider(t *testing.T) {
 	d := Compute(openAIInputOf(t)).APICredits
 	if d.Provider != client.ProviderOpenAIAPI || d.Title != "Monthly OpenAI API Credit" || d.Currency != "USD" ||
-		d.Pricing != (client.CreditPricing{AsOf: "2026-11-18", Source: "https://developers.openai.com/api/docs/pricing", CacheWrites: "30m"}) {
+		d.Pricing != (client.CreditPricing{AsOf: "2026-12-18", Source: "https://developers.openai.com/api/docs/pricing", CacheWrites: "30m"}) {
 		t.Errorf("document: provider %q title %q pricing %+v", d.Provider, d.Title, d.Pricing)
 	}
 	if raw := jsonOf(t, d); !strings.HasPrefix(raw, `{"provider":"openai-api","title":`) {
@@ -625,5 +625,32 @@ func TestOpenAIFixtureMeterKeepsTheMetersInvariants(t *testing.T) {
 		if _, linked := m.Organizations[auth.OrganizationID]; !linked || len(index) != 16 {
 			t.Errorf("auth %s: %+v", index, auth)
 		}
+	}
+}
+
+// An account's spend over a cycle that crosses the day GPT-6.2's Ultrafast
+// rate doubles is each day's usage at that day's rate, and a reading's
+// baseline is priced at the rate of the reading's day: 1M Ultrafast input
+// tokens before the reading on Mar 1, $12.00 at 6x, not $6.00.
+//
+//	cycle from Feb 15: $6.00 + $36.00 + $72.00 + $9.60 + $2.00 = $125.60
+//	reading of $400.00 on Mar 1 at 10:00: $72.00 - $12.00 + $11.60 = $71.60 since
+func TestOpenAISpendIsPricedDayByDay(t *testing.T) {
+	org := ultrafastAcrossMarch(t)
+	now := "2027-03-02T12:00:00Z"
+	cycle := openAICase{org: org, now: now, stored: openAIStored(t, "500", "2027-02-15")}.build(t)
+	if cycle.Basis != client.CreditBasisCredit || cycle.SpentText != "$125.60" || cycle.LeftText != "$374.40" || cycle.UsedText != "$125.60" ||
+		cycle.State != client.CreditStateOK || !reflect.DeepEqual(cycle.Unpriced, []client.CreditUnpriced{{Model: "gpt-5.6-sol ultrafast", Tokens: 1_500_000}}) {
+		t.Errorf("cycle: %s", jsonOf(t, cycle))
+	}
+
+	stored := storedReading(t, openAISlug, "400.00", "2027-03-01T10:00:00Z",
+		client.MeterUsage{Model: "gpt-6.2-sol", Tier: client.MeterTierUltrafast, Requests: 1, Input: 1_000_000})
+	stored.MonthlyUSD, stored.Renews = "500", "2027-02-15"
+	reading := openAICase{org: org, now: now, stored: stored}.build(t)
+	if reading.Basis != client.CreditBasisReading || reading.Reading == nil || reading.Reading.SpentSinceText != "$71.60" ||
+		reading.LeftText != "$328.40" || reading.UsedText != "$171.60" || reading.SpentText != "$125.60" ||
+		!reflect.DeepEqual(reading.Unpriced, []client.CreditUnpriced{{Model: "gpt-5.6-sol ultrafast", Tokens: 500_000}}) {
+		t.Errorf("reading: %s", jsonOf(t, reading))
 	}
 }

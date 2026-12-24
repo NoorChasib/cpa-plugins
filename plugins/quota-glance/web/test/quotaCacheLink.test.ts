@@ -66,6 +66,17 @@ describe("quotaCacheEditURL", () => {
       quotaCacheEditURL(access(false), env, "openai-api-credits"),
       `${ORIGIN}/v0/resource/plugins/quota-cache/status#openai-api-credits`,
     )
+    // The Google Cloud credit card's, at the Google section of Quota Cache's page.
+    assert.equal(
+      quotaCacheEditURL(access(false), env, "google-cloud-credits"),
+      `${ORIGIN}/v0/resource/plugins/quota-cache/status#google-cloud-credits`,
+    )
+    // A Google billing account with no key assigned links to the card above
+    // it, where keys are assigned: the fragment Quota Cache's page scrolls to.
+    assert.equal(
+      quotaCacheEditURL(access(false), env, "google-billing-accounts"),
+      `${ORIGIN}/v0/resource/plugins/quota-cache/status#google-billing-accounts`,
+    )
   })
 
   test("keeps a reverse proxy's prefix, as Quota Cache's own page does", () => {
@@ -83,10 +94,12 @@ describe("quotaCacheEditURL", () => {
     assert.equal(quotaCacheEditURL(access(true), env, "api-credits"), null)
     assert.equal(quotaCacheEditURL(access(true), env, "renewals"), null)
     assert.equal(quotaCacheEditURL(access(true), env, "openai-api-credits"), null)
+    assert.equal(quotaCacheEditURL(access(true), env, "google-cloud-credits"), null)
   })
 
   test("none behind the dashboard password alone: a phone, a bookmark", () => {
     assert.equal(quotaCacheEditURL(access(false), makeEnv(), "api-credits"), null)
+    assert.equal(quotaCacheEditURL(access(false), makeEnv(), "google-cloud-credits"), null)
   })
 
   test("drawn with a dashboard password saved too: the door that reads does not decide it", () => {

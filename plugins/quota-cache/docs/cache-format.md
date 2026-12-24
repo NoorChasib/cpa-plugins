@@ -18,7 +18,7 @@ The outer snapshot stays at schema 1. The nested `quota.schema` is 1 and has its
 | `unified_billing` | Grok's shared billing flag, if supplied |
 | `reset_credits` | Codex's or Claude's banked rate-limit resets, when the account holds at least one |
 | `billing_period` | Claude only: `monthly` or `annual`, how often the subscription is billed, when the usage response states one |
-| `cost_report` | Written only by Quota Cache 0.1.13 for Claude API credits; 0.1.14 and later never write it and never poll those entries. See [Claude API credits](#claude-api-credits) |
+| `cost_report` | Written only by Quota Cache 0.1.13 for Claude API credits; 0.1.14 and later never write it and never poll those entries. See [Claude API credits](#claude-api-credits). OpenAI's cost report is the `openai-costs` entry's `openai_costs`, beside `quota`, not this ([provider mappings](#provider-mappings)) |
 | `truncated` | True if a provider response exceeded the bounded entry count |
 
 Every window can contain `used_percent`, `duration_seconds`, `starts_at`, `resets_at`, and `period`. Unavailable values are omitted. Unlike the compatibility percentage, extended percentages preserve reported values above 100. Absolute timestamps use UTC; relative reset times are anchored to the observation, never recalculated on reads.
@@ -72,9 +72,22 @@ Every balance contains `unit` and may contain `used`, `limit`, `remaining`, `use
 | Codex | `windows.regular/primary` and `regular/secondary`; corresponding `limits.regular`; `code_review/primary` and `code_review/secondary` plus `limits.code_review`; `additional/<limit-name>/primary` and `/secondary` with associated flags; `balances.credits` with remaining credits, has-credits and unlimited flags; plan type; `limits.spend_control` and `balances.spend_control` with used/limit/remaining amounts, percentages, reset, and source in `provider_units`; `reset_credits.available_count`, with its `soonest_expiry` and `expiries` from the reset-credit inventory (below) |
 | Grok | `windows.shared` percentage and billing-period start/end/type; `product/<product>` usage; `balances.included` used/monthly limit, `prepaid` remaining, and `on_demand` used/cap/enabled; amounts in `usd_cents`; unified billing and subscription tier |
 | OpenRouter | `balances.credits` in `usd`: `limit` is `total_credits` (all-time purchases) and `used` is `total_usage` (all-time spend). The balance is their difference and is not stored |
+| OpenAI cost report (`openai-costs`) | Nothing in `quota` but its `schema` and `observed_at`. The report is the entry's own `openai_costs` (below) |
 | Claude API credits (`anthropic-api`) | Nothing from a response: the entry is never polled. `api_credit` carries the organization as listed on Quota Cache's page, and its metered usage is in the meter file beside the snapshot. See [Claude API credits](#claude-api-credits) |
 
 The OpenRouter entry exists only while `openrouter-management-key` is configured. It is not a CPA credential: it is keyed `openrouter:key-<fingerprint>`, where the fingerprint is the first 12 hex digits of the key's SHA-256, and the key itself is never written. It has no weekly window, so `used_percent`, `reset_at`, and `observed_at` stay empty and `quota.observed_at` dates the observation. It contributes no canonical `windows`. `GET https://openrouter.ai/api/v1/credits` is the only request, and nothing else in its response is kept.
+
+The OpenAI cost report entry exists only while `openai-admin-key` is configured, from Quota Cache 0.10.0. It is not a CPA credential either: it is keyed `openai-costs:key-<fingerprint>`, where the fingerprint is the first 12 hex digits of the SHA-256 of the key and the project filter, so rotating the key or changing `openai-admin-projects` makes a new entry, and the key itself is never written. Like OpenRouter's, it has no weekly window and contributes no canonical `windows`; `quota.observed_at` dates the observation. Its requests are `GET https://api.openai.com/v1/organization/costs` with `start_time`, `bucket_width=1d`, `limit=180`, one `project_ids` per project and, for a later page, `page`, at most three pages a poll. What it keeps is the entry's `openai_costs`, which a successful poll replaces and a failed one keeps under `last_error`, as `quota` is kept:
+
+| Field | Meaning |
+| --- | --- |
+| `organization` | The organization the response's `openai-organization` header names, as `client.NormalizeOpenAIOrganization` reads it; `""` when there is no header or one it cannot read |
+| `projects` | `openai-admin-projects` as configured: trimmed, sorted, without repeats. `[]` for the whole organization |
+| `starting_at` | The `start_time` asked for: 00:00 UTC 40 days (`client.MeterDays`) before the poll's UTC day |
+| `fetched_at` | When the poll read it |
+| `days` | One `{starting_at, usd}` per daily bucket OpenAI returned from `starting_at` on, oldest first, a day with no cost included. `usd` is the sum of the bucket's `amount.value`s, exactly, as a decimal string: `"0"`, `"0.00013273404268330895"`, or negative when an adjustment outweighs the day |
+
+A bucket that does not start at 00:00 UTC, a repeated bucket, an amount in a currency other than `usd`, a fourth page, or anything else that is not the documented shape fails the poll. Nothing else of a response is kept: no line item, project, key, user or model. Which days the OpenAI credit uses, and for which organization, is in [OpenAI's cost report](openai-credits.md#openais-cost-report-optional).
 
 Codex primary/secondary IDs describe provider slots; use `duration_seconds` to identify five-hour versus weekly windows, since the slots can change. Additional Codex limits accept array and object forms. Grok retains the response's period type rather than assuming a weekly cycle. A Grok money object `{}` means zero under its documented proto3 encoding; an absent/null object means unknown.
 
@@ -145,6 +158,7 @@ At the default 15-minute `poll-interval`, one credential's scheduled polls cost 
 | Codex | 96 | up to 96 inventory reads, only while resets are banked | 4 subscription | 100, or up to 196 while resets are banked |
 | Grok | 96 | none | 4 settings, plus up to 4 user reads when settings names no plan | 100 to 104 |
 | OpenRouter | 96 | none | none | 96 |
+| OpenAI cost report | 96 | up to 2 more pages, only when OpenAI pages the report | none | 96, at most 288 |
 | Claude API credits, per organization | 0 | none: the organization's traffic is counted from CPA's usage records | none | 0 |
 
 Each [refresh after a banked reset](#refresh-after-a-banked-reset) adds one usage poll per credential on top of these figures, with Codex's inventory read for a Codex credential holding banked resets.
@@ -174,7 +188,7 @@ Each failed poll also writes one line to CPA's log through the plugin host, so f
 
 | Field | Meaning |
 | --- | --- |
-| `provider` | `claude`, `codex`, `xai`, or `openrouter` |
+| `provider` | `claude`, `codex`, `xai`, `openrouter`, or `openai-costs` |
 | `auth_index` | the credential's opaque index, the one its snapshot entry is keyed by |
 | `http_status` | the poll's HTTP status; absent when no response arrived |
 | `retry_after` | the instant the provider's `Retry-After` named; present only for a 429 that sent one |
@@ -231,7 +245,7 @@ It needs **CPA v8.0.4 or newer (verified on v8.0.22)**. CPA gives each upstream 
 
 ### Configuration
 
-From Quota Cache 0.2.0 the organizations are added, renamed and removed on Quota Cache's page and kept in the [organizations file](#organizations-file), which is the only list. `claude-api-credits`, where 0.1.13 and 0.1.14 listed them, is still decoded exactly as before, so a configuration an older Quota Cache wrote loads, and a value that is not a list still rejects the configure. Its items are ignored whatever the organizations file's state: none is listed, counted or judged, and nothing in one is read, `admin-key` from 0.1.13 included. Their number is published as `organizations.config_items_ignored` in the [credit state file](#credit-state-file), and while it is above 0 each configure while the cache runs logs once at `info`: `quota-cache keeps Claude Console organizations on its page; claude-api-credits in its configuration is ignored`. CPA's Plugins page does not offer the list: Quota Cache's **Edit config** (the **Configure quota-cache** dialog) has only `cache-path`, `poll-interval`, `request-spacing` and `openrouter-management-key` under **Config fields**.
+From Quota Cache 0.2.0 the organizations are added, renamed and removed on Quota Cache's page and kept in the [organizations file](#organizations-file), which is the only list. `claude-api-credits`, where 0.1.13 and 0.1.14 listed them, is still decoded exactly as before, so a configuration an older Quota Cache wrote loads, and a value that is not a list still rejects the configure. Its items are ignored whatever the organizations file's state: none is listed, counted or judged, and nothing in one is read, `admin-key` from 0.1.13 included. Their number is published as `organizations.config_items_ignored` in the [credit state file](#credit-state-file), and while it is above 0 each configure while the cache runs logs once at `info`: `quota-cache keeps Claude Console organizations on its page; claude-api-credits in its configuration is ignored`. CPA's Plugins page does not offer the list: Quota Cache's **Edit config** (the **Configure quota-cache** dialog) has only `cache-path`, `poll-interval`, `request-spacing`, `openrouter-management-key`, from 0.10.0 `openai-admin-key` and `openai-admin-projects`, and the warm-up settings under **Config fields**.
 
 Quota Cache 0.1.14 reads each item's `label` and `organization-id`, and an optional `monthly-usd` (dollars, at most two decimal places) and `renews` (a date written `2026-10-29`), which is what a [rollback](credit-settings.md#rollback) to it needs.
 
@@ -286,7 +300,7 @@ Each organization holds `since` (when counting began for it), `unlinked_at` (set
 
 A request lands in the day bucket and the hour bucket that contain its completion (the request time plus the latency, never after the time CPA delivered it), under the same key in both or in neither, so the hours of a day always sum to a subset of the day. That is what lets Quota Cache take a token baseline at the start of the hour of a Console reading (`MeterOrganization.UsageInHours`) and set it against the daily sums ever after (`UsageFromDay`); every credit cycle starts at 00:00 UTC, so daily sums from the cycle start are exact, and 40 days of them cover a reading entered late in a long cycle.
 
-`model` is the model Anthropic's response named, else the one requested, lower-cased, and kept only when it matches `^[a-z0-9][a-z0-9._:@/-]{0,63}$` (`client.NormalizeMeterModel`); anything else is `(other)`. `prompt` is `over_100k` for a Claude Haiku 5.5 request whose prompt (input, cache read and cache write together) is over 100,000 tokens, which Anthropic prices higher, and absent otherwise (`client.MeterPromptClass`); no other model has a prompt-size tier on Anthropic's price list of 2026-10-09, and a new one needs a Quota Cache release.
+`model` is the model Anthropic's response named, else the one requested, lower-cased, and kept only when it matches `^[a-z0-9][a-z0-9._:@/-]{0,63}$` (`client.NormalizeMeterModel`); anything else is `(other)`. `prompt` is `over_100k` for a Claude Haiku 5.5 request whose prompt (input, cache read and cache write together) is over 100,000 tokens, which Anthropic prices higher, and absent otherwise (`client.MeterPromptClass`); no other model has a prompt-size tier on Anthropic's price list of 2026-12-18, and a new one needs a Quota Cache release.
 
 **Size.** A bucket holds at most 16 named pairs; a 17th distinct pair in a day or hour bucket goes to `(other)` in both, and the organization's `last_overflow_at` is set. Across every bucket of every organization there are at most 6,000 usage entries; a request whose pair would need a new entry past that is counted but bucketed in neither bucket, with `last_overflow_at` set. With those caps and the ones in the table, the file stays under 2 MiB whatever CPA carries. Should it ever not, the oldest hour buckets are dropped across every organization one hour at a time, then day buckets older than 31 days one day at a time, re-encoding after each, and every organization that lost a bucket is marked overflowed. A meter is never refused for size.
 
@@ -342,11 +356,11 @@ auth, mapped := meter.Auths[key.AuthIndex]             // auth.OrganizationID: "
 
 `meter.AuthIDsSince` is nil when the Quota Cache writing the file predates 0.2.0 and records no auth IDs.
 
-The meter never prices its tokens. Do not price them yourself: read the organization's credit from the [credit state file](#reading-the-credit-state-from-another-plugin), which Quota Cache prices with the one table, so every consumer shows the same figure. Read the meter itself only for what the credit state does not carry, such as the auth IDs. A consumer that does use the counts should treat a gap that is not `Brief()`, a `stopped_at` older than `client.MeterBriefGap`, and movements of `dropped`, `unattributed`, `rejected` and `last_overflow_at` after its anchor as reasons a figure is a lower bound.
+The meter never prices its tokens. Do not price them yourself: read the organization's credit from the [credit state file](#reading-the-credit-state-from-another-plugin), which Quota Cache prices with the one table, each day at the rates in force that day, so every consumer shows the same figure. Read the meter itself only for what the credit state does not carry, such as the auth IDs. A consumer that does use the counts should treat a gap that is not `Brief()`, a `stopped_at` older than `client.MeterBriefGap`, and movements of `dropped`, `unattributed`, `rejected` and `last_overflow_at` after its anchor as reasons a figure is a lower bound.
 
 ### Operator data beside the snapshot
 
-Quota Cache 0.2.0 keeps two files of operator data in the snapshot's directory, beside the meter, and 0.6.0 keeps two more for the [OpenAI API credit](#openai-api-credits). They are written only while Quota Cache holds the cache's writer lock, the way the snapshot is (a temporary file `.<name>-*` at 0600, fsync, rename, a directory fsync), and only after the bytes about to be written pass the file's own load rules. A file that fails its rules is never written over. For `cache-path` P, with a final `.json` removed:
+Quota Cache 0.2.0 keeps two files of operator data in the snapshot's directory, beside the meter, 0.6.0 keeps two more for the [OpenAI API credit](#openai-api-credits), and 0.10.0 two more for the [Google Cloud credit](#google-cloud-credits). They are written only while Quota Cache holds the cache's writer lock, the way the snapshot is (a temporary file `.<name>-*` at 0600, fsync, rename, a directory fsync), and only after the bytes about to be written pass the file's own load rules. A file that fails its rules is never written over. For `cache-path` P, with a final `.json` removed:
 
 | File | Path | Written |
 | --- | --- | --- |
@@ -354,8 +368,10 @@ Quota Cache 0.2.0 keeps two files of operator data in the snapshot's directory, 
 | Settings | P + `.settings.json` | on each save on the page |
 | OpenAI organizations | P + `.openai-organizations.json` (`client.OpenAIOrganizationsPath`) | on each OpenAI organizations save on the page |
 | OpenAI settings | P + `.openai-settings.json` (`client.OpenAISettingsPath`) | on each OpenAI API credits save on the page |
+| Google organizations | P + `.google-organizations.json` (`client.GoogleOrganizationsPath`) | on each Google billing accounts save on the page |
+| Google settings | P + `.google-settings.json` (`client.GoogleSettingsPath`) | on each Google Cloud credits save on the page |
 
-These are operator data, not cache: **they must move with `cache-path`**, the OpenAI ones too. A new location without an organizations file starts with none of its organizations, and they have to be added on the page again. One without a settings file starts with none of its saved values, and they have to be entered on the page again. [Credit settings](credit-settings.md) gives the rules in full.
+These are operator data, not cache: **they must move with `cache-path`**, the OpenAI and Google ones too. A new location without an organizations file starts with none of its organizations, and they have to be added on the page again. One without a settings file starts with none of its saved values, and they have to be entered on the page again. [Credit settings](credit-settings.md) gives the rules in full.
 
 Each tick of the publisher (every 10 seconds) compares each file's size, modification time, mode and inode with what it last read, and reads one that changed or is gone again, so moving a file aside takes effect within seconds, with no configure. A file that could not be opened or read last time, such as one owned by another user, is read again at every tick whatever the comparison says, so fixing its owner or permissions is enough. A save makes the same comparison first, so it is judged against the file as it is then, never written over one replaced since the tick.
 
@@ -419,13 +435,13 @@ fresh := state.Current(now, 3*time.Minute) // computed recently, and before vali
 
 `client.CreditsAt` is the state as a reader sees it at `now`. It never changes the state it is given. It recomputes the countdowns, and re-applies the only rules that move with the clock alone: the state is stale when it, or its meter's last save, is older than the reader's `staleAfter`, or when `now` is past `valid_until` plus 2 minutes; and the estimate is a lower bound, with the `meterGap` issue, from 5 minutes after a meter stop. Stale changes labels and lower-bound flags, never an amount. Every other figure is Quota Cache's: do not price the meter yourself, so that every consumer shows the same numbers.
 
-The OpenAI API credit has a credit state file of its own, `client.OpenAICreditsPath(path)`, P + `.openai-credits.json`, read with the same functions and the same rules: `client.LoadCredits(client.OpenAICreditsPath(path))`, then `client.CreditsAt` on what it returns. Its `api_credits` names its provider, `openai-api`, where Claude's names none. `client.ErrCreditsMissing` is the normal answer of an install that lists no OpenAI organization ([OpenAI API credits](#openai-api-credits)).
+The OpenAI API credit has a credit state file of its own, `client.OpenAICreditsPath(path)`, P + `.openai-credits.json`, read with the same functions and the same rules: `client.LoadCredits(client.OpenAICreditsPath(path))`, then `client.CreditsAt` on what it returns. Its `api_credits` names its provider, `openai-api`, where Claude's names none. `client.ErrCreditsMissing` is the normal answer of an install that lists no OpenAI organization ([OpenAI API credits](#openai-api-credits)). The Google Cloud credit's is `client.GoogleCreditsPath(path)`, P + `.google-credits.json`, read the same way; its `api_credits` names its provider, `google-cloud`, and its grant model, `stacking`, whose figures are rolled forward from a reading rather than taken against one monthly grant ([Google Cloud credits](#google-cloud-credits)).
 
 Readers judge freshness to their own needs. Quota Glance uses its `stale-after` (`client.DefaultCreditStaleAfter`, 45 minutes, by default), as Quota Cache's own page does. A reader that acts on the figures, as Reset Priority's router does, should also require `state.Current` with a short limit. A snapshot written more than `client.CreditPublishLagLimit` (5 minutes) after the state's `computed_at` means the snapshot's writer runs but no publisher does, for example after a rollback below 0.2.0: treat the file as abandoned.
 
 ## OpenAI API credits
 
-From 0.6.0 Quota Cache also counts the monthly OpenAI API credit a ChatGPT Pro or Business plan grants to one OpenAI API organization, from the traffic of CPA's `openai-compatibility` entries. [OpenAI API credits](openai-credits.md) says what is counted, how it is priced and what is kept. It keeps four files of its own beside the snapshot, each with the schema, the write rules and the load rules of its Claude twin, read by the same client functions. None of Claude's files changes: `snapshot.json` lists no OpenAI organization, and Claude's meter, settings and credit state hold nothing of OpenAI's.
+From 0.6.0 Quota Cache also counts the monthly OpenAI API credit a ChatGPT Pro or Business plan grants to one OpenAI API organization, from the traffic of CPA's `openai-compatibility` entries. [OpenAI API credits](openai-credits.md) says what is counted, how it is priced and what is kept. It keeps four files of its own beside the snapshot, each with the schema, the write rules and the load rules of its Claude twin, read by the same client functions. None of Claude's files changes: `snapshot.json` lists no OpenAI organization, and Claude's meter, settings and credit state hold nothing of OpenAI's. While `openai-admin-key` is configured, from 0.10.0, `snapshot.json` also has one `openai-costs` entry for OpenAI's cost report ([provider mappings](#provider-mappings)).
 
 | File | Path | Its Claude twin |
 | --- | --- | --- |
@@ -466,17 +482,98 @@ An OpenAI file that cannot be read is handled as Claude's is, for its own lane a
 A full credit state, schema 1, read by `client.LoadCredits` with the 1 MiB cap, whose `valid_until`, `inputs`, `settings` and `organizations` are the OpenAI lane's own. Its `api_credits` differs from Claude's:
 
 - `provider` is `openai-api`, its first key; Claude's `api_credits` has no `provider`.
-- `title` is `Monthly OpenAI API Credit`, and `pricing` is `{"asOf":"2026-11-18","source":"https://developers.openai.com/api/docs/pricing","cacheWrites":"30m"}`.
+- `title` is `Monthly OpenAI API Credit`, and `pricing` is `{"asOf":"2026-12-18","source":"https://developers.openai.com/api/docs/pricing","cacheWrites":"30m"}`.
 - Accounts have `oai-` ids, and `organizationId` is the organization's name.
 - `cacheWriteExtra` is always 0, with no `cacheWriteExtraText`: writes are priced at the 30-minute rate only.
 - `unpriced[].model` names what was not priced, which may be a model with its tier and context, such as `gpt-5.5 fast over 272K`, rather than a model id.
 - The issues `claudeCodeRefused`, `refusedNearlySpent`, `cacheTooOld`, `misconfigured` and `meterUnattributed` never appear, and no `unlinked` entry has the reason `overLimit`.
+- While `openai-admin-key` is configured, from 0.10.0, `api_credits` has `costReport` after `meter`, and an account whose window [OpenAI's cost report](openai-credits.md#openais-cost-report-optional) covers has `costReport` after `reading`. Both are absent otherwise, and from every Claude state, so a state without them has 0.9.0's keys:
+
+  | Key | Meaning |
+  | --- | --- |
+  | `api_credits.costReport.fetchedAtEpoch` | When the report in use was read; `null` before the first good poll |
+  | `api_credits.costReport.organization` | The organization the report names, `""` when it names none |
+  | `api_credits.costReport.projects` | The project filter it was read with, `[]` for the whole organization |
+  | `api_credits.costReport.throughEpoch` | 00:00 UTC after its last settled day: OpenAI's figures replace the meter's before it. `null` when no day is settled |
+  | `api_credits.costReport.lastError` | The `openai-costs` entry's `last_error`, `""` when its last poll succeeded or a poll is under way after a success or before the first; `"quota fetch failed"` while a retry is under way after a failed poll (the entry's `failures` is above 0 and its `last_error` is `"refresh pending"`) |
+  | `api_credits.costReport.lastAttemptEpoch` | The entry's `last_attempt`; `null` before the first poll |
+  | `accounts[].costReport.fromEpoch`, `throughEpoch` | The whole UTC days of the account's estimated window the report covers, `[fromEpoch, throughEpoch)` |
+  | `accounts[].costReport.spent`, `spentText` | What the report says was spent on them |
+  | `accounts[].costReport.metered`, `meteredText` | What the meter priced the same days at, for comparison |
+  | `accounts[].costReport.matchedBy` | `header` when the report's `openai-organization` header names the account's organization, `only` when it names none and the account's is the only one listed |
+
+  The account's `spent`, `used`, `left` and `reading.spentSince` then count the report's figure for those days in place of the meter's. Two issues are the cost report's, between `readingUnused` and `claudeCodeRefused` in the issue order: `costsFailing`, when the entry's last poll failed (a retry under way after it, too), on the accounts the report applies to, or on each account before any report was read; and `costsOtherOrganization`, on each account while a report applies to no organization listed. Neither makes an estimate a lower bound. A reader that does not know them keeps and skips them, as it does any code.
 
 `renewals` is always `{}`, and `organizations.config_items_ignored` always 0.
 
 Quota Cache writes nothing to it while neither the OpenAI organizations file nor the OpenAI settings file exists, so an install that does not use the OpenAI API credit never has one. If both are deleted later, the last state written stays where it is, unmaintained, and readers age it out by its `computed_at` as they would any abandoned state. The sidebar's status route adds the OpenAI meter, state and editor as `openai_meter`, `openai_credits` and `openai_editor`, beside Claude's `api_meter`, `credit_state` and `editor`.
 
 Quota Glance 0.11.0 or newer shows the OpenAI state. Reset Priority reads none of these files. Quota Cache 0.5.0 never opens them and leaves them in place.
+
+## Google Cloud credits
+
+From 0.10.0 Quota Cache also counts the Google Cloud credit a Google AI Pro or Ultra plan grants each month to one Cloud Billing account, from the traffic of CPA's Gemini API keys and Vertex credentials. [Google Cloud credits](google-credits.md) says what is counted, how the grants are added, how it is priced and what is kept. It keeps four files of its own beside the snapshot, each with the schema, the write rules and the load rules of its Claude twin but for the credentials the organizations file lists, read by the same client functions. None of Claude's or OpenAI's files changes, and `snapshot.json` lists no billing account.
+
+| File | Path | Its Claude twin |
+| --- | --- | --- |
+| Google meter | P + `.google-meter.json` (`client.GoogleMeterPath`) | [the meter file](#the-meter-file) |
+| Google organizations | P + `.google-organizations.json` (`client.GoogleOrganizationsPath`) | [organizations file](#organizations-file) |
+| Google settings | P + `.google-settings.json` (`client.GoogleSettingsPath`) | [settings file](#settings-file) |
+| Google credit state | P + `.google-credits.json` (`client.GoogleCreditsPath`) | [credit state file](#credit-state-file) |
+
+A billing account is named everywhere by its Cloud Billing account ID, trimmed and upper-cased, three groups of six letters or digits joined by dashes, such as `010101-F0FFF0-10XX01` (`client.NormalizeGoogleBillingAccount`). Its account id is `gcb-` and the first 12 hex digits of the SHA-256 of the ID (`client.GoogleCreditAccount`). A credential is named by its CPA auth index, 16 lower-case hex digits (`client.ValidGoogleCredential`).
+
+### The Google meter file
+
+`client.LoadMeter` reads it, schema 1, with the meter file's caps: 32 organizations, 6,000 usage entries, 8 unlinked, 64 auths and 2 MiB. It differs in what it holds:
+
+- `organizations` and `unlinked[].organization_id` hold CPA auth indexes, one per credential: no response names a billing account. `auths` is always `{}`: a credential is its own organization.
+- A usage entry may carry `tier` after `prompt`: `flex`, `priority` or `unknown`, from the tier the request was served at, and absent for Standard. `prompt` is `over_200k` for a request whose input, cached tokens included, is over 200,000 (`client.GoogleMeterPromptClass`), and absent otherwise. A Vertex request's model begins `vertex/` (`client.GoogleVertexModelPrefix`).
+- `input` excludes cache reads and writes, which CPA counts inside a Gemini response's input; `output` includes thinking, which CPA reports apart.
+- `refusals` and `last_refusal_at` are HTTP 402 answers: the billing account's Prepay balance is $0. `claude_code_refusals` is never set.
+- `foreign`, `unattributed`, `last_unattributed_at` and `auth_ids_since` are always absent, and `auth_ids` is always `{}`.
+- `received` counts every record CPA delivered while it counted, Claude's and OpenAI's included.
+
+The Google meter runs whenever the cache runs and its last configure was accepted, with or without a billing account listed, so it never stops with `no_items`. A credential no billing account lists is noted under `unlinked`, and nothing is bucketed for it. One removed from every billing account stays dormant, as a Claude organization does. The file is written only once the meter has noted a credential. A credential assigned while the meter runs gets its own `since` at the assignment.
+
+### The Google organizations and settings files
+
+They have the [organizations file](#organizations-file)'s and the [settings file](#settings-file)'s schemas and rules, with these differences:
+
+- In the organizations file, `organization_id` is a billing account ID, unique, and each entry has `credentials` after it: the auth indexes of the credentials whose traffic the billing account pays for, sorted, `[]` for none. The key must be present, no credential is on two entries, and the entries list at most 16 together, so the Google meter links at most 16 credentials and keeps the meter file's caps. Claude's and OpenAI's organizations files refuse the key, as they always did.
+
+  ```json
+  {"schema":1,"revision":"1797584400",
+   "organizations":[{"label":"Ultra","organization_id":"010101-F0FFF0-10XX01",
+                     "credentials":["3a2459eb8a461103","a1d7632fe310da41"],
+                     "rev":"1797584400","updated_at":"2026-12-18T09:00:00Z"}]}
+  ```
+
+- In the settings file, `apiCredits` is keyed by `gcb-` account ids, `renews` is the grant date, whose day of the month is what counts, and a reading is an AI Studio reading whose `organizationId` is the billing account ID. Its baseline is the merged hours of the account's credentials before the reading. A baseline usage entry's `prompt` is absent or `over_200k`, and its `tier` absent or one of `flex`, `priority` and `unknown`.
+- `renewals` is always written `{}`. A Google settings file with any renewal date is unreadable.
+
+A Google file that cannot be read is handled as Claude's is, for its own lane alone: CPA's log says `quota-cache cannot read its saved Google Cloud credit settings; none apply until the file is moved aside` for the settings file.
+
+### The Google credit state file
+
+A full credit state, schema 1, read by `client.LoadCredits` with the 1 MiB cap, whose `valid_until`, `inputs`, `settings` and `organizations` are the Google lane's own. Its `api_credits` differs from Claude's:
+
+- `provider` is `google-cloud`, its first key, and `grantModel` is `stacking`, after `pricing`. Claude's and OpenAI's `api_credits` have no `grantModel`.
+- `title` is `Google Cloud Credit`, and `pricing` is `{"asOf":"2026-12-18","source":"https://ai.google.dev/gemini-api/docs/pricing","cacheWrites":"5m"}`.
+- Accounts have `gcb-` ids, and `organizationId` is the billing account ID. `unlinked[].organizationId` is a credential's auth index: what the page lists under **Seen in traffic**.
+- An account's `basis` is `reading` or `""`: the estimate is always the reading rolled forward through the grants since it ([how the credit is worked out](google-credits.md#how-the-credit-is-worked-out)). `left` is the balance now, `overage` the spend past it, and `spent` and `reading.spentSince` everything since the reading. An account with an estimate also has `available` and `availableText` after `monthlyCreditSource`: the balance right after the latest grant since the reading, or the reading. `used` is `available` less `left`, and `remainingFraction` is `left` over `available`: with `available` $0.00, nothing is left, `remainingFraction` is 0 and `level` is `critical`.
+- `cycleStartEpoch` is the latest grant and `renewsAtEpoch` the next; `valid_until` is the soonest next grant, a used reading's time plus 40 days, when it grows older than the meter keeps, or a reading dated ahead, at its time.
+- The pool's `available` and `availableText`, after `monthlyCreditText`, sum the counted accounts'; its fraction is `left` over `available`, 0 and `critical` when that is $0.00. `nextRefill` is the soonest next grant that adds anything, its `gain` each refilling account's monthly credit, or what is left of 12 grants' worth when that is less, and `gainFraction` is the smaller of `gain` and the pool's `used`, over `available`, so with the pool's fraction it never passes 1. `fullAtEpoch` and `fullInSeconds` are always `null`.
+- `available` and `availableText` are absent from every account without an estimate, from a pool with nothing counted, and from every Claude and OpenAI state, so those have 0.9.0's keys.
+- Three issues are Google's, and only a Google account has them: `needsCredentials`, after `orgNotCounted` in the issue order, while the billing account lists no credential (it is pending); `needsReading`, after `needsRefillDate`, while there is no reading it can use (it needs settings); and `prepayEmpty`, after `refusedNearlySpent`, when a 402 came after the reading with no success since on any of its credentials. None makes an estimate a lower bound, and `prepayEmpty` changes no amount: the account is never `out`. A reader that does not know them keeps and skips them, as it does any code.
+- `cacheWriteExtra` is always 0, with no `cacheWriteExtraText`.
+- The issues `refused`, `refusedNearlySpent`, `claudeCodeRefused`, `readingAboveCredit`, `meterUnattributed`, `costsFailing`, `costsOtherOrganization`, `cacheTooOld` and `misconfigured` never appear, and a reading is never unused for `beforeRefill`; it is `tooOld` past 40 days.
+
+`renewals` is always `{}`, and `organizations.config_items_ignored` always 0.
+
+Quota Cache writes nothing to it while neither the Google organizations file nor the Google settings file exists. The sidebar's status route adds the Google meter, state and editor as `google_meter`, `google_credits` and `google_editor`, beside the others. `google_editor` has the keys of `openai_editor`, and each of its `organizations.items` also has `credentials`, the billing account's auth indexes; the other editors' items have none.
+
+Reset Priority reads none of these files. Quota Cache 0.9.0 never opens them and leaves them in place.
 
 ## Reading from a new plugin
 

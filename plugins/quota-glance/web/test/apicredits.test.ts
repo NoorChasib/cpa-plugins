@@ -19,8 +19,11 @@ import { describe, test } from "node:test"
 
 import {
   anySetHere,
+  basisText,
   BRIEF_GAP_SECONDS,
   CLAUDE_COPY,
+  costReportPart,
+  costReportThrough,
   creditAnchor,
   creditBar,
   creditBasis,
@@ -28,6 +31,7 @@ import {
   conditionKey,
   conditionsSaidOnce,
   creditFigures,
+  creditFigureTitle,
   creditFlags,
   creditLevel,
   creditName,
@@ -37,19 +41,27 @@ import {
   editingTrouble,
   editsInQuotaCache,
   ENTERED_HERE,
+  GOOGLE_COPY,
+  grantWords,
   markText,
   meterLine,
   meterStopped,
   moneyText,
   notEditableText,
   OPENAI_COPY,
+  pastCredit,
   poolNotes,
+  poolOf,
+  REFILL_WORDS,
   refillWhen,
   setHere,
   setHereTitles,
   sharedIssues,
   sharedWho,
   shortOrganization,
+  spendFoot,
+  spendSource,
+  STACKING_WORDS,
   wantsReading,
 } from "../src/lib/apicredits.ts"
 import type { APICreditAccount, APICredits, Summary } from "../src/lib/types.ts"
@@ -1010,5 +1022,410 @@ describe("the OpenAI API credit: the same card in OpenAI's words", () => {
       assert.equal(item.settings.editable, false, item.label)
       assert.equal(editsInQuotaCache(item), true, item.label)
     }
+  })
+})
+
+describe("the Google Cloud credit: the same card in Google's words, granted each month on top of what is left", () => {
+  const google = (() => {
+    const doc = document("summary-degraded")
+    assert.ok(doc.googleCloudCredits, "summary-degraded")
+    return doc.googleCloudCredits
+  })()
+  const words = grantWords(google)
+  /** A UTC day, as the card prints one, kept plain for the assertions. */
+  const day = (epoch: number) => new Date(epoch * 1000).toISOString().slice(0, 10)
+
+  test("the degraded document carries it beside the other two, naming its provider and its grant model", () => {
+    assert.equal(google.provider, "google-cloud")
+    assert.equal(google.title, "Google Cloud Credit")
+    assert.equal(google.grantModel, "stacking")
+    assert.equal(degraded.grantModel, undefined)
+    assert.equal(document("summary-degraded").openaiApiCredits?.grantModel, undefined)
+    // The happy-path document lists no billing account, so it has no key at all.
+    assert.equal("googleCloudCredits" in document("summary"), false)
+  })
+
+  test("its words", () => {
+    const { shortOrganization: short, ...copy } = GOOGLE_COPY
+    assert.equal(short, shortOrganization)
+    assert.deepEqual(copy, {
+      heading: "Google Cloud Credit",
+      readingNoun: "AI Studio reading",
+      readingLink: "Enter AI Studio reading in Quota Cache",
+      organizationNoun: "Google key",
+      foot: "Credits, grant dates and AI Studio readings are set in Quota Cache",
+      prices: "the Gemini API's list prices",
+      notCounted:
+        "Grounding, context-cache storage and anything else the billing account pays for outside CPA are not counted; Vertex AI is counted but not priced.",
+      unlinked: "which no billing account in Quota Cache lists. If it is yours, assign it on Quota Cache's page.",
+      unlinkedNoun: "key",
+    })
+    for (const [field, text] of Object.entries(copy)) assert.doesNotMatch(text, /Console|Anthropic|Claude|OpenAI|refill|organization/, field)
+    // A key is CPA's auth index, 16 hex digits, named by its first and last
+    // four, and called a key as Quota Cache's page calls it.
+    assert.equal(GOOGLE_COPY.shortOrganization("c0ffee00000000ff"), "c0ff…00ff")
+  })
+
+  test("its grants stack: no refill, no cycle, no monthly credit to be used of", () => {
+    assert.equal(words, STACKING_WORDS)
+    assert.equal(grantWords(degraded), REFILL_WORDS)
+    assert.equal(grantWords(document("summary-degraded").openaiApiCredits!), REFILL_WORDS)
+    assert.deepEqual(STACKING_WORDS, {
+      stacking: true,
+      date: "grant date",
+      gainTitle: "added at the next grant",
+      heads: { left: "Left of available (est.)", used: "Used (est.)", next: "Next grant" },
+      next: "next grant",
+      nextTitle: "Next grant",
+      today: "granted today",
+      usedOf: "available",
+      overOf: "available",
+    })
+    const said = JSON.stringify(STACKING_WORDS)
+    assert.doesNotMatch(said, /refill|cycle|monthly/i)
+    // The refilled credits keep the words the card has always used.
+    assert.deepEqual(REFILL_WORDS, {
+      stacking: false,
+      date: "refill date",
+      gainTitle: "back at the next refill",
+      heads: { left: "Left of monthly credit (est.)", used: "Used this cycle (est.)", next: "Credit refills" },
+      next: "refills",
+      nextTitle: "Next refill",
+      today: "refilled today",
+      usedOf: "this cycle",
+      overOf: "credit",
+    })
+  })
+
+  test("what is left is of what was available after the latest grant, never of the monthly grant", () => {
+    assert.equal(poolOf(google.pool, words), "$1,415.75")
+    assert.equal(google.pool.monthlyCreditText, "$250.00")
+    assert.equal(poolOf(degraded.pool, grantWords(degraded)), degraded.pool.monthlyCreditText)
+    assert.deepEqual(creditFigures(account(google, "Ultra 20x")), {
+      left: "$714.55",
+      leftMark: "",
+      of: "$732.75",
+      leftAlone: false,
+      used: "$18.20",
+      usedMark: "",
+      usedWord: "used",
+      past: "",
+    })
+    // A bound, and spend past what was available.
+    assert.deepEqual(
+      [creditFigures(account(google, "Ultra 5x")).leftMark, creditFigures(account(google, "Ultra 5x")).of],
+      ["≤", "$480.00"],
+    )
+    assert.deepEqual(creditFigures(account(google, "Pro")), {
+      left: "$0.00",
+      leftMark: "",
+      of: "$3.00",
+      leftAlone: false,
+      used: "$3.00",
+      usedMark: "",
+      usedWord: "used",
+      past: "$4.50",
+    })
+  })
+
+  test("the mark for a value entered in Quota Cache is on the grant date, not on what was available", () => {
+    const day = (epoch: number) => `day ${epoch}`
+    const ultra = account(google, "Ultra 20x")
+    assert.equal(ultra.monthlyCreditSource, "dashboard")
+    // What was available is Quota Cache's sum of the reading and the grants:
+    // nobody entered it, and the monthly grant it is not is not on the row.
+    assert.equal(creditFigureTitle(ultra, day), null)
+    assert.equal(setHereTitles(ultra, day).refill, "Entered in Quota Cache.")
+    // A refilled credit's figure is its monthly credit, and keeps its mark.
+    assert.equal(creditFigureTitle(account(golden, "alpha"), day), "Entered in Quota Cache.")
+    assert.equal(creditFigureTitle(account(degraded, "india"), day), null)
+  })
+
+  test("the next grant adds to what is left, and with it never draws past the whole bar", () => {
+    const refill = google.pool.nextRefill!
+    assert.equal(refill.gainText, "$100.00")
+    assert.ok(refill.gainFraction >= 0)
+    // The bar's two stretches, what is left and what the grant adds, shrink
+    // in proportion when they pass its width, which would draw less left than
+    // there is. The grant adds $100.00 and $25.30 was used: it fills the bar.
+    assert.ok(google.pool.remainingFraction + refill.gainFraction <= 1)
+    assert.equal(refill.gainPercent, 2)
+    assert.equal(google.pool.fullAtEpoch, null)
+  })
+
+  test("in the bar's place: the date it lacks is a grant date, a reading it lacks, or a key", () => {
+    assert.deepEqual(creditBar(account(google, "Old reading"), words), { kind: "none", text: "enter a reading" })
+    assert.deepEqual(creditBar(account(google, "No keys"), words), { kind: "none", text: "no key assigned" })
+    assert.deepEqual(creditBar(account(google, "Pending"), words), { kind: "none", text: "waiting for the meter" })
+    const unset = patched(google, "Old reading", { dataIssues: ["needsCredit", "needsRefillDate", "needsReading"] })
+    assert.deepEqual(creditBar(unset, words), { kind: "none", text: "set credit and grant date" })
+    assert.deepEqual(creditBar(patched(google, "Old reading", { dataIssues: ["needsRefillDate"] }), words), {
+      kind: "none",
+      text: "set the grant date",
+    })
+    // The refilled credits' words are unchanged.
+    assert.deepEqual(creditBar(unset), { kind: "none", text: "set credit and refill date" })
+  })
+
+  test("spend past the credit before a later grant is past: the bar, the chip and the pool line keep what Quota Cache worked out", () => {
+    // A reading of $50.00, $82.50 spent before the next $100.00 grant, so
+    // $32.50 past the credit and billed to the Prepay balance, then $15.00
+    // since: $85.00 left of the $100.00 available, ok.
+    const healthy = patched(google, "Ultra 20x", {
+      available: 100,
+      availableText: "$100.00",
+      left: 85,
+      leftText: "$85.00",
+      used: 15,
+      usedText: "$15.00",
+      overage: 32.5,
+      overageText: "$32.50",
+      remainingFraction: 0.85,
+      remainingPercent: 85,
+      level: "ok",
+      lowerBound: false,
+      dataIssues: ["overCredit"],
+    })
+    assert.equal(pastCredit(healthy), false)
+    assert.deepEqual(creditBar(healthy, words), { kind: "bar", fraction: 0.85, level: "ok", empty: "" })
+    assert.equal(creditLevel(healthy), null)
+    assert.deepEqual(creditFlags([healthy], google.meter, () => ""), [])
+    // What went past the credit is still said, beside what was used.
+    assert.equal(creditFigures(healthy).past, "$32.50")
+    // With nothing left, it is past the credit now: Pro, in the golden.
+    const pro = account(google, "Pro")
+    assert.equal(pastCredit(pro), true)
+    assert.deepEqual(creditBar(pro, words), { kind: "bar", fraction: 0, level: "critical", empty: "over" })
+    assert.deepEqual(creditLevel(pro), { figure: "", word: "past credit", tone: "low" })
+    // A refilled credit has nothing left while it has an overage, and is past it.
+    const over = patched(golden, "alpha", { overage: 40.1, overageText: "$40.10", left: 0, dataIssues: ["overCredit"] })
+    assert.equal(pastCredit(over), true)
+  })
+
+  test("a $0 monthly grant still leaves what the reading held, drawn as any other", () => {
+    const zero = patched(google, "Ultra 20x", { monthlyCredit: 0, monthlyCreditText: "$0.00", dataIssues: ["zeroCredit"], issue: "" })
+    assert.deepEqual(creditBar(zero, words), { kind: "bar", fraction: zero.remainingFraction, level: "ok", empty: "" })
+    assert.equal(creditFigures(zero).of, "$732.75")
+    // Without what was available, as on the refilled credits, it is no credit this month.
+    const { available: _available, availableText: _availableText, ...refilled } = zero
+    assert.deepEqual(creditBar(refilled), { kind: "none", text: "no credit this month" })
+  })
+
+  test("the pool names what it leaves out, and a key nothing in Quota Cache lists, in Google's words", () => {
+    assert.deepEqual(poolNotes(google, NOW, sharedIssues(google.accounts), GOOGLE_COPY), [
+      { text: "counts 4 of 7 accounts · Old reading, No keys and Pending are left out", tone: "warn" },
+      {
+        text: "CPA sent traffic from Google key c0ff…00ff (4 requests, last {age} ago), which no billing account in Quota Cache lists. If it is yours, assign it on Quota Cache's page.",
+        tone: "warn",
+        since: google.unlinked[0]!.lastSeenEpoch,
+      },
+    ])
+    // One left out says why, in the grant's words and the reading's.
+    const only = (label: string) => ({ ...google, accounts: google.accounts.filter((item) => item.counted || item.label === label) })
+    assert.equal(poolNotes(only("Old reading"), NOW, [], GOOGLE_COPY)[0]!.text, "counts 4 of 7 accounts · Old reading is left out: enter its AI Studio reading")
+    assert.equal(poolNotes(only("No keys"), NOW, [], GOOGLE_COPY)[0]!.text, "counts 4 of 7 accounts · No keys is left out: no key is assigned to it")
+    const undated = { ...only("Old reading"), accounts: only("Old reading").accounts.map((item) => (item.label === "Old reading" ? { ...item, dataIssues: ["needsRefillDate"] } : item)) }
+    assert.equal(poolNotes(undated, NOW, [], GOOGLE_COPY)[0]!.text, "counts 4 of 7 accounts · Old reading is left out: set its grant date")
+  })
+
+  test("past three unlinked keys, the rest are counted as keys", () => {
+    const one = google.unlinked[0]!
+    const many = (count: number) => ({
+      ...google,
+      unlinked: Array.from({ length: count }, (_, n) => ({ ...one, organizationId: `c0ffee000000000${n}` })),
+    })
+    const texts = (count: number) => poolNotes(many(count), NOW, [], GOOGLE_COPY).map((note) => note.text)
+    assert.equal(texts(5).length, 5)
+    assert.match(texts(5)[1]!, /^CPA sent traffic from Google key c0ff…0000 /)
+    assert.equal(texts(5)[4], "and 2 more keys")
+    assert.equal(texts(4)[4], "and 1 more key")
+  })
+
+  test("the bar's hover rolls the AI Studio reading forward through each grant", () => {
+    assert.equal(
+      basisText(account(google, "Ultra 20x"), GOOGLE_COPY, day, day),
+      "From your AI Studio reading of $640.25 on 2026-08-18, plus each grant since, less ≈ $25.70 since",
+    )
+    assert.deepEqual(creditBasis(account(google, "Ultra 20x")), {
+      kind: "reading",
+      remainingText: "$640.25",
+      atEpoch: 1787066400,
+      spentSinceText: "$25.70",
+      grants: true,
+    })
+  })
+
+  test("the hover adds grants only where Quota Cache added one: a monthly credit above $0, a grant date, and a grant since the reading", () => {
+    const ultra = account(google, "Ultra 20x")
+    const plain = "From your AI Studio reading of $640.25 on 2026-08-18, less ≈ $25.70 since"
+    // A monthly credit of $0 adds nothing, whatever the grant date.
+    const zero = patched(google, "Ultra 20x", { monthlyCredit: 0, monthlyCreditText: "$0.00", dataIssues: ["zeroCredit"] })
+    assert.equal(basisText(zero, GOOGLE_COPY, day, day), plain)
+    // Without a grant date there is no cycle, and Quota Cache adds no grant;
+    // the row's sentence asks for the date.
+    const undated = patched(google, "Ultra 20x", { cycleStartEpoch: null, renewsAtEpoch: null, renewsInSeconds: null, dataIssues: ["needsRefillDate"] })
+    assert.equal(basisText(undated, GOOGLE_COPY, day, day), plain)
+    // A reading taken since the latest grant has none after it yet.
+    const recent = patched(google, "Ultra 20x", { reading: { ...ultra.reading!, atEpoch: ultra.cycleStartEpoch! + 3600 } })
+    assert.equal("grants" in creditBasis(recent)!, false)
+    // A reading at the grant instant itself: that grant is the reading's.
+    const atGrant = patched(google, "Ultra 20x", { reading: { ...ultra.reading!, atEpoch: ultra.cycleStartEpoch! } })
+    assert.equal("grants" in creditBasis(atGrant)!, false)
+  })
+
+  test("its lines: a billing account whose Prepay balance is empty, dated; one with no reading or no key links to Quota Cache, the keyless one to where keys are assigned", () => {
+    const prepay = account(google, "Prepay")
+    assert.equal(prepay.state, "ok")
+    assert.deepEqual(creditNotes(prepay), [{ text: prepay.issue, tone: "bad", at: prepay.refusals.lastAtEpoch! }])
+    // Its requests fail: a red chip beside its name, without a figure, since
+    // what is left still stands.
+    assert.deepEqual(creditLevel(prepay), { figure: "", word: "Prepay empty", tone: "bad" })
+    const old = account(google, "Old reading")
+    assert.equal(wantsReading(old), true)
+    assert.deepEqual(creditNotes(old), [{ text: old.issue, tone: "warn", link: "reading" }])
+    const keyless = account(google, "No keys")
+    assert.deepEqual(creditNotes(keyless), [{ text: keyless.issue, tone: "warn", link: "keys" }])
+    for (const item of google.accounts) assert.doesNotMatch(item.issue, /Console|Anthropic|OpenAI|API Platform/, item.label)
+  })
+
+  test("the shut card names a billing account whose Prepay balance is empty, in red, as it names one that is out", () => {
+    const flags = creditFlags(google.accounts, google.meter, () => "")
+    assert.deepEqual(
+      flags.map((flag) => [flag.name, flag.figure, flag.word, flag.tone]),
+      [
+        ["Ultra 5x", "", "incomplete", "low"],
+        ["Pro", "", "past credit", "low"],
+        ["Prepay", "", "Prepay empty", "critical"],
+        ["Old reading", "", "not set", "low"],
+      ],
+    )
+    // Two of them are two chips, each named: a level is never counted.
+    const two = google.accounts.map((item) => (item.label === "Ultra 20x" ? { ...item, dataIssues: ["prepayEmpty"] } : item))
+    assert.deepEqual(
+      creditFlags(two, google.meter, () => "")
+        .filter((flag) => flag.word === "Prepay empty")
+        .map((flag) => flag.name),
+      ["Ultra 20x", "Prepay"],
+    )
+  })
+
+  test("its rows earn no cache-write line, and nothing on it is editable here", () => {
+    assert.equal(google.pricing.cacheWrites, "5m")
+    assert.deepEqual(google.editing, { available: false, reason: "quotaCache" })
+    for (const item of google.accounts) {
+      assert.equal(item.cacheWriteExtraText, "", item.label)
+      assert.ok(creditNotes(item).every((note) => !note.text.includes("Cache writes")), item.label)
+      assert.equal(item.settings.editable, false, item.label)
+      assert.equal(editsInQuotaCache(item), true, item.label)
+    }
+  })
+
+  test("its spend is CPA traffic's: no cost report covers it", () => {
+    assert.equal(costReportThrough(google.accounts), null)
+    assert.equal(spendSource(google.accounts, day), "Estimated from CPA traffic")
+    assert.equal(
+      spendFoot(google.accounts, GOOGLE_COPY, "Dec 18, 2026", day),
+      "spend is estimated from CPA traffic at the Gemini API's list prices of Dec 18, 2026",
+    )
+  })
+})
+
+describe("OpenAI's cost report: where the card's spend through its last settled day comes from", () => {
+  const openAI = document("summary-degraded").openaiApiCredits!
+  const day = (epoch: number) => new Date(epoch * 1000).toISOString().slice(0, 10)
+  const SEP_9 = Date.UTC(2026, 8, 9) / 1000
+  const report = {
+    fromEpoch: account(openAI, "Pro").cycleStartEpoch!,
+    throughEpoch: SEP_9,
+    spent: 40.1,
+    spentText: "$40.10",
+    metered: 38.75,
+    meteredText: "$38.75",
+    matchedBy: "header",
+  }
+  const pro = patched(openAI, "Pro", { costReport: report })
+  const covered = [pro, ...openAI.accounts.filter((item) => item.label !== "Pro")]
+
+  test("without one, the card's words are the ones it always had", () => {
+    assert.equal(openAI.costReport, undefined)
+    assert.equal(costReportThrough(openAI.accounts), null)
+    assert.equal(spendSource(openAI.accounts, day), "Estimated from CPA traffic")
+    assert.equal(
+      spendFoot(openAI.accounts, OPENAI_COPY, "Dec 18, 2026", day),
+      "spend is estimated from CPA traffic at OpenAI's list prices of Dec 18, 2026",
+    )
+    assert.equal(basisText(account(openAI, "Pro"), OPENAI_COPY, day, day), "Monthly credit $200.00 less ≈ $44.26 metered this cycle")
+  })
+
+  test("the part it covers ends at its last whole day, the day before its throughEpoch", () => {
+    assert.deepEqual(costReportPart(pro), {
+      fromEpoch: report.fromEpoch,
+      lastDayEpoch: SEP_9 - 86400,
+      spentText: "$40.10",
+      meteredText: "$38.75",
+    })
+    assert.equal(costReportThrough(covered), SEP_9 - 86400)
+    // An empty part, and an account it does not cover, give none.
+    assert.equal(costReportPart(patched(openAI, "Pro", { costReport: { ...report, throughEpoch: report.fromEpoch } })), null)
+    assert.equal(costReportPart(account(openAI, "Business")), null)
+  })
+
+  test("the head, the big figure's hover and the foot say the report's days are OpenAI's figure, metered since", () => {
+    assert.equal(spendSource(covered, day), "From OpenAI's cost report through 2026-09-08, metered since")
+    assert.equal(
+      spendFoot(covered, OPENAI_COPY, "Dec 18, 2026", day),
+      "spend through 2026-09-08 is from OpenAI's cost report, and after it is estimated from CPA traffic at OpenAI's list prices of Dec 18, 2026",
+    )
+  })
+
+  test("the bar's hover says how much of the spend is the report's, and what the meter made of the same days", () => {
+    assert.equal(
+      basisText(pro, OPENAI_COPY, day, day),
+      "Monthly credit $200.00 less ≈ $44.26 this cycle: $40.10 of it from OpenAI's cost report through 2026-09-08, which the meter priced at $38.75, and metered since",
+    )
+    const read = patched(openAI, "Pro", {
+      basis: "reading",
+      reading: { remaining: 180, remainingText: "$180.00", atEpoch: report.fromEpoch, enteredAtEpoch: report.fromEpoch, spentSince: 44.26, spentSinceText: "$44.26" },
+      costReport: report,
+    })
+    assert.equal(
+      basisText(read, OPENAI_COPY, day, day),
+      "From your API Platform reading of $180.00 on 2026-08-28, less ≈ $44.26 since: $40.10 of it from OpenAI's cost report through 2026-09-08, which the meter priced at $38.75, and metered since",
+    )
+  })
+
+  test("the pool's lines about the meter count only what it covers: nothing inside the report's days, as Quota Cache judges each account", () => {
+    const AUG_30 = Date.UTC(2026, 7, 30) / 1000
+    const gapLine = "Quota Cache was not counting for part of this period, so some spend may be missing."
+    const droppedLine = "Quota Cache dropped usage records it could not keep up with, so some spend is missing."
+    const card = (item: APICreditAccount, meter: Partial<NonNullable<APICredits["meter"]>>) => ({
+      ...openAI,
+      accounts: [item],
+      unlinked: [],
+      meter: { ...openAI.meter!, gaps: [], ...meter },
+    })
+    const texts = (item: APICreditAccount, meter: Partial<NonNullable<APICredits["meter"]>>) =>
+      poolNotes(card(item, meter), NOW, [], OPENAI_COPY).map((note) => note.text)
+    const inside = { gaps: [{ fromEpoch: AUG_30 + 3600, toEpoch: AUG_30 + 3 * 3600, reason: "shutdown" }] }
+    const past = { gaps: [{ fromEpoch: SEP_9 + 3600, toEpoch: SEP_9 + 3 * 3600, reason: "shutdown" }] }
+    // The report gives the days the gap is in: the server raised nothing, and
+    // the pool says nothing either.
+    assert.deepEqual(texts(pro, inside), [])
+    assert.deepEqual(texts(pro, { lastDroppedEpoch: AUG_30 + 3600, dropped: 3 }), [])
+    // After the report's last settled day the meter counts, and they touch it.
+    assert.deepEqual(texts(pro, past), [gapLine])
+    assert.deepEqual(texts(pro, { lastDroppedEpoch: SEP_9 + 3600, dropped: 3 }), [droppedLine])
+    // Without the report, the same days are the meter's.
+    assert.deepEqual(texts(account(openAI, "Pro"), inside), [gapLine])
+    // A reading before the report's first day leaves the meter part of the
+    // window ahead of the report's days: a gap that starts there touches it,
+    // and so does any dropped record, which may hide an earlier one.
+    const reading = { remaining: 180, remainingText: "$180.00", atEpoch: report.fromEpoch - 12 * 3600, enteredAtEpoch: report.fromEpoch, spentSince: 44.26, spentSinceText: "$44.26" }
+    const early = patched(openAI, "Pro", { basis: "reading", reading, costReport: report })
+    assert.deepEqual(texts(early, inside), [])
+    assert.deepEqual(texts(early, { gaps: [{ fromEpoch: report.fromEpoch - 3600, toEpoch: report.fromEpoch + 3600, reason: "shutdown" }] }), [gapLine])
+    assert.deepEqual(texts(early, { lastDroppedEpoch: AUG_30 + 3600, dropped: 3 }), [droppedLine])
+    // A meter stopped now is a gap whatever the report covers.
+    assert.deepEqual(texts(pro, { stoppedAtEpoch: NOW - 3600 }), [gapLine])
   })
 })

@@ -1,11 +1,11 @@
 (function () {
   'use strict';
   const $ = id => document.getElementById(id);
-  const providers = {claude: 'Claude', codex: 'Codex', xai: 'Grok', openrouter: 'OpenRouter', 'anthropic-api': 'Claude API credits'};
-  const endpoints = {claude: 'api.anthropic.com/api/oauth/usage', codex: 'chatgpt.com/backend-api/wham/usage', xai: 'cli-chat-proxy.grok.com/v1/billing?format=credits', openrouter: 'openrouter.ai/api/v1/credits', 'anthropic-api': 'CPA usage meter (no requests)'};
+  const providers = {claude: 'Claude', codex: 'Codex', xai: 'Grok', openrouter: 'OpenRouter', 'openai-costs': 'OpenAI cost report', 'anthropic-api': 'Claude API credits'};
+  const endpoints = {claude: 'api.anthropic.com/api/oauth/usage', codex: 'chatgpt.com/backend-api/wham/usage', xai: 'cli-chat-proxy.grok.com/v1/billing?format=credits', openrouter: 'openrouter.ai/api/v1/credits', 'openai-costs': 'api.openai.com/v1/organization/costs', 'anthropic-api': 'CPA usage meter (no requests)'};
   // Providers with no weekly window: their observation is dated by the nested
   // quota.observed_at, and the weekly observed_at stays empty.
-  const noWeekly = ['openrouter', 'anthropic-api'];
+  const noWeekly = ['openrouter', 'openai-costs', 'anthropic-api'];
   const EMPTY = 'No supported accounts found. Enable a Claude, Codex, or Grok OAuth account in CPA, or set an OpenRouter management key in this plugin’s configuration, or add a Claude Console organization under Organizations above; the next scheduled scan will discover it.';
 
   // Status is read with the management key the CPA console remembers, and CPA
@@ -280,7 +280,8 @@
     const reset = date(e.reset_at);
     return observed > 0 && observed <= now && now - observed <= 30 * 60000 && !e.last_error && (!reset || reset > now) && Number.isFinite(e.used_percent) && e.used_percent >= 0 && e.used_percent <= 100;
   }
-  // OpenRouter and Claude API credits have no weekly window, so their
+  // OpenRouter, OpenAI's cost report and Claude API credits have no weekly
+  // window, so their
   // freshness is the nested observation's rather than the weekly observed_at,
   // which stays empty.
   function freshBalance(e, now) {
@@ -297,6 +298,11 @@
   // file, by the same rule.
   function openAIMeterFresh(s, now) {
     const flushed = date(s.openai_meter && s.openai_meter.flushed_at);
+    return flushed > 0 && flushed <= now && now - flushed <= 30 * 60000;
+  }
+  // The Google meter, by the same rule.
+  function googleMeterFresh(s, now) {
+    const flushed = date(s.google_meter && s.google_meter.flushed_at);
     return flushed > 0 && flushed <= now && now - flushed <= 30 * 60000;
   }
   const metered = (e, s, now) => e.provider === 'anthropic-api' && meterFresh(s, now);
@@ -448,6 +454,80 @@
       $('openai-meter-unlinked').append(item);
     }
     $('openai-meter-unlinked-empty').hidden = unlinked.length > 0;
+    costReportPart(s, now);
+  }
+  // OpenAI's cost report as the OpenAI credit state last used it, while
+  // openai-admin-key is configured: its last settled day, the organization it
+  // names and the listed one it stands for, its project filter, and its last
+  // read and error. Printed as published; nothing is added up. What it covers
+  // of each OpenAI organization's spend is on the OpenAI API credits card.
+  function costReportPart(s, now) {
+    const doc = object(s.openai_credits) && object(s.openai_credits.api_credits) ? s.openai_credits.api_credits : null;
+    const c = doc && object(doc.costReport) ? doc.costReport : null;
+    $('openai-costs').hidden = !c;
+    if (!c) return;
+    const at = epoch => (Number.isInteger(epoch) && epoch > 0 ? new Date(epoch * 1000).toISOString() : '');
+    const accounts = (Array.isArray(doc.accounts) ? doc.accounts : []).filter(object);
+    const used = accounts.filter(a => object(a.costReport)).map(a => a.label + (a.costReport.matchedBy === 'only' ? ' (the only organization listed; the report names none)' : ' (named by the report)'));
+    const other = accounts.some(a => Array.isArray(a.dataIssues) && a.dataIssues.includes('costsOtherOrganization'));
+    // Used for no account: the report is for no organization listed, none
+    // has been read yet, no organization is listed, or it is for a listed
+    // one, matched by name or as the only one, but none of its settled days
+    // falls in that organization's window yet.
+    const unused = other ? 'None: the report names an organization not listed, or none while several are'
+      : !Number.isInteger(c.fetchedAtEpoch) ? 'Not yet: no report read yet'
+      : accounts.length === 0 ? 'No organization listed'
+      : 'Not yet: no settled day falls in a listed organization’s window';
+    const projects = Array.isArray(c.projects) ? c.projects.filter(id => typeof id === 'string') : [];
+    const rows = [
+      ['Settled through (UTC)', Number.isInteger(c.throughEpoch) ? utcDay(at(c.throughEpoch - 86400)) : 'No day settled yet'],
+      ['Organization in the report', c.organization || 'Not named'],
+      ['Used for', used.length ? used.join(', ') : unused],
+      ['Projects', projects.length ? projects.join(', ') : 'The whole organization'],
+      ['Last read', time(at(c.fetchedAtEpoch), now)], ['Last attempt', time(at(c.lastAttemptEpoch), now)],
+      ['Last error', c.lastError || 'None'],
+    ];
+    $('openai-costs-detail').replaceChildren();
+    for (const [label, value] of rows) { const item = node('div'); const dd = node('dd'); dd.append(value instanceof Node ? value : document.createTextNode(value)); item.append(node('dt', label), dd); $('openai-costs-detail').append(item); }
+  }
+  // The Google meter file, as last saved, the same way. It counts traffic per
+  // key, by CPA auth index, so the organizations it lists unlinked are the
+  // keys no billing account lists, which the Google billing accounts card
+  // offers to assign; each is shortened as the card shortens it. The section
+  // stays hidden while there is no file, which the meter writes only once it
+  // has seen a key.
+  function googleMeterPanel(s, now) {
+    const m = s.google_meter;
+    $('google-meter-section').hidden = !object(m);
+    if (!object(m)) return;
+    const stopped = node('span');
+    if (m.stopped_at) { stopped.append(time(m.stopped_at, now)); stopped.append(node('span', m.stop_reason || 'reason not recorded', 'secondary')); } else stopped.textContent = 'Counting';
+    const rows = [
+      ['Counting since', time(m.since, now)], ['This run started', time(m.started_at, now)], ['Last saved', time(m.flushed_at, now)], ['Stopped', stopped],
+      ['Records received', String(m.received || 0)], ['Counted', String(m.counted || 0)], ['Rejected', String(m.rejected || 0)], ['Dropped', String(m.dropped || 0)], ['Restarts', String(m.restarts || 0)]
+    ];
+    $('google-meter').replaceChildren();
+    for (const [label, value] of rows) { const item = node('div'); const dd = node('dd'); dd.append(value instanceof Node ? value : document.createTextNode(value)); item.append(node('dt', label), dd); $('google-meter').append(item); }
+    $('google-meter-status').textContent = googleMeterFresh(s, now) ? 'Saved within 30 minutes' : 'Not saved within 30 minutes';
+    const gaps = Array.isArray(m.gaps) ? m.gaps : [];
+    $('google-meter-gaps').replaceChildren();
+    for (const g of gaps) {
+      const item = node('li');
+      item.append(time(g.from, now)); item.append(node('span', ' to ')); item.append(time(g.to, now)); item.append(node('span', ' · ' + (g.reason || 'reason not recorded'), 'secondary'));
+      $('google-meter-gaps').append(item);
+    }
+    $('google-meter-gaps-empty').hidden = gaps.length > 0;
+    const unlinked = Array.isArray(m.unlinked) ? m.unlinked : [];
+    $('google-meter-unlinked').replaceChildren();
+    for (const u of unlinked) {
+      const id = typeof u.organization_id === 'string' ? u.organization_id : '';
+      const key = node('span', id.length > 8 ? id.slice(0, 4) + '…' + id.slice(-4) : id || 'unknown', 'num');
+      key.title = id;
+      const item = node('li');
+      item.append(key, node('span', ' · ' + (u.requests || 0) + ' requests · last seen '), time(u.last_seen_at, now));
+      $('google-meter-unlinked').append(item);
+    }
+    $('google-meter-unlinked-empty').hidden = unlinked.length > 0;
   }
   function render(s) {
     const now = Date.now();
@@ -523,6 +603,7 @@
     }
     meterPanel(s, now);
     openAIMeterPanel(s, now);
+    googleMeterPanel(s, now);
     $('accounts-empty').hidden = entries.length > 0;
     $('accounts-empty').textContent = all.length ? 'No accounts match this provider.' : EMPTY;
     const history = (s.history || []).filter(p => selected === 'all' || p.provider === selected).slice().reverse();

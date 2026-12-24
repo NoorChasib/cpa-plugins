@@ -481,7 +481,9 @@ func (w *writeLog) allows(now time.Time) bool {
 // newReading is a reading as first saved: the account's organization, and
 // its baseline from the meter. With no meter, or the organization not in it,
 // the baseline is empty, which stays consistent: what was not counted then is
-// not in the daily buckets either.
+// not in the daily buckets either. For a provider whose organizations list
+// credentials, the baseline is the merged usage of the item's credentials, as
+// the meter keys them, and empty without one in the meter.
 //
 // False only when the meter no longer keeps the first hour the baseline
 // needs, which a reading in the 48 hours Check allows meets only on a meter
@@ -495,14 +497,29 @@ func (w *writeLog) allows(now time.Time) bool {
 func (p *Provider) newReading(item APICreditItem, meter *client.APIMeter, now time.Time) (*Reading, bool) {
 	at, _ := parseStamp(item.Reading.At)
 	baseline := Baseline{DayStart: client.MeterDayStart(at), Until: client.MeterHourStart(at), Usage: []client.MeterUsage{}}
+	keys := []string{item.OrganizationID}
+	if p.credentials {
+		keys = item.Credentials
+	}
 	if meter != nil {
-		if org, ok := meter.Organizations[item.OrganizationID]; ok {
+		merged, found := []client.MeterUsage{}, false
+		for _, key := range keys {
+			org, ok := meter.Organizations[key]
+			if !ok {
+				continue
+			}
+			found = true
+			usage, _ := org.UsageInHours(baseline.DayStart, baseline.Until, meter.FlushedAt)
+			for _, u := range usage {
+				merged = client.MergeMeterUsage(merged, u)
+			}
+		}
+		if found {
 			kept := client.MeterHourStart(meter.FlushedAt).Add(-client.MeterHours * time.Hour)
 			if baseline.DayStart.Before(kept) {
 				return nil, false
 			}
-			usage, _ := org.UsageInHours(baseline.DayStart, baseline.Until, meter.FlushedAt)
-			baseline.Usage = capBaseline(p.loadable(usage))
+			baseline.Usage = capBaseline(p.loadable(merged))
 		}
 	}
 	return &Reading{

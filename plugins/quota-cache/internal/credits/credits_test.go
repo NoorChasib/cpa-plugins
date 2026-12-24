@@ -143,10 +143,28 @@ func enteredOnPage(t *testing.T, f fixture, want map[string]any) {
 	}
 }
 
+// characterizedPricingAsOf is the day of the price table Quota Glance's
+// cards were characterized with.
+const characterizedPricingAsOf = "2026-10-09"
+
+// repriced turns Quota Glance's card into the card at the price table in
+// force now. Anthropic's page has been read again since the characterization,
+// and no model the fixtures use changed price, so only the table's date
+// differs.
+func repriced(t *testing.T, name string, want map[string]any) {
+	t.Helper()
+	pricing, _ := want["pricing"].(map[string]any)
+	if pricing == nil || pricing["asOf"] != characterizedPricingAsOf {
+		t.Fatalf("%s: the characterization's pricing is %v, not the table of %s", name, want["pricing"], characterizedPricingAsOf)
+	}
+	pricing["asOf"] = pricingAsOf
+}
+
 // The proof of the move: for every fixture, the published state as a reader
 // with Quota Glance's stale-after sees it is Quota Glance's own card, field
 // for field, but for editing, once the values Quota Glance read from Quota
-// Cache's configuration are entered on its page instead.
+// Cache's configuration are entered on its page instead and its price table
+// is the one in force.
 func TestCharacterizationMatchesGlance(t *testing.T) {
 	for _, f := range fixtures {
 		seen := client.CreditsAt(computeFixture(t, f.name), f.at, 45*time.Minute)
@@ -156,6 +174,7 @@ func TestCharacterizationMatchesGlance(t *testing.T) {
 		}
 		got, want := maskEditing(t, raw, characterization(t, f.name))
 		enteredOnPage(t, f, want)
+		repriced(t, f.name, want)
 		if !reflect.DeepEqual(got, want) {
 			gotText, _ := json.MarshalIndent(got, "", "  ")
 			wantText, _ := json.MarshalIndent(want, "", "  ")

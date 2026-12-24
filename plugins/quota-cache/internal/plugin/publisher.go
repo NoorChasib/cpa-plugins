@@ -42,10 +42,11 @@ const (
 )
 
 // publisher computes one lane's credit state beside one snapshot and writes
-// it to the lane's credits path, client.CreditsPath for Claude and
-// client.OpenAICreditsPath for OpenAI, for as long as the cache that holds the
-// snapshot's writer lock runs: every file it writes is written under that
-// lock, because it is stopped before the cache closes.
+// it to the lane's credits path, client.CreditsPath for Claude,
+// client.OpenAICreditsPath for OpenAI and client.GoogleCreditsPath for Google,
+// for as long as the cache that holds the snapshot's writer lock runs: every
+// file it writes is written under that lock, because it is stopped before the
+// cache closes.
 //
 // Locks: publishMu is held across one compute and its write. It is taken
 // after the plugin's mu and linkMu when those are held, never before them, and
@@ -85,9 +86,11 @@ type publisher struct {
 	// order.
 	seen []fileStamp
 	// snapshotAt is the written_at of the last snapshot that could be read;
-	// haveSnapshot is false until there has been one.
+	// haveSnapshot is false until there has been one. costs is that
+	// snapshot's OpenAI cost report, for a lane that reads one.
 	snapshotAt   time.Time
 	haveSnapshot bool
+	costs        *credits.OpenAICosts
 	// written is the comparable encoding of the last state written, and
 	// writtenAt when it was written.
 	written   []byte
@@ -281,10 +284,14 @@ func (p *publisher) publishLocked(now time.Time, mode publishMode) {
 // compute works out the state at now from the files as they are. False when
 // no snapshot has ever been read, so there is nothing to publish beside yet.
 func (p *publisher) compute(now time.Time) (*client.CreditState, bool) {
-	// Only written_at is read, so one that cannot be read now, mid-write
-	// elsewhere or after a fault, stands in with the last one that could.
+	// Only written_at and the cost report are read, so one that cannot be
+	// read now, mid-write elsewhere or after a fault, stands in with the last
+	// one that could.
 	if snapshot, err := client.Load(p.path); err == nil {
 		p.snapshotAt, p.haveSnapshot = snapshot.WrittenAt, true
+		if p.spec.costReport {
+			p.costs = openAICostsOf(snapshot)
+		}
 	} else if !p.haveSnapshot {
 		return nil, false
 	}
@@ -302,12 +309,47 @@ func (p *publisher) compute(now time.Time) (*client.CreditState, bool) {
 	in := credits.Input{
 		Provider: p.spec.credits, Now: now, Snapshot: client.Snapshot{WrittenAt: p.snapshotAt}, Meter: meter, MeterError: meterError,
 		Settings: values, SettingsState: status.State, Organizations: organizations, Version: p.version,
+		OpenAICosts: p.costs,
 	}
 	for _, item := range items {
 		credit := item.credit
-		in.Items = append(in.Items, credits.Item{ID: item.id, Credit: &credit})
+		in.Items = append(in.Items, credits.Item{ID: item.id, Credit: &credit, Credentials: item.credentials})
 	}
 	return credits.Compute(in), true
+}
+
+// openAICostsOf is the snapshot's OpenAI cost report: its openai-costs entry,
+// the one observed last when a key was just rotated and both are listed, the
+// one with the greater key on a tie. Nil when there is none: no
+// openai-admin-key is configured.
+func openAICostsOf(snapshot client.Snapshot) *credits.OpenAICosts {
+	var found *client.Entry
+	var foundKey string
+	for key, entry := range snapshot.Entries {
+		if entry.Provider != client.ProviderOpenAICosts {
+			continue
+		}
+		if found != nil {
+			at, foundAt := observedAt(entry), observedAt(*found)
+			if at.Before(foundAt) || (at.Equal(foundAt) && key < foundKey) {
+				continue
+			}
+		}
+		entry := entry
+		found, foundKey = &entry, key
+	}
+	if found == nil {
+		return nil
+	}
+	return &credits.OpenAICosts{Report: found.OpenAICosts, LastError: found.LastError, LastAttempt: found.LastAttempt, Failures: found.Failures}
+}
+
+// observedAt is when an entry's quota was observed, zero without one.
+func observedAt(entry client.Entry) time.Time {
+	if entry.Quota == nil {
+		return time.Time{}
+	}
+	return entry.Quota.ObservedAt
 }
 
 // stamps are the watched files' stamps now.

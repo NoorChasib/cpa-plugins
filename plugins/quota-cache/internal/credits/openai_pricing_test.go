@@ -6,24 +6,30 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
 )
 
 // Every priced cell of the OpenAI table parses, the 12-hour column included,
-// and a long-context line the page prints without figures has none at all: a
-// price that failed to parse would leave its model unpriced without a word.
+// every dated row's date too, and a long-context line the page prints without
+// figures has none at all: a price that failed to parse would leave its model
+// unpriced without a word.
 func TestEveryOpenAIPriceParses(t *testing.T) {
 	if openAIPricesErr != nil {
 		t.Fatal(openAIPricesErr)
 	}
-	priced, keys := 0, map[openAIPriceKey]bool{}
+	type datedKey struct {
+		openAIPriceKey
+		from string
+	}
+	priced, keys := 0, map[datedKey]bool{}
 	for _, row := range openAIPriceTable {
 		key := openAIPriceKey{row.model, row.tier, row.prompt}
-		if keys[key] {
-			t.Errorf("%v is in the table twice", key)
+		if keys[datedKey{key, row.from}] {
+			t.Errorf("%v from %q is in the table twice", key, row.from)
 		}
-		keys[key] = true
+		keys[datedKey{key, row.from}] = true
 		cells := []string{row.input, row.cached, row.write30m, row.write12h, row.output}
 		if row.input == "" && row.output == "" {
 			if row.prompt != over272K || strings.Join(cells, "") != "" {
@@ -41,29 +47,51 @@ func TestEveryOpenAIPriceParses(t *testing.T) {
 			}
 		}
 	}
-	if len(openAIPrices) != priced {
-		t.Fatalf("%d rows parsed from %d priced", len(openAIPrices), priced)
+	dated := 0
+	for _, rows := range openAIDatedPrices {
+		dated += len(rows)
 	}
-	for _, row := range []openAIPriceRow{
-		{model: "x", input: "1e3", output: "1"},
-		{model: "x", input: "1/3", output: "1"},
-		{model: "x", input: "1"},
-		{model: "x", input: "1", output: "1", write12h: "-"},
+	if len(openAIPrices)+dated != priced {
+		t.Fatalf("%d rows parsed, %d of them dated, from %d priced", len(openAIPrices)+dated, dated, priced)
+	}
+	for _, table := range [][]openAIPriceRow{
+		{{model: "x", input: "1e3", output: "1"}},
+		{{model: "x", input: "1/3", output: "1"}},
+		{{model: "x", input: "1"}},
+		{{model: "x", input: "1", output: "1", write12h: "-"}},
+		{{model: "x", from: "2027-3-1", input: "1", output: "1"}},
+		{{model: "x", from: "2027-02-30", input: "1", output: "1"}},
+		{{model: "x", from: "2027-03-01T00:00:00Z", input: "1", output: "1"}},
+		{{model: "x", prompt: over272K, from: "2027-03-01"}},
+		{{model: "x", from: "2027-03-01", input: "1", output: "1"}, {model: "x", from: "2027-03-01", input: "2", output: "2"}},
 	} {
-		if _, _, err := parseOpenAIPrices([]openAIPriceRow{row}, nil); err == nil {
-			t.Errorf("%+v parsed", row)
+		if _, _, _, err := parseOpenAIPrices(table); err == nil {
+			t.Errorf("%+v parsed", table)
 		}
+	}
+	// Two dates for one row are kept oldest first, whatever the table's order.
+	_, twice, _, err := parseOpenAIPrices([]openAIPriceRow{
+		{model: "x", from: "2027-06-01", input: "3", output: "3"},
+		{model: "x", from: "2027-03-01", input: "2", output: "2"},
+	})
+	if rows := twice[openAIPriceKey{"x", "", ""}]; err != nil || len(rows) != 2 || !rows[0].from.Before(rows[1].from) {
+		t.Errorf("two dated rows: %v %+v", err, rows)
 	}
 }
 
-// The table as OpenAI's pricing page read on 2026-11-18, row by row, in the
-// page's own column order: input, output, cached input, 30-minute write and
-// 12-hour write, "" where the page prints "–". gpt-6-cyber's long-context
-// writes stay "" here: the page prints none, and openAIDerivedWrites holds
-// what the table prices them at.
+// The table's rows in force on 2026-12-18 as OpenAI's pricing page read that
+// day, row by row, in the page's own column order: input, output, cached
+// input, 30-minute write and 12-hour write, "" where the page prints "–" or
+// has no such column. The models shut down on 2026-12-11 keep the page's
+// figures of 2026-11-18, and so do the undated rows a dated row has replaced
+// by 2026-12-18, gpt-5.6-sol's promotion price. Rows dated after 2026-12-18
+// are not on the page: TestOpenAIUltrafastIsSixTimesStandardFromMarch holds
+// them.
 func TestOpenAIPriceTableMatchesThePricingPage(t *testing.T) {
 	type row = [5]string // input, output, cached input, 30m write, 12h write
 	want := map[openAIPriceKey]row{
+		{"gpt-6.3-astra", "", ""}:                              {"8.00", "40.00", "0.40", "10.00", "20.00"},
+		{"gpt-6.3-astra", "", over272K}:                        {"16.00", "60.00", "0.80", "20.00", "40.00"},
 		{"gpt-6.2-astra", "", ""}:                              {"8.00", "40.00", "0.40", "10.00", "20.00"},
 		{"gpt-6.2-astra", "", over272K}:                        {"16.00", "60.00", "0.80", "20.00", "40.00"},
 		{"gpt-6.2-sol", "", ""}:                                {"2.00", "10.00", "0.10", "2.50", "5.00"},
@@ -78,8 +106,8 @@ func TestOpenAIPriceTableMatchesThePricingPage(t *testing.T) {
 		{"gpt-6-luna", "", over272K}:                           {"0.20", "0.75", "0.02", "0.25", "0.50"},
 		{"gpt-6-sol", "", ""}:                                  {"2.00", "10.00", "0.20", "2.50", "5.00"},
 		{"gpt-6-sol", "", over272K}:                            {"4.00", "15.00", "0.40", "5.00", "10.00"},
-		{"gpt-5.6-sol", "", ""}:                                {"4.00", "20.00", "0.40", "5.00", "10.00"},
-		{"gpt-5.6-sol", "", over272K}:                          {"8.00", "30.00", "0.80", "10.00", "20.00"},
+		{"gpt-5.6-sol", "", ""}:                                {"5.00", "30.00", "0.50", "6.25", "12.50"},
+		{"gpt-5.6-sol", "", over272K}:                          {"10.00", "45.00", "1.00", "12.50", "25.00"},
 		{"gpt-5.6-terra", "", ""}:                              {"2.00", "12.00", "0.20", "2.50", "5.00"},
 		{"gpt-5.6-terra", "", over272K}:                        {"4.00", "18.00", "0.40", "5.00", "10.00"},
 		{"gpt-5.6-luna", "", ""}:                               {"0.20", "1.20", "0.02", "0.25", "0.50"},
@@ -117,8 +145,8 @@ func TestOpenAIPriceTableMatchesThePricingPage(t *testing.T) {
 		{"gpt-6-luna", client.MeterTierFlex, over272K}:         {"0.10", "0.375", "0.01", "0.125", "0.25"},
 		{"gpt-6-sol", client.MeterTierFlex, ""}:                {"1.00", "5.00", "0.10", "1.25", "2.50"},
 		{"gpt-6-sol", client.MeterTierFlex, over272K}:          {"2.00", "7.50", "0.20", "2.50", "5.00"},
-		{"gpt-5.6-sol", client.MeterTierFlex, ""}:              {"2.00", "10.00", "0.20", "2.50", "5.00"},
-		{"gpt-5.6-sol", client.MeterTierFlex, over272K}:        {"4.00", "15.00", "0.40", "5.00", "10.00"},
+		{"gpt-5.6-sol", client.MeterTierFlex, ""}:              {"2.50", "15.00", "0.25", "3.125", "6.25"},
+		{"gpt-5.6-sol", client.MeterTierFlex, over272K}:        {"5.00", "22.50", "0.50", "6.25", "12.50"},
 		{"gpt-5.6-terra", client.MeterTierFlex, ""}:            {"1.00", "6.00", "0.10", "1.25", "2.50"},
 		{"gpt-5.6-terra", client.MeterTierFlex, over272K}:      {"2.00", "9.00", "0.20", "2.50", "5.00"},
 		{"gpt-5.6-luna", client.MeterTierFlex, ""}:             {"0.10", "0.60", "0.01", "0.125", "0.25"},
@@ -139,6 +167,8 @@ func TestOpenAIPriceTableMatchesThePricingPage(t *testing.T) {
 		{"gpt-5-mini", client.MeterTierFlex, ""}:               {"0.125", "1.00", "0.0125", "", ""},
 		{"gpt-5-nano", client.MeterTierFlex, ""}:               {"0.025", "0.20", "0.0025", "", ""},
 		{"o3", client.MeterTierFlex, ""}:                       {"1.00", "4.00", "0.25", "", ""},
+		{"gpt-6.3-astra", client.MeterTierFast, ""}:            {"16.00", "80.00", "0.80", "20.00", "40.00"},
+		{"gpt-6.3-astra", client.MeterTierFast, over272K}:      {"32.00", "120.00", "1.60", "40.00", "80.00"},
 		{"gpt-6.2-astra", client.MeterTierFast, ""}:            {"16.00", "80.00", "0.80", "20.00", "40.00"},
 		{"gpt-6.2-astra", client.MeterTierFast, over272K}:      {"32.00", "120.00", "1.60", "40.00", "80.00"},
 		{"gpt-6.2-sol", client.MeterTierFast, ""}:              {"4.00", "20.00", "0.20", "5.00", "10.00"},
@@ -153,8 +183,8 @@ func TestOpenAIPriceTableMatchesThePricingPage(t *testing.T) {
 		{"gpt-6-luna", client.MeterTierFast, over272K}:         {"0.40", "1.50", "0.04", "0.50", "1.00"},
 		{"gpt-6-sol", client.MeterTierFast, ""}:                {"4.00", "20.00", "0.40", "5.00", "10.00"},
 		{"gpt-6-sol", client.MeterTierFast, over272K}:          {"8.00", "30.00", "0.80", "10.00", "20.00"},
-		{"gpt-5.6-sol", client.MeterTierFast, ""}:              {"8.00", "40.00", "0.80", "10.00", "20.00"},
-		{"gpt-5.6-sol", client.MeterTierFast, over272K}:        {"16.00", "60.00", "1.60", "20.00", "40.00"},
+		{"gpt-5.6-sol", client.MeterTierFast, ""}:              {"10.00", "60.00", "1.00", "12.50", "25.00"},
+		{"gpt-5.6-sol", client.MeterTierFast, over272K}:        {"20.00", "90.00", "2.00", "25.00", "50.00"},
 		{"gpt-5.6-terra", client.MeterTierFast, ""}:            {"4.00", "24.00", "0.40", "5.00", "10.00"},
 		{"gpt-5.6-terra", client.MeterTierFast, over272K}:      {"8.00", "36.00", "0.80", "10.00", "20.00"},
 		{"gpt-5.6-luna", client.MeterTierFast, ""}:             {"0.40", "2.40", "0.04", "0.50", "1.00"},
@@ -182,7 +212,7 @@ func TestOpenAIPriceTableMatchesThePricingPage(t *testing.T) {
 		{"gpt-6.2-sol", client.MeterTierUltrafast, ""}:         {"6.00", "30.00", "0.30", "7.50", "15.00"},
 		{"gpt-6.2-sol", client.MeterTierUltrafast, over272K}:   {"12.00", "45.00", "0.60", "15.00", "30.00"},
 		{"gpt-6-cyber", "", ""}:                                {"20.00", "100.00", "2.00", "25.00", "50.00"},
-		{"gpt-6-cyber", "", over272K}:                          {"40.00", "150.00", "4.00", "", ""},
+		{"gpt-6-cyber", "", over272K}:                          {"40.00", "150.00", "4.00", "50.00", "100.00"},
 		{"gpt-5.6-cyber", "", ""}:                              {"12.50", "75.00", "1.25", "15.625", "31.25"},
 		{"gpt-5.6-cyber", "", over272K}:                        {"", "", "", "", ""},
 		{"gpt-5.5-cyber-preview", "", ""}:                      {"12.50", "75.00", "1.25", "", ""},
@@ -197,16 +227,68 @@ func TestOpenAIPriceTableMatchesThePricingPage(t *testing.T) {
 		{"gpt-6.2-astra-law", "", over272K}:                    {"16.00", "60.00", "0.80", "20.00", "40.00"},
 		{"gpt-6-astra-law", "", ""}:                            {"10.00", "50.00", "1.00", "", ""},
 		{"gpt-6-astra-law", "", over272K}:                      {"20.00", "75.00", "2.00", "", ""},
-		{"chat-latest", "", ""}:                                {"5.00", "30.00", "0.50", "", ""},
-		{"gpt-5.3-codex", "", ""}:                              {"1.75", "14.00", "0.175", "", ""},
-		{"gpt-5-search-api", "", ""}:                           {"1.25", "10.00", "0.125", "", ""},
-		{"gpt-5.3-codex", client.MeterTierFast, ""}:            {"3.50", "28.00", "0.35", "", ""},
+		{"gpt-6.3-astra-healthcare", "", ""}:                   {"8.00", "40.00", "0.40", "10.00", "20.00"},
+		{"gpt-6.3-astra-healthcare", "", over272K}:             {"16.00", "60.00", "0.80", "20.00", "40.00"},
+		{"gpt-6.2-astra-healthcare", "", ""}:                   {"8.00", "40.00", "0.40", "10.00", "20.00"},
+		{"gpt-6.2-astra-healthcare", "", over272K}:             {"16.00", "60.00", "0.80", "20.00", "40.00"},
+		{"gpt-6.2-sol-healthcare", "", ""}:                     {"2.00", "10.00", "0.10", "2.50", "5.00"},
+		{"gpt-6.2-sol-healthcare", "", over272K}:               {"4.00", "15.00", "0.20", "5.00", "10.00"},
+		{"gpt-6-astra-healthcare", "", ""}:                     {"10.00", "50.00", "1.00", "", ""},
+		{"gpt-6-astra-healthcare", "", over272K}:               {"20.00", "75.00", "2.00", "", ""},
+		{"gpt-6.1-sol-healthcare", "", ""}:                     {"2.00", "10.00", "0.10", "", ""},
+		{"gpt-6.1-sol-healthcare", "", over272K}:               {"4.00", "15.00", "0.20", "", ""},
+		{"gpt-6.1-terra-healthcare", "", ""}:                   {"1.00", "5.00", "0.05", "1.25", "2.50"},
+		{"gpt-6.1-terra-healthcare", "", over272K}:             {"2.00", "7.50", "0.10", "2.50", "5.00"},
+		{"gpt-6-luna-healthcare", "", ""}:                      {"0.10", "0.50", "0.01", "0.125", "0.25"},
+		{"gpt-6-luna-healthcare", "", over272K}:                {"0.20", "0.75", "0.02", "0.25", "0.50"},
+		// The Fast table of specialized models has no write columns.
+		{"gpt-6.3-astra-healthcare", client.MeterTierFast, ""}:       {"16.00", "80.00", "0.80", "", ""},
+		{"gpt-6.3-astra-healthcare", client.MeterTierFast, over272K}: {"32.00", "120.00", "1.60", "", ""},
+		{"gpt-6.2-astra-healthcare", client.MeterTierFast, ""}:       {"16.00", "80.00", "0.80", "", ""},
+		{"gpt-6.2-astra-healthcare", client.MeterTierFast, over272K}: {"32.00", "120.00", "1.60", "", ""},
+		{"gpt-6.2-sol-healthcare", client.MeterTierFast, ""}:         {"4.00", "20.00", "0.20", "", ""},
+		{"gpt-6.2-sol-healthcare", client.MeterTierFast, over272K}:   {"8.00", "30.00", "0.40", "", ""},
+		{"gpt-6-astra-healthcare", client.MeterTierFast, ""}:         {"20.00", "100.00", "2.00", "", ""},
+		{"gpt-6-astra-healthcare", client.MeterTierFast, over272K}:   {"40.00", "150.00", "4.00", "", ""},
+		{"gpt-6.1-sol-healthcare", client.MeterTierFast, ""}:         {"4.00", "20.00", "0.20", "", ""},
+		{"gpt-6.1-sol-healthcare", client.MeterTierFast, over272K}:   {"8.00", "30.00", "0.40", "", ""},
+		{"gpt-6.1-terra-healthcare", client.MeterTierFast, ""}:       {"2.00", "10.00", "0.10", "", ""},
+		{"gpt-6.1-terra-healthcare", client.MeterTierFast, over272K}: {"4.00", "15.00", "0.20", "", ""},
+		{"gpt-6-luna-healthcare", client.MeterTierFast, ""}:          {"0.20", "1.00", "0.02", "", ""},
+		{"gpt-6-luna-healthcare", client.MeterTierFast, over272K}:    {"0.40", "1.50", "0.04", "", ""},
+		{"chat-latest", "", ""}:                                      {"5.00", "30.00", "0.50", "", ""},
+		{"gpt-5.3-codex", "", ""}:                                    {"1.75", "14.00", "0.175", "", ""},
+		{"gpt-5-search-api", "", ""}:                                 {"1.25", "10.00", "0.125", "", ""},
+		{"gpt-5.3-codex", client.MeterTierFast, ""}:                  {"3.50", "28.00", "0.35", "", ""},
 		// Not on the pricing page: the comparison table on gpt-5.3-codex's
 		// model page.
 		{"gpt-5.2-codex", "", ""}: {"1.75", "14.00", "0.175", "", ""},
 	}
-	if len(openAIPriceTable) != len(want) {
-		t.Fatalf("the table has %d rows; the page lists %d", len(openAIPriceTable), len(want))
+	// gpt-5.6-sol's undated rows, its promotion price, as the page read on
+	// 2026-11-18 printed them. Its rows from 2026-12-01 are in want.
+	promotion := map[openAIPriceKey]row{
+		{"gpt-5.6-sol", "", ""}:                         {"4.00", "20.00", "0.40", "5.00", "10.00"},
+		{"gpt-5.6-sol", "", over272K}:                   {"8.00", "30.00", "0.80", "10.00", "20.00"},
+		{"gpt-5.6-sol", client.MeterTierFlex, ""}:       {"2.00", "10.00", "0.20", "2.50", "5.00"},
+		{"gpt-5.6-sol", client.MeterTierFlex, over272K}: {"4.00", "15.00", "0.40", "5.00", "10.00"},
+		{"gpt-5.6-sol", client.MeterTierFast, ""}:       {"8.00", "40.00", "0.80", "10.00", "20.00"},
+		{"gpt-5.6-sol", client.MeterTierFast, over272K}: {"16.00", "60.00", "1.60", "20.00", "40.00"},
+	}
+
+	// Each key's row in force on the day the page was read: its newest row
+	// dated on or before that day, else its undated row. ISO dates compare as
+	// strings, and "" is before every date.
+	pageDay := openAITableDay.Format(time.DateOnly)
+	inForce := map[openAIPriceKey]openAIPriceRow{}
+	for _, r := range openAIPriceTable {
+		key := openAIPriceKey{r.model, r.tier, r.prompt}
+		if current, ok := inForce[key]; r.from > pageDay || (ok && current.from > r.from) {
+			continue
+		}
+		inForce[key] = r
+	}
+	if len(inForce) != len(want) {
+		t.Fatalf("the table has %d rows in force on %s; the page lists %d", len(inForce), pageDay, len(want))
 	}
 	same := func(a, b string) bool {
 		if a == "" || b == "" {
@@ -216,26 +298,48 @@ func TestOpenAIPriceTableMatchesThePricingPage(t *testing.T) {
 		y, okY := new(big.Rat).SetString(b)
 		return okX && okY && x.Cmp(y) == 0
 	}
-	for _, r := range openAIPriceTable {
+	matches := func(r openAIPriceRow, page row, when string) {
+		t.Helper()
 		key := openAIPriceKey{r.model, r.tier, r.prompt}
+		got := row{r.input, r.output, r.cached, r.write30m, r.write12h}
+		for i := range got {
+			if !same(got[i], page[i]) {
+				t.Errorf("%v from %q column %d = %q, the page of %s prints %q", key, r.from, i, got[i], when, page[i])
+			}
+		}
+	}
+	for key, r := range inForce {
 		page, ok := want[key]
 		if !ok {
 			t.Errorf("%v is not on the page", key)
 			continue
 		}
-		got := row{r.input, r.output, r.cached, r.write30m, r.write12h}
-		for i := range got {
-			if !same(got[i], page[i]) {
-				t.Errorf("%v column %d = %q, the page prints %q", key, i, got[i], page[i])
-			}
+		matches(r, page, pageDay)
+	}
+	// An undated row a dated one has replaced by then is the earlier page's.
+	replaced := 0
+	for _, r := range openAIPriceTable {
+		key := openAIPriceKey{r.model, r.tier, r.prompt}
+		if r.from != "" || inForce[key].from == "" {
+			continue
 		}
+		replaced++
+		page, ok := promotion[key]
+		if !ok {
+			t.Errorf("%v: an undated row replaced by %s, from no earlier page", key, inForce[key].from)
+			continue
+		}
+		matches(r, page, "2026-11-18")
+	}
+	if replaced != len(promotion) {
+		t.Errorf("%d undated rows are replaced by %s; want gpt-5.6-sol's %d", replaced, pageDay, len(promotion))
 	}
 
 	// What each row prices at: cached input and the write at the input rate
 	// where the page prints "–", every write at the 30-minute rate, and
 	// nothing for a line with no figures.
 	for key, page := range want {
-		r, priced := openAIPrices[key]
+		r, priced := openAIRowOn(openAITableDay, key)
 		if page[0] == "" && page[1] == "" {
 			if priced {
 				t.Errorf("%v has no figures but is priced", key)
@@ -253,9 +357,6 @@ func TestOpenAIPriceTableMatchesThePricingPage(t *testing.T) {
 			return cell
 		}
 		write := orInput(page[3])
-		if d, ok := openAIDerivedWrites[key]; ok && page[3] == "" {
-			write = d[0]
-		}
 		for i, c := range []struct {
 			got  *big.Rat
 			want string
@@ -271,13 +372,17 @@ func TestOpenAIPriceTableMatchesThePricingPage(t *testing.T) {
 // The page prices a request over 272K input tokens at 2x input, cached input
 // and writes and 1.5x output, for the whole request. Every cell the page
 // prints in both a priced short row and a priced long row of one model and
-// tier follows that rule, but one, and gpt-6-cyber's derived writes are 2x
-// its short ones.
+// tier follows that rule, but one, and so does each dated row with the short
+// row of its date.
 func TestOpenAILongContextRowsFollowTheRule(t *testing.T) {
-	short := map[openAIPriceKey]openAIPriceRow{}
+	type datedKey struct {
+		openAIPriceKey
+		from string
+	}
+	short := map[datedKey]openAIPriceRow{}
 	for _, row := range openAIPriceTable {
 		if row.prompt == "" {
-			short[openAIPriceKey{row.model, row.tier, ""}] = row
+			short[datedKey{openAIPriceKey{row.model, row.tier, ""}, row.from}] = row
 		}
 	}
 	ratOf := func(text string) *big.Rat {
@@ -294,9 +399,9 @@ func TestOpenAILongContextRowsFollowTheRule(t *testing.T) {
 			continue
 		}
 		key := openAIPriceKey{long.model, long.tier, ""}
-		s, ok := short[key]
+		s, ok := short[datedKey{key, long.from}]
 		if !ok {
-			t.Errorf("%v has a long-context row and no short one", key)
+			t.Errorf("%v from %q has a long-context row and no short one", key, long.from)
 			continue
 		}
 		pairs++
@@ -327,22 +432,58 @@ func TestOpenAILongContextRowsFollowTheRule(t *testing.T) {
 	if pairs == 0 {
 		t.Fatal("no short and long pair was checked")
 	}
-	for key, writes := range openAIDerivedWrites {
-		s := short[openAIPriceKey{key.model, key.tier, ""}]
-		if key.prompt != over272K || s.write30m == "" || s.write12h == "" {
-			t.Errorf("%v: a derived write needs a long-context row and the short row's writes", key)
-			continue
+}
+
+// The page: "Promotional Ultrafast pricing for GPT-6.2 Astra and Sol ends
+// February 28, 2027 (Pacific time). Starting March 1, Ultrafast costs 6x the
+// Standard rate for these models." Until then their Ultrafast rows are 3x
+// Standard; from 2027-03-01 the table's dated rows are 6x, every cell, short
+// and long. The only other dated rows are gpt-5.6-sol's list price from
+// 2026-12-01, Standard, Flex and Fast, short and long, which
+// TestOpenAIPriceTableMatchesThePricingPage holds.
+func TestOpenAIUltrafastIsSixTimesStandardFromMarch(t *testing.T) {
+	standard := map[openAIPriceKey]openAIPriceRow{}
+	for _, row := range openAIPriceTable {
+		if row.tier == "" && row.from == "" {
+			standard[openAIPriceKey{row.model, "", row.prompt}] = row
 		}
-		for i, short := range []string{s.write30m, s.write12h} {
-			if want := new(big.Rat).Mul(ratOf(short), two); ratOf(writes[i]).Cmp(want) != 0 {
-				t.Errorf("%v derived write %d = %s, want 2x %s", key, i, writes[i], short)
+	}
+	cells := func(r openAIPriceRow) []string { return []string{r.input, r.cached, r.write30m, r.write12h, r.output} }
+	timesStandard := func(row openAIPriceRow, factor int64) {
+		t.Helper()
+		s, ok := standard[openAIPriceKey{row.model, "", row.prompt}]
+		if !ok {
+			t.Fatalf("%s %q has no Standard row", row.model, row.prompt)
+		}
+		for i, cell := range cells(row) {
+			got, okGot := new(big.Rat).SetString(cell)
+			base, okBase := new(big.Rat).SetString(cells(s)[i])
+			if !okGot || !okBase || got.Cmp(base.Mul(base, big.NewRat(factor, 1))) != 0 {
+				t.Errorf("%s %q from %q cell %d = %q, want %dx Standard %q", row.model, row.prompt, row.from, i, cell, factor, cells(s)[i])
 			}
 		}
-		for _, row := range openAIPriceTable {
-			if (openAIPriceKey{row.model, row.tier, row.prompt}) == key && (row.write30m != "" || row.write12h != "") {
-				t.Errorf("%v: the page now prints its writes; drop the derived ones", key)
-			}
+	}
+	dated, listed := 0, 0
+	for _, row := range openAIPriceTable {
+		promoted := (row.model == "gpt-6.2-astra" || row.model == "gpt-6.2-sol") && row.tier == client.MeterTierUltrafast
+		switch {
+		case row.from == "" && promoted:
+			timesStandard(row, 3)
+		case row.from == "":
+		case row.model == "gpt-5.6-sol" && row.tier != client.MeterTierUltrafast && row.from == "2026-12-01":
+			listed++
+		case !promoted || row.from != "2027-03-01":
+			t.Errorf("%s %s %q is dated %s", row.model, row.tier, row.prompt, row.from)
+		default:
+			dated++
+			timesStandard(row, 6)
 		}
+	}
+	if dated != 4 {
+		t.Errorf("%d dated rows; want GPT-6.2 Astra and Sol, short and long", dated)
+	}
+	if listed != 6 {
+		t.Errorf("%d gpt-5.6-sol rows from 2026-12-01; want Standard, Flex and Fast, short and long", listed)
 	}
 }
 
@@ -350,10 +491,12 @@ func TestOpenAILongContextRowsFollowTheRule(t *testing.T) {
 // long-context row, priced or not; every other priced model is single-rate.
 func TestOpenAILongContextModels(t *testing.T) {
 	want := []string{
-		"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol",
+		"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol",
 		"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.5-pro", "gpt-5.4", "gpt-5.4-pro",
 		"gpt-6-cyber", "gpt-5.6-cyber", "gpt-5.5-cyber-preview", "gpt-6-rosalind", "gpt-rosalind-research",
 		"gpt-rosalind-discovery", "gpt-6.2-astra-law", "gpt-6-astra-law",
+		"gpt-6.3-astra-healthcare", "gpt-6.2-astra-healthcare", "gpt-6.2-sol-healthcare", "gpt-6-astra-healthcare",
+		"gpt-6.1-sol-healthcare", "gpt-6.1-terra-healthcare", "gpt-6-luna-healthcare",
 	}
 	got := slices.Sorted(maps.Keys(openAILongContextModels))
 	slices.Sort(want)
@@ -383,7 +526,12 @@ func TestOpenAICanonicalModel(t *testing.T) {
 	}
 }
 
-// Which row prices an entry, and what an unpriced one is listed as.
+// openAITableDay is the day the OpenAI table was read: every undated row is
+// in force, and no dated one yet.
+var openAITableDay = time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+
+// Which row prices an entry on the day the table was read, and what an
+// unpriced one is listed as.
 func TestOpenAILookup(t *testing.T) {
 	million := uint64(1_000_000)
 	for _, tc := range []struct {
@@ -415,14 +563,43 @@ func TestOpenAILookup(t *testing.T) {
 		{"so are gpt-6-astra-law's", client.MeterUsage{Model: "gpt-6-astra-law", CacheWrite: million}, "$10.00", ""},
 		{"and gpt-5.5-pro's cached input", client.MeterUsage{Model: "gpt-5.5-pro", CacheRead: million}, "$30.00", ""},
 		{"gpt-6-cyber's short-context writes", client.MeterUsage{Model: "gpt-6-cyber", CacheWrite: million}, "$25.00", ""},
-		{"gpt-6-cyber's long-context writes are derived",
+		{"gpt-6-cyber's long-context writes, now printed",
 			client.MeterUsage{Model: "gpt-6-cyber", Prompt: over272K, CacheWrite: million}, "$50.00", ""},
+		{"gpt-5.6-sol after its promotion",
+			client.MeterUsage{Model: "gpt-5.6-sol", Input: million, Output: million, CacheRead: million, CacheWrite: million}, "$41.75", ""},
+		{"gpt-5.6-sol Flex over 272K",
+			client.MeterUsage{Model: "gpt-5.6-sol", Tier: client.MeterTierFlex, Prompt: over272K, Input: million, Output: million}, "$27.50", ""},
+		{"gpt-5.6-sol Fast", client.MeterUsage{Model: "gpt-5.6-sol", Tier: client.MeterTierFast, Output: million}, "$60.00", ""},
+		{"gpt-6.3-astra", client.MeterUsage{Model: "gpt-6.3-astra", Input: million, Output: million, CacheRead: million, CacheWrite: million}, "$58.40", ""},
+		{"gpt-6.3-astra over 272K",
+			client.MeterUsage{Model: "gpt-6.3-astra", Prompt: over272K, Input: million, Output: million, CacheRead: million, CacheWrite: million}, "$96.80", ""},
+		{"gpt-6.3-astra Fast over 272K",
+			client.MeterUsage{Model: "gpt-6.3-astra", Tier: client.MeterTierFast, Prompt: over272K, Input: million, Output: million}, "$152.00", ""},
+		{"gpt-6.3-astra has no Flex row",
+			client.MeterUsage{Model: "gpt-6.3-astra", Tier: client.MeterTierFlex, Input: million}, "", "gpt-6.3-astra flex"},
+		{"nor an Ultrafast one",
+			client.MeterUsage{Model: "gpt-6.3-astra", Tier: client.MeterTierUltrafast, Prompt: over272K, Input: million}, "", "gpt-6.3-astra ultrafast"},
+		{"a healthcare configuration",
+			client.MeterUsage{Model: "gpt-6.1-terra-healthcare", Input: million, Output: million, CacheRead: million, CacheWrite: million}, "$7.30", ""},
+		{"a healthcare configuration over 272K",
+			client.MeterUsage{Model: "gpt-6.2-sol-healthcare", Prompt: over272K, Input: million, Output: million}, "$19.00", ""},
+		{"healthcare writes the page prints none for, at the input rate",
+			client.MeterUsage{Model: "gpt-6-astra-healthcare", CacheWrite: million}, "$10.00", ""},
+		{"healthcare Fast writes, at the Fast input rate",
+			client.MeterUsage{Model: "gpt-6.3-astra-healthcare", Tier: client.MeterTierFast, Input: million, CacheWrite: million}, "$32.00", ""},
+		{"a dated healthcare snapshot",
+			client.MeterUsage{Model: "gpt-6-luna-healthcare-2026-12-11", Output: million}, "$0.50", ""},
+		{"no healthcare Flex row",
+			client.MeterUsage{Model: "gpt-6-luna-healthcare", Tier: client.MeterTierFlex, Input: million}, "", "gpt-6-luna-healthcare flex"},
+		{"GPT-6.2 Ultrafast at the promotion price",
+			client.MeterUsage{Model: "gpt-6.2-sol", Tier: client.MeterTierUltrafast, Input: million}, "$6.00", ""},
+		{"a model shut down on 2026-12-11 stays priced", client.MeterUsage{Model: "o3-pro", Input: million}, "$20.00", ""},
 		{"writes are at the 30-minute rate", client.MeterUsage{Model: "gpt-6-sol", CacheWrite: million}, "$2.50", ""},
 		{"gpt-5.2-codex", client.MeterUsage{Model: "gpt-5.2-codex", Input: million, Output: million}, "$15.75", ""},
 		{"a fine-tuned model", client.MeterUsage{Model: "ft:gpt-4.1-2025-04-14", Input: million}, "", "ft:gpt-4.1-2025-04-14"},
 		{"an image model", client.MeterUsage{Model: "gpt-image-2", Input: million}, "", "gpt-image-2"},
 	} {
-		c := openAIPriceUsage([]client.MeterUsage{tc.usage})
+		c := openAIPriceDay(openAITableDay, []client.MeterUsage{tc.usage})
 		list := c.unpricedList()
 		switch {
 		case tc.priced != "" && (moneyOf(c.at5m) != tc.priced || len(list) != 0):
@@ -435,23 +612,202 @@ func TestOpenAILookup(t *testing.T) {
 		}
 	}
 
-	// Every row, with tokens of every kind: the 1-hour figure is always the
+	// Every row, undated on the day the table was read and dated on its
+	// date, with tokens of every kind: the 1-hour figure is always the
 	// 5-minute one, and nothing is unpriced.
-	for key := range openAIPrices {
-		u := client.MeterUsage{Model: key.model, Tier: key.tier, Prompt: key.prompt, Input: million, Output: million, CacheRead: million, CacheWrite: million}
-		c := openAIPriceUsage([]client.MeterUsage{u})
+	for _, row := range openAIPriceTable {
+		if row.input == "" && row.output == "" {
+			continue
+		}
+		day := openAITableDay
+		if row.from != "" {
+			day, _ = pricedFrom(row.from)
+		}
+		u := client.MeterUsage{Model: row.model, Tier: row.tier, Prompt: row.prompt, Input: million, Output: million, CacheRead: million, CacheWrite: million}
+		c := openAIPriceDay(day, []client.MeterUsage{u})
 		if c.at5m.Sign() <= 0 || c.at1h.Cmp(c.at5m) != 0 || len(c.unpriced) != 0 {
-			t.Errorf("%v: at5m %s at1h %s unpriced %v", key, c.at5m.RatString(), c.at1h.RatString(), c.unpriced)
+			t.Errorf("%s %s %q on %s: at5m %s at1h %s unpriced %v", row.model, row.tier, row.prompt, day.Format(time.DateOnly), c.at5m.RatString(), c.at1h.RatString(), c.unpriced)
 		}
 	}
 
 	// (other) is left out and never listed; entries of one label add up.
-	c := openAIPriceUsage([]client.MeterUsage{
+	c := openAIPriceDay(openAITableDay, []client.MeterUsage{
 		{Model: client.MeterOtherModel, Input: 50 * million},
 		{Model: "gpt-6-sol", Tier: client.MeterTierUnknown, Input: million},
 		{Model: "gpt-6-sol", Tier: client.MeterTierUnknown, Prompt: over272K, Output: 200_000},
 	})
 	if c.at5m.Sign() != 0 || len(c.unpriced) != 1 || c.unpriced["gpt-6-sol unknown tier"] != 1_200_000 {
 		t.Errorf("unpriced %v at %s", c.unpriced, moneyOf(c.at5m))
+	}
+}
+
+// ultrafastAcrossMarch is an organization's days on both sides of the day
+// GPT-6.2's Ultrafast rate goes from 3x to 6x Standard, at the rates of each:
+//
+//	Feb 27: gpt-6.2-sol Ultrafast 1M in at $6.00                      $6.00
+//	Feb 28: gpt-6.2-sol Ultrafast 1M in $6.00, 1M out $30.00         $36.00
+//	        gpt-5.6-sol Ultrafast 1M in, unpriced
+//	Mar 1:  gpt-6.2-sol Ultrafast 1M in $12.00, 1M out $60.00        $72.00
+//	        gpt-5.6-sol Ultrafast 0.5M in, unpriced
+//	Mar 2:  gpt-6.2-astra Ultrafast over 272K 0.1M in at $96.00       $9.60
+//	        gpt-6-sol 1M in, undated                                  $2.00
+func ultrafastAcrossMarch(t *testing.T) client.MeterOrganization {
+	t.Helper()
+	sol := func(in, out uint64) client.MeterUsage {
+		return client.MeterUsage{Model: "gpt-6.2-sol", Tier: client.MeterTierUltrafast, Requests: 1, Input: in, Output: out}
+	}
+	unpriced := func(in uint64) client.MeterUsage {
+		return client.MeterUsage{Model: "gpt-5.6-sol", Tier: client.MeterTierUltrafast, Requests: 1, Input: in}
+	}
+	return client.MeterOrganization{
+		Since:      instant(t, "2027-02-01T00:00:00Z"),
+		LastSeenAt: ptrAt(t, "2027-03-02T10:00:00Z"), LastSuccessAt: ptrAt(t, "2027-03-02T10:00:00Z"),
+		Days: []client.MeterBucket{
+			bucket(t, "2027-02-27T00:00:00Z", sol(1_000_000, 0)),
+			bucket(t, "2027-02-28T00:00:00Z", sol(1_000_000, 1_000_000), unpriced(1_000_000)),
+			bucket(t, "2027-03-01T00:00:00Z", sol(1_000_000, 1_000_000), unpriced(500_000)),
+			bucket(t, "2027-03-02T00:00:00Z",
+				client.MeterUsage{Model: "gpt-6.2-astra", Tier: client.MeterTierUltrafast, Prompt: over272K, Requests: 1, Input: 100_000},
+				client.MeterUsage{Model: "gpt-6-sol", Requests: 1, Input: 1_000_000}),
+		},
+	}
+}
+
+// A window is priced day by day, each day at the rates in force that day,
+// from its first bucket at or after from up to the last before to (none when
+// to is zero); unpriced tokens add up across days.
+func TestPriceDaysAcrossADatedRow(t *testing.T) {
+	org := ultrafastAcrossMarch(t)
+	var none time.Time
+	for _, tc := range []struct {
+		name     string
+		from, to time.Time
+		want     string
+		unpriced uint64
+	}{
+		{"every day", instant(t, "2027-02-27T00:00:00Z"), none, "$125.60", 1_500_000},
+		{"from the last day of the promotion", instant(t, "2027-02-28T00:00:00Z"), none, "$119.60", 1_500_000},
+		{"that day alone", instant(t, "2027-02-28T00:00:00Z"), instant(t, "2027-03-01T00:00:00Z"), "$36.00", 1_000_000},
+		{"the first day at 6x alone", instant(t, "2027-03-01T00:00:00Z"), instant(t, "2027-03-02T00:00:00Z"), "$72.00", 500_000},
+		{"from 6x on", instant(t, "2027-03-01T00:00:00Z"), none, "$83.60", 500_000},
+		{"from inside a day: its bucket started before", instant(t, "2027-02-28T12:00:00Z"), none, "$83.60", 500_000},
+		{"to inside a day: its bucket started before", instant(t, "2027-02-27T00:00:00Z"), instant(t, "2027-03-01T12:00:00Z"), "$114.00", 1_500_000},
+		{"after the last day", instant(t, "2027-03-03T00:00:00Z"), none, "$0.00", 0},
+	} {
+		c := OpenAI.priceDays(org, tc.from, tc.to)
+		if moneyOf(c.at5m) != tc.want || c.at1h.Cmp(c.at5m) != 0 || c.unpriced["gpt-5.6-sol ultrafast"] != tc.unpriced || len(c.unpricedList()) != min(1, int(tc.unpriced)) {
+			t.Errorf("%s: %s, at1h %s, unpriced %v; want %s and %d unpriced", tc.name, moneyOf(c.at5m), moneyOf(c.at1h), c.unpriced, tc.want, tc.unpriced)
+		}
+	}
+
+	// The same usage merged and priced at one day's rates is neither: the
+	// days must be priced one by one.
+	merged := org.UsageFromDay(instant(t, "2027-02-28T00:00:00Z"))
+	for day, want := range map[string]string{"2027-02-28T00:00:00Z": "$78.80", "2027-03-01T00:00:00Z": "$155.60"} {
+		if got := moneyOf(openAIPriceDay(instant(t, day), merged).at5m); got != want {
+			t.Errorf("merged at the rates of %s: %s, want %s", day, got, want)
+		}
+	}
+}
+
+// gpt-5.6-sol's promotion ran until 2026-11-30: a day before 2026-12-01 is
+// priced at the promotion price and a day from it at the list price, in every
+// tier and context. Four days of 1M input and 1M output each:
+//
+//	Nov 29, Nov 30: $4.00 + $20.00 = $24.00 a day
+//	Dec 1, Dec 2:   $5.00 + $30.00 = $35.00 a day
+func TestPriceDaysAcrossTheEndOfGPT56SolsPromotion(t *testing.T) {
+	million := uint64(1_000_000)
+	day := func(start string) client.MeterBucket {
+		return bucket(t, start, client.MeterUsage{Model: "gpt-5.6-sol", Requests: 1, Input: million, Output: million})
+	}
+	org := client.MeterOrganization{
+		Since:      instant(t, "2026-11-01T00:00:00Z"),
+		LastSeenAt: ptrAt(t, "2026-12-02T10:00:00Z"), LastSuccessAt: ptrAt(t, "2026-12-02T10:00:00Z"),
+		Days: []client.MeterBucket{
+			day("2026-11-29T00:00:00Z"), day("2026-11-30T00:00:00Z"), day("2026-12-01T00:00:00Z"), day("2026-12-02T00:00:00Z"),
+		},
+	}
+	var none time.Time
+	for _, tc := range []struct {
+		name     string
+		from, to time.Time
+		want     string
+	}{
+		{"every day", instant(t, "2026-11-29T00:00:00Z"), none, "$118.00"},
+		{"the last day of the promotion alone", instant(t, "2026-11-30T00:00:00Z"), instant(t, "2026-12-01T00:00:00Z"), "$24.00"},
+		{"the first day at the list price alone", instant(t, "2026-12-01T00:00:00Z"), instant(t, "2026-12-02T00:00:00Z"), "$35.00"},
+		{"across the end", instant(t, "2026-11-30T00:00:00Z"), instant(t, "2026-12-02T00:00:00Z"), "$59.00"},
+		{"from the list price on", instant(t, "2026-12-01T00:00:00Z"), none, "$70.00"},
+	} {
+		c := OpenAI.priceDays(org, tc.from, tc.to)
+		if moneyOf(c.at5m) != tc.want || c.at1h.Cmp(c.at5m) != 0 || len(c.unpriced) != 0 {
+			t.Errorf("%s: %s, at1h %s, unpriced %v; want %s", tc.name, moneyOf(c.at5m), moneyOf(c.at1h), c.unpriced, tc.want)
+		}
+	}
+	// The four days merged and priced at the list price would be $140.00.
+	if got := moneyOf(openAIPriceDay(openAITableDay, org.UsageFromDay(instant(t, "2026-11-29T00:00:00Z"))).at5m); got != "$140.00" {
+		t.Errorf("merged at the list price: %s", got)
+	}
+
+	// Each tier and context on the promotion's last day and the list price's
+	// first.
+	for _, tc := range []struct {
+		name            string
+		usage           client.MeterUsage
+		promotion, list string
+	}{
+		{"Standard, every kind of token",
+			client.MeterUsage{Model: "gpt-5.6-sol", Input: million, Output: million, CacheRead: million, CacheWrite: million}, "$29.40", "$41.75"},
+		{"Standard over 272K", client.MeterUsage{Model: "gpt-5.6-sol", Prompt: over272K, Input: million, Output: million}, "$38.00", "$55.00"},
+		{"Flex", client.MeterUsage{Model: "gpt-5.6-sol", Tier: client.MeterTierFlex, Input: million, Output: million}, "$12.00", "$17.50"},
+		{"Flex over 272K",
+			client.MeterUsage{Model: "gpt-5.6-sol", Tier: client.MeterTierFlex, Prompt: over272K, Input: million, Output: million}, "$19.00", "$27.50"},
+		{"Fast", client.MeterUsage{Model: "gpt-5.6-sol", Tier: client.MeterTierFast, Input: million, Output: million}, "$48.00", "$70.00"},
+		{"Fast over 272K",
+			client.MeterUsage{Model: "gpt-5.6-sol", Tier: client.MeterTierFast, Prompt: over272K, Input: million, Output: million}, "$76.00", "$110.00"},
+		{"a dated snapshot", client.MeterUsage{Model: "gpt-5.6-sol-2026-04-22", Input: million}, "$4.00", "$5.00"},
+	} {
+		for _, at := range []struct{ day, want string }{{"2026-11-30T00:00:00Z", tc.promotion}, {"2026-12-01T00:00:00Z", tc.list}} {
+			c := openAIPriceDay(instant(t, at.day), []client.MeterUsage{tc.usage})
+			if moneyOf(c.at5m) != at.want || len(c.unpriced) != 0 {
+				t.Errorf("%s on %s: %s, unpriced %v; want %s", tc.name, at.day[:10], moneyOf(c.at5m), c.unpriced, at.want)
+			}
+		}
+	}
+}
+
+// With no dated row in force, pricing day by day is pricing the merged
+// usage, exactly: every fixture organization from each of its days, Claude's
+// and OpenAI's.
+func TestPriceDaysIsTheMergedPriceWithoutADatedRow(t *testing.T) {
+	type case_ struct {
+		provider *Provider
+		merged   func([]client.MeterUsage) costs
+		orgs     map[string]client.MeterOrganization
+	}
+	cases := []case_{}
+	for _, f := range fixtures {
+		if m := inputOf(t, f).Meter; m != nil {
+			cases = append(cases, case_{Claude, priceUsage, m.Organizations})
+		}
+	}
+	atTableDay := func(usage []client.MeterUsage) costs { return openAIPriceDay(openAITableDay, usage) }
+	cases = append(cases, case_{OpenAI, atTableDay, openAIInputOf(t).Meter.Organizations})
+	checked := 0
+	for _, c := range cases {
+		for id, org := range c.orgs {
+			for _, day := range org.Days {
+				got, want := c.provider.priceDays(org, day.Start, time.Time{}), c.merged(org.UsageFromDay(day.Start))
+				if got.at5m.Cmp(want.at5m) != 0 || got.at1h.Cmp(want.at1h) != 0 || !maps.Equal(got.unpriced, want.unpriced) {
+					t.Errorf("%s from %s: %s/%s %v, merged %s/%s %v", id, day.Start.Format(time.DateOnly),
+						got.at5m.RatString(), got.at1h.RatString(), got.unpriced, want.at5m.RatString(), want.at1h.RatString(), want.unpriced)
+				}
+				checked++
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no day was checked")
 	}
 }

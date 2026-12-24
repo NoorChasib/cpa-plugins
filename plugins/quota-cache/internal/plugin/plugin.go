@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,7 +36,7 @@ const ID = "quota-cache"
 // route and data-directory name.
 const PluginName = "Quota Cache"
 
-var Version = "0.9.0"
+var Version = "0.10.0"
 
 // rawManagementSchema is the first schema at which CPA hands this plugin's
 // management JSON to the browser as it is. Below it, CPA HTML-escapes every
@@ -60,10 +63,11 @@ type Plugin struct {
 	warmupRunner warmup.Runner
 	warmer       *warmup.CPA
 	cache        *cache.Cache
-	// claude and openai are the two API credits' lanes: Claude Console
-	// organizations, and OpenAI API organizations. Each lane's stores and
-	// publisher run while the cache does; its meter while it may count.
-	claude, openai lane
+	// claude, openai and google are the three API credits' lanes: Claude
+	// Console organizations, OpenAI API organizations, and Google Cloud
+	// Billing accounts. Each lane's stores and publisher run while the cache
+	// does; its meter while it may count.
+	claude, openai, google lane
 	// refresh follows the refresh requests Quota Glance writes after a
 	// banked reset. The poller owns it while the cache runs; nil otherwise.
 	refresh        *refreshWatch
@@ -82,6 +86,10 @@ type Plugin struct {
 	// fetcher reads it on every scan, so adding, rotating or removing the key
 	// takes effect without restarting the writer.
 	openRouterKey atomic.Pointer[string]
+	// openAICosts is the configured OpenAI Admin API key and project filter,
+	// with an empty key when none is configured. The fetcher reads it on
+	// every scan, as it reads openRouterKey.
+	openAICosts atomic.Pointer[openAICostsConfig]
 	// configItems is how many items claude-api-credits lists in the
 	// configuration, as the last configure read it. They are ignored, and only
 	// counted.
@@ -111,7 +119,7 @@ type Plugin struct {
 
 func New(host Host) *Plugin {
 	p := &Plugin{host: host}
-	p.claude.spec, p.openai.spec = claudeSpec, openAISpec
+	p.claude.spec, p.openai.spec, p.google.spec = claudeSpec, openAISpec, googleSpec
 	return p
 }
 
@@ -135,13 +143,16 @@ func (p *Plugin) Handle(method string, raw []byte) (any, error) {
 		if m := p.openai.meter.Load(); m != nil {
 			m.Offer(raw, now)
 		}
+		if m := p.google.meter.Load(); m != nil {
+			m.Offer(raw, now)
+		}
 		return struct{}{}, nil
 	case protocol.MethodManagementRegister:
 		return protocol.ManagementRegistration{
 			Routes: []protocol.ManagementRoute{
 				{Method: "GET", Path: "/plugins/" + ID + "/status", Description: "Private cached quota observations and polling activity"},
 				// No Menu: CPA would turn the route into a public resource.
-				{Method: "POST", Path: "/plugins/" + ID + "/settings", Description: "Save Claude Console and OpenAI API organizations, API credit amounts, refill dates, billing readings and Claude renewal dates; requires the management key"},
+				{Method: "POST", Path: "/plugins/" + ID + "/settings", Description: "Save Claude Console and OpenAI API organizations, Google Cloud billing accounts, API credit amounts, refill dates, billing readings and Claude renewal dates; requires the management key"},
 				{Method: "POST", Path: "/plugins/" + ID + "/warmup", Description: "Queue idle Claude accounts for warm-up; requires warm-up enabled and the management key"},
 			},
 			Resources: []protocol.ResourceRoute{{Path: "/status", Menu: "Quota Cache", Description: "Quota cache status and polling history"}},
@@ -174,7 +185,7 @@ func (p *Plugin) Handle(method string, raw []byte) (any, error) {
 // editor the page shows.
 func (p *Plugin) status() protocol.ManagementResponse {
 	p.mu.Lock()
-	opts, current, claude, openai, refresh, warmer := p.opts, p.cache, p.claude.partsLocked(), p.openai.partsLocked(), p.refresh, p.warmup
+	opts, current, claude, openai, google, refresh, warmer := p.opts, p.cache, p.claude.partsLocked(), p.openai.partsLocked(), p.google.partsLocked(), p.refresh, p.warmup
 	p.mu.Unlock()
 	if current == nil {
 		return response(503, map[string]string{"error": "cache_stopped"})
@@ -193,7 +204,8 @@ func (p *Plugin) status() protocol.ManagementResponse {
 	// the page shows the count and never computes with it.
 	apiMeter, _ := client.LoadMeter(client.MeterPath(opts.Path))
 	openAIMeter, _ := client.LoadMeter(client.OpenAIMeterPath(opts.Path))
-	state, openAIState := claude.publisher.LastState(), openai.publisher.LastState()
+	googleMeter, _ := client.LoadMeter(client.GoogleMeterPath(opts.Path))
+	state, openAIState, googleState := claude.publisher.LastState(), openai.publisher.LastState(), google.publisher.LastState()
 	return response(200, struct {
 		client.Snapshot
 		GeneratedAt        time.Time        `json:"generated_at"`
@@ -216,6 +228,15 @@ func (p *Plugin) status() protocol.ManagementResponse {
 		OpenAIMeter   *client.APIMeter    `json:"openai_meter,omitempty"`
 		OpenAICredits *client.CreditState `json:"openai_credits"`
 		OpenAIEditor  editorStatus        `json:"openai_editor"`
+		// GoogleMeter, GoogleCredits and GoogleEditor are the Google Cloud
+		// credit's, as the OpenAI keys are OpenAI's. The meter's unlinked
+		// list is the credentials seen in traffic that no billing account
+		// lists, and the editor's organizations list each billing account's
+		// credentials. google_credits is null while the lane publishes
+		// nothing.
+		GoogleMeter   *client.APIMeter    `json:"google_meter,omitempty"`
+		GoogleCredits *client.CreditState `json:"google_credits"`
+		GoogleEditor  editorStatus        `json:"google_editor"`
 		// StringsEscaped is set while CPA HTML-escapes this response's
 		// strings, which the page then decodes. A boolean is never escaped.
 		StringsEscaped bool `json:"strings_escaped"`
@@ -225,6 +246,7 @@ func (p *Plugin) status() protocol.ManagementResponse {
 	}{snapshot, now, true, opts.Path, opts.Interval.String(), opts.Spacing.String(), current.Activity(), reads, previous, apiMeter,
 		client.CreditsAt(state, now, client.DefaultCreditStaleAfter), p.editorOf(claude, state, snapshot, now),
 		openAIMeter, client.CreditsAt(openAIState, now, client.DefaultCreditStaleAfter), p.editorOf(openai, openAIState, snapshot, now),
+		googleMeter, client.CreditsAt(googleState, now, client.DefaultCreditStaleAfter), p.editorOf(google, googleState, snapshot, now),
 		p.schema.Load() < rawManagementSchema, refreshStatusOf(current, refresh), warmupStatus(warmer, now)})
 }
 
@@ -253,6 +275,11 @@ type configuration struct {
 	Interval          string `yaml:"poll-interval"`
 	Spacing           string `yaml:"request-spacing"`
 	OpenRouterKey     string `yaml:"openrouter-management-key"`
+	// OpenAIAdminKey and OpenAIAdminProjects read OpenAI's cost report for
+	// the OpenAI API credit. Quota Cache 0.9.0 and older refuse a
+	// configuration with either.
+	OpenAIAdminKey      string `yaml:"openai-admin-key"`
+	OpenAIAdminProjects string `yaml:"openai-admin-projects"`
 	// CreditItems is claude-api-credits, where quota-cache 0.1.x listed its
 	// organizations. They are listed on the page now, so its items are only
 	// counted. It is decoded as raw nodes, as in 0.1.x, so a configuration
@@ -273,6 +300,8 @@ var configFields = []protocol.ConfigField{
 	{Name: "poll-interval", Type: "string", Description: "Least time between scheduled polls of one credential; a refresh after a banked reset polls sooner; default 15m"},
 	{Name: "request-spacing", Type: "string", Description: "Minimum spacing between provider requests; default 10s"},
 	{Name: "openrouter-management-key", Type: "string", Description: "OpenRouter management key for reading your account balance; empty disables it. It can also create and delete API keys, so give it an expiry"},
+	{Name: "openai-admin-key", Type: "string", Description: "OpenAI Admin API key (sk-admin-...) of the organization whose OpenAI API credit is tracked, with Usage API read access; empty disables it. Quota Cache then reads the daily costs of that organization from the OpenAI cost report and uses them for settled days. An organization Owner creates it at platform.openai.com/settings/organization/admin-keys"},
+	{Name: "openai-admin-projects", Type: "string", Description: "Comma-separated OpenAI project IDs the cost report counts, at most 16; empty counts the whole organization. Leave out a project whose keys Codex uses: the credit does not cover Codex usage through API keys"},
 	{Name: "warmup-enabled", Type: "boolean", Description: "Warm idle Claude subscription windows with one short request CPA sends through each account; needs CPA v8.0.4 or newer; default false"},
 	{Name: "warmup-model", Type: "string", Description: "Model used only for warm-ups; default claude-haiku-5-5; changes apply without a restart"},
 	{Name: "warmup-effort", Type: "enum", EnumValues: []string{"low", "medium", "high", "xhigh", "max"}, Description: "Warm-up effort; default low; the selected model must support it"},
@@ -319,6 +348,10 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 	if e1 != nil {
 		return p.reject(e1)
 	}
+	openAIProjects, ok := parseOpenAIAdminProjects(cfg.OpenAIAdminProjects)
+	if !ok {
+		return p.reject(errors.New("openai-admin-projects must list at most 16 OpenAI project IDs, separated by commas"))
+	}
 	if p.cache != nil && p.opts.Path != opts.Path {
 		return p.reject(errors.New("cache path changes require native restart"))
 	}
@@ -336,6 +369,7 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 	// Stored before a writer starts, so its first scan already sees the keys.
 	openRouterKey := strings.TrimSpace(cfg.OpenRouterKey)
 	p.openRouterKey.Store(&openRouterKey)
+	p.openAICosts.Store(&openAICostsConfig{key: strings.TrimSpace(cfg.OpenAIAdminKey), projects: openAIProjects})
 	p.configItems.Store(int64(len(cfg.CreditItems)))
 	if cfg.Enabled != nil && !*cfg.Enabled && p.cache != nil {
 		p.closeLocked(client.MeterStopDisabled)
@@ -344,7 +378,7 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 	if p.cache == nil && (cfg.Enabled == nil || *cfg.Enabled) {
 		// Only Claude's organizations are listed in the snapshot. OpenAI's
 		// are in the OpenAI credit state alone.
-		current, err := cache.Open(opts, hostFetcher{host: gatedHost{p.host, &p.providerGate}, openRouterKey: &p.openRouterKey, apiCredits: &p.claude.apiCredits, roster: &p.roster})
+		current, err := cache.Open(opts, hostFetcher{host: gatedHost{p.host, &p.providerGate}, openRouterKey: &p.openRouterKey, openAICosts: &p.openAICosts, apiCredits: &p.claude.apiCredits, roster: &p.roster})
 		if err != nil {
 			return p.reject(err)
 		}
@@ -389,13 +423,13 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 		}
 	}
 	// Claude's meter runs while the cache does and at least one organization
-	// is linked; OpenAI's whenever the cache does. The usage capability is
+	// is linked; OpenAI's and Google's whenever the cache does. The usage capability is
 	// declared whenever the cache runs, so an organization added on the page
 	// is counted from its first request. CPA rebuilds the capability from
 	// each answer. With nothing linked Claude's meter file stays put, and the
 	// next start carries on from it with a gap.
 	p.linkMu.Lock()
-	p.claude.linkOrganizations, p.openai.linkOrganizations = p.claude.organizations, p.openai.organizations
+	p.claude.linkOrganizations, p.openai.linkOrganizations, p.google.linkOrganizations = p.claude.organizations, p.openai.organizations, p.google.organizations
 	p.metering, p.linkPath = p.cache != nil, opts.Path
 	p.relinkLocked(now, true)
 	p.linkMu.Unlock()
@@ -456,7 +490,7 @@ func (p *Plugin) relinkLaneLocked(l *lane, now time.Time, replaceFailed bool) {
 	items, state := itemsOf(organizations, configItems, l.spec.settings)
 	l.apiCredits.Store(&items)
 	l.itemsState.Store(&state)
-	linked := linkedOrganizations(items)
+	linked := linkedOrganizations(items, l.spec.settings.ListsCredentials())
 	switch m := l.meter.Load(); {
 	case !p.metering:
 		l.stopMeter(client.MeterStopDisabled)
@@ -668,7 +702,8 @@ func (p *Plugin) Shutdown() { p.stop(true) }
 //     meter's file;
 //  5. the cache, releasing the writer lock.
 //
-// Each step acts on Claude's lane, then OpenAI's. The caller holds p.mu.
+// Each step acts on Claude's lane, then OpenAI's, then Google's. The caller
+// holds p.mu.
 func (p *Plugin) closeLocked(reason string) {
 	p.step("meter")
 	p.linkMu.Lock()
@@ -711,6 +746,7 @@ func (p *Plugin) step(name string) {
 type hostFetcher struct {
 	host          Host
 	openRouterKey *atomic.Pointer[string]
+	openAICosts   *atomic.Pointer[openAICostsConfig]
 	apiCredits    *atomic.Pointer[[]creditItem]
 	// roster, when set, receives every Claude credential of each roster that
 	// is ready, disabled ones included, for the page's renewal dates.
@@ -735,6 +771,67 @@ func (f hostFetcher) openRouter() string {
 		return *key
 	}
 	return ""
+}
+
+func (f hostFetcher) costs() openAICostsConfig {
+	if f.openAICosts == nil {
+		return openAICostsConfig{}
+	}
+	if costs := f.openAICosts.Load(); costs != nil {
+		return *costs
+	}
+	return openAICostsConfig{}
+}
+
+// openAICostsConfig is what reads OpenAI's cost report: the configured Admin
+// API key, trimmed, and the project filter as parseOpenAIAdminProjects
+// returns it. An empty key reads nothing.
+type openAICostsConfig struct {
+	key      string
+	projects []string
+}
+
+// openAIProjectShape is an OpenAI project ID as openai-admin-projects lists
+// one: proj_ and letters and digits, or anything else of these characters.
+var openAIProjectShape = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// maxOpenAIAdminProjects is the most project IDs openai-admin-projects lists.
+const maxOpenAIAdminProjects = 16
+
+// parseOpenAIAdminProjects reads openai-admin-projects: project IDs separated
+// by commas, each trimmed and shaped as openAIProjectShape says, at most
+// maxOpenAIAdminProjects. They come back sorted and without repeats, so two
+// spellings of one filter are one account. Blank is none: the whole
+// organization. False for anything else.
+func parseOpenAIAdminProjects(text string) ([]string, bool) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return []string{}, true
+	}
+	parts := strings.Split(text, ",")
+	if len(parts) > maxOpenAIAdminProjects {
+		return nil, false
+	}
+	projects := make([]string, 0, len(parts))
+	for _, part := range parts {
+		project := strings.TrimSpace(part)
+		if !openAIProjectShape.MatchString(project) {
+			return nil, false
+		}
+		projects = append(projects, project)
+	}
+	sort.Strings(projects)
+	return slices.Compact(projects), true
+}
+
+// openAICostsAccount names the cost report's account after a fingerprint of
+// its key and its project filter, never the key itself, as openRouterAccount
+// does. Rotating the key or changing the filter therefore retires the old
+// entry, and its report, which may describe other projects, and polls the
+// new one straight away.
+func openAICostsAccount(key string, projects []string) string {
+	sum := sha256.Sum256([]byte(key + "\x00" + strings.Join(projects, ",")))
+	return "key-" + hex.EncodeToString(sum[:6])
 }
 
 // openRouterAccount names the OpenRouter account after a fingerprint of its
@@ -789,6 +886,9 @@ func (f hostFetcher) List(ctx context.Context) ([]cache.Account, error) {
 	if key := f.openRouter(); key != "" {
 		accounts = append(accounts, cache.Account{Provider: quota.OpenRouterProvider, AuthIndex: openRouterAccount(key)})
 	}
+	if costs := f.costs(); costs.key != "" {
+		accounts = append(accounts, cache.Account{Provider: quota.OpenAICostsProvider, AuthIndex: openAICostsAccount(costs.key, costs.projects)})
+	}
 	// Every organization on the page is listed. None is ever polled: what an
 	// organization spent comes from the meter, not from Anthropic.
 	for _, item := range f.credits() {
@@ -808,6 +908,19 @@ func (f hostFetcher) Fetch(ctx context.Context, account cache.Account, known *cl
 		}
 		doer := &captureDoer{host: f.host}
 		observation, err := quota.FetchOpenRouter(ctx, doer, key, time.Now().UTC())
+		return observed(doer, observation, err)
+	}
+	if account.Provider == quota.OpenAICostsProvider {
+		costs := f.costs()
+		// Removed, rotated or refiltered since the scan that listed this
+		// account, as for OpenRouter.
+		if costs.key == "" || openAICostsAccount(costs.key, costs.projects) != account.AuthIndex {
+			return cache.Observation{}, errors.New("credential read failed")
+		}
+		// Every page of the report is the poll's own request: a 429 on the
+		// second is the poll's rate limit, not an optional read's.
+		doer := &captureDoer{host: f.host, pages: true}
+		observation, err := quota.FetchOpenAICosts(ctx, doer, costs.key, costs.projects, time.Now().UTC())
 		return observed(doer, observation, err)
 	}
 	if account.Provider == client.ProviderAnthropicAPI {
@@ -888,6 +1001,7 @@ func observed(doer *captureDoer, observation quota.Observation, err error) (cach
 	result.Quota, result.Windows = observation.Quota, observation.Windows
 	result.Plan, result.TierName, result.RenewalAt = observation.Plan, observation.TierName, observation.RenewalAt
 	result.AccountDetails = observation.AccountDetails
+	result.OpenAICosts = observation.OpenAICosts
 	return result, nil
 }
 
@@ -896,8 +1010,11 @@ func observed(doer *captureDoer, observation quota.Observation, err error) (cach
 // inventory, is an optional read on top of a reading already in hand, so its
 // status is never the poll's: like a profile 429, an inventory 429 must not
 // discard a good usage reading, count as a rate limit, or pause the provider.
+// With pages set, every request is the poll's own, the pages of one report,
+// and the last one's status is the poll's.
 type captureDoer struct {
 	host       Host
+	pages      bool
 	status     int
 	retryAfter time.Time
 	sent       bool
@@ -908,7 +1025,7 @@ type captureDoer struct {
 func (d *captureDoer) limited() bool { return d.status == 429 }
 
 func (d *captureDoer) HTTPDo(ctx context.Context, req protocol.HostHTTPRequest) (protocol.HostHTTPResponse, error) {
-	counts := !d.sent
+	counts := !d.sent || d.pages
 	d.sent = true
 	response, err := d.host.HTTPDo(ctx, req)
 	if !counts {

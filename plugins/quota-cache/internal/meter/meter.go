@@ -1,10 +1,12 @@
 // Package meter counts API-key traffic per organization from the usage
 // records CPA hands its usage plugins, and keeps the count in a file beside
 // the snapshot. A Source says what one meter counts: Claude, Claude API-key
-// traffic per Console organization in the file client.MeterPath names, or
+// traffic per Console organization in the file client.MeterPath names;
 // OpenAI, openai-compatibility traffic per OpenAI API organization in the
-// file client.OpenAIMeterPath names. It prices nothing and sends nothing: a
-// consumer prices the tokens with its own table.
+// file client.OpenAIMeterPath names; or Google, Gemini API-key and Vertex
+// traffic per CPA credential in the file client.GoogleMeterPath names. It
+// prices nothing and sends nothing: a consumer prices the tokens with its own
+// table.
 package meter
 
 import (
@@ -107,13 +109,13 @@ func (c *configAuthID) UnmarshalJSON(b []byte) error {
 // id and the headers are gone by the time one exists.
 type event struct {
 	at                                   time.Time // completion time, clamped to the received time, truncated to the second
-	authIndex                            string    // CPA's auth index, "" when absent or over maxAuthIndex bytes
-	authID                               string    // CPA's auth ID when it has the config API-key shape, else ""; always "" for OpenAI
-	org                                  string    // the organization header, normalized; "" when absent (or, for Claude, invalid)
-	model                                string    // client.NormalizeMeterModel(Model, ResponseModel), or openAIMeterModel's for OpenAI
-	prompt                               string    // client.MeterPromptClass(model, input+cacheRead+cacheWrite), or OpenAIMeterPromptClass of the whole input
-	tier                                 string    // OpenAI's service tier, client.NormalizeOpenAIServiceTier; always "" for Claude
-	failed, refusal, claudeCode          bool      // claudeCode is always false for OpenAI
+	authIndex                            string    // CPA's auth index, "" when absent or over maxAuthIndex bytes; always "" for Google, whose org it is
+	authID                               string    // CPA's auth ID when it has the config API-key shape, else ""; always "" for OpenAI and Google
+	org                                  string    // the organization header, normalized; "" when absent (or, for Claude, invalid); for Google the auth index
+	model                                string    // client.NormalizeMeterModel(Model, ResponseModel), or openAIMeterModel's or googleMeterModel's
+	prompt                               string    // client.MeterPromptClass(model, input+cacheRead+cacheWrite), or the OpenAI or Google class of the whole input
+	tier                                 string    // OpenAI's or Google's service tier; always "" for Claude
+	failed, refusal, claudeCode          bool      // claudeCode is always false for OpenAI and Google
 	cancelled                            bool      // a failure with status 499: the client went away
 	input, output, cacheRead, cacheWrite uint64
 }
@@ -124,9 +126,10 @@ type event struct {
 type Source struct {
 	// decode reads one record: e, keep and rejected as decode returns them.
 	decode func(raw []byte, received time.Time) (e event, keep, rejected bool)
-	// headerOnly attributes an event by its organization header, else by the
-	// auth map for a failure only, else not at all (attributeOpenAILocked),
-	// and never counts one as foreign or unattributed.
+	// headerOnly attributes an event by its organization header, or the
+	// Google meter's auth index, else by the auth map for a failure only,
+	// else not at all (attributeOpenAILocked), and never counts one as
+	// foreign or unattributed.
 	headerOnly bool
 	// authIDs records config API-key auth IDs, and the file's
 	// auth_ids_since.
@@ -164,6 +167,21 @@ var OpenAI = Source{decode: decodeOpenAI, headerOnly: true, lazyFile: true, logs
 	failed:     "quota-cache OpenAI API meter stopped after an internal error; OpenAI API credit estimates are incomplete until Quota Cache reloads",
 	dropping:   "quota-cache OpenAI API meter is dropping usage records; OpenAI API credit estimates will be low",
 	unsaved:    "quota-cache cannot save its OpenAI API meter; OpenAI API credit estimates may lose recent spend",
+}}
+
+// Google counts Gemini API-key traffic, gemini-api-key and
+// interactions-api-key, and Vertex traffic per CPA credential, each named by
+// its auth index, which the page assigns to a Cloud Billing account. A meter
+// of it may run with no credential assigned: it then counts nothing and notes
+// each credential it sees as unlinked, so the page can offer it, and it
+// writes its file only once it has noted one. Its auth map stays empty: a
+// credential is its own organization.
+var Google = Source{decode: decodeGoogle, headerOnly: true, lazyFile: true, logs: sourceLogs{
+	started:    "quota-cache Google meter counting Gemini API-key traffic",
+	unreadable: "quota-cache could not read its Google meter file and starts counting again",
+	failed:     "quota-cache Google meter stopped after an internal error; Google Cloud credit estimates are incomplete until Quota Cache reloads",
+	dropping:   "quota-cache Google meter is dropping usage records; Google Cloud credit estimates will be low",
+	unsaved:    "quota-cache cannot save its Google meter; Google Cloud credit estimates may lose recent spend",
 }}
 
 // Meter is one running count. Offer runs on CPA's usage goroutine and only

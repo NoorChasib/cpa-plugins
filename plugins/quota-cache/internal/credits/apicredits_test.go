@@ -170,7 +170,7 @@ func TestAPICreditsWorkedExample(t *testing.T) {
 	credits := buildCredits(t, workedInput(t, "api-credits"), now)
 
 	if credits.Title != "Monthly API Credit" || credits.Currency != "USD" ||
-		credits.Pricing != (client.CreditPricing{AsOf: "2026-10-09", Source: "https://platform.claude.com/docs/en/about-claude/pricing", CacheWrites: "5m"}) ||
+		credits.Pricing != (client.CreditPricing{AsOf: "2026-12-18", Source: "https://platform.claude.com/docs/en/about-claude/pricing", CacheWrites: "5m"}) ||
 		credits.Editing != (client.CreditEditing{Available: true}) {
 		t.Errorf("card: %s", jsonOf(t, credits))
 	}

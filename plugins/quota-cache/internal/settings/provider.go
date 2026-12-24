@@ -9,12 +9,14 @@ import (
 // Provider is one API credit's files and forms: where its settings and
 // organizations files sit beside the snapshot, the account ids that key its
 // settings, the form its organizations take, and what its meter may write in a
-// reading's baseline. The two files have the same schemas for every provider;
-// only these rules differ.
+// reading's baseline. The two files have the same schemas for every provider,
+// but for the credentials Google's organizations list; only these rules
+// differ.
 //
 // Claude is the provider of every function without For in its name, so the
 // Claude API credit's files load, save and compare exactly as they always
-// have. OpenAI keeps the OpenAI API credit's files.
+// have. OpenAI keeps the OpenAI API credit's files, and Google the Google
+// Cloud credit's.
 type Provider struct {
 	settingsPath, organizationsPath func(snapshotPath string) string
 	// accountKey is the form of an account id, which keys an API credit
@@ -34,6 +36,11 @@ type Provider struct {
 	// organizationsKind is the kind of a save request for the organizations
 	// card.
 	organizationsKind string
+	// credentials is whether each organization lists the CPA credentials
+	// whose traffic it pays for. Only Google's billing accounts do: their
+	// file and their batches have a shape of their own, with credentials,
+	// which the other providers' strict shapes keep refusing.
+	credentials bool
 }
 
 // Claude is the Claude API credit: its Console organizations in
@@ -69,12 +76,35 @@ var OpenAI = &Provider{
 	organizationsKind: KindOpenAIOrganizations,
 }
 
+// Google is the Google Cloud credit: its Cloud Billing accounts, each with
+// the CPA credentials whose traffic it pays for, in
+// snapshot.google-organizations.json, and their values in
+// snapshot.google-settings.json, which has the settings file's schema and
+// never a renewal date. A reading's baseline is the merged usage of the
+// account's credentials.
+var Google = &Provider{
+	settingsPath:          client.GoogleSettingsPath,
+	organizationsPath:     client.GoogleOrganizationsPath,
+	accountKey:            googleCreditKey,
+	normalizeOrganization: client.NormalizeGoogleBillingAccount,
+	accountOf:             client.GoogleCreditAccount,
+	prompts:               map[string]bool{"": true, client.MeterPromptOver200K: true},
+	tiers:                 map[string]bool{"": true, client.MeterTierFlex: true, client.MeterTierPriority: true, client.MeterTierUnknown: true},
+	renewals:              false,
+	organizationsKind:     KindGoogleOrganizations,
+	credentials:           true,
+}
+
 // openAICreditKey is an OpenAI account id, client.OpenAICreditOrgAccount's
 // form.
 var openAICreditKey = regexp.MustCompile(`^oai-[0-9a-f]{12}$`)
 
+// googleCreditKey is a Google account id, client.GoogleCreditAccount's form.
+var googleCreditKey = regexp.MustCompile(`^gcb-[0-9a-f]{12}$`)
+
 // AccountOf is the organization's account id: client.APICreditOrgAccount for
-// Claude, client.OpenAICreditOrgAccount for OpenAI.
+// Claude, client.OpenAICreditOrgAccount for OpenAI, client.GoogleCreditAccount
+// for Google.
 func (p *Provider) AccountOf(o Organization) string { return p.accountOf(o.OrganizationID) }
 
 // ValidAPICreditID reports whether id can key one of p's API credit entries.
@@ -85,3 +115,8 @@ func (p *Provider) ValidAPICreditID(id string) bool { return p.accountKey.MatchS
 func (p *Provider) OrganizationsPath(snapshotPath string) string {
 	return p.organizationsPath(snapshotPath)
 }
+
+// ListsCredentials reports whether p's organizations each list the CPA
+// credentials whose traffic they pay for, which its meter counts in place of
+// the organizations themselves.
+func (p *Provider) ListsCredentials() bool { return p.credentials }

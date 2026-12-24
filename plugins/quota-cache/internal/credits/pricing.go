@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
 )
@@ -13,7 +14,7 @@ import (
 // The price table's provenance, emitted in the document so a reader can see
 // how old the prices behind every estimate are.
 const (
-	pricingAsOf   = "2026-10-09"
+	pricingAsOf   = "2026-12-18"
 	pricingSource = "https://platform.claude.com/docs/en/about-claude/pricing"
 	// pricingCacheWrites is the cache-write rate every amount uses. CPA does
 	// not say whether a write was for 5 minutes or an hour, and 5 minutes is
@@ -33,15 +34,20 @@ type priceRow struct {
 	input, write5m, write1h, read, out string
 }
 
-// priceTable is the pricing page on 2026-10-09, and model ids from the model
+// priceTable is the pricing page on 2026-12-18, and model ids from the model
 // deprecations page and the models overview the same day. Retired models stay,
-// so a meter still holding their usage prices it.
+// so a meter still holding their usage prices it: claude-3-5-haiku, retired on
+// 2026-02-19, is no longer on the page and keeps the price the page gave it on
+// 2026-10-09. The page prints no date a price takes effect, so no row is dated.
 //
 // Only Haiku 5.5 has a prompt-length tier: the page bills Claude 4.6 and later
 // at standard prices across the full context window, except Haiku 5.5, which
 // counts every input token, cache reads and writes included, toward its
-// 100,000-token tier. It lists no tier for Sonnet 4.5 or Sonnet 4.
+// 100,000-token tier. It lists no tier for Sonnet 4.5 or Sonnet 4, nor for
+// Fable 5.2 or Mythos 5.2, which launched on 2026-11-09.
 var priceTable = []priceRow{
+	{model: "claude-fable-5-2", input: "8", write5m: "10", write1h: "16", read: "0.20", out: "40"},
+	{model: "claude-mythos-5-2", input: "8", write5m: "10", write1h: "16", read: "0.20", out: "40"},
 	{model: "claude-fable-5-1", input: "10", write5m: "12.50", write1h: "20", read: "0.25", out: "50"},
 	{model: "claude-mythos-5-1", input: "10", write5m: "12.50", write1h: "20", read: "0.25", out: "50"},
 	{model: "claude-fable-5", input: "10", write5m: "12.50", write1h: "20", read: "1", out: "50"},
@@ -146,6 +152,35 @@ func ratesOf(model, prompt string) (rates, bool) {
 	return r, ok
 }
 
+// pricedFrom is a dated price row's first day, as a table writes it: a UTC
+// date, "2027-03-01". The row applies to the meter's day buckets that start on
+// or after 00:00 UTC that day.
+func pricedFrom(text string) (time.Time, bool) {
+	day, err := time.Parse(time.DateOnly, text)
+	if err != nil || day.Format(time.DateOnly) != text {
+		return time.Time{}, false
+	}
+	return day, true
+}
+
+// datedRates is a price row that takes effect on a day: the rates in force
+// from 00:00 UTC on from.
+type datedRates struct {
+	from  time.Time
+	rates rates
+}
+
+// ratesOn is the rates in force on day: the newest of dated, sorted oldest
+// first, whose from is on or before day; else undated, when ok.
+func ratesOn(day time.Time, dated []datedRates, undated rates, ok bool) (rates, bool) {
+	for i := len(dated) - 1; i >= 0; i-- {
+		if !day.Before(dated[i].from) {
+			return dated[i].rates, true
+		}
+	}
+	return undated, ok
+}
+
 // costs is what one window of usage comes to: exact dollars at the 5-minute
 // cache-write rate every amount uses, the same window at the 1-hour rate, and
 // the tokens of every model the table has no price for, by model as the meter
@@ -157,11 +192,47 @@ type costs struct {
 	unpriced   map[string]uint64
 }
 
+// noCosts is a window with nothing in it.
+func noCosts() costs {
+	return costs{at5m: new(big.Rat), at1h: new(big.Rat), unpriced: map[string]uint64{}}
+}
+
+// add adds other into c: both figures, and the unpriced tokens model by
+// model, saturating.
+func (c costs) add(other costs) {
+	c.at5m.Add(c.at5m, other.at5m)
+	c.at1h.Add(c.at1h, other.at1h)
+	for model, tokens := range other.unpriced {
+		c.unpriced[model] = addTokens(c.unpriced[model], tokens)
+	}
+}
+
+// priceDays prices org's day buckets that start at or after from and, unless
+// to is zero, before to: each day's usage at the rates in force that day, all
+// added up. The sums are exact, so a window no price changes inside costs
+// what its usage merged would.
+func (p *Provider) priceDays(org client.MeterOrganization, from, to time.Time) costs {
+	sum := noCosts()
+	for _, day := range org.Days {
+		if day.Start.Before(from) || (!to.IsZero() && !day.Start.Before(to)) {
+			continue
+		}
+		sum.add(p.priceDay(day.Start, day.Usage))
+	}
+	return sum
+}
+
+// claudePriceDay prices one day of Claude usage. Anthropic's table has no
+// dated row, so every day is priced alike.
+func claudePriceDay(_ time.Time, usage []client.MeterUsage) costs {
+	return priceUsage(usage)
+}
+
 // priceUsage prices a meter window. (other) is left out without being listed:
 // it is not a model, so there is nothing to price, and the meter marks the
 // overflow that produced it on its own (LastOverflowAt, meterFull).
 func priceUsage(usage []client.MeterUsage) costs {
-	c := costs{at5m: new(big.Rat), at1h: new(big.Rat), unpriced: map[string]uint64{}}
+	c := noCosts()
 	for _, u := range usage {
 		if u.Model == client.MeterOtherModel {
 			continue

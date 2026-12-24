@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -59,10 +60,11 @@ func credentialName(entry protocol.HostAuthFileEntry, provider string) string {
 }
 
 // editorStatus is the status route's editor key for one lane, editor for
-// Claude's and openai_editor for OpenAI's: whether and what the page may edit,
-// and what only the plugin knows about the rows. The API credit rows
-// themselves are the lane's credit state's accounts. OpenAI's lists no
-// credential and no renewal date, and takes none.
+// Claude's, openai_editor for OpenAI's and google_editor for Google's: whether
+// and what the page may edit, and what only the plugin knows about the rows.
+// The API credit rows themselves are the lane's credit state's accounts.
+// OpenAI's and Google's list no Claude credential and no renewal date, and
+// take none; Google's organizations list each billing account's credentials.
 type editorStatus struct {
 	// Available is whether the saved settings can be edited, and Reason why
 	// not: client.CreditEditingSettingsUnreadable.
@@ -136,6 +138,9 @@ type organizationItem struct {
 	ID             string `json:"id"`
 	Label          string `json:"label"`
 	OrganizationID string `json:"organization_id"`
+	// Credentials are a Google billing account's CPA auth indexes, sorted, []
+	// for none; absent for every other provider's organization.
+	Credentials *[]string `json:"credentials,omitempty"`
 }
 
 // editorOf is the lane's editor key, from its stores as they are now and the
@@ -210,11 +215,19 @@ func organizationsEditorOf(o settings.Organizations, provider *settings.Provider
 }
 
 // organizationItemsOf is every organization in o, each with provider's
-// account id.
+// account id, and for Google its credentials.
 func organizationItemsOf(o settings.Organizations, provider *settings.Provider) []organizationItem {
 	items := make([]organizationItem, 0, len(o.Items))
 	for _, item := range o.Items {
-		items = append(items, organizationItem{ID: provider.AccountOf(item), Label: item.Label, OrganizationID: item.OrganizationID})
+		listed := organizationItem{ID: provider.AccountOf(item), Label: item.Label, OrganizationID: item.OrganizationID}
+		if provider.ListsCredentials() {
+			credentials := slices.Clone(item.Credentials)
+			if credentials == nil {
+				credentials = []string{}
+			}
+			listed.Credentials = &credentials
+		}
+		items = append(items, listed)
 	}
 	return items
 }
@@ -294,15 +307,16 @@ func epochOf(t *time.Time) *int64 {
 //     settings_unavailable, each judged on the kind's own lane;
 //  6. then the kind's own rules.
 //
-// The kind picks the lane: organizations and openaiOrganizations are the two
-// organizations cards, openaiApiCredits is OpenAI's API credits card, and
-// every other kind is one of Claude's cards. Each request kind locks one store
+// The kind picks the lane: organizations, openaiOrganizations and
+// googleOrganizations are the three organizations cards, openaiApiCredits is
+// OpenAI's API credits card, googleCloudCredits Google's, and every other kind
+// is one of Claude's cards. Each request kind locks one store
 // at a time: the store's own lock inside its Apply, then linkMu for an
 // organizations change, then the publisher's lock to publish, each released
 // before the next is taken.
 func (p *Plugin) saveSettings(req protocol.ManagementRequest) protocol.ManagementResponse {
 	p.mu.Lock()
-	running, claude, openai := p.cache != nil, p.claude.partsLocked(), p.openai.partsLocked()
+	running, claude, openai, google := p.cache != nil, p.claude.partsLocked(), p.openai.partsLocked(), p.google.partsLocked()
 	p.mu.Unlock()
 	switch {
 	case !running:
@@ -324,6 +338,10 @@ func (p *Plugin) saveSettings(req protocol.ManagementRequest) protocol.Managemen
 		return p.saveOrganizations(openai, req.Body, now)
 	case settings.KindOpenAIAPICredits:
 		return p.saveBatch(openai, req.Body, now)
+	case settings.KindGoogleOrganizations:
+		return p.saveOrganizations(google, req.Body, now)
+	case settings.KindGoogleCloudCredits:
+		return p.saveBatch(google, req.Body, now)
 	}
 	return p.saveBatch(claude, req.Body, now)
 }
@@ -376,6 +394,10 @@ func (p *Plugin) saveBatch(parts laneParts, raw []byte, now time.Time) protocol.
 		roster = *rosterRead
 	}
 	fillFromState(&batch, state, roster)
+	if parts.lane.spec.settings.ListsCredentials() {
+		items, _ := parts.lane.itemsInForce()
+		fillCredentials(&batch, items)
+	}
 	stored := store.Current()
 	if fail := batch.Check(stored, now); fail != nil {
 		return fieldRefusal(fail)
@@ -475,7 +497,11 @@ func (p *Plugin) saveOrganizations(parts laneParts, raw []byte, now time.Time) p
 		return storeRefusal(err)
 	}
 	if saved {
-		p.host.Log(context.Background(), "info", l.spec.organizationsChanged, map[string]any{"added": result.Added, "renamed": result.Renamed, "removed": result.Removed})
+		fields := map[string]any{"added": result.Added, "renamed": result.Renamed, "removed": result.Removed}
+		if l.spec.settings.ListsCredentials() {
+			fields["credentials"] = result.Credentials
+		}
+		p.host.Log(context.Background(), "info", l.spec.organizationsChanged, fields)
 	}
 	return response(http.StatusOK, map[string]any{
 		"ok": true, "unchanged": result.Unchanged, "revision": settings.RevisionText(result.Revision),
@@ -529,6 +555,20 @@ func fillFromState(batch *settings.Batch, state *client.CreditState, roster []cl
 	batch.Credentials = map[string]bool{}
 	for _, c := range roster {
 		batch.Credentials[c.AuthIndex] = true
+	}
+}
+
+// fillCredentials gives each row of a lane whose organizations list
+// credentials the credentials its organization lists in the item list in
+// force, which the published state was computed from: a new reading's
+// baseline is their merged usage. Nothing of it comes from the request.
+func fillCredentials(batch *settings.Batch, items []creditItem) {
+	listed := map[string][]string{}
+	for _, item := range items {
+		listed[item.id] = item.credentials
+	}
+	for i, item := range batch.APICredits {
+		batch.APICredits[i].Credentials = slices.Clone(listed[item.ID])
 	}
 }
 

@@ -2,9 +2,9 @@
 //
 // Mostly that means turning quota-cache's writes into reload events: there is
 // no event bus between CPA plugins and no host callback that reports a cache
-// refresh, so the files themselves are the signal. quota-cache writes three
-// that this reads, the snapshot and the Claude and OpenAI API credit states it
-// publishes beside it, and a write to any of them reloads. The
+// refresh, so the files themselves are the signal. quota-cache writes four
+// that this reads, the snapshot and the Claude, OpenAI and Google credit
+// states it publishes beside it, and a write to any of them reloads. The
 // heartbeat covers the half of the document the files do not carry — request
 // activity, which the host roster reports and which moves between writes.
 package watch
@@ -66,6 +66,11 @@ type Options struct {
 	// CreditsPath and reloading in the same way. Optional, and often absent:
 	// Quota Cache writes it only once an OpenAI organization is listed.
 	OpenAICreditsPath string
+	// GoogleCreditsPath is quota-cache's published Google Cloud credit state,
+	// a file of its own beside the snapshot, written on the same schedule as
+	// CreditsPath and reloading in the same way. Optional, and often absent:
+	// Quota Cache writes it only once a Cloud Billing account is listed.
+	GoogleCreditsPath string
 	WarmupPath        string
 	Debounce          time.Duration
 	Backstop          time.Duration
@@ -138,6 +143,11 @@ func Start(opts Options) (*Watcher, error) {
 	}
 	if opts.OpenAICreditsPath != "" {
 		if opts.OpenAICreditsPath, err = filepath.Abs(opts.OpenAICreditsPath); err != nil {
+			return nil, errors.New("credit state path cannot be resolved")
+		}
+	}
+	if opts.GoogleCreditsPath != "" {
+		if opts.GoogleCreditsPath, err = filepath.Abs(opts.GoogleCreditsPath); err != nil {
 			return nil, errors.New("credit state path cannot be resolved")
 		}
 	}
@@ -235,12 +245,13 @@ func fingerprintOf(path string) fingerprint {
 
 // fingerprints is every watched file's version at once, so the backstop
 // notices a missed write to any of them.
-type fingerprints struct{ snapshot, credits, openaiCredits, warmup fingerprint }
+type fingerprints struct{ snapshot, credits, openaiCredits, googleCredits, warmup fingerprint }
 
 func (w *Watcher) fingerprints() fingerprints {
 	return fingerprints{
 		snapshot: fingerprintOf(w.opts.Path), credits: fingerprintOf(w.opts.CreditsPath),
-		openaiCredits: fingerprintOf(w.opts.OpenAICreditsPath), warmup: fingerprintOf(w.opts.WarmupPath),
+		openaiCredits: fingerprintOf(w.opts.OpenAICreditsPath), googleCredits: fingerprintOf(w.opts.GoogleCreditsPath),
+		warmup: fingerprintOf(w.opts.WarmupPath),
 	}
 }
 
@@ -248,7 +259,8 @@ func (w *Watcher) fingerprints() fingerprints {
 func (w *Watcher) watched(name string) bool {
 	name = filepath.Clean(name)
 	return name == w.opts.Path || (w.opts.CreditsPath != "" && name == w.opts.CreditsPath) ||
-		(w.opts.OpenAICreditsPath != "" && name == w.opts.OpenAICreditsPath) || (w.opts.WarmupPath != "" && name == w.opts.WarmupPath)
+		(w.opts.OpenAICreditsPath != "" && name == w.opts.OpenAICreditsPath) ||
+		(w.opts.GoogleCreditsPath != "" && name == w.opts.GoogleCreditsPath) || (w.opts.WarmupPath != "" && name == w.opts.WarmupPath)
 }
 
 func (w *Watcher) run() {
