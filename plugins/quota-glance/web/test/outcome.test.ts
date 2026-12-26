@@ -314,14 +314,14 @@ describe("the words for each kind", () => {
     assert.match(UNRECOGNISED_WORDS.effect, /\/limit-reset/)
   })
 
-  test("Fable's effect says it is not a full reset, and claims nothing about the 5-hour limit", () => {
+  test("Fable restores only its share of the weekly limit and all of an existing 5-hour limit", () => {
     const { effect } = kindWords("fable")
-    assert.equal(effect, "Gives back to the weekly limit what Fable used this week. Not a full reset.")
-    assert.doesNotMatch(effect, /5-hour/)
+    assert.equal(effect, "Restores only Fable’s share of weekly usage and refills the entire 5-hour limit if you have one.")
+    assert.notEqual(effect, kindWords("full").effect)
   })
 
   test("the rule and the note for a Quota Cache older than the kinds", () => {
-    assert.match(CLAUDE_RULE, /reached a limit it refills/)
+    assert.equal(CLAUDE_RULE, "Claude checks eligibility and any cooldown before spending it.")
     assert.match(KINDS_UNREPORTED, /^Update Quota Cache/)
     assert.match(KINDS_UNREPORTED, /won’t spend one until it can tell full and Fable resets apart/)
   })

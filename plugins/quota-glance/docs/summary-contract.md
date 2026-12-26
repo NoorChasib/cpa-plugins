@@ -272,7 +272,7 @@ which is the ordinary case.
 | `expiresAtEpoch` / `expiresInSeconds` | The soonest credit that can still be spent. **`null` when the provider did not date it** — render that differently from a distant deadline rather than implying safety. On Codex also `null` when every entry of [`expiries`](#expiries--each-codex-credits-own-deadline) has lapsed since Quota Cache's poll, which is expired, not undated. |
 | `expiries` | Each Codex credit's own deadline, soonest first, at most `availableCount` of them, below. Always an array: `[]` for Claude, whose dates are on its `kinds`. |
 | `redeemable` | Whether this dashboard may spend it with one press on the count. **Always `false` for Claude**, whose press must name a kind: there each entry of `kinds` says so for its kind. |
-| `hold` | The provider's reason, at the last poll, that none can be spent right now: `notLimited` (Claude only resets an account that is at a limit), `cooldown` (one was spent recently), `paused`, `ineligible`. `""` when one can be, and always `""` for Codex, which gives no such reason. |
+| `hold` | The provider can report `notLimited` (this grant requires the account to reach a limit), `cooldown` (one was spent recently), `paused` or `ineligible`. `""` when one can be spent, and always `""` for Codex. |
 | `holdUntilEpoch` | When a `cooldown` hold lifts, and `null` otherwise. A cooldown whose end has already passed arrives as `hold: ""` with this `null`. |
 | `kinds` | Claude's resets broken down by what spending one does, below. Always an array: `[]` for Codex, whose credits are all one sort. |
 
@@ -337,7 +337,7 @@ kinds in the order they come, one entry per kind the account holds:
 | `kind` | What spending one does |
 | --- | --- |
 | `full` | Clears the 5-hour and weekly limits. A grant that predates kinds is one. |
-| `fable` | Gives back to the weekly limit what Fable used this week. Not a full reset. |
+| `fable` | Restores the portion of weekly usage spent on Fable and the entire 5-hour limit where applicable. |
 | `weekly` | Clears the weekly limits, not the 5-hour limit. |
 | `session` | Clears the 5-hour limit, not the weekly limits. |
 | `unknown` | A kind this build cannot classify. Counted, **never redeemable**. Read any other value as this. |
@@ -398,6 +398,47 @@ dashboard says "usable once at a limit", "cooling down · 1h 45m", "paused" and
 the reading is a poll old, and the plugin asks the provider afresh before it
 spends anything. A press against a held account comes back as the matching
 outcome below, with nothing spent.
+
+### Fable reset preview and observed recovery
+
+From 0.16.0, a Claude `resetCredits.kinds[]` entry of kind `fable` can
+include `fablePreview`. The preview uses the original weekly and explicitly
+Fable-scoped percentages from the same Quota Cache observation. An Opus
+reading, a pooled value capped by the weekly limit, API-key spending and
+token counts cannot supply a Fable estimate. The preview is omitted for
+missing, ambiguous, failed, expired or mismatched readings. Ignore it while
+the summary is stale or once `weeklyResetAtEpoch` has passed.
+
+| Field | Meaning |
+| --- | --- |
+| `observedAtEpoch`, `weeklyResetAtEpoch` | Poll time and shared weekly boundary in Unix seconds |
+| `usedPercent` | Percent **used** on the separate Fable meter |
+| `weeklyRemainingPercent` | Percent **remaining** across all models |
+| `estimatedWeeklyGainPoints` | Half the Fable percentage used, capped at the weekly percentage spent |
+| `sessionRemainingPercent` | Percent remaining on the 5-hour limit, omitted without a current reading |
+
+[Anthropic describes a 50% Fable cap](https://support.claude.com/en/articles/17506494-claude-fable-5-2-launch-offers).
+The estimate assumes the Fable meter spans that entire cap. The provider
+does not quote the gain in advance. Each estimate describes a single press.
+Spending a reset does not change the weekly deadline or refund paid usage.
+
+After a confirmed Fable reset, the credential can carry `lastFableReset` even
+when `resetCredits` disappears. `weeklyBeforePercent` comes from the grant
+check just before the claim. If that response omits the weekly reading, the
+last valid preview can supply it with `cachedBefore: true`. Without either
+baseline there is no comparison. When available, `estimatedWeeklyGainPoints`
+keeps the pre-claim estimate for comparison. `confirmedAtEpoch` dates the confirmation
+and `weeklyResetAtEpoch` bounds the comparison.
+
+The first successful poll from the confirmation second onward with the
+expected Fable grant count and the same weekly deadline fixes
+`weeklyAfterPercent`, `observedAtEpoch` and, where reported,
+`sessionAfterPercent`. Until then the after fields are absent. The change
+is **net** of intervening traffic and can be zero or negative. Another
+possible spend on the account or a wait over 30 minutes cancels a pending
+comparison. Only the latest result per account is kept in plugin memory
+until the end of the week. Reloading the page keeps it, while replacing the
+plugin or restarting CPA clears it. This adds no provider request.
 
 ### `renewalAtEpoch` — when the subscription renews, or `null`
 

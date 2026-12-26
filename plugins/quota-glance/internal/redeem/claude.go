@@ -112,6 +112,9 @@ func (r *Redeemer) claudeClaim(ctx context.Context, authIndex, token, org, kind 
 			provider: providerClaude, creditID: grant.id, requestID: id, account: org,
 			createdAt: now, kind: kind, others: held - grant.left, grantLeft: grant.left,
 		}
+		if kind == qc.ResetKindFable {
+			claim.fableBefore = status.weekly
+		}
 	}
 	request, ok := claudeClaimRequest(token, claim)
 	if !ok {
@@ -124,7 +127,12 @@ func (r *Redeemer) claudeClaim(ctx context.Context, authIndex, token, org, kind 
 		return r.host.HTTPDo(ctx, request)
 	}
 	return r.spend(ctx, authIndex, claim, isRetry, send, func(response protocol.HostHTTPResponse) answer {
-		return claudeAnswer(response, claim, isRetry)
+		got := claudeAnswer(response, claim, isRetry)
+		if kind == qc.ResetKindFable && got.confirmed && got.result.Outcome == OutcomeReset {
+			got.result.FableConfirmedAt = r.clock()
+			got.result.FableBefore = claim.fableBefore
+		}
+		return got
 	})
 }
 
@@ -287,7 +295,48 @@ func (r *Redeemer) claudeGrantStatus(ctx context.Context, token string) (claudeS
 	if !ok {
 		return claudeStatus{}, ErrRefused
 	}
+	status.weekly = weeklyReading(root)
 	return status, nil
+}
+
+// WeeklyReading contains no account identifiers or provider response data
+// beyond the weekly capacity and its boundary.
+type WeeklyReading struct {
+	RemainingPercent float64
+	ResetAt          time.Time
+}
+
+// Read only the shared weekly limit from the existing grant check. Missing
+// or ambiguous readings can never influence whether a grant may be claimed.
+func weeklyReading(root map[string]any) *WeeklyReading {
+	var week map[string]any
+	items, _ := root["limits"].([]any)
+	for _, item := range items {
+		entry, _ := item.(map[string]any)
+		if entry["kind"] == "weekly_all" {
+			if week != nil {
+				return nil
+			}
+			week = entry
+		}
+	}
+	if week == nil {
+		week, _ = root["seven_day"].(map[string]any)
+	}
+	value := week["percent"]
+	if value == nil {
+		value = week["utilization"]
+	}
+	used, ok := value.(json.Number)
+	if !ok {
+		return nil
+	}
+	percent, err := used.Float64()
+	reset, valid := optionalTime(stringOf(week, "resets_at", "resetsAt"))
+	if err != nil || percent < 0 || percent > 100 || !valid || reset.IsZero() {
+		return nil
+	}
+	return &WeeklyReading{RemainingPercent: 100 - percent, ResetAt: reset}
 }
 
 func claudeRequest(method, url, token string, body []byte) protocol.HostHTTPRequest {
@@ -306,6 +355,7 @@ func claudeRequest(method, url, token string, body []byte) protocol.HostHTTPRequ
 // claudeStatus is the cedar_ember block of the usage response, reduced to what
 // deciding on a claim needs.
 type claudeStatus struct {
+	weekly        *WeeklyReading
 	eligible      bool
 	atLimit       bool
 	cooldownUntil time.Time

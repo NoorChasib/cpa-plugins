@@ -99,11 +99,8 @@ export function opening(name: string): string {
 /**
  * Everything the page says about one kind of Claude banked reset.
  *
- * The meanings are Claude Code's, and go no further: it says a Fable reset
- * "returns what Fable used to your weekly limit", and so does this, without
- * claiming either way what it does to the 5-hour limit, which Claude Code
- * does not say. "Not a full reset" is said outright on Fable's line because
- * that is the confusion this exists to prevent.
+ * Anthropic's limit reset guide explains what happens to both limits.
+ * https://support.claude.com/en/articles/17007452-what-is-a-limit-reset
  */
 export interface KindWords {
   /** In a sentence: "full reset", "Fable reset". */
@@ -138,7 +135,7 @@ export const KIND_WORDS: Readonly<Record<string, KindWords>> = {
     one: "Fable reset",
     many: "Fable resets",
     heading: "Fable resets",
-    effect: "Gives back to the weekly limit what Fable used this week. Not a full reset.",
+    effect: "Restores only Fable’s share of weekly usage and refills the entire 5-hour limit if you have one.",
     button: "Use Fable reset",
     done: "Fable reset used — what Fable used is back in the weekly limit.",
   },
@@ -202,12 +199,10 @@ export function countOf(count: number, kind: string, none = "No"): string {
 }
 
 /**
- * What Claude asks of an account before it lets a reset be spent, in the
- * dialog that asks. Claude Code's "usable once you reach a limit it refills",
- * and the cooldown between resets that a refusal may cite.
+ * Claude's eligibility check is per grant. Some can be used before a limit.
  */
 export const CLAUDE_RULE =
-  "Claude allows a reset only once the account has reached a limit it refills, and makes it wait out a cooldown between resets."
+  "Claude checks eligibility and any cooldown before spending it."
 
 /**
  * Said in place of a button on a Claude account whose kinds Quota Cache did

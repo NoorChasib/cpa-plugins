@@ -3,6 +3,7 @@ import { useEffect, useId, useRef, useState } from "react"
 import { useChecks } from "../lib/checking"
 import { isChecking, startCheck } from "../lib/checks"
 import { resetListName } from "../lib/collapsed"
+import { currentPreview, pct, points, previewLabel, recoveryLabel } from "../lib/fable"
 import { useNowSeconds } from "../lib/now"
 import {
   CLAUDE_RULE,
@@ -36,8 +37,8 @@ import {
   UNKNOWN_KIND,
 } from "../lib/resetKinds"
 import { type ExpiryList, expiryList, headlineOf, listsEach, spentNext } from "../lib/resetExpiries"
-import { formatClock, formatDate, formatDuration } from "../lib/time"
-import type { Credential, ResetKindCredits } from "../lib/types"
+import { formatAgo, formatClock, formatDate, formatDuration } from "../lib/time"
+import type { Credential, FablePreview, ResetKindCredits } from "../lib/types"
 import { CheckingPill } from "./CheckingPill"
 import { Chevron } from "./Fold"
 
@@ -53,8 +54,8 @@ import { Chevron } from "./Fold"
  * the button that moves them.
  *
  * Claude's come in kinds that do different things — a full reset clears the
- * 5-hour and weekly limits, a Fable reset only gives back to the weekly limit
- * what Fable used — so on Claude the rows are grouped by kind, one group per
+ * 5-hour and weekly limits, a Fable reset restores the session and Fable's
+ * share of weekly usage — so on Claude the rows are grouped by kind, one group per
  * kind any account holds, each with its own mark, heading, effect and button.
  * An account holding two kinds has a row in each group. Nothing on the card
  * spends "a reset": every Claude button and dialog names the kind it spends,
@@ -229,6 +230,39 @@ function KindMark({ kind }: { kind: string }) {
   )
 }
 
+function FableEstimate({ preview }: { preview: FablePreview | null }) {
+  const now = useNowSeconds()
+  if (!preview) {
+    return (
+      <p className="qg-fable-estimate">
+        Weekly estimate unavailable. This account needs a fresh Fable and weekly reading from the same week.
+      </p>
+    )
+  }
+  const { weeklyRemainingPercent: weekly, estimatedWeeklyGainPoints: gain, sessionRemainingPercent: session } = preview
+  return (
+    <div className="qg-fable-estimate">
+      <dl>
+        <div>
+          <dt>Weekly left</dt>
+          <dd className="num">{pct(weekly)} → <b>≈{pct(weekly + gain)}</b></dd>
+        </div>
+        {session !== undefined && (
+          <div>
+            <dt>5-hour left</dt>
+            <dd className="num">{pct(session)} → <b>100%</b></dd>
+          </div>
+        )}
+      </dl>
+      <p>
+        <strong>{pct(preview.usedPercent)} of Fable used</strong> · {formatAgo(preview.observedAtEpoch, now)}
+        <br />
+        Estimated weekly gain <strong>{points(gain)}</strong>, assuming Fable’s limit is half your weekly allowance.
+      </p>
+    </div>
+  )
+}
+
 /**
  * The confirmation, in a native modal dialog.
  *
@@ -246,6 +280,7 @@ function KindMark({ kind }: { kind: string }) {
 function ConfirmDialog({
   credential,
   kind,
+  preview,
   count,
   others,
   busy,
@@ -255,6 +290,7 @@ function ConfirmDialog({
   credential: Credential
   /** The kind of Claude reset to spend; "" for Codex. */
   kind: string
+  preview: FablePreview | null
   count: number
   /** What else the account holds, by kind, which this press leaves alone. */
   others: KindCount[]
@@ -272,7 +308,15 @@ function ConfirmDialog({
 
   useEffect(() => {
     const element = dialog.current
-    if (element && !element.open) element.showModal()
+    if (element && !element.open) {
+      element.showModal()
+      // The native initial focus on Keep it scrolls a short viewport past
+      // the figures. Start at the question, then Tab reaches Keep it first.
+      if (kind === "fable") {
+        element.querySelector("h3")?.focus({ preventScroll: true })
+        element.scrollTop = 0
+      }
+    }
     // The dialog leaves by unmounting rather than by close(), which skips the
     // platform's own return of focus, so it is handed back here: otherwise a
     // keyboard reader who cancels is dropped at the top of the page. Not when
@@ -282,7 +326,7 @@ function ConfirmDialog({
     return () => {
       if (target instanceof HTMLElement && target.isConnected) target.focus()
     }
-  }, [])
+  }, [kind])
 
   const words = kind === "" ? null : kindWords(kind)
   const kept = othersSentence(others)
@@ -299,7 +343,7 @@ function ConfirmDialog({
         else onCancel()
       }}
     >
-      <h3 id="redeem-title" className="text-[14px] font-semibold text-ink">
+      <h3 id="redeem-title" tabIndex={-1} className="text-[14px] font-semibold text-ink">
         {words ? `Use a ${words.one}?` : "Use a banked reset?"}
       </h3>
       {words ? (
@@ -312,6 +356,7 @@ function ConfirmDialog({
               <span className="qg-dkind-effect">{words.effect}</span>
             </p>
           </div>
+          {kind === "fable" && <FableEstimate preview={preview} />}
           <p className="mt-[10px] text-[12.5px] leading-[1.65] text-ink-2">
             {spendsSentence(kind, count, who)}
             {effect.rule && ` ${effect.rule}`}
@@ -332,7 +377,7 @@ function ConfirmDialog({
         * account already holds, so spending it is not free capacity and there
         * is no way to take it back. */}
       <p className="mt-[9px] text-[12.5px] leading-[1.65] text-ink-2">
-        It cannot be undone, and it does not add allowance — it brings your existing allowance forward.
+        It cannot be undone. The reset restores existing allowance without raising your limits.
       </p>
 
       <div className="mt-[18px] flex justify-end gap-[9px]">
@@ -380,6 +425,8 @@ export interface BankedResets {
   /** The section's provider, which says what spending one does even once no account holds one. */
   provider: string
   holding: Credential[]
+  recoveries: Credential[]
+  stale: boolean
   asking: Asking | null
   busy: boolean
   notices: Notice[]
@@ -399,7 +446,7 @@ const noticeKey = (id: string, kind: string) => JSON.stringify([id, kind])
  * press has an answer, so a second button cannot be pressed while one is in
  * flight.
  */
-export function useBankedResets(provider: string, credentials: Credential[], onRedeemed: () => void): BankedResets {
+export function useBankedResets(provider: string, credentials: Credential[], stale: boolean, onRedeemed: () => void): BankedResets {
   // Every account with any, in the catalog's order — no other filter. See the
   // note on ResetRow.
   const holding = credentials.filter((credential) => credential.resetCredits !== null)
@@ -473,6 +520,8 @@ export function useBankedResets(provider: string, credentials: Credential[], onR
   return {
     provider,
     holding,
+    recoveries: provider === "claude" ? credentials.filter((c) => c.lastFableReset) : [],
+    stale,
     asking: current,
     busy,
     notices,
@@ -617,6 +666,7 @@ function ResetRow({
   name,
   figures,
   kind,
+  preview,
   unsorted = false,
   offered,
   busy,
@@ -628,6 +678,7 @@ function ResetRow({
   figures: Figures
   /** The Claude kind this row is of; null for Codex, and for a Claude account whose kinds are not known. */
   kind: string | null
+  preview?: FablePreview
   /** A Claude account whose kinds are not known: the unknown kind's mark, not Codex's arrow. */
   unsorted?: boolean
   /** The server offers it and this browser can spend. */
@@ -642,6 +693,7 @@ function ResetRow({
   // Quota Cache is polling the account after a reset spent here: the count,
   // the hold and the deadline on this row are all from before it.
   const checking = isChecking(useChecks(), credential, now)
+  const estimate = currentPreview(credential, preview, checking, now)
   // `?? ""` and `?? null` for a document from a plugin older than the hold.
   const hold = holdText(figures.hold ?? "", figures.holdUntilEpoch ?? null, now)
   const cooling = (figures.hold ?? "") === "cooldown" && hold !== null
@@ -666,7 +718,8 @@ function ResetRow({
   // and is said to be.
   const banked = kind === null ? plural(count, "reset") : countOf(count, kind)
   const soonest = several && headAt !== null && headAt > now ? "the soonest " : ""
-  const detail = `${banked} banked, ${soonest}${long}${hold ? `, ${hold}` : ""}${checking ? ", checking the new limits" : ""}`
+  const gain = estimate ? previewLabel(estimate) : ""
+  const detail = `${banked} banked, ${soonest}${long}${hold ? `, ${hold}` : ""}${checking ? ", checking the new limits" : ""}${gain ? `, ${gain}` : ""}`
   const words = kind === null ? null : kindWords(kind)
   const mark = kind ?? (unsorted ? UNKNOWN_KIND : null)
 
@@ -715,6 +768,7 @@ function ResetRow({
           </>
         )}
       </span>
+      {gain && <span className="qg-fable-gain">{gain}</span>}
       {offered && (
         <button
           type="button"
@@ -801,6 +855,7 @@ function KindGroupView({
             name={rowName(names, credential)}
             figures={credits}
             kind={group.kind}
+            preview={state.stale ? undefined : credits.fablePreview}
             offered={spendable && credits.redeemable && canRedeemHere()}
             busy={state.busy}
             onAsk={() => state.ask(credential, group.kind)}
@@ -875,7 +930,7 @@ export function BankedResetsCard({
   names: Map<string, AccountName>
   fold: (name: string) => Disclosure
 }) {
-  if (state.holding.length === 0 && state.notices.length === 0 && !state.asking) return null
+  if (state.holding.length === 0 && state.recoveries.length === 0 && state.notices.length === 0 && !state.asking) return null
   // One provider per card: ProviderSection hands over only its own, and names
   // it. Named rather than read off a row, because the card outlives its last
   // row while a notice is up, and the generic "clears the account's windows"
@@ -891,7 +946,8 @@ export function BankedResetsCard({
       <div className="qg-whead">
         <h3 className="qg-wtitle">Banked resets</h3>
       </div>
-      <p className="qg-bsubt">{effect.subtitle}</p>
+      {state.holding.length > 0 && <p className="qg-bsubt">{effect.subtitle}</p>}
+      {state.recoveries.length > 0 && <FableRecoveries accounts={state.recoveries} />}
       {layout.plain.length > 0 && (
         <div className="qg-brows">
           {layout.plain.map((credential) => (
@@ -917,6 +973,32 @@ export function BankedResetsCard({
       <ResetNotices state={state} />
       <ResetConfirm state={state} />
     </article>
+  )
+}
+
+/** Keep the first post-claim reading visible even after the last button disappears. */
+function FableRecoveries({ accounts }: { accounts: Credential[] }) {
+  return (
+    <div className="qg-fable-history qg-k-fable" role="status">
+      <h4 className="qg-khead"><KindMark kind="fable" />Last Fable reset this week</h4>
+      {accounts.map((account) => {
+        const reset = account.lastFableReset!
+        return (
+          <div className="qg-fable-result" key={account.id}>
+            <div>
+              <strong>{account.email || account.id}</strong>
+              <span>{formatDate(reset.confirmedAtEpoch)} · {formatClock(reset.confirmedAtEpoch)}</span>
+            </div>
+            <p>{recoveryLabel(reset)}</p>
+            {reset.estimatedWeeklyGainPoints !== undefined && (
+              <div>Estimated weekly gain before reset {points(reset.estimatedWeeklyGainPoints)}</div>
+            )}
+            {reset.cachedBefore && <small>Starting balance from the last cached reading.</small>}
+          </div>
+        )
+      })}
+      <p className="qg-keffect">Net change includes any usage before the first reading after the reset.</p>
+    </div>
   )
 }
 
@@ -1020,16 +1102,23 @@ function ResetNotices({ state }: { state: BankedResets }) {
 
 /** The dialog for the row being pressed, while one is. */
 function ResetConfirm({ state }: { state: BankedResets }) {
+  const now = useNowSeconds()
+  const checks = useChecks()
   const asking = state.asking
   if (!asking?.credential.resetCredits) return null
   const { credential, kind, entry } = asking
   // On Claude, the count of the kind pressed — never the account's total,
   // which would count resets of another kind as this one's.
   const count = kind === "" ? credential.resetCredits!.availableCount : (entry?.availableCount ?? 0)
+  const held = state.holding.find((c) => c.id === credential.id)
+  const preview = held && kind === "fable"
+    ? currentPreview(held, kindEntry(held, kind)?.fablePreview, state.stale || isChecking(checks, held, now), now)
+    : null
   return (
     <ConfirmDialog
       credential={credential}
       kind={kind}
+      preview={preview}
       count={count}
       others={kind === "" ? [] : othersHeld(credential.resetCredits, kind)}
       busy={state.busy}

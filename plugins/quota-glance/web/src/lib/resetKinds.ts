@@ -1,8 +1,8 @@
 // Which banked resets an account holds, sorted by what spending one does.
 //
 // Claude's banked resets are not all alike. A full reset clears the 5-hour and
-// weekly limits; a Fable reset only gives back to the weekly limit what Fable
-// used; and the plugin spends whichever kind the press names. Mistaking one
+// weekly limits. A Fable reset restores only Fable's share of the weekly
+// limit and refills any 5-hour limit. Mistaking one
 // for the other is the error this page has to make impossible, so the card
 // shows one group per kind, each with its own mark, words and button, and a
 // press always carries the kind of the group it was made in.
@@ -79,6 +79,7 @@ export function kindsOf(credits: ResetCredits | null | undefined): ResetKindCred
       hold: typeof entry.hold === "string" ? entry.hold : "",
       holdUntilEpoch: typeof entry.holdUntilEpoch === "number" ? entry.holdUntilEpoch : null,
     }
+    if (kind === "fable" && entry.fablePreview) next.fablePreview = entry.fablePreview
     const held = merged.get(kind)
     merged.set(kind, held ? merge(held, next) : next)
   }

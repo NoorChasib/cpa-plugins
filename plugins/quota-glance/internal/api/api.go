@@ -134,6 +134,9 @@ type API struct {
 	// ledger remembers how each press was answered, so a second copy of one
 	// press is told the same thing instead of spending again. See ledger.go.
 	ledger *ledger
+	// One recent confirmed Fable reset per credential, including the first
+	// reading after it even if the dashboard was closed in the meantime.
+	fable map[string]fableReset
 }
 
 // Redeemer is the one action this API can take on the world. It is an interface
@@ -236,6 +239,7 @@ func (a *API) SetStringsEscaped(escaped bool) {
 
 // Publish replaces the served document.
 func (a *API) Publish(doc aggregate.Document, health Health) {
+	a.observeFable(&doc)
 	doc.StringsEscaped = false
 	body, etag, err := encodeDocument(doc)
 	escaped := doc
@@ -611,7 +615,8 @@ func (a *API) spend(redeemer Redeemer, p press) protocol.ManagementResponse {
 // redeemOnce checks the document and asks the redeemer, once. Every answer it
 // gives carries refreshRequested.
 func (a *API) redeemOnce(redeemer Redeemer, p press) protocol.ManagementResponse {
-	credential, refusal := redeemableCredential(a.Document(), p.credentialID, p.kind)
+	doc := a.Document()
+	credential, refusal := redeemableCredential(doc, p.credentialID, p.kind)
 	switch refusal {
 	case "":
 	case "kind_required":
@@ -640,6 +645,9 @@ func (a *API) redeemOnce(redeemer Redeemer, p press) protocol.ManagementResponse
 	// Cache will act on, says so here and changes nothing else in the answer.
 	var refreshed refresh
 	if result.MayHaveSpent {
+		if credential.Provider == "claude" {
+			a.recordFable(credential, result, doc.Stale)
+		}
 		refreshed = a.requestRefresh(credential.Provider, credential.ID)
 	}
 	if err != nil {

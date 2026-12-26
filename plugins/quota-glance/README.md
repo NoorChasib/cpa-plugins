@@ -286,17 +286,23 @@ Claude card groups its rows by kind, and a button spends only its own kind:
 | Button | What it does |
 | --- | --- |
 | **Use full reset** | Clears the 5-hour and weekly limits. |
-| **Use Fable reset** | Gives back to the weekly limit what Fable used this week. Not a full reset. |
+| **Use Fable reset** | Restores only Fable’s share of weekly usage and fully refills the 5-hour limit if the account has one. |
 | **Use weekly reset** | Clears the weekly limits, not the 5-hour limit. |
 | **Use 5-hour reset** | Clears the 5-hour limit, not the weekly limits. |
 
 An account holding a full reset and a Fable reset has a row under each, and
 pressing one never spends the other. A reset of a kind this version doesn't
 recognise is counted with no button; use it from Claude Code with
-`/limit-reset`. Claude allows a reset only once the account has reached a limit
-it refills, and makes it wait out a cooldown between resets; where the last
-poll saw either, the reason is printed on the row, but the button stays,
-because the plugin checks with Claude afresh before spending anything.
+`/limit-reset`. Claude decides whether a grant can be used now. The row shows
+any restrictions from the last poll. The button stays available because the
+plugin checks with Claude again before spending anything.
+
+**Before you use a Fable reset**, the row shows how much of that account’s
+Fable allowance it used. The confirmation estimates the change in weekly
+capacity. For example, using 18% of the Fable allowance could restore about
+9 percentage points of weekly capacity. After a confirmed reset, **Last Fable
+reset this week** shows the net change at the first comparable poll, including
+any intervening usage. See [how estimates and observations differ](docs/summary-contract.md#fable-reset-preview-and-observed-recovery).
 
 **Using one** opens a confirmation first, and the sentence it leads with is the
 one that matters: a banked reset is not extra allowance. Spending it restores

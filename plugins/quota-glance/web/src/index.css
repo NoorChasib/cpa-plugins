@@ -656,6 +656,82 @@
     color: var(--color-ink-2);
   }
 
+  /* Keep the estimate in the same column as the expiry. Narrow rows use
+   * the full width below the name and button so the gain stays readable. */
+  .qg-brow:has(.qg-fable-gain) {
+    grid-template-areas:
+      "ico who gain use"
+      "ico who st use";
+    row-gap: 2px;
+  }
+
+  .qg-fable-gain {
+    grid-area: gain;
+    color: var(--kind-ink);
+    font-size: 11.5px;
+    line-height: 1.4;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .qg-fable-estimate {
+    margin-top: 12px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--color-ink-2);
+  }
+
+  .qg-fable-estimate dl {
+    padding-bottom: 6px;
+    margin-bottom: 8px;
+    border-bottom: 1px solid var(--color-line);
+  }
+
+  .qg-fable-estimate dl > div,
+  .qg-fable-result > div {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    flex-wrap: wrap;
+    column-gap: 8px;
+  }
+
+  .qg-fable-estimate dl > div {
+    padding: 2px 0;
+    font-size: 13px;
+    color: var(--color-ink);
+  }
+
+  .qg-fable-estimate b,
+  .qg-fable-estimate strong {
+    color: var(--kind-ink);
+    font-weight: 600;
+  }
+
+  .qg-fable-history {
+    margin: 16px 0 8px;
+    font-size: 12px;
+    color: var(--color-ink-2);
+  }
+
+  .qg-fable-result {
+    padding: 10px 0;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+    line-height: 1.6;
+  }
+
+  .qg-fable-result + .qg-fable-result {
+    border-top: 1px solid var(--color-rule);
+  }
+
+  .qg-fable-result strong {
+    color: var(--color-ink);
+  }
+
+  .qg-fable-result p {
+    color: var(--kind-ink);
+  }
+
   /* Why the rows above have no button in this browser, once for the card. */
   .qg-pnote {
     margin: 2px 0 8px;
@@ -1768,6 +1844,9 @@
   .qg-dialog {
     margin: auto;
     width: min(400px, calc(100vw - 32px));
+    max-height: calc(100dvh - 32px);
+    overflow: auto;
+    overflow-wrap: anywhere;
     border: 1px solid var(--color-line);
     border-radius: 13px;
     background: var(--color-card);
@@ -1829,6 +1908,15 @@
   /* ---------- 640px and under: a phone, and the menu bar's 400px popover ---------- */
 
   @media (max-width: 640px) {
+    .qg-brow:has(.qg-fable-gain) {
+      grid-template-columns: 26px minmax(0, 1fr) auto;
+      grid-template-areas:
+        "ico who use"
+        "ico st use"
+        ". gain gain";
+      column-gap: 10px;
+    }
+
     .qg-page {
       padding: 16px 12px 40px;
     }
@@ -2082,6 +2170,18 @@
       grid-column: 2;
       justify-self: start;
       margin-top: 6px;
+    }
+
+    .qg-kgroup .qg-brow:has(.qg-fable-gain) {
+      grid-template-columns: 26px minmax(0, 1fr);
+      grid-template-areas:
+        "ico who"
+        "ico st"
+        ". gain";
+    }
+
+    .qg-brow:has(.qg-fable-gain) .qg-use {
+      grid-row: 4;
     }
   }
 }

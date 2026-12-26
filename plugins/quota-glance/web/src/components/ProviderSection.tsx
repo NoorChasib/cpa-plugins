@@ -40,11 +40,13 @@ export function SectionHead({ id, title }: { id: string; title: string }) {
 export function ProviderSection({
   provider,
   credentials,
+  stale,
   apiCredits = null,
   onRedeemed,
 }: {
   provider: Provider
   credentials: Map<string, Credential>
+  stale: boolean
   /** The monthly API credit, which belongs in the Claude section; null anywhere else. */
   apiCredits?: APICredits | null
   /** Re-reads the document after a reset is spent. */
@@ -60,7 +62,7 @@ export function ProviderSection({
   // One name per account for the whole section, so every card and the
   // recovery lines all call an account the same thing.
   const names = accountNames(held)
-  const resets = useBankedResets(provider.id, held, onRedeemed)
+  const resets = useBankedResets(provider.id, held, stale, onRedeemed)
   const headingID = useId()
 
   // Read once at mount rather than per render: this is a preference the reader

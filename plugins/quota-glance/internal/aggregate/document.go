@@ -278,6 +278,9 @@ type Credential struct {
 	// granted one. Null rather than a zero count, so a client renders nothing at
 	// all rather than having to decide that "0 banked" is not worth a badge.
 	ResetCredits *ResetCredits `json:"resetCredits"`
+	// A confirmed Fable redemption can use the last banked reset. Keep its
+	// result on the credential so it outlives the button.
+	LastFableReset *FableRecovery `json:"lastFableReset,omitempty"`
 	// RenewalAtEpoch is when the subscription renews or ends, for a provider
 	// that reports it — Codex does — and an estimate of it for one that
 	// reports only when the subscription began — Claude. Null when there is
@@ -430,9 +433,10 @@ type ResetKind struct {
 	// entry is never redeemable: spending it would be a guess at what it
 	// refills. It is counted so the account's total stays true, and the reader
 	// is pointed at Claude Code, which can say what it is.
-	Redeemable     bool   `json:"redeemable"`
-	Hold           string `json:"hold"`
-	HoldUntilEpoch *int64 `json:"holdUntilEpoch"`
+	Redeemable     bool          `json:"redeemable"`
+	Hold           string        `json:"hold"`
+	HoldUntilEpoch *int64        `json:"holdUntilEpoch"`
+	FablePreview   *FablePreview `json:"fablePreview,omitempty"`
 }
 
 // Activity is one credential's recent request traffic, as a fixed ring of

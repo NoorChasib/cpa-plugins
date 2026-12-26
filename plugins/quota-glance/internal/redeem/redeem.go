@@ -286,6 +286,10 @@ type Host interface {
 // Result is one redemption attempt that ended in an answer.
 type Result struct {
 	Outcome string
+	// The optional weekly reading from the same request that chose a
+	// Fable grant. Only returned on an explicitly confirmed reset.
+	FableBefore      *WeeklyReading
+	FableConfirmedAt time.Time
 	// WindowsReset is what the provider says it cleared. Zero is normal on
 	// OutcomeNothingToReset and on every outcome that spent nothing.
 	WindowsReset int

@@ -72,6 +72,7 @@ function Body({
       <ProviderSection
         provider={{ id: CLAUDE, title: "Claude", order: 0, credentialCount: 0, rows: [] }}
         credentials={credentials}
+        stale={summary.stale || offline || paused}
         apiCredits={apiCredits}
         onRedeemed={onRedeemed}
       />
@@ -117,6 +118,7 @@ function Body({
           key={provider.id}
           provider={provider}
           credentials={credentials}
+          stale={summary.stale || offline || paused}
           apiCredits={provider.id === CLAUDE ? apiCredits : null}
           onRedeemed={onRedeemed}
         />

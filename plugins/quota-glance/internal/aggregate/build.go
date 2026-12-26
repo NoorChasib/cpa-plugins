@@ -673,6 +673,11 @@ func resetCreditsOf(r record, redeemable bool, now time.Time) *ResetCredits {
 		// so Expiries stays empty whatever the snapshot carried.
 		credits.Redeemable = false
 		credits.Kinds = resetKindsOf(source.Kinds, offered, now)
+		for i := range credits.Kinds {
+			if credits.Kinds[i].Kind == qc.ResetKindFable {
+				credits.Kinds[i].FablePreview = fablePreviewOf(r, now)
+			}
+		}
 	}
 	live := -1
 	if r.identity.Provider != "claude" {

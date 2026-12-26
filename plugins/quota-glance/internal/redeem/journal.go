@@ -25,7 +25,7 @@ const retryWindow = 10 * time.Minute
 
 // pendingClaim is a spend request whose answer never arrived.
 //
-// It holds identifiers and counts only. Nothing in it authenticates anything:
+// It holds identifiers, counts and an optional weekly reading. Nothing in it authenticates anything:
 // the access token is read from CPA afresh on every press and never kept here.
 type pendingClaim struct {
 	provider string
@@ -44,6 +44,8 @@ type pendingClaim struct {
 	// claim is unresolved (OtherKindUnresolvedError), because it can neither
 	// repeat this claim nor safely make a second one beside it.
 	kind string
+	// Preserve the original observation on a retry, which skips the usage read.
+	fableBefore *WeeklyReading
 	// others and grantLeft split what the account held of this kind when the
 	// claim was chosen — every other reset of the kind, and those left on the
 	// credit or grant the claim names — so a repeat can still say what remains

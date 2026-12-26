@@ -47,6 +47,8 @@ export interface Credential {
    * to render nothing at all, rather than a badge reading zero.
    */
   resetCredits: ResetCredits | null
+  /** This week's last confirmed Fable reset, even after the final grant is spent. */
+  lastFableReset?: FableRecovery
   /**
    * When the account's subscription renews or ends, or null when there is
    * nothing to say. Codex reports its own date; Claude reports none, and gets
@@ -141,6 +143,8 @@ export type ResetKind = "full" | "fable" | "weekly" | "session" | "unknown" | (s
  */
 export interface ResetKindCredits {
   kind: ResetKind
+  /** Only on a Fable grant with comparable weekly and Fable readings. */
+  fablePreview?: FablePreview
   /** At least 1: a kind the account holds none of is not listed. */
   availableCount: number
   expiresAtEpoch: number | null
@@ -158,8 +162,7 @@ export interface ResetKindCredits {
  * Entitlements that clear this account's windows when one is spent. Not
  * capacity, and never drawn as a bar. On Codex, spending one resets the
  * session and weekly windows outright and moves the weekly reset date. On
- * Claude what it clears depends on its kind — see `kinds` — and it can be
- * spent only once the account is at a limit it refills.
+ * Claude what it clears and when it can be spent depend on the grant.
  */
 export interface ResetCredits {
   /** At least 1 whenever this object exists. */
@@ -228,6 +231,26 @@ export interface ResetCredits {
 export interface ResetExpiry {
   expiresAtEpoch: number
   expiresInSeconds: number
+}
+
+export interface FablePreview {
+  usedPercent: number
+  weeklyRemainingPercent: number
+  estimatedWeeklyGainPoints: number
+  sessionRemainingPercent?: number
+  observedAtEpoch: number
+  weeklyResetAtEpoch: number
+}
+
+export interface FableRecovery {
+  confirmedAtEpoch: number
+  weeklyResetAtEpoch: number
+  weeklyBeforePercent: number
+  estimatedWeeklyGainPoints?: number
+  cachedBefore?: boolean
+  weeklyAfterPercent?: number
+  sessionAfterPercent?: number
+  observedAtEpoch?: number
 }
 
 /** One bucket of the ring. Empty buckets are present, and are half the shape. */
