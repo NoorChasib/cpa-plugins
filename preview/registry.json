@@ -145,16 +145,16 @@
       "id": "quota-glance",
       "repository": "https://github.com/NoorChasib/cpa-plugins",
       "homepage": "https://github.com/NoorChasib/cpa-plugins/tree/main/plugins/quota-glance",
-      "version": "0.15.0",
+      "version": "0.16.0",
       "install": {
         "type": "direct",
         "artifacts": [
           {
             "goos": "linux",
             "goarch": "amd64",
-            "url": "https://github.com/NoorChasib/cpa-plugins/releases/download/quota-glance/v0.15.0/quota-glance_0.15.0_linux_amd64.zip",
-            "sha256": "4f825a1b25e18ee5ba17d3fbec19e18a87fdd5419572ec0792e8e826635ad845",
-            "size": 4843356
+            "url": "https://github.com/NoorChasib/cpa-plugins/releases/download/quota-glance/v0.16.0/quota-glance_0.16.0_linux_amd64.zip",
+            "sha256": "8560aec0b1a4ef466aaaca8f8b4f00909bde4b327f052165b690ca1404971519",
+            "size": 4854311
           }
         ]
       }
