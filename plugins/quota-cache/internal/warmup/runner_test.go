@@ -248,3 +248,22 @@ func TestCPAStopsWaitingButAdmitsNoSecondRequest(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestAllowlistChecksCurrentAccountBeforeSending(t *testing.T) {
+	o := warmOptions(t)
+	if err := o.SetAllowlist("one@example.com, two@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	for _, email := range []string{"", "one@example.org", "two@example.com", "ONE@example.com"} {
+		host := newFakeHost()
+		host.runtime.Email = email
+		err := NewCPA(host).Warm(context.Background(), o, subscriber)
+		if email == "ONE@example.com" {
+			if err != nil || host.sent() != 1 {
+				t.Fatalf("permitted account: %v, sent %d", err, host.sent())
+			}
+		} else if err == nil || err.Error() != "identity_unknown" || host.sent() != 0 {
+			t.Fatalf("runtime email %q: %v, sent %d", email, err, host.sent())
+		}
+	}
+}

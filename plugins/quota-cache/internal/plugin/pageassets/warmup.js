@@ -5,7 +5,7 @@
   let busy = false;
   let enabled = false;
   const labels = {
-    active: 'Session active', idle: 'Ready to warm', warming: 'Warming',
+    active: 'Session active', idle: 'Ready to warm', warming: 'Warming', excluded: 'Excluded from warm-up',
     awaiting_confirmation: 'Waiting for quota confirmation', weekly_spent: 'Weekly limit spent',
     waiting_for_quota: 'Waiting for fresh quota', outside_hours: 'Outside automatic hours',
     provider_cooldown: 'Provider cooldown', waiting: 'Waiting before another attempt', disabled: 'Account disabled', failed: 'Warm-up failed', not_listed: 'Account no longer listed'

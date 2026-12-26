@@ -62,8 +62,9 @@ If version 0.1.0 becomes unregistered after changing the relative default to its
 Warm idle Claude accounts with a tiny Haiku 5.5 prompt, automatically during
 your chosen hours or with **Warm all now** on the Quota Cache page. It is off by
 default. CPA sends each warm-up through the account it already holds, so there
-is no second sign-in; it needs CPA v8.0.4 or newer. The model and effort are
-editable in **Plugins → Quota Cache → Edit config**, with no restart. See
+is no second sign-in. It needs CPA v8.0.4 or newer. Set the model, effort and
+optional `warmup-allowlist` of full email addresses in
+**Plugins → Quota Cache → Edit config**. Changes apply without a restart. See
 [warm-up requirements and behavior](docs/claude-warmup.md).
 
 ## OpenRouter balance (optional)

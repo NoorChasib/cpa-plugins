@@ -146,11 +146,11 @@ def await_warmup(api, done, what):
         time.sleep(.05)
     raise AssertionError(what)
 
-def await_result(api, expected_error):
+def await_result(api, expected_error, index='synthetic-one'):
     deadline = time.monotonic()+5
     while time.monotonic() < deadline:
         status, data = snapshot(api)
-        entry = data.get('entries', {}).get('claude:synthetic-one', {})
+        entry = data.get('entries', {}).get('claude:' + index, {})
         if status == 200 and entry.get('last_attempt') and entry.get('last_error', '') == expected_error:
             return data
         time.sleep(.02)
@@ -203,8 +203,21 @@ with tempfile.TemporaryDirectory(prefix='quota-cache-native-') as tmp:
         api.shutdown()
     mode['status'] = 200
     warm['on'] = True
+    path = Path(tmp)/'allowlist'/'snapshot.json'
+    api = start(path, {'warmup-enabled': True, 'warmup-allowlist': 'synthetic@other.example'})
+    try:
+        await_result(api, '', WARM_INDEX)
+        await_warmup(api, lambda rows: any(a['state'] == 'excluded' for a in rows), 'allowlist did not exclude the idle account')
+        result = call(api, 'management.handle', {'Method': 'POST', 'Path': '/v0/management/plugins/quota-cache/warmup'})
+        assert result['StatusCode'] == 202
+        time.sleep(2.5)
+        _, data = snapshot(api)
+        assert 'claude:' + WARM_INDEX in data['entries'], 'excluded account lost quota polling'
+        assert data['warmup']['accounts'][0]['state'] == 'excluded' and not warm['calls'], warm['calls']
+    finally:
+        api.shutdown()
     path = Path(tmp)/'warmup'/'snapshot.json'
-    api = start(path, {'warmup-enabled': True, 'warmup-cli-path': 'claude'})
+    api = start(path, {'warmup-enabled': True, 'warmup-cli-path': 'claude', 'warmup-allowlist': 'SYNTHETIC@example.com'})
     try:
         # Go writes an unset time as year 1, which is not an attempt.
         accounts = await_warmup(api, lambda accounts: any(not a.get('last_attempt', '0001').startswith('0001') and a['state'] != 'warming' for a in accounts),
@@ -238,4 +251,4 @@ with tempfile.TemporaryDirectory(prefix='quota-cache-native-') as tmp:
         warm.update(on=False, cancel=True, calls=[], requests=[])
 assert not buffers, 'host buffers leaked'
 print('PASS: native registration, 100 cache-only reads, restart TTL, persisted account details, persisted 429 cooldown, '
-      'one pinned warm-up through host.model.execute, no warm-up on a host without host.http.cancel, buffer release')
+      'allowlist enforcement, one pinned warm-up through host.model.execute, no warm-up on a host without host.http.cancel, buffer release')

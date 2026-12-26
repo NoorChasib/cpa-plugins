@@ -44,6 +44,32 @@ warmup-hours: 00:00-24:00
 warmup-timezone: UTC
 ```
 
+### Restrict warm-ups to selected accounts
+
+In Quota Cache 0.11.0 or later, set `warmup-allowlist` to the full Claude
+email addresses, separated by commas.
+For example, this allows two accounts for both automatic warm-ups and
+**Warm all now**.
+
+```yaml
+warmup-allowlist: "one@example.com, two@example.com"
+```
+
+The list lives in CPA's saved plugin configuration. Matching ignores case
+and surrounding spaces. A display label, a username alone or a missing email
+cannot match. New accounts stay excluded until you add their address. Quota
+Cache checks the email again before sending. Quota polling and ordinary
+request routing still include the other accounts.
+
+Omitting the key keeps the original behavior of warming all eligible accounts.
+An explicit empty string (`""`) allows none. Invalid entries, including
+wildcards, cause configuration rejection and stop warm-ups. Editing the list
+preserves existing attempt guards. CPA cannot recall a request already sent.
+Before downgrading to 0.10.0 or earlier, disable warm-ups and remove this key
+because those versions reject unknown settings.
+
+### Model and schedule
+
 The model is a free-text field so a future model needs no plugin release.
 Effort accepts `low`, `medium`, `high`, `xhigh`, or `max`. The selected model
 must support the chosen value; Haiku 5.5 supports all five. Model, effort and

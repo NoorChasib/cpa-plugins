@@ -20,20 +20,21 @@ import (
 // Manager owns one bounded runner and a write-ahead attempt journal. A lost
 // response never causes a restart or repeated button press to send a duplicate.
 type Manager struct {
-	mu        sync.Mutex
-	opts      Options
-	path      string
-	runner    Runner
-	roster    func(context.Context) ([]Identity, error)
-	refresh   func(string, time.Time)
-	accounts  map[string]client.WarmupAccount
-	wake      chan struct{}
-	manual    bool
-	lastStart time.Time
-	cancel    context.CancelFunc
-	journalOK bool
-	saved     []byte
-	lastSaved time.Time
+	mu           sync.Mutex
+	opts         Options
+	path         string
+	runner       Runner
+	roster       func(context.Context) ([]Identity, error)
+	refresh      func(string, time.Time)
+	accounts     map[string]client.WarmupAccount
+	wake         chan struct{}
+	manual       bool
+	lastStart    time.Time
+	cancel       context.CancelFunc
+	runningEmail string
+	journalOK    bool
+	saved        []byte
+	lastSaved    time.Time
 }
 
 func New(path string, opts Options, runner Runner, roster func(context.Context) ([]Identity, error), refresh func(string, time.Time)) *Manager {
@@ -56,7 +57,7 @@ func New(path string, opts Options, runner Runner, roster func(context.Context) 
 func (m *Manager) Configure(opts Options) {
 	m.mu.Lock()
 	m.opts = opts
-	if !opts.Enabled && m.cancel != nil {
+	if m.cancel != nil && (!opts.Enabled || !opts.allows(m.runningEmail)) {
 		m.cancel()
 	}
 	if !opts.Enabled && len(m.accounts) > 0 {
@@ -303,8 +304,19 @@ func (m *Manager) Step(ctx context.Context, now time.Time) {
 		seen[identity.AuthIndex] = true
 		account := m.accounts[identity.AuthIndex]
 		account.AuthIndex = identity.AuthIndex
-		if strings.Contains(identity.Email, "@") {
-			hash := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(identity.Email))))
+		if !opts.allows(identity.Email) {
+			// Keep the attempt guard if this account is allowed again later.
+			account.State, account.ResetAt = "excluded", time.Time{}
+			m.accounts[identity.AuthIndex] = account
+			continue
+		}
+		// Preserve the legacy label fallback for duplicate protection only.
+		guardEmail := identity.Email
+		if guardEmail == "" {
+			guardEmail = identity.Label
+		}
+		if strings.Contains(guardEmail, "@") {
+			hash := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(guardEmail))))
 			account.IdentityHash = hex.EncodeToString(hash[:16])
 			for _, sibling := range m.accounts {
 				if sibling.AuthIndex != account.AuthIndex && sibling.IdentityHash == account.IdentityHash && sibling.LastAttempt.After(account.LastAttempt) && sibling.NextAttempt.After(account.NextAttempt) {
@@ -390,12 +402,12 @@ func (m *Manager) Step(ctx context.Context, now time.Time) {
 	// once it is sent, and the runner reports outcome_unknown when it stops
 	// waiting.
 	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	m.cancel = cancel
+	m.cancel, m.runningEmail = cancel, candidate.Email
 	m.mu.Unlock()
 	err = m.runner.Warm(runCtx, opts, *candidate)
 	cancel()
 	m.mu.Lock()
-	m.cancel = nil
+	m.cancel, m.runningEmail = nil, ""
 	account = m.accounts[candidate.AuthIndex]
 	account.State = "awaiting_confirmation"
 	if err != nil {

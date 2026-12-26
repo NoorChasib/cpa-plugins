@@ -36,7 +36,7 @@ const ID = "quota-cache"
 // route and data-directory name.
 const PluginName = "Quota Cache"
 
-var Version = "0.10.0"
+var Version = "0.11.0"
 
 // rawManagementSchema is the first schema at which CPA hands this plugin's
 // management JSON to the browser as it is. Below it, CPA HTML-escapes every
@@ -260,11 +260,12 @@ func response(status int, value any) protocol.ManagementResponse {
 // never added to it lightly, since an older quota-cache would then refuse the
 // configuration after a downgrade.
 type configuration struct {
-	WarmupEnabled  bool   `yaml:"warmup-enabled"`
-	WarmupModel    string `yaml:"warmup-model"`
-	WarmupEffort   string `yaml:"warmup-effort"`
-	WarmupHours    string `yaml:"warmup-hours"`
-	WarmupTimezone string `yaml:"warmup-timezone"`
+	WarmupEnabled   bool      `yaml:"warmup-enabled"`
+	WarmupAllowlist yaml.Node `yaml:"warmup-allowlist"`
+	WarmupModel     string    `yaml:"warmup-model"`
+	WarmupEffort    string    `yaml:"warmup-effort"`
+	WarmupHours     string    `yaml:"warmup-hours"`
+	WarmupTimezone  string    `yaml:"warmup-timezone"`
 	// WarmupCLIPath and WarmupProfileRoot named quota-cache 0.3.0's Claude
 	// Code executable and profiles. Warm-ups go through CPA now, so both are
 	// accepted, so that a configuration written for 0.3.0 still loads, and
@@ -303,6 +304,7 @@ var configFields = []protocol.ConfigField{
 	{Name: "openai-admin-key", Type: "string", Description: "OpenAI Admin API key (sk-admin-...) of the organization whose OpenAI API credit is tracked, with Usage API read access; empty disables it. Quota Cache then reads the daily costs of that organization from the OpenAI cost report and uses them for settled days. An organization Owner creates it at platform.openai.com/settings/organization/admin-keys"},
 	{Name: "openai-admin-projects", Type: "string", Description: "Comma-separated OpenAI project IDs the cost report counts, at most 16; empty counts the whole organization. Leave out a project whose keys Codex uses: the credit does not cover Codex usage through API keys"},
 	{Name: "warmup-enabled", Type: "boolean", Description: "Warm idle Claude subscription windows with one short request CPA sends through each account; needs CPA v8.0.4 or newer; default false"},
+	{Name: "warmup-allowlist", Type: "string", Description: "Comma-separated full Claude email addresses for automatic warm-ups and Warm all now. Omit the key for all eligible accounts. An empty string allows none."},
 	{Name: "warmup-model", Type: "string", Description: "Model used only for warm-ups; default claude-haiku-5-5; changes apply without a restart"},
 	{Name: "warmup-effort", Type: "enum", EnumValues: []string{"low", "medium", "high", "xhigh", "max"}, Description: "Warm-up effort; default low; the selected model must support it"},
 	{Name: "warmup-hours", Type: "string", Description: "Daily automatic warm-up hours HH:MM-HH:MM; default 00:00-24:00; overnight ranges are supported"},
@@ -342,6 +344,14 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 		return p.reject(errors.New("cache shut down"))
 	}
 	warmOpts := warmup.Defaults()
+	if list := cfg.WarmupAllowlist; list.Kind != 0 {
+		if list.Kind != yaml.ScalarNode || list.ShortTag() != "!!str" {
+			return p.reject(errors.New("warmup-allowlist must be a string"))
+		}
+		if err := warmOpts.SetAllowlist(list.Value); err != nil {
+			return p.reject(err)
+		}
+	}
 	warmOpts.Enabled, warmOpts.Model, warmOpts.Effort = cfg.WarmupEnabled, cfg.WarmupModel, cfg.WarmupEffort
 	warmOpts.Hours, warmOpts.Timezone, warmOpts.Spacing = cfg.WarmupHours, cfg.WarmupTimezone, spacing
 	warmOpts, e1 = warmOpts.Validate()

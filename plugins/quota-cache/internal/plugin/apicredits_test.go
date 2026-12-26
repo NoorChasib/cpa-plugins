@@ -95,7 +95,7 @@ func TestCreditsAreNotAPanelField(t *testing.T) {
 		names = append(names, field.Name)
 	}
 	if want := []string{"cache-path", "poll-interval", "request-spacing", "openrouter-management-key", "openai-admin-key", "openai-admin-projects",
-		"warmup-enabled", "warmup-model", "warmup-effort", "warmup-hours", "warmup-timezone"}; !reflect.DeepEqual(names, want) {
+		"warmup-enabled", "warmup-allowlist", "warmup-model", "warmup-effort", "warmup-hours", "warmup-timezone"}; !reflect.DeepEqual(names, want) {
 		t.Fatalf("fields=%v want %v", names, want)
 	}
 }

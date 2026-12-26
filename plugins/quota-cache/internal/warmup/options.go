@@ -5,6 +5,7 @@ package warmup
 
 import (
 	"errors"
+	"net/mail"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,8 +19,31 @@ type Options struct {
 	Enabled                        bool
 	Model, Effort, Hours, Timezone string
 	Spacing                        time.Duration
+	allowlist                      map[string]bool
 	location                       *time.Location
 	start, end                     int
+}
+
+// An omitted list preserves existing installations. An explicitly empty
+// list permits nobody. Configure replaces the map, never mutating a live one.
+func (o *Options) SetAllowlist(value string) error {
+	allowed := make(map[string]bool)
+	if strings.TrimSpace(value) != "" {
+		for _, item := range strings.Split(value, ",") {
+			email := strings.ToLower(strings.TrimSpace(item))
+			address, err := mail.ParseAddress(email)
+			if err != nil || address.Address != email || strings.Contains(email, "*") {
+				return errors.New("warmup-allowlist requires comma-separated full email addresses")
+			}
+			allowed[email] = true
+		}
+	}
+	o.allowlist = allowed
+	return nil
+}
+
+func (o Options) allows(email string) bool {
+	return o.allowlist == nil || o.allowlist[strings.ToLower(strings.TrimSpace(email))]
 }
 
 func Defaults() Options {

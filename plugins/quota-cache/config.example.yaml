@@ -16,6 +16,9 @@ plugins:
       # Plugins -> Quota Cache -> Edit config. warmup-cli-path and
       # warmup-profile-root, from 0.3.0, are accepted and ignored.
       warmup-enabled: false
+      # Optional for automatic warm-ups and Warm all now. Omit to allow
+      # all eligible accounts. An empty string allows none.
+      # warmup-allowlist: "one@example.com, two@example.com"
       warmup-model: claude-haiku-5-5
       warmup-effort: low
       warmup-hours: 00:00-24:00

@@ -17,8 +17,8 @@ import (
 // ID, which a model request is pinned to; Plan is the plan the cache last
 // recorded for the account.
 type Identity struct {
-	AuthIndex, ID, Email, Plan string
-	Disabled                   bool
+	AuthIndex, ID, Email, Label, Plan string
+	Disabled                          bool
 }
 type Runner interface {
 	Warm(context.Context, Options, Identity) error
@@ -56,7 +56,7 @@ func subscribed(plan string) bool {
 }
 
 func (r *CPA) Warm(ctx context.Context, o Options, id Identity) error {
-	if !authIndex.MatchString(id.AuthIndex) {
+	if !authIndex.MatchString(id.AuthIndex) || !o.allows(id.Email) {
 		return errors.New("identity_unknown")
 	}
 	if r == nil || r.host == nil {
@@ -105,6 +105,8 @@ func (r *CPA) Warm(ctx context.Context, o Options, id Identity) error {
 	}
 	switch {
 	case auth.AuthIndex != id.AuthIndex || strings.TrimSpace(auth.ID) == "" || (id.ID != "" && auth.ID != id.ID):
+		return errors.New("identity_unknown")
+	case o.allowlist != nil && !strings.EqualFold(strings.TrimSpace(auth.Email), strings.TrimSpace(id.Email)):
 		return errors.New("identity_unknown")
 	case !strings.EqualFold(strings.TrimSpace(provider), "claude") || auth.AccountType != "oauth" || auth.RuntimeOnly || !subscribed(id.Plan):
 		return errors.New("subscription_login_required")

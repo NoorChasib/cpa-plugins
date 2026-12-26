@@ -32,7 +32,7 @@ func TestWarmupSettingsAreOfferedAndApplyWithoutRestart(t *testing.T) {
 	for _, field := range registration.Metadata.ConfigFields {
 		fields[field.Name] = field
 	}
-	if fields["warmup-model"].Type != "string" || fields["warmup-enabled"].Type != "boolean" || fields["warmup-effort"].Type != "enum" {
+	if fields["warmup-allowlist"].Type != "string" || fields["warmup-model"].Type != "string" || fields["warmup-enabled"].Type != "boolean" || fields["warmup-effort"].Type != "enum" {
 		t.Fatal("plugin settings omit warm-up controls")
 	}
 	configure("warmup-enabled: true\nwarmup-model: claude-future-model\nwarmup-effort: medium\nwarmup-hours: 09:00-17:00\nwarmup-timezone: Australia/Sydney\n")
@@ -120,5 +120,24 @@ func TestTheProductionRunnerUsesTheHostAndOutlivesACacheReopen(t *testing.T) {
 	}
 	if p.cache == nil || p.warmer != first {
 		t.Fatal("reopening the cache replaced the runner and its admission slot")
+	}
+}
+
+func TestWarmupAllowlistRejectsMalformedSettingsAndDisablesWarmup(t *testing.T) {
+	p := New(&testHost{})
+	defer p.Shutdown()
+	path := filepath.Join(t.TempDir(), "cache", "snapshot.json")
+	configure := func(list string) error {
+		raw, _ := json.Marshal(protocol.LifecycleRequest{SchemaVersion: 6, ConfigYAML: []byte("cache-path: " + path + "\nwarmup-enabled: true\nwarmup-allowlist: " + list + "\n")})
+		_, err := p.Handle(protocol.MethodPluginReconfigure, raw)
+		return err
+	}
+	for _, bad := range []string{"null", "[]", "one", "one@example.com,", "\"*@example.com\"", "one@example.com, invalid"} {
+		if err := configure("one@example.com, two@example.com"); err != nil {
+			t.Fatal(err)
+		}
+		if err := configure(bad); err == nil || p.warmup.Status(time.Now()).Enabled {
+			t.Errorf("failed to stop on %q", bad)
+		}
 	}
 }

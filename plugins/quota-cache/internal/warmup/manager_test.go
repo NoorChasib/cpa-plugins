@@ -408,3 +408,94 @@ func TestHoursTimezoneAndOvernightRanges(t *testing.T) {
 		}
 	}
 }
+
+func TestAllowlistAppliesToAutomaticAndManualWarmupsAcrossRestart(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		var sent []string
+		runner := RunnerFunc(func(_ context.Context, _ Options, id Identity) error {
+			sent = append(sent, id.AuthIndex)
+			return nil
+		})
+		m, now, path := fixture(t, runner)
+		o := m.opts
+		if err := o.SetAllowlist(" One@Example.com , two@example.com "); err != nil {
+			t.Fatal(err)
+		}
+		if manual {
+			o.Hours = "18:00-19:00"
+			var err error
+			o, err = o.Validate()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		m.Configure(o)
+		people := []Identity{
+			{AuthIndex: accountA, Email: "one@example.org"},
+			{AuthIndex: accountB, Email: "ONE@example.com"},
+			{AuthIndex: "0000000000000003", Email: "oneplus@example.com"},
+			{AuthIndex: "0000000000000004", Label: "one@example.com"},
+			{AuthIndex: "0000000000000005", Email: "two@example.com"},
+		}
+		m.roster = func(context.Context) ([]Identity, error) { return people, nil }
+		var entries []client.Entry
+		for _, person := range people {
+			entry := idle(now)
+			entry.AuthIndex = person.AuthIndex
+			entries = append(entries, entry)
+		}
+		writeSnapshot(t, path, now, entries...)
+		for step := range 5 {
+			if step == 2 {
+				m = New(path, o, runner, m.roster, nil)
+			}
+			if manual {
+				m.WarmAll()
+			}
+			m.Step(context.Background(), now.Add(time.Duration(step)*o.Spacing))
+		}
+		if len(sent) != 2 || sent[0] != accountB || sent[1] != people[4].AuthIndex {
+			t.Fatalf("manual=%v warmed %v", manual, sent)
+		}
+		for _, a := range m.Status(now).Accounts {
+			if a.AuthIndex != accountB && a.AuthIndex != people[4].AuthIndex && (a.State != "excluded" || !a.LastAttempt.IsZero()) {
+				t.Fatalf("excluded account %+v", a)
+			}
+		}
+	}
+}
+
+func TestAllowlistReloadPreservesGuardAndStopsPendingRequest(t *testing.T) {
+	started, done := make(chan struct{}), make(chan struct{})
+	m, now, _ := fixture(t, RunnerFunc(func(ctx context.Context, _ Options, _ Identity) error {
+		close(started)
+		<-ctx.Done()
+		return errors.New("outcome_unknown")
+	}))
+	o := m.opts
+	go func() { defer close(done); m.Step(context.Background(), now) }()
+	<-started
+	if err := o.SetAllowlist(""); err != nil {
+		t.Fatal(err)
+	}
+	m.Configure(o)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("removing account did not cancel runner")
+	}
+	m.WarmAll()
+	m.Step(context.Background(), now.Add(time.Minute))
+	if a := m.Status(now).Accounts[0]; a.State != "excluded" || !a.NextAttempt.Equal(now.Add(5*time.Hour)) {
+		t.Fatalf("excluded: %+v", a)
+	}
+	if err := o.SetAllowlist("one@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	m.Configure(o)
+	m.WarmAll()
+	m.Step(context.Background(), now.Add(2*time.Minute))
+	if a := m.Status(now).Accounts[0]; a.State != "waiting" || a.Error != "outcome_unknown" {
+		t.Fatalf("guard lost: %+v", a)
+	}
+}

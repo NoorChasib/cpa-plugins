@@ -59,7 +59,8 @@ func (p *Plugin) warmupRoster(ctx context.Context) ([]warmup.Identity, error) {
 		if strings.ToLower(strings.TrimSpace(provider)) != "claude" || entry.RuntimeOnly {
 			continue
 		}
-		identities = append(identities, warmup.Identity{AuthIndex: entry.AuthIndex, ID: entry.ID, Email: credentialName(entry, "claude"), Disabled: entry.Disabled})
+		// A display label or filename is not proof of the account email.
+		identities = append(identities, warmup.Identity{AuthIndex: entry.AuthIndex, ID: entry.ID, Email: entry.Email, Label: entry.Label, Disabled: entry.Disabled})
 	}
 	return identities, nil
 }
