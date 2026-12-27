@@ -46,16 +46,16 @@
         "Claude",
         "Codex"
       ],
-      "version": "0.1.7",
+      "version": "0.2.0",
       "install": {
         "type": "direct",
         "artifacts": [
           {
             "goos": "linux",
             "goarch": "amd64",
-            "url": "https://github.com/NoorChasib/cpa-plugins/releases/download/auto-baseline/v0.1.7/auto-baseline_0.1.7_linux_amd64.zip",
-            "sha256": "5cd03ad71d279b8aafd89efe4a9a0ce15958f9d58f3736d7e0033ab12e9309b6",
-            "size": 4298384
+            "url": "https://github.com/NoorChasib/cpa-plugins/releases/download/auto-baseline/v0.2.0/auto-baseline_0.2.0_linux_amd64.zip",
+            "sha256": "f4658a94640c67080552002a50b93ec0a7b1b5e985203a8b917b7c249ef504e9",
+            "size": 4290910
           }
         ]
       }
