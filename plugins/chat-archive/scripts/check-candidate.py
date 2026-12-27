@@ -20,7 +20,7 @@ PATTERNS = {
     "scripts/native/abi_probe.py": [r'meta\["Version"\] == "' + SEMVER + '"', r'"version": "' + SEMVER + '"'],
     "scripts/native/store_smoke.py": [r'^VERSION = "' + SEMVER + '"'],
     "scripts/verify-cpa-package.py": [r'/releases/download/chat-archive/v' + SEMVER, r'const archiveName = "chat-archive_' + SEMVER,
-        r'TagName: "chat-archive/v' + SEMVER, r'plugin.Version != "' + SEMVER, r'installed.Version != "' + SEMVER,
+        r'TagName: "chat-archive/v' + SEMVER, r'tags/chat-archive%2Fv' + SEMVER, r'plugin.Version != "' + SEMVER, r'installed.Version != "' + SEMVER,
         r'client.InstallVersion\(ctx, plugin, "chat-archive/v' + SEMVER],
 }
 

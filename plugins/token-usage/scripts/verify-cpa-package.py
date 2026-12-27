@@ -87,7 +87,7 @@ func main() {
         if index == 0 {
             fixed, err := client.InstallVersion(ctx, plugin, "v0.2.0", "0.2.0", options)
             if err != nil || !fixed.Skipped { panic("exact-tag installation failed") }
-            if _, err = client.InstallVersion(ctx, plugin, "v0.2.0", "0.2.0", options); err == nil { panic("wrong release version accepted") }
+            if _, err = client.InstallVersion(ctx, plugin, "v0.2.0", "0.3.0", options); err == nil { panic("wrong release version accepted") }
             bad := store.NewClient(local{os.Args[1], os.Args[2], true}, registryURL)
             if _, err = bad.Install(ctx, plugin, options); err == nil { panic("bad release checksum accepted") }
         } else {

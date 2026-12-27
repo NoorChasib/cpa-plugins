@@ -46,7 +46,7 @@ func (l local) Do(r *http.Request) (*http.Response, error) {
     case releaseBase + "/" + archiveName: name = filepath.Join(l.dist, archiveName)
     case releaseBase + "/checksums.txt":
         name = filepath.Join(l.dist, "checksums.txt")
-    case apiBase + "latest", apiBase + "tags/chat-archive%2Fv0.1.7":
+    case apiBase + "latest", apiBase + "tags/chat-archive%2Fv0.2.0":
         fixture := store.Release{TagName: "chat-archive/v0.2.0"}
         for _, asset := range []string{archiveName, "checksums.txt", "registry.json"} {
             fixture.Assets = append(fixture.Assets, store.ReleaseAsset{Name: asset, BrowserDownloadURL: releaseBase + "/" + asset})
