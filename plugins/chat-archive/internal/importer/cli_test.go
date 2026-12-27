@@ -125,10 +125,20 @@ func TestInstallTimer(t *testing.T) {
 		t.Fatalf("systemd units:\n%s\n%s", svc, tmr)
 	}
 	x.env.GOOS = "darwin"
+	x.env.Home = filepath.Join(x.home, "Example User's Home")
+	x.out.Reset()
 	if rc := Main([]string{"install-timer"}, x.env); rc != 0 {
 		t.Fatalf("rc %d: %s", rc, x.errb.String())
 	}
-	pl, _ := os.ReadFile(filepath.Join(x.home, "Library", "LaunchAgents", "com.chat-archive.import.plist"))
+	plistPath := filepath.Join(x.env.Home, "Library", "LaunchAgents", "com.chat-archive.import.plist")
+	pl, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "launchctl bootstrap gui/$(id -u) '" + strings.ReplaceAll(plistPath, "'", `'\''`) + "'"
+	if !strings.Contains(x.out.String(), want) {
+		t.Errorf("launchctl path is not one quoted argument: %q", x.out.String())
+	}
 	if !strings.Contains(string(pl), "<integer>300</integer>") || !strings.Contains(string(pl), "<string>run</string>") || !strings.Contains(string(pl), "LowPriorityIO") {
 		t.Fatalf("plist:\n%s", pl)
 	}
@@ -216,16 +226,25 @@ func TestEnrollKeepsMachineID(t *testing.T) {
 		t.Fatalf("state file mode %v %v", fi.Mode(), err)
 	}
 	m1 := x.meta()
-	tok, _ := os.ReadFile(p.TokenFile)
+	tok, err := os.ReadFile(p.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(x.out.String(), strings.TrimSpace(string(tok))) {
 		t.Fatal("enroll printed the token")
 	}
-	x.enroll() // re-enroll: same machine (pinned by the test), new source, new outbox
+	// The harness pins the first enrollment. Check what the command itself saves next.
+	if rc := Main([]string{"enroll", "--archive-url", x.srv.URL, "--code", x.srv.NewEnrollCode(), "--label", "again"}, x.env); rc != 0 {
+		t.Fatalf("re-enroll rc=%d: %s", rc, x.errb.String())
+	}
 	m2 := x.meta()
 	if m1.OutboxID == m2.OutboxID || m2.NextSeq != 1 {
 		t.Fatalf("re-enroll kept outbox %s", m2.OutboxID)
 	}
-	cfg, _ := loadConfig(p)
+	cfg, err := loadConfig(p)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if cfg.MachineID != testMachineID {
 		t.Fatalf("machine id %s", cfg.MachineID)
 	}

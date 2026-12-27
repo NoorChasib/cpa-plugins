@@ -12,7 +12,6 @@ import (
 // rule is one compiled ruleSpec.
 type rule struct {
 	id      string
-	order   int // position in caRules then gitleaksRules; lower wins ties
 	re      *regexp.Regexp
 	entropy float64
 	group   int
@@ -83,7 +82,7 @@ func compileRules(specs []ruleSpec, global []allowSpec) (*ruleset, error) {
 			return nil, fmt.Errorf("mask: rule %s: %w", sp.ID, err)
 		}
 		r := rule{
-			id: sp.ID, order: i, re: re, entropy: sp.Entropy, group: sp.SecretGroup, whole: wholeMatchRules[sp.ID],
+			id: sp.ID, re: re, entropy: sp.Entropy, group: sp.SecretGroup, whole: wholeMatchRules[sp.ID],
 			allow: al, gate: sp.gate, tag: taggedRules[sp.ID],
 		}
 		if w, ok := ruleWindows[sp.ID]; ok {

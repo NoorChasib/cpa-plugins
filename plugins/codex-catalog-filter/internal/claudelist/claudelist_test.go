@@ -47,9 +47,9 @@ func TestCloakRoundTripsAsCPADoes(t *testing.T) {
 }
 
 func TestSummarizeFixture(t *testing.T) {
-	entries, ok := Summarize(fixture(t))
-	if !ok || len(entries) != 89 {
-		t.Fatalf("summary %v, %d entries", ok, len(entries))
+	entries, out, ok := Rewrite(fixture(t), func(string) bool { return true })
+	if !ok || out != nil || len(entries) != 89 {
+		t.Fatalf("allow all: summary %v, %d entries, rewritten %v", ok, len(entries), out != nil)
 	}
 	cloaked := 0
 	ids := map[string]bool{}
@@ -83,9 +83,20 @@ func TestRewriteKeepsEntryBytesAndRecomputesEnds(t *testing.T) {
 	if json.Unmarshal(body, &original) != nil || json.Unmarshal(out, &got) != nil {
 		t.Fatalf("invalid json: %s", out)
 	}
+	// Pick original bytes by the wire ids, independently of the summary used
+	// for selection. Check the summary against those input rows as well.
+	wireIDs := map[string]bool{
+		"claude-opus-5-5":                       true,
+		"claude-fable-5-dd-los-6-tpg":           true,
+		"claude-fable-5-dd-hgih-nogra-4-inimeg": true,
+	}
 	var want []json.RawMessage
 	for i, raw := range original.Data {
-		if allowed[summary[i].ID] {
+		var row struct{ ID string }
+		if err := json.Unmarshal(raw, &row); err != nil || summary[i].ID != Decloak(row.ID) {
+			t.Fatalf("summary[%d] = %q for wire id %q: %v", i, summary[i].ID, row.ID, err)
+		}
+		if wireIDs[row.ID] {
 			want = append(want, raw)
 		}
 	}
@@ -119,26 +130,25 @@ func TestRewriteExactBytes(t *testing.T) {
 
 func TestRewritePassesThrough(t *testing.T) {
 	body := fixture(t)
-	if _, out, ok := Rewrite(body, func(string) bool { return true }); !ok || out != nil {
-		t.Fatal("nothing removed must pass through")
-	}
 	// Claude Code ignores an empty list; never send one.
 	if _, out, ok := Rewrite(body, func(string) bool { return false }); !ok || out != nil {
 		t.Fatal("nothing left must pass through")
 	}
 	for name, body := range map[string]string{
-		"openai list":      `{"object":"list","data":[{"id":"gpt-6-sol"}]}`,
-		"codex catalog":    `{"models":[{"slug":"gpt-6-sol"}]}`,
-		"no first_id":      `{"data":[{"id":"a"}],"has_more":false,"last_id":"a"}`,
-		"empty data":       `{"data":[],"first_id":"","has_more":false,"last_id":""}`,
-		"entry without id": `{"data":[{"name":"a"}],"first_id":"a","has_more":false,"last_id":"a"}`,
-		"numeric id":       `{"data":[{"id":1}],"first_id":"a","has_more":false,"last_id":"a"}`,
-		"entry not object": `{"data":["a"],"first_id":"a","has_more":false,"last_id":"a"}`,
-		"duplicate data":   `{"data":[{"id":"a"}],"data":[{"id":"b"}],"first_id":"a","has_more":false,"last_id":"a"}`,
-		"trailing":         `{"data":[{"id":"a"}],"first_id":"a","has_more":false,"last_id":"a"} {}`,
-		"truncated":        `{"data":[{"id":"a"}],"first_id":"a"`,
-		"array":            `[{"id":"a"}]`,
-		"inference":        `{"id":"msg_1","type":"message","content":[{"type":"text","text":"hi"}]}`,
+		"openai list":                     `{"object":"list","data":[{"id":"gpt-6-sol"}]}`,
+		"codex catalog":                   `{"models":[{"slug":"gpt-6-sol"}]}`,
+		"no first_id":                     `{"data":[{"id":"a"}],"has_more":false,"last_id":"a"}`,
+		"missing data":                    `{"first_id":"","has_more":false,"last_id":""}`,
+		"duplicate with empty first data": `{"data":[],"data":[{"id":"a"}],"first_id":"a","has_more":false,"last_id":"a"}`,
+		"empty data":                      `{"data":[],"first_id":"","has_more":false,"last_id":""}`,
+		"entry without id":                `{"data":[{"name":"a"}],"first_id":"a","has_more":false,"last_id":"a"}`,
+		"numeric id":                      `{"data":[{"id":1}],"first_id":"a","has_more":false,"last_id":"a"}`,
+		"entry not object":                `{"data":["a"],"first_id":"a","has_more":false,"last_id":"a"}`,
+		"duplicate data":                  `{"data":[{"id":"a"}],"data":[{"id":"b"}],"first_id":"a","has_more":false,"last_id":"a"}`,
+		"trailing":                        `{"data":[{"id":"a"}],"first_id":"a","has_more":false,"last_id":"a"} {}`,
+		"truncated":                       `{"data":[{"id":"a"}],"first_id":"a"`,
+		"array":                           `[{"id":"a"}]`,
+		"inference":                       `{"id":"msg_1","type":"message","content":[{"type":"text","text":"hi"}]}`,
 	} {
 		if _, out, ok := Rewrite([]byte(body), func(string) bool { return false }); ok || out != nil {
 			t.Errorf("%s: rewritten", name)
@@ -152,29 +162,57 @@ func FuzzRewrite(f *testing.F) {
 	f.Fuzz(func(t *testing.T, body []byte, keep string) {
 		allows := func(id string) bool { return strings.Contains(id, keep) }
 		summary, out, ok := Rewrite(body, allows)
-		if !ok || out == nil {
+		if !ok {
 			return
 		}
-		var got struct {
-			Data    []struct{ ID string } `json:"data"`
-			FirstID string                `json:"first_id"`
-			LastID  string                `json:"last_id"`
-		}
-		if err := json.Unmarshal(out, &got); err != nil || len(got.Data) == 0 {
-			t.Fatalf("invalid output %s: %v", out, err)
+		// Use exact top-level key names, just as the wire format does. A
+		// separate metadata field named "Data" must not replace "data".
+		var input, result map[string]json.RawMessage
+		var rows, kept []struct{ ID string }
+		if json.Unmarshal(body, &input) != nil || json.Unmarshal(input["data"], &rows) != nil || len(rows) != len(summary) {
+			t.Fatalf("invalid summary of %d rows for %d input entries", len(summary), len(rows))
 		}
 		var want []string
-		for _, e := range summary {
-			if allows(e.ID) {
-				want = append(want, e.ID)
+		for i, row := range rows {
+			real := Decloak(row.ID)
+			if summary[i].ID != real {
+				t.Fatalf("summary[%d] = %q, want %q", i, summary[i].ID, real)
+			}
+			if allows(real) {
+				want = append(want, row.ID)
 			}
 		}
-		var gotIDs []string
-		for _, e := range got.Data {
-			gotIDs = append(gotIDs, Decloak(e.ID))
+		if len(want) == 0 || len(want) == len(rows) {
+			if out != nil {
+				t.Fatal("empty or unchanged selection must pass through")
+			}
+			return
 		}
-		if !slices.Equal(gotIDs, want) || got.FirstID != got.Data[0].ID || got.LastID != got.Data[len(got.Data)-1].ID {
-			t.Fatalf("kept %v, want %v; ends %s %s", gotIDs, want, got.FirstID, got.LastID)
+		var first, last string
+		if json.Unmarshal(out, &result) != nil || json.Unmarshal(result["data"], &kept) != nil ||
+			json.Unmarshal(result["first_id"], &first) != nil || json.Unmarshal(result["last_id"], &last) != nil {
+			t.Fatalf("invalid output %s", out)
+		}
+		var got []string
+		for _, row := range kept {
+			got = append(got, row.ID)
+		}
+		if !slices.Equal(got, want) || first != want[0] || last != want[len(want)-1] {
+			t.Fatalf("kept %v, want %v; ends %s %s", got, want, first, last)
 		}
 	})
+}
+
+func TestRewriteRejectsDuplicateEntryID(t *testing.T) {
+	for _, field := range []string{`"id"`, `"\u0069d"`, `"ID"`} {
+		body := `{"data":[{"id":"a",` + field + `:"b"},{"id":"c"}],"first_id":"a","has_more":false,"last_id":"c"}`
+		if summary, out, ok := Rewrite([]byte(body), func(id string) bool { return id == "b" }); ok || out != nil || summary != nil {
+			t.Errorf("accepted repeated %s: %s", field, out)
+		}
+	}
+	body := `{"data":[{"id":"a","display_name":42,"other":{"id":"nested"}},{"id":"c"}],"first_id":"a","has_more":false,"last_id":"c"}`
+	want := `{"data":[{"id":"a","display_name":42,"other":{"id":"nested"}}],"first_id":"a","has_more":false,"last_id":"a"}`
+	if summary, out, ok := Rewrite([]byte(body), func(id string) bool { return id == "a" }); !ok || string(out) != want || len(summary) != 2 || summary[0].DisplayName != "" {
+		t.Errorf("unrelated entry members affected selection: %s", out)
+	}
 }

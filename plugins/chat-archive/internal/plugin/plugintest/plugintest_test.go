@@ -3,6 +3,7 @@ package plugintest
 import (
 	"fmt"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -44,11 +45,11 @@ func TestWaitForProgress(t *testing.T) {
 		func() int64 { return n.Add(1) }); msg != "" {
 		t.Fatalf("progressing wait failed: %s", msg)
 	}
-	if msg := runWait(func() bool { return false }, func() int64 { return 7 }); msg == "" {
-		t.Fatal("a wait without progress passed")
+	if msg := runWait(func() bool { return false }, func() int64 { return 7 }); !strings.Contains(msg, "no progress for") {
+		t.Fatalf("expected the stalled-progress condition, got %q", msg)
 	}
 	ProgressCap = 4 * ProgressStall
-	if msg := runWait(func() bool { return false }, func() int64 { return n.Add(1) }); msg == "" {
-		t.Fatal("a wait past the cap passed")
+	if msg := runWait(func() bool { return false }, func() int64 { return n.Add(1) }); !strings.Contains(msg, "still progressing after") {
+		t.Fatalf("expected the progress cap, got %q", msg)
 	}
 }

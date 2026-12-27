@@ -42,6 +42,56 @@ func (w *world) pick(now time.Time, sel string, suffixes ...string) Decision {
 	return w.r.Pick(request(w.t, sel, suffixes...), now)
 }
 
+// Backoff belongs to retained exploration entries. Eviction and a new
+// process both allow a fresh claim before the previous wait has elapsed.
+func TestExplorationWaitRequiresRetainedHistory(t *testing.T) {
+	w := newWorld(t)
+	now := w.f.Now
+	first := hex2(64)
+	expect(t, w.r, request(t, "", first, "0b"), now, explored(first))
+	expect(t, w.r, request(t, "", first, "0b"), now.Add(time.Second), routed("0b"))
+	for i := 1; i <= MaxExplore; i++ {
+		suffix := hex2(64 + i)
+		expect(t, w.r, request(t, "", suffix, "0b"), now.Add(time.Duration(i)*time.Second), explored(suffix))
+	}
+	if _, ok := entryOf(w.r, first); ok {
+		t.Fatal("oldest claim was not evicted")
+	}
+	next := now.Add((MaxExplore + 1) * time.Second)
+	expect(t, w.r, request(t, "", first, "0b"), next, explored(first))
+	expect(t, w.r, request(t, "", first, "0b"), next, routed("0b"))
+	restarted := newWorld(t)
+	expect(t, restarted.r, request(t, "", first, "0b"), next, explored(first))
+}
+
+func TestSiblingSuccessEndsRecheckButLeavesUnprovenKey(t *testing.T) {
+	w := newWorld(t)
+	start := w.f.Now
+	echo := &w.f.Accounts[4]
+	healthy := *echo
+	echo.State, echo.Left, echo.LeftText, echo.EstimateLeftText = qc.CreditStateOut, 0, "$0.00", "$80.00"
+	failing(w, "0f")
+	failing(w, "10")
+	offered := request(t, "", "0f", "10", "0b")
+	expect(t, w.r, offered, start, rechecked("0f"))
+	w.record("0f", start)
+	expect(t, w.r, offered, start.Add(time.Minute), rechecked("10"))
+	// A success on 10 clears the organization's out state. The previous
+	// re-check is settled even though 0f still has two counted failures.
+	success := start.Add(time.Minute)
+	sibling := w.f.Meter.AuthIDs[id("10")]
+	sibling.SeenAt, sibling.LastSuccessAt, sibling.Failures = success, &success, 0
+	w.f.Meter.AuthIDs[id("10")] = sibling
+	*echo = healthy
+	now := start.Add(2 * time.Minute)
+	w.rebuild(now)
+	expect(t, w.r, offered, now, explored("0f"))
+	if e, ok := entryOf(w.r, "0f"); !ok || e.kind != kindFailing || e.step != 0 {
+		t.Fatalf("expected a fresh failing-key exploration, got %+v", e)
+	}
+	expect(t, w.r, offered, now, routed("0b"))
+}
+
 func TestPickExplores(t *testing.T) {
 	t0 := at(t, "2026-10-11T12:00:00Z")
 
@@ -414,19 +464,16 @@ func TestPickExplores(t *testing.T) {
 		}
 	})
 
-	// The bound on a key that never becomes proven: at most 9 claims in its
-	// first day and 4 a day after when its attempts reach the meter, and 16
-	// and 8 when none does. The waits give exactly what REFERENCE.md states:
-	// 8 and 4, or 16 and 8.
+	// With a continuous history the two-day schedule gives exactly 8 then
+	// 4 recorded attempts, or 16 then 8 for attempts without records.
 	for _, c := range []struct {
 		name                 string
 		records, inBand      bool
-		firstDay, everyDay   int
 		exactFirst, exactDay int
 	}{
-		{"with records", true, false, 9, 4, 8, 4},
-		{"with records and in-band failures", true, true, 9, 4, 8, 4},
-		{"without records", false, false, 16, 8, 16, 8},
+		{"with records", true, false, 8, 4},
+		{"with records and in-band failures", true, true, 8, 4},
+		{"without records", false, false, 16, 8},
 	} {
 		t.Run("a day of a key that never becomes proven, "+c.name, func(t *testing.T) {
 			w := newWorld(t)
@@ -450,9 +497,6 @@ func TestPickExplores(t *testing.T) {
 				}
 			}
 			t.Logf("claims: %d on the first day, %d on the second", claims[0], claims[1])
-			if claims[0] > c.firstDay || claims[1] > c.everyDay {
-				t.Fatalf("claimed %d then %d times; the bound allows %d then %d", claims[0], claims[1], c.firstDay, c.everyDay)
-			}
 			if claims[0] != c.exactFirst || claims[1] != c.exactDay {
 				t.Fatalf("claimed %d then %d times; the waits give %d then %d", claims[0], claims[1], c.exactFirst, c.exactDay)
 			}

@@ -57,29 +57,66 @@ func TestInputSeqFollowsCallOrder(t *testing.T) {
 		}(r)
 	}
 	wg.Wait()
-	seen := 0
-	for seen < rids*calls {
-		b := <-got
-		seen++
-		if b.Req.Body == nil {
-			continue // metadata-only (budget); input_seq still checked below via the counter
+	defer close(done)
+	next := map[string]uint32{}
+	deadline := time.After(5 * time.Second)
+	for range rids * calls {
+		var b *Begin
+		select {
+		case b = <-got:
+		case <-deadline:
+			t.Fatal("not every begin reached a queue")
 		}
-		var m struct{ Call uint32 }
-		json.Unmarshal(b.Req.Body, &m)
-		if m.Call != b.InputSeq {
-			t.Fatalf("%s: call %d got input_seq %d", b.Req.RequestID, m.Call, b.InputSeq)
+		if b == nil || b.Req.Body == nil {
+			t.Fatal("full capture did not enqueue a body")
 		}
+		var m struct{ Call *uint32 }
+		if err := json.Unmarshal(b.Req.Body, &m); err != nil || m.Call == nil {
+			t.Fatalf("missing call number: %v", err)
+		}
+		rid := b.Req.RequestID
+		if *m.Call != b.InputSeq || b.InputSeq != next[rid] {
+			t.Fatalf("%s call=%d input_seq=%d want=%d", rid, *m.Call, b.InputSeq, next[rid])
+		}
+		next[rid]++
 	}
-	close(done)
-	for r := 0; r < rids; r++ {
-		e.With(fmt.Sprintf("rid-%d", r), false, func(en *Entry) {
+	for r := range rids {
+		rid := fmt.Sprintf("rid-%d", r)
+		if next[rid] != calls {
+			t.Fatalf("%s: %d begins", rid, next[rid])
+		}
+		if !e.With(rid, false, func(en *Entry) {
 			if en.NextInputSeq != calls {
-				t.Fatalf("next input seq = %d", en.NextInputSeq)
+				t.Fatalf("%s next input seq=%d", rid, en.NextInputSeq)
 			}
-		})
+		}) {
+			t.Fatalf("%s: missing entry", rid)
+		}
 	}
 	if e.Pool.Used() != 0 {
 		t.Fatalf("pool leak %d", e.Pool.Used())
+	}
+}
+
+func TestInputSeqOnMetadataFallback(t *testing.T) {
+	e := running(t, "full")
+	if !e.Pool.TryReserve(e.Pool.Cap()) {
+		t.Fatal("fill pool")
+	}
+	defer e.Pool.Release(e.Pool.Cap())
+	for i := range 3 {
+		e.BeforeAuth(rpc(map[string]any{"RequestID": "fallback", "Body": []byte("{}")}))
+		if len(e.Control) != 1 {
+			t.Fatalf("no metadata fallback at %d", i)
+		}
+		item := <-e.Control
+		if item.Begin == nil || item.Begin.InputSeq != uint32(i) || item.Begin.Req.Body != nil || item.Begin.MetaOnly != "body_budget" {
+			t.Fatalf("metadata sequence at %d", i)
+		}
+		e.Metadata.Release(item.Charge)
+	}
+	if e.Stats.Dropped()["body_budget"] != 3 || len(e.Handoff) != 0 {
+		t.Fatal("did not exercise budget fallback")
 	}
 }
 
@@ -201,8 +238,24 @@ func TestStreamBudgets(t *testing.T) {
 		e.Stats.Dropped()["stream_overflow"] != 0 || e.Pool.StreamUsed() > StreamPerStream {
 		t.Fatalf("per-stream cap not enforced: overflow=%v losses=%+v queued=%d used=%d", overflow, losses, queued, e.Pool.StreamUsed())
 	}
+	// The reservation includes Base64 padding slack, so only 63
+	// one-MiB chunks fit under the 64 MiB per-stream cap.
+	const accepted = 63
+	if queued != 1+accepted || e.Stats.Other()["stream_overflow_chunks"] != 70-accepted {
+		t.Fatalf("queued=%d refusals=%d, want header plus 63 payloads and 7 refusals", queued, e.Stats.Other()["stream_overflow_chunks"])
+	}
 	if int(queued) != len(e.Stream) {
 		t.Fatalf("queued %d, channel %d", queued, len(e.Stream))
+	}
+	for i := -1; i < accepted; i++ {
+		it := <-e.Stream
+		if it.ChunkIndex != i || (i >= 0 && len(it.Body) != len(chunk)) {
+			t.Fatalf("stream item %d: index=%d bytes=%d", i, it.ChunkIndex, len(it.Body))
+		}
+		e.Pool.ReleaseStream(it.Reserved + it.Charge)
+	}
+	if e.Pool.Used() != 0 || e.Pool.StreamUsed() != 0 {
+		t.Fatal("stream charges not returned")
 	}
 }
 
@@ -276,15 +329,12 @@ func TestAdoptContinuesNumbering(t *testing.T) {
 	old.AfterAuth(rpc(map[string]any{"RequestID": "c1"}))
 	old.Response(rpc(map[string]any{"RequestID": "c1", "SourceFormat": "codex", "Model": "m", "Body": []byte("{}"), "StatusCode": 200}))
 	carried := old.OpenRequests()
-	if len(carried) != 1 || carried[0].NextInputSeq != 1 || carried[0].NextOrdinal != 1 || carried[0].NextResponse != 1 || !carried[0].BeforeAuthSeen {
+	if len(carried) != 1 || carried[0].NextInputSeq != 1 || carried[0].NextOrdinal != 1 || carried[0].NextResponse != 1 || !carried[0].BeforeAuth {
 		t.Fatalf("carried = %+v", carried)
 	}
 	e := running(t, "metadata")
 	if n := e.Adopt(carried); n != 1 {
 		t.Fatalf("adopted %d", n)
-	}
-	for len(e.Control) > 0 {
-		<-e.Control
 	}
 	e.BeforeAuth(rpc(map[string]any{"RequestID": "c1", "SourceFormat": "codex", "Body": []byte("{}")}))
 	e.AfterAuth(rpc(map[string]any{"RequestID": "c1"}))
@@ -307,5 +357,16 @@ func TestAdoptContinuesNumbering(t *testing.T) {
 	e.Adopt(carried) // lower counters never move numbering back
 	if got := e.OpenRequests(); len(got) != 1 || got[0].NextInputSeq != 2 || got[0].NextOrdinal != 2 || got[0].NextResponse != 2 {
 		t.Fatalf("after a second adopt = %+v", got)
+	}
+}
+
+func TestLastHookAtMonotonicAcrossOverlappingCalls(t *testing.T) {
+	s := NewStats()
+	now := time.Unix(1750000000, 0)
+	s.Call(HookBeforeAuth, now.Add(time.Second), time.Microsecond)
+	s.Call(HookBeforeAuth, now, 1024*time.Microsecond)
+	got := s.Hooks()
+	if !got.LastHookAt["before_auth"].Equal(now.Add(time.Second)) || got.Calls["before_auth"] != 2 || got.P99us["before_auth"] <= got.P50us["before_auth"] {
+		t.Fatalf("last=%v calls=%d p50=%d p99=%d", got.LastHookAt["before_auth"], got.Calls["before_auth"], got.P50us["before_auth"], got.P99us["before_auth"])
 	}
 }

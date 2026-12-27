@@ -6,7 +6,6 @@ generateContent, and the xAI media routes. The case comes from the requested mod
 body, or the Gemini path). Every response is synthetic and carries the run's canaries and
 ordinary markers. The mock records request paths, header names and body sizes only.
 """
-import base64
 import hashlib
 import json
 import socket
@@ -90,7 +89,7 @@ def make_handler(state):
             self.wfile.write(raw)
             self.wfile.flush()
 
-        def stream(self, frames, delay=0.004, broken=False, first_delay=0.0, hold=None, between=None):
+        def stream(self, frames, delay=0.004, first_delay=0.0, hold=None, between=None):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
@@ -111,8 +110,6 @@ def make_handler(state):
                         time.sleep(between[1])
                     if delay:
                         time.sleep(delay)
-                if broken:
-                    self.connection.shutdown(socket.SHUT_RDWR)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
@@ -365,7 +362,3 @@ def start(canaries):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return state, server, thread
-
-
-def b64(data):
-    return base64.b64encode(data).decode()

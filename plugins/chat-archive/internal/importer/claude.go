@@ -318,11 +318,7 @@ func (b *builder) journalRecord(f fileRef, top map[string]json.RawMessage) (*bui
 	}
 	rec.Frame = frame
 	key := func(seg func(string) string, sha string) string {
-		ag := agent
-		if ag != "" {
-			ag = seg(ag)
-		}
-		return wire.JournalKey(seg(f.RunID), ag, seg(typ), sha)
+		return wire.JournalKey(seg(f.RunID), seg(agent), seg(typ), sha)
 	}
 	return b.finishRecord(rec, a, key, createdAt(ts, f))
 }

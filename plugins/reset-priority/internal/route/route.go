@@ -134,11 +134,24 @@ type Decision struct {
 	Reason Reason
 }
 
+// Each publication has its own diagnostic slots, separate from the immutable
+// routing data. A slot always belongs to one organization, so a concurrent
+// timestamp update can only describe another pick for that same organization.
+type publishedTable struct {
+	*Table
+	destinations []destination
+}
+
+type destination struct {
+	org string
+	at  atomic.Int64
+}
+
 // Router holds the published table, the exploration history and the
-// counters. Every field but explore is an atomic, so Pick, Publish and Status
-// never wait on one another except for explore's leaf mutex.
+// counters. Pick, Publish and Status never wait on one another except for
+// explore's leaf mutex.
 type Router struct {
-	table                          atomic.Pointer[Table]
+	table                          atomic.Pointer[publishedTable]
 	enabled, declared, buildFailed atomic.Bool
 	// active is what the last Publish computed, so it can report an edge.
 	active atomic.Bool
@@ -148,11 +161,13 @@ type Router struct {
 	// and every decline.
 	decisions [reasonCount]atomic.Uint64
 
-	lastPickAt, lastRoutedAt atomic.Int64 // unix nanoseconds, 0 before the first
-	lastDecision             atomic.Uint32
-	// lastRoutedOrg points at an account ID inside an immutable Table, and is
-	// nil when the last answer with an ID had no organization.
-	lastRoutedOrg atomic.Pointer[string]
+	// Publish the reason or destination only after recording its timestamp.
+	// Keeping a separate time per value makes each pair coherent without
+	// allocating a record or waiting for a lock on every pick.
+	lastPickAt   [reasonCount]atomic.Int64
+	lastDecision atomic.Uint32
+	lastRouted   atomic.Pointer[destination]
+	unmapped     destination
 
 	explore explore
 
@@ -184,12 +199,19 @@ func (r *Router) SetDeclared(on bool) { r.declared.Store(on) }
 // stores nil: it never touches the exploration history, so it is safe on
 // every stop path.
 func (r *Router) Publish(t *Table, now time.Time) (wasActive, isActive bool) {
-	r.table.Store(t)
+	var published *publishedTable
+	if t != nil {
+		published = &publishedTable{Table: t, destinations: make([]destination, len(t.Orgs))}
+		for i := range t.Orgs {
+			published.destinations[i].org = t.Orgs[i].ID
+		}
+	}
+	r.table.Store(published)
 	r.buildFailed.Store(false)
 	if t != nil {
 		r.evaluate(t, now)
 	}
-	isActive = r.enabled.Load() && t != nil && t.routes(now)
+	isActive = r.enabled.Load() && published.reasonAt(now) == ReasonNone
 	return r.active.Swap(isActive), isActive
 }
 
@@ -205,8 +227,8 @@ func (r *Router) BuildFailed(now time.Time) {
 // outcome is one decision with what Pick records beside it.
 type outcome struct {
 	d Decision
-	// org is the chosen key's account ID inside the table, nil without one.
-	org *string
+	// destination records the chosen key's organization, nil without one.
+	destination *destination
 	// demoted is true when ranking the previous attempt's organization last
 	// changed the answer.
 	demoted bool
@@ -243,14 +265,19 @@ func (r *Router) Pick(raw []byte, now time.Time) (d Decision) {
 // recover, so it must not be able to panic: atomics and a guarded index only.
 func (r *Router) count(o outcome, now time.Time) {
 	r.picks.Add(1)
+	at := now.UnixNano()
 	if o.d.Reason < reasonCount {
 		r.decisions[o.d.Reason].Add(1)
+		r.lastPickAt[o.d.Reason].Store(at)
+		r.lastDecision.Store(uint32(o.d.Reason))
 	}
-	r.lastPickAt.Store(now.UnixNano())
-	r.lastDecision.Store(uint32(o.d.Reason))
 	if o.d.AuthID != "" {
-		r.lastRoutedAt.Store(now.UnixNano())
-		r.lastRoutedOrg.Store(o.org)
+		dest := o.destination
+		if dest == nil {
+			dest = &r.unmapped
+		}
+		dest.at.Store(at)
+		r.lastRouted.Store(dest)
 	}
 	if o.demoted {
 		r.demoted.Add(1)
@@ -267,23 +294,10 @@ func (r *Router) decide(raw []byte, now time.Time) outcome {
 		return declined(ReasonDisabled)
 	}
 	t := r.table.Load()
-	switch {
-	case t == nil:
-		return declined(ReasonNoTable)
-	case t.Reason != ReasonNone:
-		return declined(t.Reason)
-	// A stopped router loop (quiesce, disable, a wedged build) stops
-	// publishing, so its last table ages out here.
-	case now.Sub(t.BuiltAt) > MaxTableAge:
-		return declined(ReasonTableStale)
-	case now.Sub(t.MeterFlushedAt) > MaxMeterAge:
-		return declined(ReasonMeterStale)
-	// 5a. From valid_until on, the state's ranking may be last cycle's: a
-	// refill has come, or a reading has gone out of use. Until the next build
-	// reads Quota Cache's new state, the attempt goes back to CPA.
-	case t.ValidUntil != nil && !now.Before(*t.ValidUntil):
-		return declined(ReasonCreditsStale)
-	case bytes.Contains(raw, oauthCandidate):
+	if reason := t.reasonAt(now); reason != ReasonNone {
+		return declined(reason)
+	}
+	if bytes.Contains(raw, oauthCandidate) {
 		return declined(ReasonOutOfScope)
 	}
 	var w pickWire
@@ -295,7 +309,7 @@ func (r *Router) decide(raw []byte, now time.Time) outcome {
 
 // choose is Pick's steps 8 to 11 over a decoded request. It allocates
 // nothing, except for a claim on an ID exploration has never seen.
-func (r *Router) choose(t *Table, w *pickWire, now time.Time) outcome {
+func (r *Router) choose(t *publishedTable, w *pickWire, now time.Time) outcome {
 	// 8a. A selected_auth_id names the previous attempt of this round, which
 	// failed, or there would be no second pick. Most such failures are
 	// organization-wide (low credit, a rate limit), while CPA's tried set and
@@ -354,9 +368,9 @@ func (r *Router) choose(t *Table, w *pickWire, now time.Time) outcome {
 	if best >= 0 {
 		c := &w.Candidates[best]
 		return outcome{
-			d:       Decision{AuthID: c.ID, Reason: ReasonRouted},
-			org:     &t.Orgs[t.keys[c.ID].org].ID,
-			demoted: best != plain,
+			d:           Decision{AuthID: c.ID, Reason: ReasonRouted},
+			destination: &t.destinations[t.keys[c.ID].org],
+			demoted:     best != plain,
 		}
 	}
 
@@ -373,7 +387,7 @@ func (r *Router) choose(t *Table, w *pickWire, now time.Time) outcome {
 // tryExplore tries the exploration claims in order: unmapped candidates, then
 // failing ones, both in the order received, then a key of each organization
 // to re-check, soonest refill first. The first claim that succeeds answers.
-func (r *Router) tryExplore(t *Table, w *pickWire, now time.Time, unmapped, failing bool) (outcome, bool) {
+func (r *Router) tryExplore(t *publishedTable, w *pickWire, now time.Time, unmapped, failing bool) (outcome, bool) {
 	if unmapped {
 		for i := range w.Candidates {
 			c := &w.Candidates[i]
@@ -386,7 +400,7 @@ func (r *Router) tryExplore(t *Table, w *pickWire, now time.Time, unmapped, fail
 		for i := range w.Candidates {
 			c := &w.Candidates[i]
 			if k, ok := t.keys[c.ID]; ok && k.class == classFailing && r.claim(c.ID, kindFailing, c.Attributes.ConfigIndex, now) {
-				return outcome{d: Decision{AuthID: c.ID, Reason: ReasonExplored}, org: &t.Orgs[k.org].ID}, true
+				return outcome{d: Decision{AuthID: c.ID, Reason: ReasonExplored}, destination: &t.destinations[k.org]}, true
 			}
 		}
 	}
@@ -411,7 +425,7 @@ func (r *Router) tryExplore(t *Table, w *pickWire, now time.Time, unmapped, fail
 				continue
 			}
 			if r.claim(c.ID, kindRecheck, c.Attributes.ConfigIndex, now) {
-				return outcome{d: Decision{AuthID: c.ID, Reason: ReasonRechecked}, org: &t.Orgs[org].ID}, true
+				return outcome{d: Decision{AuthID: c.ID, Reason: ReasonRechecked}, destination: &t.destinations[org]}, true
 			}
 		}
 	}

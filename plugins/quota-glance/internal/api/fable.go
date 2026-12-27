@@ -82,7 +82,7 @@ func (a *API) observeFable(doc *aggregate.Document) {
 		}
 		r := reset.reading
 		if r.WeeklyAfterPercent == nil && !doc.Stale && c.LastObservedEpoch >= r.ConfirmedAtEpoch &&
-			fableCount(c) == reset.remaining {
+			matchesFableCount(c, reset.remaining) {
 			weekly := readingFor(doc, c, "weekly")
 			if weekly != nil && weekly.ResetAtEpoch != nil && *weekly.ResetAtEpoch == r.WeeklyResetAtEpoch {
 				left := weekly.RemainingFraction * 100
@@ -99,15 +99,20 @@ func (a *API) observeFable(doc *aggregate.Document) {
 	}
 }
 
-func fableCount(c aggregate.Credential) int {
-	if c.ResetCredits != nil {
-		for _, k := range c.ResetCredits.Kinds {
+func matchesFableCount(c aggregate.Credential, want int) bool {
+	if credits := c.ResetCredits; credits != nil {
+		// Older snapshots report only a total. They cannot establish that
+		// the last Fable grant is gone while another kind remains.
+		if credits.AvailableCount > 0 && len(credits.Kinds) == 0 {
+			return false
+		}
+		for _, k := range credits.Kinds {
 			if k.Kind == "fable" {
-				return k.AvailableCount
+				return k.AvailableCount == want
 			}
 		}
 	}
-	return 0
+	return want == 0
 }
 
 func readingFor(doc *aggregate.Document, c aggregate.Credential, key string) *aggregate.RowEntry {

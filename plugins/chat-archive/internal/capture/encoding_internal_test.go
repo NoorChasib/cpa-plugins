@@ -4,10 +4,17 @@ package capture
 // counters by reason. Every value is synthetic.
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/canon"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
 )
 
@@ -48,17 +55,19 @@ func TestKeyframeReasons(t *testing.T) {
 	if d := p.Choose(key, append(ids, idsN("e", 2)...), "", "", 1); d.Keyframe != KeyframeDropped || d.Base != nil {
 		t.Fatalf("drop since the base: %+v", d)
 	}
-	// The interval keyframe comes when the conversation's begin count (6 by now: 1 from Committed, then
-	// one per Choose after it) reaches a multiple of prefixKeyframe.
-	n := 0
-	for {
-		n++
+	// The first committed begin counts as one. The next two interval
+	// keyframes follow 32 and 64 further choices, with deltas in between.
+	p = NewPrefixMap()
+	p.Committed(key, "ex/interval/begin/0", ids, 0)
+	p.Acked("ex/interval/begin/0")
+	for begin := 2; begin <= 65; begin++ {
 		d := p.Choose(key, append(ids, idsN("f", 2)...), "", "", 0)
-		if d.Keyframe == KeyframeInterval {
-			break
-		}
-		if d.Keyframe != "" || n > prefixKeyframe {
-			t.Fatalf("begin %d: %+v", n, d)
+		if begin == 33 || begin == 65 {
+			if d.Keyframe != KeyframeInterval || d.Base != nil {
+				t.Fatalf("missing interval keyframe at begin %d", begin)
+			}
+		} else if d.Keyframe != "" || d.Base == nil || d.Base.Key != "ex/interval/begin/0" {
+			t.Fatalf("expected ordinary delta at begin %d", begin)
 		}
 	}
 }
@@ -102,4 +111,63 @@ func TestBeginEncodingCounted(t *testing.T) {
 		t.Fatalf("begin after a drop has a base")
 	}
 	want("after a drop", 1, 1, 1)
+}
+
+// The archive classifies pieces on the transmitted suffix, before it
+// expands a delta. A new text hash must still carry its message role.
+func TestDeltaRetainsMessageForChangedText(t *testing.T) {
+	for _, tc := range []struct {
+		role, text string
+		want       canon.Role
+	}{
+		{"developer", "new instruction", canon.RoleSystem},
+		{"system", "revised system text", canon.RoleSystem},
+		{"user", canon.ReminderPrefix + "updated", canon.RoleReminder},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			rt, _ := queueRuntime(t, 1)
+			build := func(id, text string) (outbox.NewEnvelope, *beginCommit, *canon.Split) {
+				t.Helper()
+				data := []byte(fmt.Sprintf(`{"messages":[{"role":"user","content":"earlier"},{"role":%q,"content":%q}]}`, tc.role, text))
+				b := &hooks.Begin{Req: protocol.BeforeAuth{RequestID: id, SourceFormat: "openai", Body: data, Headers: http.Header{"Session-Id": {"synthetic"}}}, ObservedAt: time.Unix(1, 0)}
+				sr, err := rt.split(t.Context(), canon.Input{Format: canon.FormatOpenAIChat, Body: data}, 1<<20, false)
+				if err != nil || sr.sp == nil {
+					t.Fatalf("split: %s, %v", sr.dropped, err)
+				}
+				env, c, err := rt.buildBegin(b, sr, nil, wire.ArchiveHints{})
+				if err != nil || c == nil {
+					t.Fatalf("build: %v", err)
+				}
+				return env, c, sr.sp
+			}
+			_, base, _ := build("first", "old text")
+			rt.beginCommitted(base)(true)
+			rt.prefix.Acked(base.key)
+			env, c, sp := build("second", tc.text)
+			var delta wire.ExchangeBegin
+			if err := json.Unmarshal(env.Body, &delta); err != nil {
+				t.Fatal(err)
+			}
+			if delta.Body.Base == nil || delta.Body.Base.Key != base.key {
+				t.Fatal("did not exercise an acknowledged delta")
+			}
+			if len(sp.Items) != 4 || sp.Items[3].P == nil {
+				t.Fatal("expected two framed messages")
+			}
+			hash := *sp.Items[3].P
+			head := func(h wire.Hash) ([]byte, bool) { return []byte(tc.text), h == hash }
+			full := delta
+			full.Body = sp.Body()
+			for name, body := range map[string][]byte{"full": rawJSON(full), "delta": env.Body} {
+				roles, err := canon.PieceRoles(wire.KindExchangeBegin, body, nil, head)
+				if err != nil || roles[hash] != tc.want {
+					t.Errorf("%s role=%q err=%v, want %q", name, roles[hash], err, tc.want)
+				}
+			}
+			got := append(slices.Clone(base.ids[:delta.Body.Base.Kept]), canon.ItemIDs(delta.Body.Items)...)
+			if !slices.Equal(got, c.ids) || delta.Body.ListSHA != canon.ListSHA(got) || !slices.Contains(env.Refs, hash) {
+				t.Fatal("delta expansion or refs changed")
+			}
+		})
+	}
 }

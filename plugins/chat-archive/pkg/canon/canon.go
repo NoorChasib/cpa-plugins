@@ -54,10 +54,12 @@ const (
 // Size thresholds of the split.
 const (
 	// MinAttachment: inline base64 and data URLs decoding to at least this many bytes become
-	// attachments; smaller payloads stay inline in the frame.
+	// attachments. Smaller payloads stay inline unless masking changes their
+	// text, including valid UTF-8 runs of a declared text type.
 	MinAttachment = 1 << 10
-	// MaxGunzip caps the decompressed size of a gzip body (non-JSON bodies); Options.MaxDecoded can
-	// lower it.
+	// MaxGunzip is the default per-layer decoded byte limit for every coding,
+	// before JSON parsing. See Options.MaxDecoded for positive overrides,
+	// the combined limit and the Brotli window bound.
 	MaxGunzip = 256 << 20
 )
 
@@ -139,7 +141,7 @@ func CanonicalizeMaskedContext(ctx context.Context, raw []byte, m *mask.Masker, 
 	if maxNodes <= 0 {
 		maxNodes = -1
 	}
-	n, p, err := parseBudget(raw, maxNodes)
+	n, p, err := parseBudget(ctx, raw, maxNodes)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -159,6 +161,9 @@ func CanonicalizeMaskedContext(ctx context.Context, raw []byte, m *mask.Masker, 
 	e.value(n)
 	if maskErr != nil {
 		return nil, nil, nil, maskErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
 	}
 	return e.buf, hits, parseFlags(p, e.dup), nil
 }

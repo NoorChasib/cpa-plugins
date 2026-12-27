@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"regexp"
@@ -56,7 +57,6 @@ type Config struct {
 	QuotaCachePath string
 
 	Enabled                    bool
-	Priority                   int
 	Providers                  []string
 	ScanInterval               time.Duration
 	StartupGrace               time.Duration
@@ -205,37 +205,33 @@ func Parse(data []byte) (Config, error) {
 	if raw.Enabled != nil {
 		cfg.Enabled = *raw.Enabled
 	}
-	cfg.Priority = raw.Priority
 	if len(raw.Providers) > 0 {
 		cfg.Providers = raw.Providers
 	}
-	var err error
-	if cfg.ScanInterval, err = parseDuration(raw.ScanInterval, cfg.ScanInterval, "scan-interval"); err != nil {
-		return Config{}, err
+	// Keep the parser's first-error order stable when multiple settings
+	// are malformed. An omitted duration keeps its individual default.
+	durations := []struct {
+		key, raw string
+		dst      *time.Duration
+	}{
+		{"scan-interval", raw.ScanInterval, &cfg.ScanInterval},
+		{"startup-grace", raw.StartupGrace, &cfg.StartupGrace},
+		{"transient-confirm-after", raw.TransientConfirmAfter, &cfg.TransientConfirmAfter},
+		{"unauthorized-confirm-after", raw.UnauthorizedConfirmAfter, &cfg.UnauthorizedConfirmAfter},
+		{"usage-recheck-delay", raw.UsageRecheckDelay, &cfg.UsageRecheckDelay},
+		{"reminder-interval", raw.ReminderInterval, &cfg.ReminderInterval},
+		{"notification-coalesce-window", raw.NotificationCoalesceWindow, &cfg.NotificationCoalesceWindow},
+		{"removed-state-retention", raw.RemovedStateRetention, &cfg.RemovedStateRetention},
+		{"pushover-http-timeout", raw.HTTPTimeout, &cfg.HTTPTimeout},
+		{"quota-poll-interval", raw.QuotaPollInterval, &cfg.QuotaPollInterval},
+		{"quota-http-timeout", raw.QuotaHTTPTimeout, &cfg.QuotaHTTPTimeout},
 	}
-	if cfg.StartupGrace, err = parseDuration(raw.StartupGrace, cfg.StartupGrace, "startup-grace"); err != nil {
-		return Config{}, err
-	}
-	if cfg.TransientConfirmAfter, err = parseDuration(raw.TransientConfirmAfter, cfg.TransientConfirmAfter, "transient-confirm-after"); err != nil {
-		return Config{}, err
-	}
-	if cfg.UnauthorizedConfirmAfter, err = parseDuration(raw.UnauthorizedConfirmAfter, cfg.UnauthorizedConfirmAfter, "unauthorized-confirm-after"); err != nil {
-		return Config{}, err
-	}
-	if cfg.UsageRecheckDelay, err = parseDuration(raw.UsageRecheckDelay, cfg.UsageRecheckDelay, "usage-recheck-delay"); err != nil {
-		return Config{}, err
-	}
-	if cfg.ReminderInterval, err = parseDuration(raw.ReminderInterval, cfg.ReminderInterval, "reminder-interval"); err != nil {
-		return Config{}, err
-	}
-	if cfg.NotificationCoalesceWindow, err = parseDuration(raw.NotificationCoalesceWindow, cfg.NotificationCoalesceWindow, "notification-coalesce-window"); err != nil {
-		return Config{}, err
-	}
-	if cfg.RemovedStateRetention, err = parseDuration(raw.RemovedStateRetention, cfg.RemovedStateRetention, "removed-state-retention"); err != nil {
-		return Config{}, err
-	}
-	if cfg.HTTPTimeout, err = parseDuration(raw.HTTPTimeout, cfg.HTTPTimeout, "pushover-http-timeout"); err != nil {
-		return Config{}, err
+	for _, field := range durations {
+		value, err := parseDuration(field.raw, *field.dst, field.key)
+		if err != nil {
+			return Config{}, err
+		}
+		*field.dst = value
 	}
 	if raw.NotifyRecovery != nil {
 		cfg.NotifyRecovery = *raw.NotifyRecovery
@@ -269,12 +265,6 @@ func Parse(data []byte) (Config, error) {
 	if raw.QuotaAlerts != nil {
 		cfg.QuotaAlerts = *raw.QuotaAlerts
 	}
-	if cfg.QuotaPollInterval, err = parseDuration(raw.QuotaPollInterval, cfg.QuotaPollInterval, "quota-poll-interval"); err != nil {
-		return Config{}, err
-	}
-	if cfg.QuotaHTTPTimeout, err = parseDuration(raw.QuotaHTTPTimeout, cfg.QuotaHTTPTimeout, "quota-http-timeout"); err != nil {
-		return Config{}, err
-	}
 	if raw.QuotaWarningPercent != nil {
 		cfg.QuotaWarningPercent = *raw.QuotaWarningPercent
 	}
@@ -301,7 +291,7 @@ func (c *Config) Validate() error {
 		if provider == "" {
 			return errors.New("providers must not contain an empty value")
 		}
-		if !SupportedProvider(provider) {
+		if !slices.Contains(SupportedProviders, provider) {
 			return fmt.Errorf("unsupported provider %q", provider)
 		}
 		seen[provider] = struct{}{}
@@ -340,13 +330,13 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("quota-poll-interval must be at least %s", MinQuotaPollInterval)
 	}
 	if c.QuotaHTTPTimeout <= 0 || c.QuotaHTTPTimeout > time.Minute {
-		return errors.New("quota-http-timeout must be between 1s and 1m")
+		return errors.New("quota-http-timeout must be greater than 0 and at most 1m")
 	}
-	if c.QuotaWarningPercent <= 0 || c.QuotaWarningPercent > 100 {
-		return errors.New("quota-warning-percent must be between 1 and 100")
+	if math.IsNaN(c.QuotaWarningPercent) || c.QuotaWarningPercent <= 0 || c.QuotaWarningPercent > 100 {
+		return errors.New("quota-warning-percent must be greater than 0 and at most 100")
 	}
-	if c.QuotaExhaustedPercent <= 0 || c.QuotaExhaustedPercent > 100 {
-		return errors.New("quota-exhausted-percent must be between 1 and 100")
+	if math.IsNaN(c.QuotaExhaustedPercent) || c.QuotaExhaustedPercent <= 0 || c.QuotaExhaustedPercent > 100 {
+		return errors.New("quota-exhausted-percent must be greater than 0 and at most 100")
 	}
 	if c.QuotaWarningPercent >= c.QuotaExhaustedPercent {
 		return errors.New("quota-warning-percent must be lower than quota-exhausted-percent")
@@ -420,11 +410,6 @@ func (c Config) FormatDisplayTime(value time.Time, fallback string) string {
 // SupportedProviders lists the CPA OAuth provider IDs this plugin can monitor.
 // "xai" is CPA's provider ID for Grok Build OAuth accounts.
 var SupportedProviders = []string{"claude", "codex", "xai"}
-
-// SupportedProvider reports whether a normalized provider ID is monitorable.
-func SupportedProvider(provider string) bool {
-	return slices.Contains(SupportedProviders, strings.ToLower(strings.TrimSpace(provider)))
-}
 
 func (c Config) ProviderEnabled(provider string) bool {
 	return slices.Contains(c.Providers, strings.ToLower(strings.TrimSpace(provider)))

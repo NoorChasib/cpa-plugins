@@ -68,7 +68,7 @@ func checkNoCanary(t *testing.T, r *Router, canary string) {
 	}
 	printed := []string{string(status), fmt.Sprintf("%+v %#v", r, r)}
 	if table := r.table.Load(); table != nil {
-		printed = append(printed, fmt.Sprintf("%+v %#v", table, table))
+		printed = append(printed, fmt.Sprintf("%+v %#v %+v", table.Table, table.Table, table.destinations))
 	}
 	r.explore.mu.Lock()
 	for id, e := range r.explore.m {
@@ -165,6 +165,60 @@ func TestPickNeverMaterializesHeaders(t *testing.T) {
 	}
 	if typ := metadata.Type.Field(0).Type; typ != reflect.TypeOf(configID("")) {
 		t.Errorf("SelectedAuthID is %v; want configID", typ)
+	}
+}
+
+// Each writer has its own instant and answer. Independent atomic counters
+// can be race-free and still leave one writer's time beside another's answer.
+func TestConcurrentStatusKeepsAnswerPairs(t *testing.T) {
+	f := worked(t)
+	r := routing(t, f.input())
+	a, b, c := f.Now.Add(time.Nanosecond), f.Now.Add(2*time.Nanosecond), f.Now.Add(3*time.Nanosecond)
+	inputs := []struct {
+		raw []byte
+		at  time.Time
+	}{
+		{request(t, "", "0b"), a},
+		{request(t, "", "0d"), b},
+		{[]byte("{"), c},
+	}
+	for _, in := range inputs {
+		r.Pick(in.raw, in.at)
+	}
+	check := func() {
+		t.Helper()
+		s := r.Status(f.Now)
+		if s.LastPickAt == nil || s.LastRoutedAt == nil {
+			t.Fatal("missing decision timestamps")
+		}
+		if !((s.LastPickAt.Equal(a) || s.LastPickAt.Equal(b)) && s.LastDecision == "routed" ||
+			s.LastPickAt.Equal(c) && s.LastDecision == "invalid_request") {
+			t.Fatalf("mixed pick: %v %q", s.LastPickAt, s.LastDecision)
+		}
+		if !(s.LastRoutedAt.Equal(a) && s.LastRoutedOrg == "org-bbbbbbbbbbbb" ||
+			s.LastRoutedAt.Equal(b) && s.LastRoutedOrg == "org-dddddddddddd") {
+			t.Fatalf("mixed route: %v %q", s.LastRoutedAt, s.LastRoutedOrg)
+		}
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, in := range inputs {
+		wg.Go(func() {
+			<-start
+			for range 2000 {
+				r.Pick(in.raw, in.at)
+			}
+		})
+	}
+	close(start)
+	t.Cleanup(wg.Wait)
+	for range 1000 {
+		check()
+	}
+	wg.Wait()
+	check()
+	if n := r.Status(f.Now).Counters.Picks; n != uint64(len(inputs)*2001) {
+		t.Fatalf("counted %d picks, want %d", n, len(inputs)*2001)
 	}
 }
 
@@ -286,6 +340,9 @@ func TestRouteImportsAndClock(t *testing.T) {
 			if !allowed[path] {
 				t.Errorf("%s imports %s, which the router may not use", name, path)
 			}
+			if path == "time" && spec.Name != nil {
+				t.Errorf("%s aliases time as %q, hiding clock reads", name, spec.Name.Name)
+			}
 		}
 		ast.Inspect(file, func(node ast.Node) bool {
 			selector, ok := node.(*ast.SelectorExpr)
@@ -296,7 +353,7 @@ func TestRouteImportsAndClock(t *testing.T) {
 			if !ok {
 				return true
 			}
-			if pkg.Name == "time" && (selector.Sel.Name == "Now" || selector.Sel.Name == "Since") {
+			if pkg.Name == "time" && (selector.Sel.Name == "Now" || selector.Sel.Name == "Since" || selector.Sel.Name == "Until") {
 				t.Errorf("%s uses time.%s; the clock must be an argument", fset.Position(selector.Pos()), selector.Sel.Name)
 			}
 			if pkg.Name == "os" {

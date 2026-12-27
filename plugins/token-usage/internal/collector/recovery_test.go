@@ -89,7 +89,7 @@ func TestPermanentWriteFaultCannotBeClearedByHealthyDiagnostics(t *testing.T) {
 }
 
 func TestWorkerMaintenanceFaultSurvivesManySuccessfulSaves(t *testing.T) {
-	var attempts, saves atomic.Int32
+	var saves atomic.Int32
 	var broken atomic.Bool
 	broken.Store(true)
 	f := &fakeStore{
@@ -98,7 +98,6 @@ func TestWorkerMaintenanceFaultSurvivesManySuccessfulSaves(t *testing.T) {
 			if !ok || time.Until(deadline) > cleanupTimeout {
 				t.Error("maintenance lacks its bounded deadline")
 			}
-			attempts.Add(1)
 			if broken.Load() {
 				return false, store.ErrUnavailable
 			}
@@ -113,7 +112,7 @@ func TestWorkerMaintenanceFaultSurvivesManySuccessfulSaves(t *testing.T) {
 	cfg.MaintenanceInterval = 10 * time.Millisecond
 	c := start(cfg, f, store.Initial{Committed: "0"}, "test", func() time.Time { return clock })
 	defer c.Stop()
-	eventually(t, func() bool { return attempts.Load() >= 12 && saves.Load() >= 12 })
+	eventually(t, func() bool { return c.counts.storageErrors.Load() >= 12 && saves.Load() >= 12 })
 	if s := c.Snapshot(); s["state"] != "degraded" || s["degraded"] != true || s["reason"] != "maintenance_unavailable" {
 		t.Fatalf("healthy stat/save masked repeated maintenance failures: %v", s)
 	}

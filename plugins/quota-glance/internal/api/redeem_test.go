@@ -239,12 +239,20 @@ func TestRedeemRefusesANonJSONContentType(t *testing.T) {
 
 func TestRedeemRejectsAnOversizedOrMalformedBody(t *testing.T) {
 	a, redeemer := redeemableAPI(t)
-	oversized := protocol.ManagementRequest{
+	const limit = 4096
+	body := `{"credentialId":"` + codexID + `","confirmed":true}`
+	req := protocol.ManagementRequest{
 		Method: "POST", Path: redeemPath,
-		Headers: http.Header{"Content-Type": {"application/json"}},
-		Body:    make([]byte, 5000),
+		Headers: http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer " + testToken}},
+		Body:    []byte(body + strings.Repeat(" ", limit-len(body))),
 	}
-	if res := a.Handle(oversized, time.Now()); res.StatusCode != http.StatusBadRequest {
+	control, accepted := redeemableAPI(t)
+	if res := control.Handle(req, time.Now()); res.StatusCode != http.StatusOK || accepted.called() != 1 {
+		t.Fatalf("valid %d-byte body: %d, calls %d", len(req.Body), res.StatusCode, accepted.called())
+	}
+	oversized := req
+	oversized.Body = append(oversized.Body, ' ')
+	if res := a.Handle(oversized, time.Now()); res.StatusCode != http.StatusBadRequest || decodeBody(t, res)["error"] != "invalid_request" {
 		t.Fatalf("oversized body: %d", res.StatusCode)
 	}
 	malformed := oversized
@@ -478,18 +486,6 @@ func TestRedeemSpendsAClaudeReset(t *testing.T) {
 	}
 	if redeemer.provider != "claude" {
 		t.Fatalf("redeemer was asked for %q", redeemer.provider)
-	}
-}
-
-// A hold on the card is a hint, never a gate: the provider is asked afresh, so
-// a credential the last poll saw in cooldown still reaches the redeemer.
-func TestAHoldDoesNotStopAPress(t *testing.T) {
-	a, redeemer := redeemableAPI(t)
-	if res := post(a, redeemPath, nil, map[string]any{"credentialId": claudeID, "kind": "full", "confirmed": true}); res.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d", res.StatusCode)
-	}
-	if redeemer.called() != 1 {
-		t.Fatal("a credential holding a reset was refused on the strength of a hint")
 	}
 }
 

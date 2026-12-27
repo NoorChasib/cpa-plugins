@@ -1,10 +1,8 @@
 package quota
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -92,7 +90,7 @@ func FetchOpenAICosts(ctx context.Context, doer Doer, key string, projects []str
 		if page != "" {
 			target += "&page=" + url.QueryEscape(page)
 		}
-		response, err := doer.HTTPDo(ctx, protocol.HostHTTPRequest{
+		response, err := readPrimary(ctx, doer, protocol.HostHTTPRequest{
 			Method: "GET",
 			URL:    target,
 			Headers: map[string][]string{
@@ -102,12 +100,6 @@ func FetchOpenAICosts(ctx context.Context, doer Doer, key string, projects []str
 		})
 		if err != nil {
 			return Observation{}, err
-		}
-		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			return Observation{}, HTTPStatusError{StatusCode: response.StatusCode}
-		}
-		if len(response.Body) > maxResponseBytes {
-			return Observation{}, ErrInvalidResponse
 		}
 		if n == 0 {
 			// "" when absent or unreadable: the report then names no
@@ -135,7 +127,13 @@ func FetchOpenAICosts(ctx context.Context, doer Doer, key string, projects []str
 		if !ok {
 			return Observation{}, ErrInvalidResponse
 		}
-		report.Days = append(report.Days, client.OpenAICostDay{StartingAt: time.Unix(at, 0).UTC(), USD: usd})
+		// Reject dates outside JSON's four-digit year before a successful
+		// poll can install a report the snapshot writer cannot encode.
+		day := time.Unix(at, 0).UTC()
+		if year := day.Year(); year < 0 || year > 9999 {
+			return Observation{}, ErrInvalidResponse
+		}
+		report.Days = append(report.Days, client.OpenAICostDay{StartingAt: day, USD: usd})
 	}
 	sort.Slice(report.Days, func(i, j int) bool { return report.Days[i].StartingAt.Before(report.Days[j].StartingAt) })
 	return Observation{
@@ -167,14 +165,8 @@ type openAICostsPage struct {
 // by their start in Unix seconds, and returns the next page's cursor, "" when
 // there is none.
 func readOpenAICostsPage(body []byte, start time.Time, days map[int64]*big.Rat) (string, error) {
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
 	var page openAICostsPage
-	if decoder.Decode(&page) != nil || page.Data == nil {
-		return "", ErrInvalidResponse
-	}
-	var trailing any
-	if decoder.Decode(&trailing) != io.EOF {
+	if json.Unmarshal(body, &page) != nil || page.Data == nil {
 		return "", ErrInvalidResponse
 	}
 	for _, bucket := range *page.Data {
@@ -237,22 +229,8 @@ func exactDecimal(n json.Number) (*big.Rat, bool) {
 // places as it needs and no more: "0", "0.1", "-2.5". False when that is
 // over maxOpenAICostsUSD characters.
 func exactDecimalText(r *big.Rat) (string, bool) {
-	// A sum of decimals has a denominator of twos and fives only, and needs
-	// as many decimal places as the larger count.
-	denominator := new(big.Int).Set(r.Denom())
-	places := 0
-	for _, factor := range []int64{2, 5} {
-		count, divisor, remainder := 0, big.NewInt(factor), new(big.Int)
-		for {
-			quotient, mod := new(big.Int).QuoRem(denominator, divisor, remainder)
-			if mod.Sign() != 0 {
-				break
-			}
-			denominator, count = quotient, count+1
-		}
-		places = max(places, count)
-	}
-	if denominator.Cmp(big.NewInt(1)) != 0 || places > maxOpenAICostsUSD {
+	places, exact := r.FloatPrec()
+	if !exact || places > maxOpenAICostsUSD {
 		return "", false
 	}
 	text := r.FloatString(places)

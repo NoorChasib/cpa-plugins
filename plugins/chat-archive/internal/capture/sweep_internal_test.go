@@ -93,10 +93,21 @@ func TestIdleSweepWritesOpenResponse(t *testing.T) {
 		r.chunk(id, 2, evDone("resp_done"))
 		r.feedAttempts()
 		r.feedStreams()
-		g := r.waitKeys(wire.ExchangeResponseKey(id, 0))
+		r.waitKeys(wire.ExchangeResponseKey(id, 0))
+		r.beginsWritten(id)
+		if r.sq.accs[id] == nil {
+			t.Fatal("no completed accumulator to sweep")
+		}
 		r.sweepIdle()
-		time.Sleep(50 * time.Millisecond) // a second response would be handed off by now
-		g = r.read()
+		if r.sq.accs[id] != nil {
+			t.Fatal("completed accumulator survived sweep")
+		}
+		if rows := r.e.Numbering(); len(rows) != 1 || rows[0].RequestID != id || rows[0].NextResponse != 1 {
+			t.Fatalf("sweep changed response numbering: %+v", rows)
+		}
+		waitWriterPublished(t, r.rt)
+		r.noDuplicates()
+		g := r.read()
 		x := g.resp[wire.ExchangeResponseKey(id, 0)]
 		if len(g.resp) != 1 || x.Truncated || x.TerminalStatus != "completed" || len(r.e.Handoff) != 0 {
 			t.Fatalf("after the sweep: %d responses, response 0 %+v", len(g.resp), x)

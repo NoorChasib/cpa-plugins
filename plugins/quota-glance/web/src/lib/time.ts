@@ -1,15 +1,3 @@
-// The only arithmetic this app performs on the document.
-//
-// Every percentage, level, ordering and phrase arrives precomputed; the one
-// thing a server cannot precompute is how long is left *now*, because "now"
-// keeps moving after the response is cached. So: `epoch - now`, and the
-// formatting needed to print the result.
-//
-// formatDuration deliberately reproduces humanDuration in
-// internal/aggregate/build.go. The server writes "resets in 1h 15m" into
-// aggregate.subtext and this app ticks the matching countdown beside it; if the
-// two rendered the same span differently, one card would contradict itself.
-
 /** Whole seconds from now until an instant. Negative once it has passed. */
 export function secondsUntil(epoch: number, nowSeconds: number): number {
   return epoch - nowSeconds

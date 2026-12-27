@@ -74,6 +74,8 @@ const results = cases.map((c) => {
 	const headers = auth.authHeaders({ "X-Extra": "kept" });
 	return {
 		name: c.name,
+		statusPath: auth.managementPath("/status/html"),
+		refreshPath: auth.managementPath("/refresh"),
 		key: key,
 		authorization: Object.prototype.hasOwnProperty.call(headers, "Authorization") ? headers.Authorization : null,
 		extra: headers["X-Extra"],
@@ -90,10 +92,13 @@ type browserAuthCase struct {
 	UserAgent string            `json:"userAgent"`
 	Storage   map[string]string `json:"storage"`
 	want      string
+	prefix    string
 }
 
 type browserAuthResult struct {
 	Name          string            `json:"name"`
+	StatusPath    string            `json:"statusPath"`
+	RefreshPath   string            `json:"refreshPath"`
 	Key           *string           `json:"key"`
 	Authorization *string           `json:"authorization"`
 	Extra         string            `json:"extra"`
@@ -135,6 +140,7 @@ func TestBrowserAuthScriptRecoversConsoleSessions(t *testing.T) {
 	}
 
 	const pathname = "/v0/resource/plugins/reset-priority/status"
+	const management = "/v0/management/plugins/reset-priority"
 	v2Body := strings.TrimPrefix(consoleSessionV2, "enc::v2::")
 	cases := []browserAuthCase{
 		{Name: "v2 remembered session", Host: consoleTestHost, UserAgent: consoleTestUserAgent,
@@ -157,9 +163,14 @@ func TestBrowserAuthScriptRecoversConsoleSessions(t *testing.T) {
 			Storage: map[string]string{"cli-proxy-auth": "enc::v3::" + v2Body}},
 		{Name: "no console storage", Host: consoleTestHost, UserAgent: consoleTestUserAgent,
 			Storage: map[string]string{}},
+		{Name: "management page", Pathname: management + "/status/html"},
+		{Name: "prefixed resource", Pathname: "/proxy/cpa" + pathname, prefix: "/proxy/cpa"},
+		{Name: "prefixed management page", Pathname: "/proxy/cpa" + management + "/status/html/", prefix: "/proxy/cpa"},
 	}
 	for i := range cases {
-		cases[i].Pathname = pathname
+		if cases[i].Pathname == "" {
+			cases[i].Pathname = pathname
+		}
 	}
 
 	results := runBrowserAuthScript(t, node, "resetPriorityAuth", cases)
@@ -170,6 +181,9 @@ func TestBrowserAuthScriptRecoversConsoleSessions(t *testing.T) {
 		got := results[i]
 		if got.Name != tc.Name {
 			t.Fatalf("result %d is %q, want %q", i, got.Name, tc.Name)
+		}
+		if got.StatusPath != tc.prefix+management+"/status/html" || got.RefreshPath != tc.prefix+management+"/refresh" {
+			t.Errorf("managementPath from %q returned %q and %q", tc.Pathname, got.StatusPath, got.RefreshPath)
 		}
 		if derefJSString(got.Key) != tc.want || (tc.want == "" && got.Key != nil) {
 			t.Errorf("%s: managementKey() = %v, want %q", tc.Name, describeJSString(got.Key), tc.want)

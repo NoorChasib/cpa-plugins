@@ -112,6 +112,20 @@ func TestAppendRefreshRequestWritesTheDocumentedFile(t *testing.T) {
 	}
 }
 
+func TestAppendRefreshRequestPrunesBelowCapacity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snapshot.refresh.json")
+	old := refreshRequest(refreshID16(1), refreshNow.Add(-10*time.Minute-time.Second))
+	boundary := refreshRequest(refreshID16(2), refreshNow.Add(-10*time.Minute))
+	writeRefresh(t, path, map[string]any{"schema": 1, "requests": []RefreshRequest{old, boundary}})
+	added := refreshRequest(refreshID16(3), refreshNow)
+	if err := AppendRefreshRequest(path, added, refreshNow); err != nil {
+		t.Fatal(err)
+	}
+	if kept := loadRefresh(t, path); len(kept) != 2 || kept[0].ID != boundary.ID || kept[1].ID != added.ID {
+		t.Fatalf("kept %+v", kept)
+	}
+}
+
 // Requests no longer live are dropped, either way, and of the rest the newest
 // seven stay beside the new one, which is always kept, however new the others
 // claim to be. The file stays far under its limit.
@@ -242,6 +256,11 @@ func TestAppendRefreshRequestReplacesAnUnreadableFile(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_ = os.Remove(path)
 			setup()
+			if name == "symlink" {
+				if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+					t.Fatalf("symlink was not created: %v", err)
+				}
+			}
 			if err := AppendRefreshRequest(path, refreshRequest(refreshID16(9), refreshNow), refreshNow); err != nil {
 				t.Fatal(err)
 			}

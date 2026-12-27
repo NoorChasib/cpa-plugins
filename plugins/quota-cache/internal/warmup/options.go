@@ -51,6 +51,7 @@ func Defaults() Options {
 }
 
 var modelName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
+var clockTime = regexp.MustCompile(`^[0-9]{2}:[0-9]{2}$`)
 var authIndex = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
 func (o Options) Validate() (Options, error) {
@@ -71,12 +72,12 @@ func (o Options) Validate() (Options, error) {
 		if end && value == "24:00" {
 			return 1440, true
 		}
-		if len(value) != 5 || value[2] != ':' {
+		if !clockTime.MatchString(value) {
 			return 0, false
 		}
-		h, e1 := strconv.Atoi(value[:2])
-		m, e2 := strconv.Atoi(value[3:])
-		return h*60 + m, e1 == nil && e2 == nil && h >= 0 && h < 24 && m >= 0 && m < 60
+		h, _ := strconv.Atoi(value[:2])
+		m, _ := strconv.Atoi(value[3:])
+		return h*60 + m, h < 24 && m < 60
 	}
 	var a, b bool
 	o.start, a = minute(parts[0], false)

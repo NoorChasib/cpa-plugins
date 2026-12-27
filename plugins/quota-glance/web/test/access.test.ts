@@ -24,7 +24,6 @@ import {
   createSerial,
   doors,
   encodeSpendHeader,
-  type Env,
   fingerprint,
   fnv1a64,
   forgiveConsole,
@@ -47,56 +46,15 @@ import {
   SPEND_HEADER,
   spendBody,
   spendThrough,
-  type StorageLike,
   TOKEN_KEY,
   usableConsoleKey,
   validKey,
   CONSOLE_KEYS,
 } from "../src/lib/access.ts"
+import { APP, makeEnv, ORIGIN, type TestEnv, UA } from "./browserEnv.ts"
 
 // ---------------------------------------------------------------------------
 // Fakes
-
-class MemoryStorage implements StorageLike {
-  values = new Map<string, string>()
-  /** Every key this page wrote or removed, in order. */
-  writes: string[] = []
-  getItem(key: string): string | null {
-    return this.values.get(key) ?? null
-  }
-  setItem(key: string, value: string): void {
-    this.writes.push(key)
-    this.values.set(key, value)
-  }
-  removeItem(key: string): void {
-    this.writes.push(key)
-    this.values.delete(key)
-  }
-  /** What the console, or a test, puts there: not counted as the page's write. */
-  seed(key: string, value: string): void {
-    this.values.set(key, value)
-  }
-}
-
-const UA = "Mozilla/5.0 (test) QuotaGlance/1"
-const ORIGIN = "http://cpa.test:8317"
-const APP = "/v0/resource/plugins/quota-glance/app"
-
-type TestEnv = Env & { storage: MemoryStorage; clock: { now: number } }
-
-function makeEnv(overrides: { origin?: string; pathname?: string; userAgent?: string } = {}): TestEnv {
-  const origin = overrides.origin ?? ORIGIN
-  const clock = { now: 1_800_000_000 }
-  return {
-    storage: new MemoryStorage(),
-    origin,
-    host: new URL(origin).host,
-    pathname: overrides.pathname ?? APP,
-    userAgent: overrides.userAgent ?? UA,
-    now: () => clock.now,
-    clock,
-  }
-}
 
 /**
  * The console's own codec (CPAMC src/utils/encryption.ts), written
@@ -322,6 +280,12 @@ describe("strict console reader", () => {
     }
   })
 
+  test("the base cap is applied before normalising trailing slashes", () => {
+    const env = makeEnv()
+    assert.equal(matchesRoot(ORIGIN.padEnd(2048, "/"), env), true)
+    assert.equal(matchesRoot(ORIGIN.padEnd(2049, "/"), env), false)
+  })
+
   test("a base with credentials, a query or a fragment is refused", () => {
     for (const apiBase of [`http://user:pw@cpa.test:8317`, `${ORIGIN}/?x=1`, `${ORIGIN}/#top`, "javascript:alert(1)", `${ORIGIN}/${"a".repeat(2050)}`]) {
       const env = makeEnv()
@@ -422,7 +386,10 @@ describe("strict console reader", () => {
     const legacy = makeEnv()
     legacy.storage.seed("isLoggedIn", "true")
     legacy.storage.seed("apiBase", ORIGIN)
-    legacy.storage.seed("managementKey", "k".repeat(32_769))
+    const key = JSON.stringify("valid-key")
+    legacy.storage.seed("managementKey", key.padEnd(32_768))
+    assert.equal(readConsoleKey(legacy), "valid-key")
+    legacy.storage.seed("managementKey", key.padEnd(32_769))
     assert.equal(readConsoleKey(legacy), null)
   })
 
@@ -636,11 +603,14 @@ describe("console latch", () => {
     assert.equal(parseBanSeconds(say("29m59s")), 1799)
     assert.equal(parseBanSeconds(say("29m40s")), 1780)
     assert.equal(parseBanSeconds(say("1h0m0s")), 3600)
+    assert.equal(parseBanSeconds(say("2h")), 7200)
+    assert.equal(parseBanSeconds(say("8m  ")), 480)
+    assert.equal(parseBanSeconds(say("9".repeat(310) + "h")), null)
     assert.equal(parseBanSeconds(say("45s")), 45)
     assert.equal(parseBanSeconds(say("0s")), 0)
     assert.equal(parseBanSeconds(say("1.5s")), 2)
     assert.equal(parseBanSeconds(say("9999h0m0s")), 86_400, "capped at a day")
-    for (const garbage of [say(""), say("soon"), say("29 minutes"), "IP banned", "", say("-5s")]) {
+    for (const garbage of [say(""), say("  "), say("soon"), say("29 minutes"), "IP banned", "", say("-5s")]) {
       assert.equal(parseBanSeconds(garbage), null, garbage)
     }
   })
@@ -919,12 +889,22 @@ describe("reads", () => {
   })
 
   test("a failing poll that is not a refusal leaves both doors open", async () => {
-    const env = makeEnv()
-    const net = makeFetch(() => text(502, "bad gateway"))
-    const token = new TokenSlot("tok")
-    const result = await read(makeAccess(env, net.fetch, token))
-    assert.equal(result.response.status, 502)
-    assert.equal(token.refused(), null)
+    for (const door of ["token", "console"]) {
+      const env = makeEnv()
+      remember(env)
+      let count = 0
+      const net = makeFetch(() => ++count === 1 ? text(502, "bad gateway") : json(200, {}))
+      const access = makeAccess(env, net.fetch, new TokenSlot(door === "token" ? "tok" : null))
+      for (const status of [502, 200]) {
+        const result = await read(access)
+        assert.equal(result.door.kind, door)
+        assert.equal(result.response.status, status)
+        assert.equal(access.token.refused(), null)
+        assert.equal(consoleLatch(env), null)
+        assert.equal(usableConsoleKey(env), "mgmt-key-1")
+      }
+      assert.deepEqual(net.calls.map(({ url }) => url), Array(2).fill(door === "token" ? SUMMARY.tokenURL : SUMMARY.consoleURL))
+    }
   })
 
   test("I2: a key the strict reader refuses is never presented", async () => {
@@ -1010,7 +990,9 @@ describe("other documents", () => {
     // Everything else that can open or close a door still is.
     assert.equal(rereadAfter(LATCH_KEY, JSON.stringify({ v: 1 })), true)
     assert.equal(rereadAfter(TOKEN_KEY, "tok"), true)
-    for (const key of CONSOLE_KEYS) {
+    const keys = ["cli-proxy-auth", "managementKey", "isLoggedIn", "apiBase", "apiUrl"]
+    assert.deepEqual([...CONSOLE_KEYS].sort(), [...keys].sort())
+    for (const key of keys) {
       assert.equal(rereadAfter(key, "x"), true, key)
       assert.equal(rereadAfter(key, null), true, key)
     }
@@ -1127,6 +1109,14 @@ describe("spends", () => {
       pressId: string
       kind?: string
     }
+  function pressIds(calls: Call[], count: number) {
+    assert.equal(calls.length, count)
+    return calls.map(({ init }) => {
+      const press = init.method === "POST" ? JSON.parse(init.body ?? "{}") : decodeSpend(init.headers[SPEND_HEADER])
+      assert.match(press.pressId, /^[A-Za-z0-9_-]{22}$/)
+      return press.pressId as string
+    })
+  }
   const reset = () => json(200, { provider: "codex", outcome: "reset", windowsReset: 2, remainingCount: 1, snapshotPending: true })
 
   test("the token door: one GET, the press in a header, nothing in the URL", async () => {
@@ -1154,16 +1144,16 @@ describe("spends", () => {
     const env = makeEnv()
     remember(env)
     const net = makeFetch(reset)
-    await spend(makeAccess(env, net.fetch))
+    const credentialId = "codex-selected@example.json"
+    await spend(makeAccess(env, net.fetch), credentialId)
+    const [pressId] = pressIds(net.calls, 1)
     const call = net.calls[0]!
     assert.equal(call.url, SPEND.consoleURL)
     assert.equal(call.init.method, "POST")
     assert.equal(call.init.headers["Content-Type"], "application/json")
     assert.equal(call.init.redirect, "error")
     assert.equal(call.init.mode, "same-origin")
-    const body = JSON.parse(call.init.body ?? "{}") as { confirmed: unknown; pressId: unknown }
-    assert.equal(body.confirmed, true)
-    assert.match(String(body.pressId), /^[A-Za-z0-9_-]{22}$/)
+    assert.deepEqual(JSON.parse(call.init.body ?? "{}"), { credentialId, confirmed: true, pressId })
   })
 
   test("I3: with the token open, a press never touches the management API", async () => {
@@ -1252,11 +1242,62 @@ describe("spends", () => {
     assert.equal(net.calls.length, 1)
   })
 
-  test("the replay header is read", async () => {
-    const env = makeEnv()
-    const net = makeFetch(() => json(200, { outcome: "reset" }, { "X-Quota-Glance-Replayed": "1" }))
-    const answer = await spend(makeAccess(env, net.fetch, new TokenSlot("tok")))
-    assert.equal(answer.sent && answer.answered && answer.replayed, true)
+  test("only a marked reply is reported as a replay", async () => {
+    for (const replayed of [false, true]) {
+      const net = makeFetch(() => json(200, { outcome: "reset" }, replayed ? { "X-Quota-Glance-Replayed": "1" } : {}))
+      const answer = await spend(makeAccess(makeEnv(), net.fetch, new TokenSlot("tok")))
+      assert.ok(answer.sent && answer.answered)
+      assert.equal(answer.replayed, replayed)
+    }
+  })
+
+  for (const door of ["token", "console"]) {
+    test(`${door} keeps a press after a 2xx without a usable outcome`, async () => {
+      for (const body of [null, {}, [], "reset", { outcome: 12 }, { outcome: "" }, { outcome: "  " }, { error: "already_in_flight" }]) {
+        const env = makeEnv()
+        remember(env)
+        let attempts = 0
+        const net = makeFetch(() => json(200, ++attempts === 1 ? body : { outcome: "futureOutcome" }))
+        const access = makeAccess(env, net.fetch, new TokenSlot(door === "token" ? "tok" : null))
+        const press = () => spend(access, "claude-a.json", "fable")
+        const lost = await press()
+        assert.ok(lost.sent && lost.answered)
+        assert.equal(lost.door, door)
+        assert.equal(lost.kept, true)
+        assert.equal(lost.outcome, null)
+        pressIds(net.calls, 1)
+        env.clock.now += 599
+        const repeated = await press()
+        assert.ok(repeated.sent && repeated.answered)
+        assert.equal(repeated.kept, false)
+        assert.equal(repeated.outcome, "futureOutcome")
+        await press()
+        const [first, second, third] = pressIds(net.calls, 3)
+        assert.equal(second, first)
+        assert.notEqual(third, first)
+      }
+    })
+  }
+
+  test("an interrupted or invalid response body keeps the press and stays distinct from JSON null", async () => {
+    const interrupted = new Response()
+    let reads = 0
+    interrupted.text = async () => {
+      reads++
+      throw new TypeError("body interrupted")
+    }
+    const replies = [interrupted, text(200, "not json"), json(200, null)]
+    const net = makeFetch(() => replies.shift()!)
+    const access = makeAccess(makeEnv(), net.fetch, new TokenSlot("tok"))
+    for (const parsed of [false, false, true]) {
+      const answer = await spend(access)
+      assert.ok(answer.sent && answer.answered)
+      assert.equal(answer.json, parsed)
+      assert.equal(answer.body, parsed ? null : undefined)
+      assert.equal(answer.kept, true)
+    }
+    assert.equal(reads, 1)
+    assert.equal(new Set(pressIds(net.calls, 3)).size, 1)
   })
 
   test("a press id is reused after a lost answer, and only then", async () => {
@@ -1274,7 +1315,7 @@ describe("spends", () => {
     const net = makeFetch(() => replies[turn++]!())
     const access = makeAccess(env, net.fetch, new TokenSlot("tok"))
     for (let i = 0; i < replies.length; i++) await spend(access)
-    const ids = net.calls.map((call) => decodeSpend(call.init.headers[SPEND_HEADER]).pressId)
+    const ids = pressIds(net.calls, replies.length)
     // Lost, lost, unreadable 200 and the replayed answer all carry the first id;
     // the replay was read, so the press after it is a new one.
     assert.deepEqual(ids.slice(0, 4), [ids[0], ids[0], ids[0], ids[0]])
@@ -1284,6 +1325,7 @@ describe("spends", () => {
   test("a press id is dropped after the plugin's answer, or a new press turned away", async () => {
     for (const response of [
       () => json(502, { error: "outcome_unknown" }),
+      () => json(409, { error: "already_in_flight" }),
       () => json(409, { error: "not_redeemable" }),
       () => new Response(null, { status: 401 }),
       () => text(400, "bad request"),
@@ -1296,7 +1338,7 @@ describe("spends", () => {
       await spend(access)
       token.refusedValue = null
       await spend(access)
-      const [first, second] = net.calls.map((call) => decodeSpend(call.init.headers[SPEND_HEADER]).pressId)
+      const [first, second] = pressIds(net.calls, 2)
       assert.notEqual(first, second)
     }
   })
@@ -1402,11 +1444,10 @@ describe("spends", () => {
     for (const code of codes) assert.equal(PLUGIN_ERRORS.has(code), true, code)
   })
 
-  test("the settings codes went with the saves; only the retired routes' answer is left", () => {
+  test("excludes the six former settings error codes", () => {
     for (const code of ["settings_unavailable", "settings_unwritable", "settings_full", "conflict", "not_editable", "invalid_monthly_usd"]) {
       assert.equal(PLUGIN_ERRORS.has(code), false, code)
     }
-    assert.equal(PLUGIN_ERRORS.has("settings_moved"), true)
   })
 
   test("a press id is not reused once ten minutes have passed", async () => {
@@ -1420,7 +1461,7 @@ describe("spends", () => {
     await spend(access)
     env.clock.now += 600
     await spend(access)
-    const [first, second] = net.calls.map((call) => decodeSpend(call.init.headers[SPEND_HEADER]).pressId)
+    const [first, second] = pressIds(net.calls, 2)
     assert.notEqual(first, second)
   })
 
@@ -1508,15 +1549,23 @@ describe("spends", () => {
       [400, "invalid_kind"],
       [409, "other_kind_unresolved"],
     ] as const) {
-      assert.equal(PLUGIN_ERRORS.has(error), true, error)
       const env = makeEnv()
-      const net = makeFetch(() => json(status, { error, refreshRequested: false }))
+      let turn = 0
+      const net = makeFetch(() => {
+        if (++turn === 1) throw new TypeError("dropped")
+        return json(status, { error, refreshRequested: false })
+      })
       const access = makeAccess(env, net.fetch, new TokenSlot("tok"))
-      const answer = await spend(access, "claude-a.json", "full")
-      assert.equal(answer.sent && answer.answered && answer.kept, false, error)
-      await spend(access, "claude-a.json", "full")
-      const [first, second] = net.calls.map((call) => decodeSpend(call.init.headers[SPEND_HEADER]).pressId)
-      assert.notEqual(first, second, error)
+      const press = () => spend(access, "claude-a.json", "full")
+      assert.deepEqual(await press(), { sent: true, door: "token", answered: false })
+      const answer = await press()
+      assert.ok(answer.sent && answer.answered)
+      assert.equal(answer.status, status)
+      assert.equal(answer.kept, false, error)
+      await press()
+      const [first, second, third] = pressIds(net.calls, 3)
+      assert.equal(first, second, error)
+      assert.notEqual(second, third, error)
     }
   })
 })

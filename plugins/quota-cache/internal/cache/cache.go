@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -121,10 +121,14 @@ type Cache struct {
 	round     map[string]uint64
 	roundLeft atomic.Int64
 	requests  uint64
-	// unsaved is set when RequestRound changed the schedule outside Step, so
-	// the next Step saves it even if it polls nothing, and cleared by the
-	// save.
+	// Targeted warm-up polls survive schedule changes independently of rounds.
+	targeted map[string]bool
+	// A requested schedule change or failed save needs publication even if
+	// the next scan neither changes the roster nor polls an account.
 	unsaved bool
+	// A renamed schedule may be visible even if directory sync failed.
+	// Retry it before admission, including when the edit was canceled.
+	scheduleUnsynced bool
 }
 
 type Activity struct {
@@ -165,7 +169,7 @@ func Open(opts Options, fetcher Fetcher) (*Cache, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Cache{opts: opts, schedule: opts, fetcher: fetcher, lock: lock, round: map[string]uint64{}, data: client.Snapshot{
+	c := &Cache{opts: opts, schedule: opts, fetcher: fetcher, lock: lock, round: map[string]uint64{}, targeted: map[string]bool{}, data: client.Snapshot{
 		Schema: 1, Entries: map[string]client.Entry{}, ProviderCooldown: map[string]time.Time{},
 	}}
 	if _, err = os.Lstat(path); err == nil {
@@ -206,15 +210,19 @@ func (c *Cache) applySchedule(now time.Time) error {
 	c.scheduleMu.Lock()
 	opts := c.schedule
 	c.scheduleMu.Unlock()
-	if opts == c.opts {
+	if opts == c.opts && !c.scheduleUnsynced {
 		return nil
 	}
+	// Only NextAttempt and NextRequest change here. Keep the prior entries,
+	// including any work queued since the last snapshot, until rename.
+	before := c.data
+	c.data.Entries = maps.Clone(before.Entries)
 	var lastAttempt time.Time
 	for key, entry := range c.data.Entries {
 		if entry.LastAttempt.After(lastAttempt) {
 			lastAttempt = entry.LastAttempt
 		}
-		if _, waiting := c.round[key]; waiting || entry.LastAttempt.IsZero() {
+		if _, waiting := c.round[key]; waiting || c.targeted[key] || entry.LastAttempt.IsZero() {
 			continue
 		}
 		next := entry.LastAttempt.Add(opts.Interval)
@@ -226,11 +234,15 @@ func (c *Cache) applySchedule(now time.Time) error {
 	if next := lastAttempt.Add(opts.Spacing); !lastAttempt.IsZero() && next.After(c.data.NextRequest) {
 		c.data.NextRequest = next
 	}
-	// Do not consider the change applied until its schedule is durable.
 	if err := c.save(now); err != nil {
+		if errors.Is(err, errDirectorySync) {
+			c.scheduleUnsynced = true
+		} else {
+			c.data = before
+		}
 		return err
 	}
-	c.opts = opts
+	c.opts, c.scheduleUnsynced = opts, false
 	return nil
 }
 
@@ -320,7 +332,7 @@ func (c *Cache) Step(ctx context.Context, now time.Time) (result error) {
 	for key := range c.data.Entries {
 		if _, ok := active[key]; !ok {
 			delete(c.data.Entries, key)
-			c.leaveRound(key)
+			c.finishRequest(key)
 			dirty = true
 		}
 	}
@@ -352,11 +364,11 @@ func (c *Cache) Step(ctx context.Context, now time.Time) (result error) {
 		if now.Before(entry.NextAttempt) || now.Before(c.data.ProviderCooldown[a.Provider]) {
 			continue
 		}
+		before, previousSlot := entry, c.data.NextRequest
 		entry.Provider, entry.AuthIndex = a.Provider, a.AuthIndex
 		entry.LastAttempt, entry.NextAttempt = now, now.Add(c.opts.Interval)
 		entry.LastError = "refresh pending"
 		c.data.Entries[key] = entry
-		c.leaveRound(key)
 		// The next slot follows this one's, not the moment it was taken, so
 		// a request admitted a little early does not bring the next one
 		// forward too and requests never come faster than the spacing.
@@ -365,7 +377,15 @@ func (c *Cache) Step(ctx context.Context, now time.Time) (result error) {
 			slot = c.data.NextRequest
 		}
 		c.data.NextRequest = slot.Add(c.opts.Spacing)
-		if err := c.save(now); err != nil {
+		err := c.save(now)
+		if err != nil && !errors.Is(err, errDirectorySync) {
+			// Nothing was published. Keep the target due and the slot free.
+			c.data.Entries[key], c.data.NextRequest = before, previousSlot
+			return err
+		}
+		// Rename published the admission even if its durability is uncertain.
+		c.finishRequest(key)
+		if err != nil {
 			return err
 		}
 		started := time.Now()
@@ -456,7 +476,7 @@ func (c *Cache) Step(ctx context.Context, now time.Time) (result error) {
 			c.data.History = c.data.History[len(c.data.History)-100:]
 		}
 		c.data.Entries[key] = entry
-		err := c.save(now)
+		err = c.save(now)
 		if reporter, ok := c.fetcher.(FailureReporter); ok && fetchErr != nil {
 			reporter.ReportFailure(ctx, failure)
 		}
@@ -469,9 +489,9 @@ func (c *Cache) Step(ctx context.Context, now time.Time) (result error) {
 }
 
 // adoptCredit stores the organization the page lists on an anthropic-api
-// entry and reports whether the entry changed. The entry is never polled, so
-// whatever a poll left on it, which only quota-cache 0.1.13 could have, is
-// cleared: its reading, its failures and its schedule.
+// entry and reports whether it changed. The scan retires 0.1.13 label and
+// item keys as unlisted. Defensively clear any old poll data under a
+// matching organization key too, since credit entries are never polled.
 func adoptCredit(entry *client.Entry, credit client.APICredit) bool {
 	changed := entry.APICredit == nil || *entry.APICredit != credit
 	if entry.Quota != nil || entry.Failures != 0 || entry.LastError != "" || !entry.LastAttempt.IsZero() || !entry.NextAttempt.IsZero() {
@@ -483,9 +503,13 @@ func adoptCredit(entry *client.Entry, credit client.APICredit) bool {
 	return changed
 }
 
+var errDirectorySync = errors.New("cache directory sync failed")
+
 func (c *Cache) save(now time.Time) error {
-	c.data.WrittenAt = now
-	raw, err := json.Marshal(c.data)
+	c.unsaved = true
+	snapshot := c.data
+	snapshot.WrittenAt = now
+	raw, err := json.Marshal(snapshot)
 	if err != nil || len(raw) > client.MaxBytes {
 		return errors.New("cache snapshot cannot be encoded")
 	}
@@ -514,10 +538,28 @@ func (c *Cache) save(now time.Time) error {
 		dir.Close()
 	}
 	if err != nil {
-		return fmt.Errorf("cache directory sync failed")
+		return errDirectorySync
 	}
+	c.data.WrittenAt = now
 	c.unsaved = false
 	return nil
+}
+
+// RequestPoll brings only one successful account forward after a warm-up.
+// Poll failures retain their backoff, and Step still enforces provider pauses
+// and global request spacing.
+func (c *Cache) RequestPoll(key string, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.data.Entries[key]
+	if c.closed || !ok || !polled(entry) || entry.LastError != "" {
+		return false
+	}
+	c.targeted[key] = true
+	entry.NextAttempt = now.Add(-c.opts.Interval)
+	c.data.Entries[key] = entry
+	c.unsaved = true
+	return true
 }
 
 // RequestRound starts a round of polls after a banked reset was spent on the
@@ -544,22 +586,6 @@ func (c *Cache) save(now time.Time) error {
 // before the pause held it open, so a request then starts a new round, which
 // the waiting entries stay in. A target that is not a polled entry of the
 // latest scan changes nothing.
-// RequestPoll brings only one successful account forward after a warm-up.
-// Poll failures retain their backoff, and Step still enforces provider pauses
-// and global request spacing.
-func (c *Cache) RequestPoll(key string, now time.Time) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.data.Entries[key]
-	if c.closed || !ok || !polled(entry) || entry.LastError != "" {
-		return false
-	}
-	entry.NextAttempt = now.Add(-c.opts.Interval)
-	c.data.Entries[key] = entry
-	c.unsaved = true
-	return true
-}
-
 func (c *Cache) RequestRound(key string, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -623,9 +649,10 @@ func (c *Cache) NextRequest() time.Time {
 	return c.data.NextRequest
 }
 
-// leaveRound takes key out of the round, once Step has admitted its poll or
+// finishRequest clears targeted and round requests for key, once Step has admitted its poll or
 // the roster no longer lists it. The caller holds mu.
-func (c *Cache) leaveRound(key string) {
+func (c *Cache) finishRequest(key string) {
+	delete(c.targeted, key)
 	if _, ok := c.round[key]; ok {
 		delete(c.round, key)
 		c.roundLeft.Store(int64(len(c.round)))

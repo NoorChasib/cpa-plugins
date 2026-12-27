@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/reset-priority/internal/clock"
-	"github.com/NoorChasib/cpa-plugins/plugins/reset-priority/internal/hostapi"
 	"github.com/NoorChasib/cpa-plugins/plugins/reset-priority/internal/providers"
 )
 
@@ -53,21 +52,7 @@ func TestWriteAndRosterErrorLogsEmitOutsideEngineMu(t *testing.T) {
 		RunAsync:  async.run,
 	})
 
-	host.setEntry(hostapi.AuthEntry{
-		AuthIndex: "idx-a",
-		ID:        "id-a",
-		Name:      "a.json",
-		Provider:  "claude",
-		Type:      "claude",
-		Status:    "active",
-		Source:    "file",
-		Path:      "/auth/a.json",
-	}, map[string]any{
-		"type":          "claude",
-		"access_token":  token("a"),
-		"refresh_token": "refresh-" + token("a"),
-	})
-	claude.setReset(token("a"), day(1))
+	addClaude(host, claude, "a", day(1))
 
 	host.mu.Lock()
 	host.saveErr["a.json"] = errFake("save backend unavailable")

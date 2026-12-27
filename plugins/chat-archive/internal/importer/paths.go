@@ -24,7 +24,6 @@ type Paths struct {
 	ConfigDir  string // ~/.config/chat-archive (0700)
 	ConfigFile string // config.json
 	TokenFile  string // token (0600)
-	StateDir   string // ~/.local/state/chat-archive (0700)
 	StateDB    string // state.sqlite
 	LockFile   string // lock
 }
@@ -37,7 +36,6 @@ func pathsFor(home string) Paths {
 		ConfigDir:  cfg,
 		ConfigFile: filepath.Join(cfg, "config.json"),
 		TokenFile:  filepath.Join(cfg, "token"),
-		StateDir:   st,
 		StateDB:    filepath.Join(st, "state.sqlite"),
 		LockFile:   filepath.Join(st, "lock"),
 	}
@@ -144,18 +142,14 @@ func writeFileAtomic(dir, name string, data []byte) error {
 // randomHex returns n random bytes as lowercase hex.
 func randomHex(n int) string {
 	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		panic(err) // crypto/rand never fails on linux and darwin
-	}
+	rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
 // newUUID returns a random (version 4) UUID.
 func newUUID() string {
 	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
-	}
+	rand.Read(b)
 	b[6] = b[6]&0x0f | 0x40
 	b[8] = b[8]&0x3f | 0x80
 	h := hex.EncodeToString(b)

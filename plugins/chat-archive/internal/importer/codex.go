@@ -23,9 +23,6 @@ type codexFile struct {
 }
 
 func (cf *codexFile) metadata(line int64) bool {
-	if cf == nil || len(cf.covered) == 0 {
-		return false
-	}
 	rid := cf.groups[line]
 	return rid != "" && cf.covered[rid]
 }
@@ -39,11 +36,11 @@ func readCodexHeader(f fileRef) (*codexFile, error) {
 	}
 	defer fh.Close()
 	line, err := bufio.NewReaderSize(fh, 64<<10).ReadBytes('\n')
-	if err != nil && (err != io.EOF || len(line) == 0) {
+	if err == io.EOF {
 		return cf, nil // no complete first line yet
 	}
-	if err == io.EOF {
-		return cf, nil
+	if err != nil {
+		return nil, err
 	}
 	var rec struct {
 		Type    string `json:"type"`
@@ -104,8 +101,12 @@ func codexGroups(f fileRef) (map[int64]string, error) {
 	sawIn, sawOut, inAfterOut := false, false, false
 	for n := int64(1); ; n++ {
 		line, err := r.ReadBytes('\n')
-		if err != nil {
+		if err == io.EOF {
 			break // the trailing partial line, if any, is not a record yet
+		}
+		if err != nil {
+			// A missing usage record could change a covered record's key.
+			return nil, err
 		}
 		cls, rid := classifyCodexLine(line)
 		switch cls {
@@ -171,7 +172,6 @@ func classifyCodexLine(line []byte) (int, string) {
 	return clsNeutral, ""
 }
 
-// codexRecord builds one rollout record.
 func (b *builder) codexRecord(f fileRef, cf *codexFile, line []byte, lineNo int64) (*built, error) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(line, &top); err != nil || top == nil {
@@ -242,7 +242,7 @@ func dedupeCommandOutput(v any) {
 	top, _ := v.(map[string]any)
 	payload, _ := top["payload"].(map[string]any)
 	item, _ := payload["item"].(map[string]any)
-	if item == nil || item["type"] != "CommandExecution" {
+	if item["type"] != "CommandExecution" {
 		return
 	}
 	agg, ok := item["aggregated_output"].(string)

@@ -2,7 +2,7 @@
 
 Chat Archive is a CPA (CLIProxyAPI) plugin that records every chat exchange CPA serves, masks secrets and uploads the result to your private chat archive server. It captures requests, responses (including streams and Responses WebSocket turns), retries, completions and usage records, splits them into content-addressed pieces and keeps them in a local outbox until the archive confirms them.
 
-It never stores or sends raw credentials: client keys become caller fingerprints, upstream keys and account identifiers become keyed hashes, and every string is masked with the shared `mask/v1` rules before it touches disk.
+Client keys become caller fingerprints. Upstream credentials and account sources are represented by keyed hashes. Usage records can also include a clear email address or project ID when the source matches CPA’s runtime identity, along with an account label. The plugin applies the shared `mask/v1` rules before storing captured content.
 
 **Requirements:** CPA v8.0.60 or newer (plugin RPC schema 7 or newer), Linux amd64 with glibc 2.36 or newer (the official CPA image qualifies), and a running chat archive server with a source token for this CPA.
 

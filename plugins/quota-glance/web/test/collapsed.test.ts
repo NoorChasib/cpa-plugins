@@ -107,6 +107,30 @@ describe("opened cards", () => {
     assert.deepEqual([...openedKeys()], ["claude:weekly"])
   })
 
+  test("failed saves preserve opens and closes until storage works again", (t) => {
+    store.set("quota-glance.opened", JSON.stringify(["p:old"]))
+    const blocked = t.mock.method(storage, "setItem", () => { throw new Error("quota exceeded") })
+    assert.deepEqual([...setOpened("p:old", false)], [])
+    assert.deepEqual([...setOpened("p:session", true)], ["p:session"])
+    assert.deepEqual([...setOpened("p:weekly", true)], ["p:session", "p:weekly"])
+    assert.deepEqual([...openedKeys()], ["p:session", "p:weekly"])
+    blocked.mock.restore()
+    assert.deepEqual([...setOpened("p:extra", true)], ["p:session", "p:weekly", "p:extra"])
+    assert.equal(store.get("quota-glance.opened"), JSON.stringify(["p:session", "p:weekly", "p:extra"]))
+    store.set("quota-glance.opened", JSON.stringify(["other:tab"]))
+    assert.deepEqual([...setOpened("p:next", true)], ["other:tab", "p:next"])
+  })
+
+  test("even document-only state retains just the latest 64 cards", (t) => {
+    const blocked = t.mock.method(storage, "setItem", () => { throw new Error("blocked") })
+    for (let i = 0; i < 70; i++) setOpened(`p:${i}`, true)
+    blocked.mock.restore()
+    assert.equal(openedKeys().size, 64)
+    assert.equal(openedKeys().has("p:0"), false)
+    assert.equal(openedKeys().has("p:6"), true)
+    setOpened("p:69", false)
+  })
+
   test("the list is capped, keeping the most recent", () => {
     for (let index = 0; index < 70; index++) setOpened(cardKey("p", `row${index}`), true)
     const opened = openedKeys()

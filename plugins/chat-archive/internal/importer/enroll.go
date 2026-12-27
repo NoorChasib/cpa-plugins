@@ -17,7 +17,7 @@ import (
 // enroll registers this machine's importer with a single-use code: machine_id is
 // created on first enrollment and kept after; config.json and the 0600 token are written; the state
 // gets a fresh outbox, because hw is per (source, outbox) and the new source starts at seq 1. When the
-// archive id differs from the one the state last saw, every cursor is reset, so the new archive gets the
+// archive id or epoch differs from the last one seen, every cursor is reset, so the new archive gets the
 // whole history.
 func (e *Env) enroll(archiveURL, code, label string, intermittent bool) error {
 	p := pathsFor(e.Home)
@@ -68,16 +68,15 @@ func (e *Env) enroll(archiveURL, code, label string, intermittent bool) error {
 	if err != nil && !errors.Is(err, errNoMeta) {
 		return err
 	}
-	prevArchive := m.ArchiveID
+	resetCursors := m.ArchiveID != "" && (m.ArchiveID != resp.ArchiveID || m.EpochSeen != resp.Epoch)
 	m.OutboxID, m.NextSeq, m.EpochSeen, m.ArchiveID, m.AuthBackoffUntil = randomHex(16), 1, resp.Epoch, resp.ArchiveID, 0
 	var reset int64
 	if err := st.tx(func(t *sql.Tx) error {
 		if _, err := t.Exec(`DELETE FROM tombstones`); err != nil {
 			return err
 		}
-		if prevArchive != "" && prevArchive != resp.ArchiveID {
-			// Another archive holds none of what the cursors passed: every file is read again from offset 0
-			// (a changed archive id is a different archive), as epochReset does.
+		if resetCursors {
+			// A fresh source cannot verify the previous source's receipts after a restore.
 			res, err := t.Exec(`UPDATE cursors SET size=-1, end_offset=0, line_ordinal=0, head_sha256=''`)
 			if err != nil {
 				return err

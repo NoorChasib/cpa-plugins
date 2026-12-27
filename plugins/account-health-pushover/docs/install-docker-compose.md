@@ -109,7 +109,7 @@ plugins:
 
 ## Combined config with reset-priority
 
-The repositories/plugins are independent and share only CPA's plugin directory/runtime observations:
+For a new installation, merge these settings into the existing `plugins` mapping **before** installing Reset Priority. Start it in dry-run mode so you can inspect the proposed order before allowing credential writes. Preserve the current dry-run choice when migrating an existing installation.
 
 ```yaml
 plugins:
@@ -121,11 +121,11 @@ plugins:
     reset-priority:
       enabled: true
       priority: 10
-      providers: [claude, codex, xai]
+      providers: [claude, codex]
       priority-floor: 100
       priority-step: 100
       refresh-interval: 1h
-      dry-run: false
+      dry-run: true
 
     account-health-pushover:
       enabled: true
@@ -136,7 +136,7 @@ plugins:
       pushover-user-key-env: CPA_PUSHOVER_USER_KEY
 ```
 
-No code-level imports or runtime dependency connect the projects.
+After checking the proposed order on the Reset Priority status page, set its `dry-run: false` only if you want to enable priority writes. Account Health monitors all three providers independently.
 
 ## Install and validate
 
@@ -157,29 +157,14 @@ No code-level imports or runtime dependency connect the projects.
    /v0/resource/plugins/account-health-pushover/status
    ```
 
-   From a console served on the CPA origin with the management key remembered, the page upgrades itself to the authenticated view.
+   A remembered management key on the same CPA origin loads the full status automatically. Without a remembered key the page makes no management request. If your proxy supplies management authentication, select **Use reverse proxy sign-in** for one same-origin request. Otherwise, sign in to the management console with **Remember password** enabled and reload. A refusal leaves the public view in place and stops the request.
 
 7. Click **Test notification** on the authenticated view (or invoke the authenticated Management API) and confirm Pushover receives the safe test message.
 8. Click **Check now** (or invoke the authenticated Management API) and confirm Claude, Codex, and Grok accounts appear.
 9. Recreate/redeploy the container and verify the plugin remains installed.
 
-## Manual pre-release install
+## Manual Linux install
 
-Determine architecture:
+Run `docker exec cli-proxy-api uname -m` to check the container architecture. Current releases offer Linux amd64 (`x86_64`). Follow the [manual install and checksum steps](../REFERENCE.md#manual-linux-install) for the same version shown in the combined Plugin Store catalog.
 
-```bash
-docker exec cli-proxy-api uname -m
-```
-
-For Linux AMD64 (`--ignore-missing` lets the single downloaded archive verify against the full five-platform `checksums.txt`):
-
-```bash
-sha256sum -c --ignore-missing checksums.txt
-unzip account-health-pushover_0.4.0_linux_amd64.zip
-docker cp account-health-pushover.so cli-proxy-api:/CLIProxyAPI/plugins/account-health-pushover.so
-docker restart cli-proxy-api
-```
-
-For ARM64, use `account-health-pushover_0.4.0_linux_arm64.zip`.
-
-Update by copying a verified newer library to the same path and restarting. Uninstall by removing the library, restarting, and disabling/removing the plugin config.
+The five-platform `v0.4.0` bundle belongs to the [historical release format](../REFERENCE.md#historical-release-assets). A current ARM64 installation needs a compatible build from source.

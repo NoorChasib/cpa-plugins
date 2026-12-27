@@ -51,10 +51,7 @@ func creditCache(t *testing.T, f *creditFetcher) (*Cache, string) {
 
 func entryOf(t *testing.T, path, authIndex string) client.Entry {
 	t.Helper()
-	snapshot, err := client.Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	snapshot := load(t, path)
 	entry, ok := snapshot.Entries[client.Key(client.ProviderAnthropicAPI, authIndex)]
 	if !ok {
 		t.Fatalf("no entry for %s", authIndex)
@@ -128,7 +125,22 @@ func TestAdoptingACreditClearsWhatAnEarlierPollLeft(t *testing.T) {
 	c.data.Entries[key] = client.Entry{Provider: account.Provider, AuthIndex: account.AuthIndex, APICredit: &old,
 		Quota:    &client.Quota{Schema: 1, ObservedAt: creditStart, CostReport: &client.CostReport{OrganizationID: fakeOrg}},
 		Failures: 3, LastError: client.CreditErrorKeyRejected, LastAttempt: creditStart.Add(-time.Hour), NextAttempt: creditStart.Add(time.Hour)}
+	// The old writer used a label-based key. Seed it alongside the
+	// defensive same-key case and require the real legacy entry to retire.
+	legacy := c.data.Entries[key]
+	legacy.AuthIndex = client.APICreditAccount(old.Label)
+	legacyKey := client.Key(account.Provider, legacy.AuthIndex)
+	c.data.Entries[legacyKey] = legacy
+	if err := c.save(creditStart.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := load(t, path).Entries[legacyKey]; !ok {
+		t.Fatal("missing legacy fixture")
+	}
 	step(t, c, creditStart)
+	if _, kept := load(t, path).Entries[legacyKey]; kept {
+		t.Fatal("legacy label key survived first authoritative scan")
+	}
 	entry := entryOf(t, path, account.AuthIndex)
 	if *entry.APICredit != *account.Credit || entry.Quota != nil || entry.Failures != 0 || entry.LastError != "" || !entry.LastAttempt.IsZero() || !entry.NextAttempt.IsZero() {
 		t.Fatalf("entry=%+v", entry)

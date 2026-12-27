@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -84,6 +85,13 @@ func TestStoreRejectsSupersededWriter(t *testing.T) {
 	if err := oldWriter.Save(oldData); !errors.Is(err, ErrWriterSuperseded) {
 		t.Fatalf("superseded save error=%v, want ErrWriterSuperseded", err)
 	}
+	if err := (Store{Path: path}).Save(oldData); !errors.Is(err, ErrWriterSuperseded) {
+		t.Fatalf("unclaimed writer replaced owned state: %v", err)
+	}
+	newWriter.Release()
+	if err := newWriter.Save(oldData); !errors.Is(err, ErrWriterSuperseded) {
+		t.Fatalf("released token replaced unowned state: %v", err)
+	}
 	loaded, err := newWriter.Load()
 	if err != nil {
 		t.Fatal(err)
@@ -93,35 +101,58 @@ func TestStoreRejectsSupersededWriter(t *testing.T) {
 	}
 }
 
-func TestWriterClaimSerializesWithInFlightCommit(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	oldWriter := Store{Path: path}
-	if err := oldWriter.Claim(); err != nil {
+// Hold the commit after the last lease check. Release on every failure path.
+func holdWriterCommit(t *testing.T, path string, data Data) (Store, func()) {
+	t.Helper()
+	writer := Store{Path: path}
+	if err := writer.Claim(); err != nil {
 		t.Fatal(err)
 	}
-	commitValidated := make(chan struct{})
-	releaseCommit := make(chan struct{})
-	oldWriter.beforeCommit = func() {
-		close(commitValidated)
-		<-releaseCommit
+	t.Cleanup(writer.Release)
+	validated, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	t.Cleanup(release)
+	writer.beforeCommit = func() {
+		close(validated)
+		<-resume
 	}
+	done := make(chan error, 1)
+	go func() { done <- writer.Save(data) }()
+	select {
+	case <-validated:
+	case err := <-done:
+		t.Fatalf("writer returned before reaching its commit: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer did not enter its commit")
+	}
+	return writer, func() {
+		t.Helper()
+		release()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("writer did not finish after release")
+		}
+	}
+}
+
+func TestWriterClaimSerializesWithInFlightCommit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
 	oldData := NewData()
 	oldData.Accounts["old"] = &Account{Health: health.Healthy}
-	saveDone := make(chan error, 1)
-	go func() { saveDone <- oldWriter.Save(oldData) }()
-	select {
-	case <-commitValidated:
-	case <-time.After(5 * time.Second):
-		t.Fatal("old writer did not reach its validated commit")
-	}
-
+	oldWriter, finish := holdWriterCommit(t, path, oldData)
 	newWriter := Store{Path: path}
 	claimStarted := make(chan struct{})
-	newWriter.beforeClaim = func() { close(claimStarted) }
+	newWriter.onContention = sync.OnceFunc(func() { close(claimStarted) })
 	claimDone := make(chan error, 1)
 	go func() { claimDone <- newWriter.Claim() }()
 	select {
 	case <-claimStarted:
+	case err := <-claimDone:
+		t.Fatalf("claim finished without observing lock contention: %v", err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("replacement claim did not reach the path lock")
 	}
@@ -131,14 +162,15 @@ func TestWriterClaimSerializesWithInFlightCommit(t *testing.T) {
 	default:
 	}
 
-	close(releaseCommit)
-	if err := <-saveDone; err != nil {
-		t.Fatal(err)
+	finish()
+	select {
+	case err := <-claimDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("replacement claim did not finish after release")
 	}
-	if err := <-claimDone; err != nil {
-		t.Fatal(err)
-	}
-	defer oldWriter.Release()
 	defer newWriter.Release()
 	newData := NewData()
 	newData.Accounts["new"] = &Account{Health: health.Healthy}
@@ -152,43 +184,11 @@ func TestWriterClaimSerializesWithInFlightCommit(t *testing.T) {
 
 func TestWriterClaimContextExpiresBehindInFlightCommit(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
-	oldWriter := Store{Path: path}
-	if err := oldWriter.Claim(); err != nil {
-		t.Fatal(err)
-	}
-	commitValidated := make(chan struct{})
-	releaseCommit := make(chan struct{})
-	oldWriter.beforeCommit = func() {
-		close(commitValidated)
-		<-releaseCommit
-	}
-	saveDone := make(chan error, 1)
-	go func() { saveDone <- oldWriter.Save(NewData()) }()
-	select {
-	case <-commitValidated:
-	case <-time.After(5 * time.Second):
-		t.Fatal("old writer did not enter its commit")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	newWriter := Store{Path: path}
-	started := time.Now()
-	err := newWriter.ClaimContext(ctx)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("claim error=%v, want context deadline exceeded", err)
-	}
-	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
-		t.Fatalf("context-bounded claim returned too late: %s", elapsed)
-	}
-	close(releaseCommit)
-	if err := <-saveDone; err != nil {
-		t.Fatal(err)
-	}
-	oldWriter.Release()
+	assertClaimDeadline(t, path, path)
 }
 
-func TestWriterLeaseCanonicalizesSymlinkedDirectory(t *testing.T) {
+func statePathAliases(t *testing.T) (string, string) {
+	t.Helper()
 	root := t.TempDir()
 	realDir := filepath.Join(root, "real")
 	if err := os.MkdirAll(realDir, 0o700); err != nil {
@@ -200,36 +200,35 @@ func TestWriterLeaseCanonicalizesSymlinkedDirectory(t *testing.T) {
 	}
 	realPath := filepath.Join(realDir, "state.json")
 	aliasPath := filepath.Join(aliasDir, "state.json")
+	return realPath, aliasPath
+}
 
-	oldWriter := Store{Path: aliasPath}
-	if err := oldWriter.Claim(); err != nil {
-		t.Fatal(err)
-	}
-	commitValidated := make(chan struct{})
-	releaseCommit := make(chan struct{})
-	oldWriter.beforeCommit = func() {
-		close(commitValidated)
-		<-releaseCommit
-	}
-	saveDone := make(chan error, 1)
-	go func() { saveDone <- oldWriter.Save(NewData()) }()
-	select {
-	case <-commitValidated:
-	case <-time.After(5 * time.Second):
-		t.Fatal("aliased writer did not enter its commit")
-	}
+func TestWriterLeaseCanonicalizesSymlinkedDirectory(t *testing.T) {
+	realPath, aliasPath := statePathAliases(t)
+	assertClaimDeadline(t, aliasPath, realPath)
+}
 
+func assertClaimDeadline(t *testing.T, heldPath, claimPath string) {
+	t.Helper()
+	_, finish := holdWriterCommit(t, heldPath, NewData())
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	newWriter := Store{Path: realPath}
-	if err := newWriter.ClaimContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("real-path claim bypassed aliased commit: %v", err)
+	newWriter := Store{Path: claimPath}
+	started := time.Now()
+	claimed := make(chan error, 1)
+	go func() { claimed <- newWriter.ClaimContext(ctx) }()
+	select {
+	case err := <-claimed:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("claim error=%v, want context deadline exceeded", err)
+		}
+		if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+			t.Fatalf("context-bounded claim returned too late: %s", elapsed)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("claim blocked behind a commit after its deadline")
 	}
-	close(releaseCommit)
-	if err := <-saveDone; err != nil {
-		t.Fatal(err)
-	}
-	oldWriter.Release()
+	finish()
 }
 
 func TestWriterLeaseRemainsStableWhenStateFileIsSymlink(t *testing.T) {
@@ -274,18 +273,42 @@ func TestWriterLeaseRemainsStableWhenStateFileIsSymlink(t *testing.T) {
 	}
 }
 
-func TestSuppressionRollbackCanonicalizesSymlinkedDirectory(t *testing.T) {
-	root := t.TempDir()
-	realDir := filepath.Join(root, "real")
-	if err := os.MkdirAll(realDir, 0o700); err != nil {
+// Seed stale bytes before registration, then inspect Load and the raw
+// output of Save independently so neither can mask a missing replay.
+func checkRollbackReplay(t *testing.T, path, writerPath string, data Data, rollback SuppressionRollback, check func(Data)) {
+	t.Helper()
+	store := Store{Path: path}
+	if err := store.Save(data); err != nil {
 		t.Fatal(err)
 	}
-	aliasDir := filepath.Join(root, "alias")
-	if err := os.Symlink(realDir, aliasDir); err != nil {
-		t.Skipf("symlink unavailable: %v", err)
+	writer := Store{Path: writerPath}
+	if err := writer.Claim(); err != nil {
+		t.Fatal(err)
 	}
-	realPath := filepath.Join(realDir, "state.json")
-	aliasPath := filepath.Join(aliasDir, "state.json")
+	writer.RegisterSuppressionRollback(rollback)
+	writer.Release()
+
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(loaded)
+	if err := store.Save(data); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(store.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(persisted)
+}
+
+func TestSuppressionRollbackCanonicalizesSymlinkedDirectory(t *testing.T) {
+	realPath, aliasPath := statePathAliases(t)
 	attemptAt := time.Now().UTC()
 	data := NewData()
 	data.Accounts["claude:one"] = &Account{
@@ -296,24 +319,19 @@ func TestSuppressionRollbackCanonicalizesSymlinkedDirectory(t *testing.T) {
 		LastAlertAttemptAt:         attemptAt,
 		LastAlertAttemptGeneration: 4,
 	}
-	RegisterSuppressionRollback(aliasPath, SuppressionRollback{
+	checkRollbackReplay(t, realPath, aliasPath, data, SuppressionRollback{
 		AccountKey: "claude:one",
 		Identity:   "claude|email|same@example.com",
 		Kind:       AlertSuppression,
 		Generation: 4,
 		AttemptAt:  attemptAt,
+	}, func(loaded Data) {
+		t.Helper()
+		account := loaded.Accounts["claude:one"]
+		if account == nil || !account.LastAlertAttemptAt.IsZero() || account.LastAlertAttemptGeneration != 0 {
+			t.Fatalf("rollback registered through symlink alias was not applied: %+v", account)
+		}
 	})
-	if err := (Store{Path: realPath}).Save(data); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := (Store{Path: realPath}).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	account := loaded.Accounts["claude:one"]
-	if account == nil || !account.LastAlertAttemptAt.IsZero() || account.LastAlertAttemptGeneration != 0 {
-		t.Fatalf("rollback registered through symlink alias was not applied: %+v", account)
-	}
 }
 
 func TestSuppressionRollbackFollowsUniqueIdentityWithoutClearingReusedKey(t *testing.T) {
@@ -336,39 +354,42 @@ func TestSuppressionRollbackFollowsUniqueIdentityWithoutClearingReusedKey(t *tes
 		LastAlertAttemptAt:         attemptAt,
 		LastAlertAttemptGeneration: 4,
 	}
-	RegisterSuppressionRollback(path, SuppressionRollback{
+	checkRollbackReplay(t, path, path, data, SuppressionRollback{
 		AccountKey: "claude:old-key",
 		Identity:   "claude|email|same@example.com",
 		Kind:       AlertSuppression,
 		Generation: 4,
 		AttemptAt:  attemptAt,
+	}, func(loaded Data) {
+		t.Helper()
+		if reused := loaded.Accounts["claude:old-key"]; reused == nil || reused.LastAlertAttemptAt.IsZero() || reused.LastAlertAttemptGeneration != 4 {
+			t.Fatalf("rollback cleared an unrelated account that reused the old key: %+v", reused)
+		}
+		if moved := loaded.Accounts["claude:new-key"]; moved == nil || !moved.LastAlertAttemptAt.IsZero() || moved.LastAlertAttemptGeneration != 0 {
+			t.Fatalf("rollback did not follow the unique logical identity: %+v", moved)
+		}
 	})
-	if err := (Store{Path: path}).Save(data); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := (Store{Path: path}).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if reused := loaded.Accounts["claude:old-key"]; reused == nil || reused.LastAlertAttemptAt.IsZero() || reused.LastAlertAttemptGeneration != 4 {
-		t.Fatalf("rollback cleared an unrelated account that reused the old key: %+v", reused)
-	}
-	if moved := loaded.Accounts["claude:new-key"]; moved == nil || !moved.LastAlertAttemptAt.IsZero() || moved.LastAlertAttemptGeneration != 0 {
-		t.Fatalf("rollback did not follow the unique logical identity: %+v", moved)
-	}
 }
 
 func TestStoreCorruptStateDoesNotReturnPartialData(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	if err := os.WriteFile(path, []byte(`{"version":1,"accounts":`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := (Store{Path: path}).Load()
-	if err == nil {
-		t.Fatal("expected corrupt-state error")
-	}
-	if len(loaded.Accounts) != 0 {
-		t.Fatalf("corrupt state returned accounts: %+v", loaded)
+	for name, raw := range map[string]string{
+		"malformed":   `{"version":1,"accounts":`,
+		"partial":     `{"accounts":{"claude:one":{"health":"healthy"}},"version":"one"}`,
+		"unsupported": `{"accounts":{"claude:one":{"health":"healthy"}},"version":2}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.json")
+			if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := (Store{Path: path}).Load()
+			if err == nil {
+				t.Fatal("expected corrupt-state error")
+			}
+			if loaded.Accounts == nil || len(loaded.Accounts) != 0 || loaded.Version != CurrentVersion {
+				t.Fatalf("expected initialized empty state: %+v", loaded)
+			}
+		})
 	}
 }
 
@@ -376,7 +397,6 @@ func TestStateFileSchemaIsAnExactSecretFreeAllowlist(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 	data := NewData()
-	data.UpdatedAt = now
 	data.LastSuccessfulSend = now
 	data.LastNotificationErr = "previous notification delivery failed"
 	data.Accounts["codex:one"] = &Account{
@@ -469,7 +489,7 @@ func TestStateFileSchemaIsAnExactSecretFreeAllowlist(t *testing.T) {
 	}
 }
 
-func assertExactJSONKeys[T any](t *testing.T, values map[string]T, want []string) {
+func assertExactJSONKeys(t *testing.T, values map[string]json.RawMessage, want []string) {
 	t.Helper()
 	got := make([]string, 0, len(values))
 	for key := range values {
@@ -482,8 +502,24 @@ func assertExactJSONKeys[T any](t *testing.T, values map[string]T, want []string
 	}
 }
 
-func TestLoadNormalizesLegacyReasonsWithoutBreakingDedupe(t *testing.T) {
+func loadLegacyAccount(t *testing.T, legacy, key string) *Account {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := (Store{Path: path}).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := loaded.Accounts[key]
+	if account == nil {
+		t.Fatal("legacy account missing after load")
+	}
+	return account
+}
+
+func TestLoadNormalizesLegacyReasonsWithoutBreakingDedupe(t *testing.T) {
 	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 	legacy := `{
 		"version": 1,
@@ -500,17 +536,7 @@ func TestLoadNormalizesLegacyReasonsWithoutBreakingDedupe(t *testing.T) {
 			}
 		}
 	}`
-	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := (Store{Path: path}).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	account := loaded.Accounts["claude:one"]
-	if account == nil {
-		t.Fatal("legacy account missing after load")
-	}
+	account := loadLegacyAccount(t, legacy, "claude:one")
 	if account.LastReasonCode != health.ReasonUnclassifiedCredentialError {
 		t.Fatalf("normalized reason = %q", account.LastReasonCode)
 	}
@@ -520,7 +546,6 @@ func TestLoadNormalizesLegacyReasonsWithoutBreakingDedupe(t *testing.T) {
 }
 
 func TestLoadRestartsLegacyUntypedSuspicion(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
 	legacy := `{
 		"version": 1,
 		"accounts": {
@@ -532,17 +557,7 @@ func TestLoadRestartsLegacyUntypedSuspicion(t *testing.T) {
 			}
 		}
 	}`
-	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := (Store{Path: path}).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	account := loaded.Accounts["codex:one"]
-	if account == nil {
-		t.Fatal("legacy account missing after load")
-	}
+	account := loadLegacyAccount(t, legacy, "codex:one")
 	if !account.SuspectSince.IsZero() || account.SuspectClass != health.ConfirmationNone || account.SuspectTarget != health.Unknown || account.SuspectReason != health.ReasonNone {
 		t.Fatalf("legacy suspicion confirmation was not reset: %+v", account)
 	}
@@ -611,6 +626,9 @@ func TestResolvePathIgnoresPluginStateRosterEntries(t *testing.T) {
 		t.Fatalf("path = %q", got)
 	}
 	onlyState := roster[:1]
+	if ResolvePath("", nil) != "" || ResolvePath("  ", onlyState) != "" {
+		t.Fatal("selected a default state path without auth directory evidence")
+	}
 	if got := AuthDirectoryFromRoster(onlyState); got != "" {
 		t.Fatalf("plugin-state-only roster produced auth dir %q", got)
 	}
@@ -628,7 +646,7 @@ func TestMigrateLegacyAdoptsNewestNestedStateAndRemovesTree(t *testing.T) {
 	authDir := t.TempDir()
 	store := Store{Path: DefaultPath(authDir)}
 	base := filepath.Dir(store.Path)
-	writeLegacy := func(dir string, generation uint64, mod time.Time) string {
+	writeLegacy := func(dir string, generation uint64, mod time.Time) {
 		t.Helper()
 		data := NewData()
 		data.Accounts["claude:one"] = &Account{AccountKey: "claude:one", Provider: "claude", AuthIndex: "one", Health: health.ReauthRequired, AlertSent: true, IncidentGeneration: generation}
@@ -646,7 +664,6 @@ func TestMigrateLegacyAdoptsNewestNestedStateAndRemovesTree(t *testing.T) {
 		if err := os.Chtimes(path, mod, mod); err != nil {
 			t.Fatal(err)
 		}
-		return path
 	}
 	now := time.Now()
 	writeLegacy(base, 1, now.Add(-3*time.Hour))
@@ -659,7 +676,7 @@ func TestMigrateLegacyAdoptsNewestNestedStateAndRemovesTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Release()
-	migrated, err := store.MigrateLegacy()
+	migrated, err := store.MigrateLegacy(authDir)
 	if err != nil || !migrated {
 		t.Fatalf("migrated=%v err=%v", migrated, err)
 	}
@@ -684,15 +701,16 @@ func TestMigrateLegacyAdoptsNewestNestedStateAndRemovesTree(t *testing.T) {
 		t.Fatalf("unexpected state directory contents: %v", entries)
 	}
 
-	again, err := store.MigrateLegacy()
+	again, err := store.MigrateLegacy(authDir)
 	if err != nil || again {
 		t.Fatalf("second migration migrated=%v err=%v", again, err)
 	}
 }
 
 func TestMigrateLegacyIsNoopWithoutLegacyFileOrWhenCurrentExists(t *testing.T) {
-	store := Store{Path: filepath.Join(t.TempDir(), "s", FileName)}
-	migrated, err := store.MigrateLegacy()
+	authDir := t.TempDir()
+	store := Store{Path: DefaultPath(authDir)}
+	migrated, err := store.MigrateLegacy(authDir)
 	if err != nil || migrated {
 		t.Fatalf("empty dir: migrated=%v err=%v", migrated, err)
 	}
@@ -706,14 +724,15 @@ func TestMigrateLegacyIsNoopWithoutLegacyFileOrWhenCurrentExists(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(filepath.Dir(store.Path), LegacyFileName), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	migrated, err = store.MigrateLegacy()
+	migrated, err = store.MigrateLegacy(authDir)
 	if err != nil || migrated {
 		t.Fatalf("current present: migrated=%v err=%v", migrated, err)
 	}
 }
 
 func TestMigrateLegacyRejectsCorruptLegacyFileWithoutTouchingIt(t *testing.T) {
-	store := Store{Path: filepath.Join(t.TempDir(), "s", FileName)}
+	authDir := t.TempDir()
+	store := Store{Path: DefaultPath(authDir)}
 	dir := filepath.Dir(store.Path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -722,7 +741,7 @@ func TestMigrateLegacyRejectsCorruptLegacyFileWithoutTouchingIt(t *testing.T) {
 	if err := os.WriteFile(legacy, []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	migrated, err := store.MigrateLegacy()
+	migrated, err := store.MigrateLegacy(authDir)
 	if err == nil || migrated {
 		t.Fatalf("corrupt legacy: migrated=%v err=%v", migrated, err)
 	}
@@ -731,5 +750,148 @@ func TestMigrateLegacyRejectsCorruptLegacyFileWithoutTouchingIt(t *testing.T) {
 	}
 	if _, statErr := os.Stat(store.Path); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("state file was created from corrupt input: %v", statErr)
+	}
+}
+
+func TestLegacyCleanupPreservesReplacedInputAfterAdoption(t *testing.T) {
+	authDir := t.TempDir()
+	store := Store{Path: DefaultPath(authDir)}
+	if err := store.Claim(); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Release()
+	legacy := filepath.Join(filepath.Dir(store.Path), LegacyFileName)
+	data := NewData()
+	data.Accounts["claude:one"] = &Account{Health: health.Healthy}
+	if err := (Store{Path: legacy}).Save(data); err != nil {
+		t.Fatal(err)
+	}
+	const replacement = `{"owner":"different"}`
+	store.beforeCommit = func() {
+		if err := os.WriteFile(legacy, []byte(replacement), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	migrated, err := store.MigrateLegacy(authDir)
+	if !migrated || err == nil {
+		t.Fatalf("expected committed adoption and cleanup error, migrated=%v err=%v", migrated, err)
+	}
+	if raw, err := os.ReadFile(legacy); err != nil || string(raw) != replacement {
+		t.Fatalf("replacement not preserved, read error %v", err)
+	}
+	if disk, err := store.Load(); err != nil || disk.Accounts["claude:one"] == nil {
+		t.Fatalf("adopted state unavailable, load error %v", err)
+	}
+}
+
+func TestMigrationPreservesConcurrentState(t *testing.T) {
+	for _, destination := range []bool{false, true} {
+		name := "source with unchanged metadata"
+		if destination {
+			name = "new target"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			store := Store{Path: DefaultPath(dir)}
+			if err := store.Claim(); err != nil {
+				t.Fatal(err)
+			}
+			defer store.Release()
+			const original = `{"version":1,"accounts":{"one":{}}}`
+			const updated = `{"version":1,"accounts":{"two":{}}}`
+			if err := os.MkdirAll(filepath.Dir(store.Path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			legacy := filepath.Join(filepath.Dir(store.Path), LegacyFileName)
+			if err := os.WriteFile(legacy, []byte(original), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(legacy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed := legacy
+			if destination {
+				changed = store.Path
+			}
+			store.beforeCommit = func() {
+				if err := os.WriteFile(changed, []byte(updated), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(changed, info.ModTime(), info.ModTime()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			migrated, err := store.MigrateLegacy(dir)
+			if data, readErr := os.ReadFile(changed); readErr != nil || string(data) != updated {
+				t.Fatalf("concurrent update lost, migrated=%t err=%v read=%v", migrated, err, readErr)
+			}
+			if destination {
+				if migrated || err != nil {
+					t.Fatalf("the new destination must be loaded normally: migrated=%t err=%v", migrated, err)
+				}
+				if raw, readErr := os.ReadFile(legacy); readErr != nil || string(raw) != original {
+					t.Fatalf("migration removed or changed the legacy file: %v", readErr)
+				}
+			} else if !migrated || err == nil {
+				t.Fatalf("expected adoption with a cleanup warning, migrated=%t err=%v", migrated, err)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsDanglingLink(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	if err := os.Symlink("absent", path); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, err := (Store{Path: path}).Load(); err == nil {
+		t.Fatal("treated unreadable symlink as a missing file")
+	}
+}
+
+func TestRollbackSurvivesFailedHandoffButCannotClearANewAttempt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	original := Store{Path: path}
+	if err := original.Claim(); err != nil {
+		t.Fatal(err)
+	}
+	defer original.Release()
+	now := time.Now().UTC()
+	const key = "claude:one"
+	data := NewData()
+	data.Accounts[key] = &Account{AccountKey: key, Quota: QuotaState{WindowKey: "week", WarningAttemptAt: now}}
+	if err := original.Save(data); err != nil {
+		t.Fatal(err)
+	}
+	rollback := SuppressionRollback{AccountKey: key, Kind: QuotaWarningSuppression, WindowKey: "week", AttemptAt: now}
+	original.RegisterSuppressionRollback(rollback)
+
+	replacement := Store{Path: path}
+	if err := replacement.Claim(); err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Release()
+	retry, err := replacement.Load()
+	if err != nil || !retry.Accounts[key].Quota.WarningAttemptAt.IsZero() {
+		t.Fatalf("old suppression survived load, err=%v", err)
+	}
+	retry.Accounts[key].Quota.WarningAttemptAt = now
+	// An encoding failure must not retire the rollback for the old bytes.
+	retry.Accounts[key].LastObservedAt = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := replacement.Save(retry); err == nil {
+		t.Fatal("expected save failure")
+	}
+	if disk, err := replacement.Load(); err != nil || !disk.Accounts[key].Quota.WarningAttemptAt.IsZero() {
+		t.Fatal("failed write lost rollback")
+	}
+	retry.Accounts[key].LastObservedAt = time.Time{}
+	if err := replacement.Save(retry); err != nil {
+		t.Fatal(err)
+	}
+	// A resolver preempted by shutdown may run its old hook again.
+	original.RegisterSuppressionRollback(rollback)
+	if disk, err := replacement.Load(); err != nil || !disk.Accounts[key].Quota.WarningAttemptAt.Equal(now) {
+		t.Fatal("old rollback erased a fresh attempt with the same timestamp")
 	}
 }

@@ -80,14 +80,13 @@ var hintSetters = map[string]func(*wire.ArchiveHints, string){
 //   - clear: the original names of every x-archive-* header present, for the before-auth ClearHeaders.
 func FilterRequest(h http.Header, m *mask.Masker, hmacKeyID string, hmacKey []byte) (kept []wire.Header, hints wire.ArchiveHints, clear []string) {
 	clear = ArchiveHeaderNames(h)
-	unknown := map[string]bool{}
 	for _, g := range groups(h) {
 		switch {
 		case strings.HasPrefix(g.name, archivePrefix):
 			if set, ok := hintSetters[g.name]; ok {
 				set(&hints, hintValue(g.values[0], m))
 			} else {
-				unknown[g.name] = true
+				hints.Unknown++
 			}
 		case requestHashOnly[g.name]:
 			kept = append(kept, hashOnly(g.name, g.values[0]))
@@ -97,7 +96,6 @@ func FilterRequest(h http.Header, m *mask.Masker, hmacKeyID string, hmacKey []by
 			kept = append(kept, maskedHeader(g, m))
 		}
 	}
-	hints.Unknown = len(unknown)
 	return capHeaders(kept), hints, clear
 }
 

@@ -41,6 +41,22 @@ final class LogoMarkTests: XCTestCase {
         XCTAssertThrowsError(try PathData.parse("1 2"))
         XCTAssertThrowsError(try PathData.parse("M1 2 Z 3 4"))
         XCTAssertThrowsError(try PathData.parse("M1"))
+        XCTAssertEqual(try PathData.parse("M1 2 z Z l3 4"), [.move(.init(1, 2)), .close, .close, .line(.init(4, 6))])
+    }
+
+    func testNumberScannerConsumesOnlySeparatorsWhenThereAreNoDigits() {
+        for invalid in ["+", "-", ".", "+."] {
+            var scanner = PathScanner(", " + invalid)
+            XCTAssertNil(scanner.number())
+            XCTAssertEqual(scanner.index, 2)
+        }
+        var scanner = PathScanner("1e-2L4.5.5")
+        XCTAssertEqual(scanner.number(), 0.01)
+        XCTAssertNil(scanner.number())
+        XCTAssertEqual(scanner.command(), "L")
+        XCTAssertEqual(scanner.number(), 4.5)
+        XCTAssertEqual(scanner.number(), 0.5)
+        XCTAssertTrue(scanner.atEnd)
     }
 
     func testArcsBecomeCubicsThatReachTheEndPoint() throws {
@@ -49,6 +65,38 @@ final class LogoMarkTests: XCTestCase {
         XCTAssertEqual(end, .init(16, 8))
         let box = try XCTUnwrap(LogoMark.bounds(of: commands))
         XCTAssertEqual(box.minY, 0, accuracy: 0.01, "A half circle above the chord peaks at y = 0")
+    }
+
+    func testCurveAfterCloseStartsAtTheMostRecentMoveForInkBounds() throws {
+        let mark = try LogoMark(svg: """
+        <svg viewBox="0 0 20 20"><path d="M4 3L5 5 M0 0L10 0Z C20 0 20 20 0 20"/></svg>
+        """)
+        let bounds = try XCTUnwrap(mark.inkBounds)
+        XCTAssertEqual(bounds.maxX, 15, accuracy: 1e-8)
+        XCTAssertEqual(mark.rightInkInset, 0.25, accuracy: 1e-8)
+    }
+
+    func testPaintAndOpacityAreInheritedIndependently() throws {
+        let mark = try LogoMark(svg: """
+        <svg viewBox="0 0 20 20">
+          <g fill="red" fill-opacity="0">
+            <rect x="1" width="1" height="1" fill="black"/>
+            <rect x="2" width="1" height="1" style="fill-opacity:1"/>
+          </g>
+          <g fill="none" stroke="red" style="stroke-opacity:0">
+            <path d="M3 0L3 1" stroke="black"/>
+            <path d="M4 0L4 1" stroke-opacity="1"/>
+          </g>
+          <g opacity="0"><rect x="5" width="1" height="1" fill-opacity="1" opacity="1"/></g>
+          <rect x="6" width="1" height="1"/>
+          <rect x="7" width="1" height="1" fill-opacity="0%"/>
+          <rect x="8" width="1" height="1" fill="none" fill-opacity="100%"/>
+        </svg>
+        """)
+        XCTAssertEqual(mark.shapes.map(\.paint), [
+            .fill(evenOdd: false), .stroke(width: 1, cap: .butt, join: .miter), .fill(evenOdd: false),
+        ])
+        XCTAssertEqual(mark.shapes.compactMap { $0.commands.first }, [2, 4, 6].map { .move(.init($0, 0)) })
     }
 
     func testShapesGroupsTransformsAndStyles() throws {

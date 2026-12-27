@@ -42,8 +42,8 @@ func TestStallBeyondPoolShedsCounted(t *testing.T) {
 	stored, offered := r.settleR1()
 	d := e.Stats.Dropped()
 	shed := d["body_budget"] + d["handoff_full"]
-	if stored != offered || r.wholeLossR1() != 0 || shed == 0 {
-		t.Fatalf("stored %d of %d, whole losses %d, shed %d: %v", stored, offered, r.wholeLossR1(), shed, d)
+	if stored != offered || r.wholeLoss() != 0 || d["body_budget"] == 0 {
+		t.Fatalf("expected pool exhaustion: stored %d of %d, whole losses %d, shed %d: %v", stored, offered, r.wholeLoss(), shed, d)
 	}
 	var marked uint64
 	plugintest.WaitFor(t, "every envelope uploaded", func() bool {
@@ -76,14 +76,8 @@ func TestStallBeyondPoolShedsCounted(t *testing.T) {
 // their stream charges. After the stall and the settle, the completion and both begins are stored,
 // nothing is counted lost, and every pool and stream reservation is returned.
 func TestStallHeldDuplexCompletionAccounted(t *testing.T) {
-	for _, v := range []struct {
-		p *time.Duration
-		d time.Duration
-	}{{&capture.OwnerSettle, 3 * time.Second}, {&capture.SweepInterval, 200 * time.Millisecond}} {
-		old := *v.p
-		*v.p = v.d
-		t.Cleanup(func() { *v.p = old })
-	}
+	setVar(t, &capture.OwnerSettle, 3*time.Second)
+	setVar(t, &capture.SweepInterval, 200*time.Millisecond)
 	r := newR1Run(t)
 	e := r.h.Plugin.Engine()
 	_, release := r.holdOther()
@@ -115,20 +109,10 @@ func TestStallHeldDuplexCompletionAccounted(t *testing.T) {
 	if n := e.Stats.Other()["ownership_held"]; n == 0 {
 		t.Fatal("the completion was not held for ownership (the case did not arise)")
 	}
-	if d := e.Stats.Dropped(); len(nonZero(d)) != 0 {
-		t.Fatalf("dropped %v", nonZero(d))
+	if d := nonZero(e.Stats.Dropped()); len(d) != 0 {
+		t.Fatalf("dropped %v", d)
 	}
 	plugintest.WaitFor(t, "every reservation returned", func() bool { return e.Pool.Used() == 0 && e.Pool.StreamUsed() == 0 })
-}
-
-func nonZero(m map[string]uint64) map[string]uint64 {
-	out := map[string]uint64{}
-	for k, v := range m {
-		if v != 0 {
-			out[k] = v
-		}
-	}
-	return out
 }
 
 // TestStallStopAndReconfigureBounded (R3): with another connection user's commit stalled and a deep
@@ -162,7 +146,7 @@ func TestStallStopAndReconfigureBounded(t *testing.T) {
 				t.Fatalf("%s took %v with a stall in progress, over %v", op, d, limit)
 			}
 			stored, offered := r.stored()
-			counted := r.wholeLossR1()
+			counted := r.wholeLoss()
 			t.Logf("%s=%v offered=%d stored=%d counted=%d dropped=%v", op, d.Round(time.Millisecond), offered, stored, counted, nonZero(e.Stats.Dropped()))
 			if stored+counted != offered || uint64(counted) != e.Stats.Dropped()["stopped"] {
 				t.Fatalf("stored %d + counted %d != offered %d (dropped %v)", stored, counted, offered, nonZero(e.Stats.Dropped()))
@@ -178,14 +162,11 @@ func TestStallStopAndReconfigureBounded(t *testing.T) {
 func TestStatusShowsWritePath(t *testing.T) {
 	h := plugintest.New(t, nil, "")
 	plugintest.WaitFor(t, "the runtime", func() bool { ob, _, _ := h.Plugin.Runtime(); return ob != nil })
-	wp, ok := statusJSON(t, h.Plugin)["write_path"].(map[string]any)
-	if !ok {
-		t.Fatal("no write_path on the status route")
-	}
-	if wp["queue_entries"] != float64(0) || wp["hold_budget_bytes"] != float64(0) || wp["metadata_budget_bytes"] != float64(hooks.MetadataBytes) {
+	wp := writePathStatus(t, h.Plugin)
+	if wp["queue_entries"] != float64(0) || wp["hold_budget_bytes"] != float64(0) || wp["hold_bytes"] != float64(0) || wp["hold_peak_bytes"] != float64(0) || wp["metadata_budget_bytes"] != float64(hooks.MetadataBytes) {
 		t.Fatalf("write_path %v", wp)
 	}
-	for _, k := range []string{"queue", "queue_peak", "hold_bytes", "hold_peak_bytes", "metadata_bytes", "metadata_peak_bytes",
+	for _, k := range []string{"queue", "queue_peak", "metadata_bytes", "metadata_peak_bytes",
 		"head_age_ms", "head_age_peak_ms", "shedding", "shed_bodies", "commits", "envelopes_per_s", "commit_p50_ms",
 		"commit_p99_ms", "maintain_deferred_s"} {
 		if _, ok := wp[k].(float64); !ok {

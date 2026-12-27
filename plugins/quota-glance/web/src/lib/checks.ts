@@ -1,8 +1,8 @@
 // The accounts the page is waiting to see fresh figures for.
 //
 // After a press that spent, or may have spent, a banked reset, the plugin asks
-// Quota Cache to poll that account now, then every other one, and says so in
-// its answer (refreshRequested), with the instant it asked
+// Quota Cache to prioritize that account. When a poll looks imminent,
+// the answer sets refreshRequested and includes the instant it asked
 // (refreshRequestedAtEpoch). The page then marks the account's rows "Checking
 // the new limits…" and reads the summary every five seconds instead of every
 // minute, so the new figures appear as soon as Quota Cache has them. It stops

@@ -28,9 +28,5 @@ func (Real) Now() time.Time { return time.Now() }
 
 // AfterFunc implements Clock.
 func (Real) AfterFunc(d time.Duration, f func()) Timer {
-	return realTimer{t: time.AfterFunc(d, f)}
+	return time.AfterFunc(d, f)
 }
-
-type realTimer struct{ t *time.Timer }
-
-func (r realTimer) Stop() bool { return r.t.Stop() }

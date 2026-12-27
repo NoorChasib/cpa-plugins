@@ -22,8 +22,9 @@ import (
 
 // TestConcurrentHookFuzzer drives every hook from many goroutines for overlapping RequestIDs
 // (duplex follow-ups included) while reconfigure, quiesce and restart cycles run. Run under
-// -race. It asserts no panic, input_seq per RequestID equal to call order on the hook side,
-// and no reservation or state leak once the runtime stopped and the idle sweep ran.
+// -race. It asserts lifecycle transitions, no panic or observed duplex conflicts,
+// and no reservation or state leak after the idle sweep. Deliberate drops
+// make the sequence sparse. A separate controlled test checks every input.
 func TestConcurrentHookFuzzer(t *testing.T) {
 	// Duplex RequestIDs never complete, so every stop would wait the whole drain bound; and a stop
 	// processes what the flood queued until the capture drain deadline, which 1 s still exercises
@@ -41,28 +42,58 @@ func TestConcurrentHookFuzzer(t *testing.T) {
 	p := h.Plugin
 	e := p.Engine()
 	stop := make(chan struct{})
-	var cycles atomic.Int32
-	var lifecycle sync.WaitGroup
-	lifecycle.Add(1)
-	go func() {
-		defer lifecycle.Done()
-		defer close(stop)
-		alt := []string{h.YAML, h.YAML + "workers: 1\n", h.YAML + "capture: metadata\n"}
-		for i := 0; i < 16; i++ {
-			switch i % 4 {
-			case 0:
-				p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML)) // identical: idempotent
-			case 1:
-				p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(alt[rand.IntN(len(alt))])) // restart
-			case 2:
-				p.Handle(protocol.MethodPluginQuiesce, nil)
-			case 3:
-				p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML)) // rollback restart
+	var cycles int
+	var lifecycleErr error
+	transition := func(method, yaml string) error {
+		var raw []byte
+		want := plugin.StateStopped
+		if method == protocol.MethodPluginReconfigure {
+			raw = plugintest.Lifecycle(yaml)
+			want = plugin.StateRunning
+		}
+		old, _, _ := p.Runtime()
+		if _, err := p.Handle(method, raw); err != nil {
+			return fmt.Errorf("%s: %w", method, err)
+		}
+		state, reason := p.State()
+		ob, _, _ := p.Runtime()
+		if state != want || (ob != nil) != (want == plugin.StateRunning) {
+			return fmt.Errorf("%s state=%s reason=%s want=%s", method, state, reason, want)
+		}
+		if ob != nil {
+			if yaml != h.YAML && ob == old {
+				return fmt.Errorf("non-default reconfigure kept the old runtime")
 			}
-			cycles.Add(1)
+			if (e.Config().Capture == "metadata") != strings.Contains(yaml, "capture: metadata") {
+				return fmt.Errorf("capture mode did not change")
+			}
+		}
+		return nil
+	}
+	var lifecycle sync.WaitGroup
+	lifecycle.Go(func() {
+		defer close(stop)
+		alt := []string{h.YAML + "workers: 1\n", h.YAML + "capture: metadata\n", h.YAML}
+		for i := range 16 {
+			switch i % 4 {
+			case 0, 3:
+				lifecycleErr = transition(protocol.MethodPluginReconfigure, h.YAML)
+			case 1:
+				choice := i / 4
+				if choice >= 2 {
+					choice = rand.IntN(len(alt))
+				}
+				lifecycleErr = transition(protocol.MethodPluginReconfigure, alt[choice])
+			case 2:
+				lifecycleErr = transition(protocol.MethodPluginQuiesce, "")
+			}
+			if lifecycleErr != nil {
+				return
+			}
+			cycles++
 			time.Sleep(time.Duration(5+rand.IntN(20)) * time.Millisecond)
 		}
-	}()
+	})
 
 	const workers = 16
 	var wg sync.WaitGroup
@@ -111,21 +142,29 @@ func TestConcurrentHookFuzzer(t *testing.T) {
 	}
 	lifecycle.Wait()
 	wg.Wait()
-	if cycles.Load() < 16 {
-		t.Fatalf("only %d lifecycle cycles ran", cycles.Load())
+	if lifecycleErr != nil {
+		t.Fatal(lifecycleErr)
+	}
+	if cycles != 16 {
+		t.Fatalf("only %d lifecycle cycles ran", cycles)
 	}
 	if n := e.Stats.Panics(); len(n) != 0 {
 		t.Fatalf("recovered panics: %v", n)
 	}
-	// Duplex follow-ups (never completed, so their entries persist): every begin got its own
-	// input_seq, so no begin key repeated at the archive.
-	p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML))
+	// Retry duplicates are legitimate. A conflicting body under the same
+	// key or an archive rejection is not.
+	if err := transition(protocol.MethodPluginReconfigure, h.YAML); err != nil {
+		t.Fatal(err)
+	}
 	ob, _, _ := p.Runtime()
 	// The backlog the flood left scales with the machine's speed, and so does its drain (about
 	// 2,500 envelopes/s under -race here): wait while acks keep arriving rather than for a fixed
 	// time a slower machine can exceed.
 	plugintest.WaitForProgress(t, "outbox drained", func() bool {
-		items, _ := ob.Pending(context.Background(), time.Now().Add(time.Hour), 10, 1<<30)
+		items, err := ob.Pending(context.Background(), time.Now().Add(time.Hour), 10, 1<<30)
+		if err != nil {
+			t.Fatalf("cannot verify outbox drain: %v", err)
+		}
 		return len(items) == 0
 	}, func() int64 { return ob.Meta().LastAckAt.UnixNano() })
 	duplexBegins := 0
@@ -162,13 +201,65 @@ func TestConcurrentHookFuzzer(t *testing.T) {
 	}
 	plugintest.WaitFor(t, "no reservation while running", func() bool { return e.Pool.Used() == 0 && e.Pool.StreamUsed() == 0 })
 	// Stop the runtime: every queued item is released, then the idle sweep removes all state.
-	p.Handle(protocol.MethodPluginQuiesce, nil)
+	if err := transition(protocol.MethodPluginQuiesce, ""); err != nil {
+		t.Fatal(err)
+	}
 	if used, stream := e.Pool.Used(), e.Pool.StreamUsed(); used != 0 || stream != 0 {
 		t.Fatalf("reservation leak after stop: pool %d stream %d", used, stream)
 	}
 	e.Sweep(time.Now().Add(hooks.IdleAfter + time.Minute))
+	if meta, usage := e.Metadata.Used(), e.UsageBytes(); meta != 0 || usage != 0 {
+		t.Fatalf("reservation leak after sweep: metadata=%d usage=%d", meta, usage)
+	}
 	if n := e.Entries(); n != 0 {
 		t.Fatalf("%d entries after the idle sweep", n)
 	}
-	t.Logf("%d hook calls, %d lifecycle cycles, dropped %v", calls.Load(), cycles.Load(), e.Stats.Dropped())
+	t.Logf("%d hook calls, %d lifecycle cycles, dropped %v", calls.Load(), cycles, e.Stats.Dropped())
+}
+
+// Four admitted calls across a fresh instance on the same outbox must
+// produce exactly the original per-request call order and keys.
+func TestDuplexSequenceAcrossReplacement(t *testing.T) {
+	old := plugin.StopDrainTimeout
+	plugin.StopDrainTimeout = 0
+	t.Cleanup(func() { plugin.StopDrainTimeout = old })
+	h := plugintest.New(t, nil, "")
+	const rid = "duplex-controlled"
+	meta := map[string]any{"execution_session_id": "socket", "request_path": "/v1/responses"}
+	p := h.Plugin
+	for i := range 4 {
+		if i == 2 {
+			if _, err := p.Handle(protocol.MethodPluginQuiesce, nil); err != nil {
+				t.Fatal(err)
+			}
+			p = plugin.New(nil)
+			t.Cleanup(p.Shutdown)
+			if _, err := p.Handle(protocol.MethodPluginRegister, plugintest.Lifecycle(h.YAML)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		text := fmt.Sprintf("turn-%d", i)
+		body := []byte(fmt.Sprintf(`{"type":"response.create","input":%q}`, text))
+		p.Hook(protocol.MethodRequestInterceptBefore, plugintest.BeforeAuth(rid, "openai-response", body, nil, meta))
+		plugintest.WaitFor(t, "admitted duplex begin", func() bool { return len(h.Srv.Envelopes(h.SourceID)) > i })
+		got := h.Srv.Envelopes(h.SourceID)
+		r := got[i]
+		var begin wire.ExchangeBegin
+		if err := json.Unmarshal(r.Envelope.Body, &begin); err != nil || len(got) != i+1 || r.Status != wire.StatusOK || begin.InputSeq != uint32(i) ||
+			r.Envelope.Key != wire.ExchangeBeginKey(rid, uint32(i)) || begin.ExecSessionID != "socket" {
+			t.Fatalf("duplex turn %d: key=%s input_seq=%d status=%s err=%v", i, r.Envelope.Key, begin.InputSeq, r.Status, err)
+		}
+		found := false
+		for _, hash := range r.Envelope.Refs {
+			_, raw, ok := h.Srv.Piece(hash)
+			if ok && string(raw) == text {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("turn %d did not carry its own text", i)
+		}
+		ob, _, _ := p.Runtime()
+		plugintest.WaitFor(t, "durable ack before switching", func() bool { return ob.Meta().HW == uint64(i+1) })
+	}
 }

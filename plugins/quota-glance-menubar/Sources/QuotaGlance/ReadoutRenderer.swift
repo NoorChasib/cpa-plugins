@@ -114,6 +114,34 @@ enum ReadoutRenderer {
         }
     }
 
+    private struct Cell {
+        let letter: Glyphs
+        let number: Glyphs
+        let twoDigits: Glyphs
+        let placement: Glyphs
+        let mark: LogoMark?
+
+        func stackedRun(_ number: Glyphs) -> StackedRun {
+            StackedRun(numberAdvance: Double(number.advance), numberLeftBearing: Double(number.leftBearing),
+                       letterInkWidth: Double(letter.inkWidth),
+                       logoRightInset: mark.map { $0.rightInkInset * ReadoutMetrics.stackLogoSize })
+        }
+    }
+
+    private static func measure(_ cells: [ReadoutCell], letterFont: NSFont, numberFont: NSFont,
+                                options: Options, marks: [String: LogoMark]) -> [Cell] {
+        let alpha = ReadoutMetrics.letterAlpha(pill: options.style.isPill, dark: options.dark, increasedContrast: options.increasedContrast)
+        let twoDigits = Glyphs("00", font: numberFont, alpha: 1)
+        return cells.map { cell in
+            let text = cell.text
+            let number = Glyphs(text, font: numberFont, alpha: 1)
+            // Place any two digits as "00" so the letter or stack stays put.
+            return Cell(letter: Glyphs(cell.letter, font: letterFont, alpha: CGFloat(alpha)), number: number,
+                        twoDigits: twoDigits, placement: text.count == 2 ? twoDigits : number,
+                        mark: options.badges ? marks[cell.selection.providerID] : nil)
+        }
+    }
+
     /// The optional app icon, and where the readout starts after it.
     private static func appIconPrefix(_ options: Options, scale: Double) -> (operations: [Operation], end: CGFloat) {
         guard options.appIcon, let icon = appIcon else { return ([], 0) }
@@ -127,7 +155,6 @@ enum ReadoutRenderer {
         if options.style.isStacked { return stackedLayout(cells: cells, options: options, marks: marks, scale: scale) }
         let pill = options.style == .splitPill
         let fonts = Fonts(style: options.style, increasedContrast: options.increasedContrast)
-        let letterAlpha = CGFloat(ReadoutMetrics.letterAlpha(pill: pill, dark: options.dark, increasedContrast: options.increasedContrast))
         let s = Double(scale)
         func snap(_ value: CGFloat) -> CGFloat { CGFloat(ReadoutLayout.snap(Double(value), scale: s)) }
         let badge = CGFloat(ReadoutMetrics.badgeSize)
@@ -136,23 +163,8 @@ enum ReadoutRenderer {
 
         var (operations, x) = appIconPrefix(options, scale: s)
 
-        struct Cell {
-            let letter: Glyphs
-            let number: Glyphs
-            let twoDigits: Glyphs
-            let placement: Glyphs
-            let mark: LogoMark?
-        }
-        let measured: [Cell] = cells.map { cell in
-            let mark = options.badges ? marks[cell.selection.providerID] : nil
-            let number = Glyphs(cell.text, font: fonts.number, alpha: 1)
-            let twoDigits = Glyphs("00", font: fonts.number, alpha: 1)
-            // Any two digits are placed as "00", so the letter never shifts with the reading.
-            let placement = cell.text.count == 2 && cell.percent != nil ? twoDigits : number
-            return Cell(letter: Glyphs(cell.letter, font: fonts.letter, alpha: letterAlpha), number: number,
-                        twoDigits: twoDigits, placement: placement, mark: mark)
-        }
-        let capHeight = measured.first?.number.capHeight ?? fonts.number.capHeight
+        let measured = measure(cells, letterFont: fonts.letter, numberFont: fonts.number, options: options, marks: marks)
+        let capHeight = fonts.number.capHeight
         let baseline = snap((height - capHeight) / 2)
         let badgeY = CGFloat(ReadoutLayout.badgeOriginY(baseline: Double(baseline), capHeight: Double(capHeight), scale: s))
 
@@ -209,7 +221,6 @@ enum ReadoutRenderer {
         let pill = options.style == .stackedPill
         let numberFont = NSFont.monospacedDigitSystemFont(ofSize: CGFloat(ReadoutMetrics.stackedFontSize), weight: pill ? .bold : .medium)
         let letterFont = NSFont.systemFont(ofSize: CGFloat(ReadoutMetrics.stackLetterSize), weight: .semibold)
-        let letterAlpha = CGFloat(ReadoutMetrics.letterAlpha(pill: pill, dark: options.dark, increasedContrast: options.increasedContrast))
         let s = Double(scale)
         func snap(_ value: CGFloat) -> CGFloat { CGFloat(ReadoutLayout.snap(Double(value), scale: s)) }
         let logo = CGFloat(ReadoutMetrics.stackLogoSize)
@@ -217,27 +228,7 @@ enum ReadoutRenderer {
 
         var (operations, x) = appIconPrefix(options, scale: s)
 
-        struct Cell {
-            let letter: Glyphs
-            let number: Glyphs
-            let twoDigits: Glyphs
-            let placement: Glyphs
-            let mark: LogoMark?
-
-            func run(_ number: Glyphs) -> StackedRun {
-                StackedRun(numberAdvance: Double(number.advance), numberLeftBearing: Double(number.leftBearing),
-                           letterInkWidth: Double(letter.inkWidth),
-                           logoRightInset: mark.map { $0.rightInkInset * ReadoutMetrics.stackLogoSize })
-            }
-        }
-        let twoDigits = Glyphs("00", font: numberFont, alpha: 1)
-        let measured: [Cell] = cells.map { cell in
-            let number = Glyphs(cell.text, font: numberFont, alpha: 1)
-            // Any two digits are placed as "00", so the stack never shifts with the reading.
-            let placement = cell.text.count == 2 && cell.percent != nil ? twoDigits : number
-            return Cell(letter: Glyphs(cell.letter, font: letterFont, alpha: letterAlpha), number: number, twoDigits: twoDigits,
-                        placement: placement, mark: options.badges ? marks[cell.selection.providerID] : nil)
-        }
+        let measured = measure(cells, letterFont: letterFont, numberFont: numberFont, options: options, marks: marks)
         let capHeight = numberFont.capHeight
         let baseline = snap((height - capHeight) / 2)
         // The digits' cap-height centre: the bar's centre, which the stack shares.
@@ -248,7 +239,7 @@ enum ReadoutRenderer {
         func drawRun(_ cell: Cell, at start: CGFloat) {
             operations.append(.text(cell.number.line, CGPoint(x: snap(start), y: baseline)))
             let column = start + cell.placement.advance + numberGap
-            let width = CGFloat(cell.run(cell.placement).stackWidth)
+            let width = CGFloat(cell.stackedRun(cell.placement).stackWidth)
             let place = ReadoutLayout.stackPlacement(centre: centre, letterCapHeight: Double(cell.letter.capHeight),
                                                      logo: cell.mark != nil, scale: s)
             // Letter and logo are each centred in the column, the letter by its ink.
@@ -260,8 +251,8 @@ enum ReadoutRenderer {
         }
 
         if pill {
-            let half = CGFloat(ReadoutLayout.pillHalfWidth(twoDigit: measured.map { $0.run($0.twoDigits) },
-                                                           shown: measured.map { $0.run($0.placement) },
+            let half = CGFloat(ReadoutLayout.pillHalfWidth(twoDigit: measured.map { $0.stackedRun($0.twoDigits) },
+                                                           shown: measured.map { $0.stackedRun($0.placement) },
                                                            padding: ReadoutMetrics.stackedPillPadding))
             let divider = CGFloat(ReadoutMetrics.pillDivider)
             let pillHeight = CGFloat(ReadoutMetrics.stackedPillHeight)
@@ -270,7 +261,7 @@ enum ReadoutRenderer {
             operations.append(.fill(halves, box: box, radius: CGFloat(ReadoutMetrics.stackedPillRadius),
                                     alpha: CGFloat(ReadoutMetrics.pillFillAlpha(dark: options.dark, increasedContrast: options.increasedContrast))))
             for (cell, rect) in zip(measured, halves) {
-                let origin = CGFloat(ReadoutLayout.pillContentOrigin(halfWidth: Double(half), run: cell.run(cell.placement), scale: s))
+                let origin = CGFloat(ReadoutLayout.pillContentOrigin(halfWidth: Double(half), run: cell.stackedRun(cell.placement), scale: s))
                 drawRun(cell, at: rect.minX + origin)
             }
             x = box.maxX
@@ -278,8 +269,8 @@ enum ReadoutRenderer {
             let gap = CGFloat(ReadoutMetrics.stackedPairSlotGap)
             for (index, cell) in measured.enumerated() {
                 if index > 0 { x += gap }
-                let run = cell.run(cell.placement)
-                let slot = CGFloat(ReadoutLayout.stackedSlotWidth(numberAdvance: Double(cell.number.advance), twoDigitAdvance: Double(twoDigits.advance),
+                let run = cell.stackedRun(cell.placement)
+                let slot = CGFloat(ReadoutLayout.stackedSlotWidth(numberAdvance: Double(cell.number.advance), twoDigitAdvance: Double(cell.twoDigits.advance),
                                                                   stackWidth: run.stackWidth))
                 // Spare room sits before the number, never between number and stack.
                 drawRun(cell, at: CGFloat(ReadoutLayout.stackedContentOrigin(slotStart: Double(x), slotWidth: Double(slot), run: run)))

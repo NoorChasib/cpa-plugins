@@ -101,22 +101,22 @@ For pre-release testing, install a release archive or locally built library manu
 docker exec cli-proxy-api uname -m
 ```
 
-Typical mapping:
+Choose an installation method for the container's CPU.
 
-| `uname -m` | Release suffix |
+| `uname -m` | Installation |
 | --- | --- |
-| `x86_64` | `linux_amd64` |
-| `aarch64` or `arm64` | `linux_arm64` |
+| `x86_64` | Download the `linux_amd64` release ZIP or build locally |
+| `aarch64` or `arm64` | [Build locally](#install-a-local-build) on Linux ARM64 |
 
 Do not install an artifact for a different architecture.
 
 ### Install a release archive
 
-Use placeholders for the version and platform until selecting a real published release:
+Current monorepo releases publish a ZIP for Linux amd64 only. On an x86-64 container, replace `<VERSION>` with the release number without its leading `v`.
 
 ```bash
 export VERSION='<VERSION>'
-export PLATFORM='<linux_amd64-or-linux_arm64>'
+export PLATFORM=linux_amd64
 
 curl --fail --location --output "reset-priority_${VERSION}_${PLATFORM}.zip" \
   "https://github.com/NoorChasib/cpa-plugins/releases/download/reset-priority/v${VERSION}/reset-priority_${VERSION}_${PLATFORM}.zip"
@@ -137,7 +137,7 @@ The root-level filename is required for this manual path: `/CLIProxyAPI/plugins/
 
 ### Install a local build
 
-On a compatible Linux machine with Go 1.26.0 and a C compiler:
+On a Linux machine with the same architecture as the container, Go 1.26.0 and a C compiler, run these commands from `plugins/reset-priority`.
 
 ```bash
 make build
@@ -177,7 +177,9 @@ curl --fail --silent --show-error -X POST \
   http://127.0.0.1:8317/v0/management/plugins/reset-priority/refresh
 ```
 
-The resource route is read-only, unauthenticated, and intentionally contains no account-level status in its server response. In a browser it upgrades itself client-side to the authenticated HTML status view when a same-origin management session exists — a management-console key remembered in same-origin localStorage, ambient reverse-proxy auth, or cookies — so the console sidebar entry shows full status when the console is served from the CPA origin; otherwise it stays on the static shell. Use the authenticated management status routes for dry-run validation — JSON at `/v0/management/plugins/reset-priority/status`, or the browser HTML view at `/v0/management/plugins/reset-priority/status/html` (same management authentication; includes a Refresh now action and shows only sanitized fields with file-name or redacted identifiers). At the audited CPA revision, management authentication is header-only, so ordinary address-bar navigation and query parameters cannot authenticate the HTML route; use a browser/profile or authenticated reverse proxy that supplies the management header to both GET and POST requests. Refresh additionally requires `X-Reset-Priority-Refresh: 1`; the browser page adds it automatically. When the browser sends fetch metadata, refreshes are accepted only with `Sec-Fetch-Site: same-origin` or `none`; `same-site`, `cross-site`, and invalid/empty metadata are rejected. Browsers attach fetch metadata only when CPA is reached over HTTPS or a loopback host. Over plain HTTP on any other host they send none, so the route then accepts a request whose `Origin` uses the `http://` scheme (the only origin a browser can post to a plain-HTTP server from, because mixed-content blocking keeps HTTPS pages away) and rejects `https://`, `null`, or malformed origins without metadata. Non-browser clients can omit browser metadata but still need the custom header. Serve CPA over HTTPS to keep the stricter metadata check. A fronting proxy that injects ambient management authentication must enforce CSRF/origin protection for the complete Management API, must not synthesize the plugin CSRF header on arbitrary requests, and must preserve `Sec-Fetch-Site`; the stricter same-origin gate closes the audited CPA sibling-site CORS/preflight path but does not protect other management endpoints. Physical filenames can be identifying. Do not expose filenames, the management key, or private status data in screenshots or shell transcripts.
+The resource route is read-only, unauthenticated, and intentionally contains no account-level status in its server response. A remembered management key on the same CPA origin loads the full status automatically. Without a remembered key the page makes no management request. If your proxy supplies management authentication, select **Use reverse proxy sign-in** for one same-origin request. Otherwise, sign in to the management console with **Remember password** enabled and reload. A refusal leaves the public view in place and stops the request.
+
+Use the authenticated management status routes for dry-run validation — JSON at `/v0/management/plugins/reset-priority/status`, or the browser HTML view at `/v0/management/plugins/reset-priority/status/html` (same management authentication; includes a Refresh now action and shows only sanitized fields with file-name or redacted identifiers). At the audited CPA revision, management authentication is header-only, so ordinary address-bar navigation and query parameters cannot authenticate the HTML route; use a browser/profile or authenticated reverse proxy that supplies the management header to both GET and POST requests. Refresh additionally requires `X-Reset-Priority-Refresh: 1`; the browser page adds it automatically. When the browser sends fetch metadata, refreshes are accepted only with `Sec-Fetch-Site: same-origin` or `none`; `same-site`, `cross-site`, and invalid/empty metadata are rejected. Browsers attach fetch metadata only when CPA is reached over HTTPS or a loopback host. Over plain HTTP on any other host they send none, so the route then accepts a request whose `Origin` uses the `http://` scheme (the only origin a browser can post to a plain-HTTP server from, because mixed-content blocking keeps HTTPS pages away) and rejects `https://`, `null`, or malformed origins without metadata. Non-browser clients can omit browser metadata but still need the custom header. Serve CPA over HTTPS to keep the stricter metadata check. A fronting proxy that injects ambient management authentication must enforce CSRF/origin protection for the complete Management API, must not synthesize the plugin CSRF header on arbitrary requests, and must preserve `Sec-Fetch-Site`; the stricter same-origin gate closes the audited CPA sibling-site CORS/preflight path but does not protect other management endpoints. Physical filenames can be identifying. Do not expose filenames, the management key, or private status data in screenshots or shell transcripts.
 
 ## Dry-run-first validation
 

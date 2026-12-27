@@ -5,6 +5,7 @@ package watch
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,13 +32,14 @@ func commit(t *testing.T, path, body string) {
 
 func start(t *testing.T, path string, backstop time.Duration) (*Watcher, *atomic.Int64) {
 	t.Helper()
+	return startWith(t, Options{Path: path, Debounce: 40 * time.Millisecond, Backstop: backstop})
+}
+
+func startWith(t *testing.T, opts Options) (*Watcher, *atomic.Int64) {
+	t.Helper()
 	var calls atomic.Int64
-	w, err := Start(Options{
-		Path:     path,
-		Debounce: 40 * time.Millisecond,
-		Backstop: backstop,
-		OnChange: func() { calls.Add(1) },
-	})
+	opts.OnChange = func() { calls.Add(1) }
+	w, err := Start(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,14 +108,7 @@ func TestBurstOfWritesCollapses(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "snapshot.json")
 	commit(t, path, `{"schema":1}`)
-	var calls atomic.Int64
-	w, err := Start(Options{Path: path, Debounce: debounce, Backstop: time.Hour, Heartbeat: time.Hour, OnChange: func() { calls.Add(1) }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(w.Close)
-	w.Begin()
-	waitFor(t, &calls, 1)
+	_, calls := startWith(t, Options{Path: path, Debounce: debounce, Backstop: time.Hour, Heartbeat: time.Hour})
 
 	started := time.Now()
 	for i := 0; i < commits; i++ {
@@ -124,11 +119,30 @@ func TestBurstOfWritesCollapses(t *testing.T) {
 	if allowed >= commits {
 		t.Skipf("%d commits took %v, %d debounce windows; there is no burst left to collapse", commits, burst, allowed-1)
 	}
-	waitFor(t, &calls, 2)
+	waitFor(t, calls, 2)
 	time.Sleep(debounce + 150*time.Millisecond)
 	if got := calls.Load() - 1; got > allowed {
 		t.Fatalf("%d commits in %v produced %d reloads; at most %d windows can fire, so debounce is not collapsing them",
 			commits, burst, got, allowed)
+	}
+}
+
+func TestWarmupWriteReloadsWithNoCreditFilesConfigured(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "snapshot.json")
+	warmup := filepath.Join(dir, "snapshot.warmup.json")
+	commit(t, path, `{"schema":1}`)
+	w, calls := startWith(t, Options{
+		Path: path, WarmupPath: warmup,
+		Debounce: 40 * time.Millisecond, Backstop: time.Hour, Heartbeat: time.Hour,
+	})
+	if w.watched("") || w.watched(filepath.Join(dir, "other.json")) {
+		t.Fatal("matched an unconfigured file")
+	}
+	commit(t, warmup, `{"schema":1}`)
+	waitFor(t, calls, 2)
+	if w.State().LastEvent.IsZero() || !w.fingerprints().warmup.present {
+		t.Fatal("warm-up event or backstop fingerprint missing")
 	}
 }
 
@@ -141,17 +155,13 @@ func TestACreditStateWriteReloads(t *testing.T) {
 	path := filepath.Join(dir, "snapshot.json")
 	credits := filepath.Join(dir, "snapshot.credits.json")
 	commit(t, path, `{"schema":1}`)
-	var calls atomic.Int64
-	w, err := Start(Options{Path: path, CreditsPath: credits, Debounce: 40 * time.Millisecond, Backstop: time.Hour, OnChange: func() { calls.Add(1) }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(w.Close)
-	w.Begin()
-	waitFor(t, &calls, 1)
+	_, calls := startWith(t, Options{
+		Path: path, CreditsPath: credits,
+		Debounce: 40 * time.Millisecond, Backstop: time.Hour,
+	})
 
 	commit(t, credits, `{"schema":1}`)
-	waitFor(t, &calls, 2)
+	waitFor(t, calls, 2)
 	// Any other file in the directory is still ignored.
 	commit(t, filepath.Join(dir, "unrelated.json"), `{}`)
 	commit(t, filepath.Join(dir, "snapshot.meter.json"), `{"schema":1}`)
@@ -170,18 +180,13 @@ func TestAWriteToTheOpenAICreditStateReloads(t *testing.T) {
 	path := filepath.Join(dir, "snapshot.json")
 	openai := filepath.Join(dir, "snapshot.openai-credits.json")
 	commit(t, path, `{"schema":1}`)
-	var calls atomic.Int64
-	w, err := Start(Options{Path: path, CreditsPath: filepath.Join(dir, "snapshot.credits.json"), OpenAICreditsPath: openai,
-		Debounce: 40 * time.Millisecond, Backstop: time.Hour, Heartbeat: time.Hour, OnChange: func() { calls.Add(1) }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(w.Close)
-	w.Begin()
-	waitFor(t, &calls, 1)
+	_, calls := startWith(t, Options{
+		Path: path, CreditsPath: filepath.Join(dir, "snapshot.credits.json"), OpenAICreditsPath: openai,
+		Debounce: 40 * time.Millisecond, Backstop: time.Hour, Heartbeat: time.Hour,
+	})
 
 	commit(t, openai, `{"schema":1}`)
-	waitFor(t, &calls, 2)
+	waitFor(t, calls, 2)
 	commit(t, filepath.Join(dir, "snapshot.openai-meter.json"), `{"schema":1}`)
 	time.Sleep(200 * time.Millisecond)
 	if got := calls.Load(); got != 2 {
@@ -189,17 +194,12 @@ func TestAWriteToTheOpenAICreditStateReloads(t *testing.T) {
 	}
 
 	// The backstop alone, with events never debounced into a reload.
-	var polls atomic.Int64
-	polled, err := Start(Options{Path: path, OpenAICreditsPath: openai, Debounce: time.Hour, Backstop: 50 * time.Millisecond, Heartbeat: time.Hour,
-		OnChange: func() { polls.Add(1) }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(polled.Close)
-	polled.Begin()
-	waitFor(t, &polls, 1)
+	polled, polls := startWith(t, Options{
+		Path: path, OpenAICreditsPath: openai,
+		Debounce: time.Hour, Backstop: 50 * time.Millisecond, Heartbeat: time.Hour,
+	})
 	commit(t, openai, `{"schema":1,"padding":"aaaaaaaa"}`)
-	waitFor(t, &polls, 2)
+	waitFor(t, polls, 2)
 	if polled.State().Backstops == 0 {
 		t.Fatal("the OpenAI credit state write was not picked up by the backstop")
 	}
@@ -215,19 +215,14 @@ func TestAWriteToTheGoogleCreditStateReloads(t *testing.T) {
 	path := filepath.Join(dir, "snapshot.json")
 	google := filepath.Join(dir, "snapshot.google-credits.json")
 	commit(t, path, `{"schema":1}`)
-	var calls atomic.Int64
-	w, err := Start(Options{Path: path, CreditsPath: filepath.Join(dir, "snapshot.credits.json"),
+	_, calls := startWith(t, Options{
+		Path: path, CreditsPath: filepath.Join(dir, "snapshot.credits.json"),
 		OpenAICreditsPath: filepath.Join(dir, "snapshot.openai-credits.json"), GoogleCreditsPath: google,
-		Debounce: 40 * time.Millisecond, Backstop: time.Hour, Heartbeat: time.Hour, OnChange: func() { calls.Add(1) }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(w.Close)
-	w.Begin()
-	waitFor(t, &calls, 1)
+		Debounce: 40 * time.Millisecond, Backstop: time.Hour, Heartbeat: time.Hour,
+	})
 
 	commit(t, google, `{"schema":1}`)
-	waitFor(t, &calls, 2)
+	waitFor(t, calls, 2)
 	for _, name := range []string{"snapshot.google-meter.json", "snapshot.google-organizations.json", "snapshot.google-settings.json"} {
 		commit(t, filepath.Join(dir, name), `{"schema":1}`)
 	}
@@ -237,17 +232,12 @@ func TestAWriteToTheGoogleCreditStateReloads(t *testing.T) {
 	}
 
 	// The backstop alone, with events never debounced into a reload.
-	var polls atomic.Int64
-	polled, err := Start(Options{Path: path, GoogleCreditsPath: google, Debounce: time.Hour, Backstop: 50 * time.Millisecond, Heartbeat: time.Hour,
-		OnChange: func() { polls.Add(1) }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(polled.Close)
-	polled.Begin()
-	waitFor(t, &polls, 1)
+	polled, polls := startWith(t, Options{
+		Path: path, GoogleCreditsPath: google,
+		Debounce: time.Hour, Backstop: 50 * time.Millisecond, Heartbeat: time.Hour,
+	})
 	commit(t, google, `{"schema":1,"padding":"aaaaaaaa"}`)
-	waitFor(t, &polls, 2)
+	waitFor(t, polls, 2)
 	if polled.State().Backstops == 0 {
 		t.Fatal("the Google credit state write was not picked up by the backstop")
 	}
@@ -260,18 +250,13 @@ func TestBackstopNoticesAMissedCreditStateWrite(t *testing.T) {
 	path := filepath.Join(dir, "snapshot.json")
 	credits := filepath.Join(dir, "snapshot.credits.json")
 	commit(t, path, `{"schema":1}`)
-	var calls atomic.Int64
-	w, err := Start(Options{Path: path, CreditsPath: credits, Debounce: time.Hour, Backstop: 50 * time.Millisecond, Heartbeat: time.Hour,
-		OnChange: func() { calls.Add(1) }})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(w.Close)
-	w.Begin()
-	waitFor(t, &calls, 1)
+	w, calls := startWith(t, Options{
+		Path: path, CreditsPath: credits,
+		Debounce: time.Hour, Backstop: 50 * time.Millisecond, Heartbeat: time.Hour,
+	})
 
 	commit(t, credits, `{"schema":1,"padding":"aaaaaaaa"}`)
-	waitFor(t, &calls, 2)
+	waitFor(t, calls, 2)
 	if w.State().Backstops == 0 {
 		t.Fatal("the credit state write was not picked up by the backstop")
 	}
@@ -302,8 +287,8 @@ func TestStatBackstopFiresWhenTheWatchIsRemovedUnderneathIt(t *testing.T) {
 		t.Fatal("the change was not picked up by the stat backstop")
 	}
 	// The backstop also re-adds the watch, so a transient failure recovers.
-	if !state.Watching {
-		t.Fatalf("watch was not re-added: %+v", state)
+	if !state.Watching || !slices.Contains(w.fs.WatchList(), dir) {
+		t.Fatalf("watch was not re-added: %+v, native watches: %v", state, w.fs.WatchList())
 	}
 }
 
@@ -407,8 +392,7 @@ func TestBackstopOutlivesFsnotifyGivingUp(t *testing.T) {
 	waitFor(t, calls, before+1)
 }
 
-// Close releases the start gate so it cannot hang on a watcher that was never
-// begun. It must not then run the startup read it was cancelling.
+// A cancelled start must never release the callback, even briefly.
 func TestCloseBeforeBeginRunsNoCallback(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "snapshot.json")
@@ -429,6 +413,11 @@ func TestCloseBeforeBeginRunsNoCallback(t *testing.T) {
 	if got := calls.Load(); got != 0 {
 		t.Fatalf("OnChange ran %d times after a Close that preceded Begin", got)
 	}
+	select {
+	case <-w.begin:
+		t.Fatal("Close released the startup gate before cancellation")
+	default:
+	}
 }
 
 // Request activity comes from the host roster, not from the snapshot, so it
@@ -440,24 +429,16 @@ func TestHeartbeatRebuildsWithNoChangeAtAll(t *testing.T) {
 	path := filepath.Join(dir, "snapshot.json")
 	commit(t, path, `{"schema":1}`)
 
-	var calls atomic.Int64
-	w, err := Start(Options{
+	w, calls := startWith(t, Options{
 		Path: path,
 		// Long enough that neither can be what fires below.
 		Debounce: time.Hour,
 		Backstop: time.Hour,
 		// Short enough to be the only thing that can.
 		Heartbeat: 40 * time.Millisecond,
-		OnChange:  func() { calls.Add(1) },
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(w.Close)
-	w.Begin()
-	waitFor(t, &calls, 1) // the startup read
 
-	waitFor(t, &calls, 4)
+	waitFor(t, calls, 4)
 	if got := w.State().Heartbeats; got < 3 {
 		t.Fatalf("heartbeats = %d; want at least 3", got)
 	}
@@ -476,20 +457,10 @@ func TestHeartbeatLeavesTheBackstopAbleToReport(t *testing.T) {
 	path := filepath.Join(dir, "snapshot.json")
 	commit(t, path, `{"schema":1}`)
 
-	var calls atomic.Int64
-	w, err := Start(Options{
-		Path:      path,
-		Debounce:  time.Hour, // no event path
-		Backstop:  40 * time.Millisecond,
-		Heartbeat: 10 * time.Millisecond,
-		OnChange:  func() { calls.Add(1) },
+	w, _ := startWith(t, Options{
+		Path:     path,
+		Debounce: time.Hour, Backstop: 40 * time.Millisecond, Heartbeat: 10 * time.Millisecond,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(w.Close)
-	w.Begin()
-	waitFor(t, &calls, 1)
 
 	commit(t, path, `{"schema":1,"entries":{}}`)
 	deadline := time.Now().Add(3 * time.Second)

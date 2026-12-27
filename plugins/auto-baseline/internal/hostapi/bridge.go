@@ -93,7 +93,7 @@ func (b *Bridge) acquireCaller() (Caller, error) {
 	if b.caller == nil {
 		return nil, fmt.Errorf("host bridge is unavailable")
 	}
-	if !b.callbackLimiter().acquire() {
+	if !b.limiter.acquire() {
 		return nil, ErrHostCallbackLimit
 	}
 	b.inFlight++
@@ -104,18 +104,11 @@ func (b *Bridge) acquireCaller() (Caller, error) {
 func (b *Bridge) releaseCaller() {
 	b.mu.Lock()
 	b.inFlight--
-	b.callbackLimiter().release()
+	b.limiter.release()
 	if b.inFlight == 0 {
 		b.drained.Broadcast()
 	}
 	b.mu.Unlock()
-}
-
-func (b *Bridge) callbackLimiter() *callbackLimiter {
-	if b.limiter == nil {
-		return globalCallbackLimiter
-	}
-	return b.limiter
 }
 
 func marshalRequest(method string, payload any) ([]byte, error) {
@@ -126,7 +119,7 @@ func marshalRequest(method string, payload any) ([]byte, error) {
 	return raw, nil
 }
 
-func invoke(caller Caller, method string, raw []byte, out any) error {
+func invoke(caller Caller, method string, raw []byte) error {
 	respRaw, errCall := caller.Call(method, raw)
 	if errCall != nil {
 		return fmt.Errorf("host callback %s: %w", method, errCall)
@@ -141,17 +134,11 @@ func invoke(caller Caller, method string, raw []byte, out any) error {
 		}
 		return fmt.Errorf("host callback %s failed", method)
 	}
-	if out == nil {
-		return nil
-	}
-	if errUnmarshal := json.Unmarshal(env.Result, out); errUnmarshal != nil {
-		return fmt.Errorf("decode %s result: %w", method, errUnmarshal)
-	}
 	return nil
 }
 
 // call marshals payload, invokes the callback, and decodes the envelope.
-func (b *Bridge) call(method string, payload any, out any) error {
+func (b *Bridge) call(method string, payload any) error {
 	raw, errMarshal := marshalRequest(method, payload)
 	if errMarshal != nil {
 		return errMarshal
@@ -161,11 +148,11 @@ func (b *Bridge) call(method string, payload any, out any) error {
 		return errAcquire
 	}
 	defer b.releaseCaller()
-	return invoke(caller, method, raw, out)
+	return invoke(caller, method, raw)
 }
 
 // Log emits a sanitized log line through the host logger. Failures are
 // swallowed: logging must never break learning or promotion.
 func (b *Bridge) Log(level, message string) {
-	_ = b.call(MethodHostLog, LogRequest{Level: level, Message: message}, nil)
+	_ = b.call(MethodHostLog, LogRequest{Level: level, Message: message})
 }

@@ -22,7 +22,7 @@ import type { Activity, APICreditEditing, Credential, Credits } from "../lib/typ
  * begin with the same letter. `short` drops the domain for a line that has no
  * room for it; the whole address stays in the hover.
  */
-function Email({ address, short = false }: { address: string; short?: boolean }) {
+function Email({ address, short }: { address: string; short: boolean }) {
   const at = address.indexOf("@")
   const [local, domain] = at > 0 ? [address.slice(0, at), address.slice(at)] : [address, ""]
   return (
@@ -238,17 +238,17 @@ export function AccountsCard({
   names,
   open,
   onToggle,
-  link = null,
-  editing = null,
+  link,
+  editing,
 }: {
   held: Credential[]
   names: Map<string, AccountName>
   open: boolean
   onToggle: () => void
   /** Quota Cache's page at its renewal section, or null for no link. */
-  link?: string | null
+  link: string | null
   /** The API credit card's editing state, which says whether Quota Cache can use its saved renewal dates. */
-  editing?: APICreditEditing | null
+  editing: APICreditEditing | null
 }) {
   const now = useNowSeconds()
   const bodyID = useId()

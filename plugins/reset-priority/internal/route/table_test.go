@@ -70,10 +70,10 @@ func TestBuildInactiveReasonsInOrder(t *testing.T) {
 		{"no api credits", []change{noCredits}, ReasonNoAPICredits},
 		{"no linked organization", []change{noLinks}, ReasonNoLinkedOrgs},
 		{"no account at all", []change{noAccounts}, ReasonNoLinkedOrgs},
-		{"credits before meter", []change{noLinks, meterGone, creditsGone}, ReasonCreditsMissing},
-		{"credits unreadable before stale", []change{oldState, creditsBroken}, ReasonCreditsUnreadable},
+		{"credits before meter", []change{meterGone, creditsGone}, ReasonCreditsMissing},
+		{"credits unreadable before stale", []change{oldState, creditsErred}, ReasonCreditsUnreadable},
 		{"stale state before settings", []change{noSettings, meterBroken, oldState}, ReasonCreditsStale},
-		{"settings before meter", []change{stopped, meterBroken, noSettings}, ReasonSettingsUnavailable},
+		{"settings before meter", []change{meterBroken, noSettings}, ReasonSettingsUnavailable},
 		{"meter unreadable before api credits", []change{noCredits, meterBroken}, ReasonMeterUnreadable},
 		// A file Quota Cache 0.1.14 left stopped has no auth_ids_since, and
 		// 0.2.0 adds it only when its meter starts: the stop is what to fix.
@@ -86,7 +86,6 @@ func TestBuildInactiveReasonsInOrder(t *testing.T) {
 		{"too old before stale", []change{stale, oldCache, noCredits}, ReasonMeterTooOld},
 		{"stopped before stale", []change{noLinks, stale, stopped}, ReasonMeterStopped},
 		{"stale before credits", []change{noCredits, stale}, ReasonMeterStale},
-		{"no credits before links", []change{noCredits}, ReasonNoAPICredits},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

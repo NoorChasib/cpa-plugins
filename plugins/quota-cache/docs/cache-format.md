@@ -328,7 +328,7 @@ CPA calls Quota Cache's `usage.handle` once per upstream attempt, synchronously,
 
 Only the record's `Provider`, `AuthIndex`, `AuthType`, `Model`, `ResponseModel`, `SessionID`, `RequestedAt`, `Latency`, `Failed`, `Failure.StatusCode`, `Failure.Body`, the four token counts and the `Anthropic-Organization-Id` response header are decoded, and `AuthID` only in the shape of CPA's ID for a key from its configuration ([auth IDs](#auth-ids)). `Source` (the raw upstream API key), `APIKey` (the client's key), `BaseURL`, `Alias`, `TraceID`, `RequestID` and `ParentSessionID` have no field to land in and are never materialized, and neither is an `AuthID` of any other shape, such as an OAuth credential's file name or e-mail address. The failure body is looked at only to tell a low-credit refusal (it says both "credit balance" and "too low", at any status), the failure status only to tell a client cancellation (499), the session id only for its `claude:` prefix, and none of them is kept. A record that does not decode, or carries a negative count, is `rejected`; a timestamp that does not parse is not a rejection, the delivery time stands in.
 
-A record is counted only when `Provider` is `claude` and `AuthType` is `apikey`, ignoring case: a `claude-api-key` entry's traffic. Claude subscription traffic is `oauth` and is dropped before its headers are read, so the claude.ai organization it carries is never counted, listed or learned. Attribution then goes:
+A record is counted only when `Provider` is `claude` and `AuthType` is `apikey`, ignoring case: a `claude-api-key` entry's traffic. The meter decodes the record and checks token counts before filtering. It drops Claude subscription traffic (`oauth`) before attribution, so the claude.ai organization it carries is never counted, listed or learned. Attribution then goes:
 
 1. With a valid organization header: that organization, and the auth index is taught to map to it.
 2. Without one, on an auth the meter knows: the organization the auth maps to; an auth known to be foreign makes the record `foreign`. Anthropic does not document whether its error responses carry the header, so this is what attributes a refusal that arrives without it.
@@ -337,6 +337,8 @@ A record is counted only when `Provider` is `claude` and `AuthType` is `apikey`,
 
 An organization is **linked** while it is listed on Quota Cache's page. A linked organization's records are `counted`, bucketed, and move its last-seen, last-success and refusal fields. An organization no longer listed, such as one removed on the page, becomes **dormant** (`unlinked_at` set): it keeps its buckets and keeps being bucketed for 40 days, is not `counted`, and appears under `unlinked` while it sends traffic, so adding it again re-links it with its history whole. An organization never listed appears under `unlinked` only. When the last organization is unlinked, the running meter stops with `no_items` and the file stays. With no organization linked no meter runs, so a Quota Cache that starts with none leaves the file stopped with the reason its last run wrote, such as `quiesce` after an update from 0.1.14. The next start, at a configure or as soon as an organization is added on the page, carries on from the file with a gap whose reason is that stop's. So after an update from 0.1.14 the gap ends when the first organization is added: the others 0.1.14 counted are dormant from then on, and one added later loses nothing more. Quota Cache 0.2.0 declares the usage capability whenever its cache runs, so an organization added on the page is counted from its first request; a record that arrives while no meter runs is dropped.
 
+**CPA v8.0.4 through v8.0.21.** Disabling the plugin can stop usage delivery without stopping the running plugin. The meter can still save heartbeats and publish fresh-looking figures without recording a gap. Turn off Reset Priority’s `route-api-credits` first. After re-enabling Quota Cache, enter a new Console reading for each organization before [turning routing back on](../../reset-priority/docs/troubleshooting.md#routing-carries-on-after-quota-cache-is-turned-off).
+
 **Stops and gaps.** Every stop is recorded (`stopped_at`, `stop_reason`) and becomes a gap at the next start, a clean `shutdown` included, because CPA stops a plugin while it keeps serving: traffic may have passed unseen. A configuration Quota Cache rejects (a schedule without a unit, a mistyped key, a changed cache path) stops the meter with `disabled` as well: CPA delivers no usage records to a plugin whose reconfigure failed until one succeeds, and the accepted configure that follows carries on from the file with that window as a gap. A meter whose file has `flushed_at` but no `stopped_at` ended without saying so, and its next start records an `unclean_stop` gap from the last save, which loses at most a minute of counts. A CPA restart therefore leaves a brief gap of a few seconds; the credit state ignores a gap under 5 minutes and marks the estimate as incomplete after a longer one until a Console reading anchors it again.
 
 **Logging.** The meter writes these lines and no others: `info` `quota-cache API meter counting Claude API-key traffic` with `organizations` when it starts; `warn` `quota-cache could not read its API meter file and starts counting again` when the file is unreadable, over 2 MiB, bad JSON or another schema (it is replaced at the first save); `warn` `quota-cache API meter is dropping usage records; Claude API credit estimates will be low` with `dropped`, at most once per 10 minutes; `warn` `quota-cache cannot save its API meter; Claude API credit estimates may lose recent spend`, at most once per 10 minutes; and the `error` line above after a panic. No line names a key, a header, a body, a session id, a model or an organization id.
@@ -344,15 +346,24 @@ An organization is **linked** while it is listed on Quota Cache's page. A linked
 ### Reading the meter from another plugin
 
 ```go
-meter, err := client.LoadMeter(client.MeterPath(path))
-// errors.Is(err, client.ErrMeterMissing): the Quota Cache writing this snapshot
-// predates the meter or has not saved one yet; client.ErrUnavailable: unreadable.
-org := meter.Organizations[organizationID]            // lower-cased id
-cycle := org.UsageFromDay(cycleStart)                  // the cycle's usage, by (model, prompt)
-baseline, covered := org.UsageInHours(dayStart, hourStart, meter.FlushedAt)
-key, known := meter.AuthIDs[authID]                    // a config key's auth ID (client.ConfigAPIKeyAuthID)
-auth, mapped := meter.Auths[key.AuthIndex]             // auth.OrganizationID: "" when not Anthropic's
+func usage(path, organizationID string, cycleStart, dayStart, hourStart time.Time) (
+	cycle, baseline []client.MeterUsage, covered bool, err error,
+) {
+	meter, err := client.LoadMeter(client.MeterPath(path))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	org, listed := meter.Organizations[organizationID]
+	if !listed {
+		return nil, nil, false, client.ErrUnavailable
+	}
+	cycle = org.UsageFromDay(cycleStart)
+	baseline, covered = org.UsageInHours(dayStart, hourStart, meter.FlushedAt)
+	return cycle, baseline, covered, nil
+}
 ```
+
+A missing file returns `client.ErrMeterMissing`. An unreadable one returns `client.ErrUnavailable`. Use the lower-case organization ID. After a successful load, a config key’s auth ID (`client.ConfigAPIKeyAuthID`) indexes `meter.AuthIDs`. If present, look up that entry’s `AuthIndex` in `meter.Auths`. An existing mapping with an empty `OrganizationID` identifies foreign traffic.
 
 `meter.AuthIDsSince` is nil when the Quota Cache writing the file predates 0.2.0 and records no auth IDs.
 
@@ -385,7 +396,7 @@ Schema 1, at most 64 KiB, read all or nothing:
                    "rev":"1791795600","updated_at":"2026-10-12T09:00:00Z"}]}
 ```
 
-- `revision` goes up with each save on the page. A file written where there was none, by the first organization added on the page, starts at the time of the write in Unix seconds, or one past the highest revision Quota Cache has seen for this file if that is higher, and a save after an older copy was put back goes past the highest seen. A page that read a file since deleted or replaced then meets the new one as a conflict.
+- Each organization save advances `revision` past the highest value the running store has seen. The first save after opening or losing the file also uses the current Unix time in seconds as a minimum. Further edits advance one revision at a time. The same restart and exhaustion rules as for [settings](#settings-file) apply.
 - `organizations` is in display order, at most 16. A label is 1 to 64 printable characters (`unicode.IsPrint`), with no surrounding space, and is unique ignoring case. `organization_id` is as `client.NormalizeOrganizationID` returns it, a UUID in lower case and not all zeros, and unique. Each `rev` is the revision that last wrote the entry, from 1 to `revision`; `updated_at` is RFC 3339 in UTC, whole seconds.
 - An organization holds no credit and no refill date: those are the [settings file](#settings-file)'s.
 - The file is missing until the first organization is added on the page, and with no file no organization is listed. Only a save on the page writes it; nothing is ever taken from `claude-api-credits`. One that fails a rule (not a regular file, too large, an unknown key, another schema, a bad label or ID, a duplicate) is **unreadable**: no organization is listed or counted, so a running meter stops with `no_items` (a Quota Cache that starts with the file unreadable runs none, and the meter file keeps the reason its last run wrote), and the page cannot change organizations until it is fixed or moved aside.
@@ -394,13 +405,17 @@ Schema 1, at most 64 KiB, read all or nothing:
 
 The values entered on the page: monthly credits, refill dates and Console readings per organization (keyed by its `org-<12 hex>` account id), and Claude renewal dates per CPA auth index. It is exactly Quota Glance 0.7's `settings.json`, schema 1, with the same rules and the same encoding, so the two files can be copied over each other: `{"schema":1,"revision":N,"apiCredits":{…},"renewals":{…}}`. The rules, for a file of at most 1 MiB, are those of Quota Glance's: at most 64 credits and 256 renewal dates, each `rev` from 1 to `revision`, dollar amounts (a monthly credit, a reading's balance) of 1 to 7 digits with up to 2 decimals, dates written `YYYY-MM-DD` in 2000 to 2099, and a reading's token baseline from the hours before it: its `until` is always the start of the reading's hour. A reading entered within 5 minutes of taking it also has in its baseline what the meter had of that hour when it was saved, so it counts only what comes after it, to within those minutes and the meter's last save; an older one counts its whole hour again. A file that fails any rule is **unreadable**: nothing in it applies, and nothing is saved until it is moved aside.
 
-`revision` goes up with each save on the page. Each save writes at the time of the write in Unix seconds, or one past the highest revision Quota Cache has seen for this file if that is higher, so a page that read a file since moved aside, deleted or replaced by an older copy meets the new one as a conflict. That holds while CPA was stopped or Quota Cache disabled too, once a minute has passed since the last save: at most 30 saves a minute, each at least the time, keep every revision given out within a minute's saves of the clock. Nothing is written that needs a revision past 18446744073709551615, the highest there is, which only a file edited by hand holds: a save that would is refused with `settings_full`. Quota Glance 0.7 reads and continues any of these revisions.
+`revision` advances to the greater of the current Unix time in seconds and one past the highest revision this store has seen. A save that would exceed 18446744073709551615 fails with `settings_full`. Quota Glance 0.7 can read these revisions.
+
+The settings and organizations stores each limit saves to 30 per minute while running. Even after a restart, a save that would put a revision a full minute ahead of the clock is throttled. With a steadily advancing clock and revisions generated by this version, a first save after a minute of quiet therefore avoids reusing a later revision lost in a restore. Reload open editors after restoring or replacing files. A quick restore, a clock rollback or a file with a manually advanced revision can defeat the time check. A restored row can also already match an open draft.
 
 Values of an organization that is no longer listed stay in the file and are published as `api_credits.orphans`, which the page can clear. While no organization is listed `api_credits` is `null`, and the status route's `editor.api_credit_orphans` lists them for the page instead. Adding the same Organization ID back brings them back. While the organizations file cannot be read, no organization is listed and `api_credits` is `null`, and every saved value may belong to an organization in the file: none of them is an orphan, nothing clears them, and the status route's `editor.held_api_credits` lists them so the page can show they are kept.
 
 ### Credit state file
 
-The organizations' credit as Quota Cache works it out: `client.CreditsPath(cache-path)`, P + `.credits.json`, so `plugins/data/quota-cache/snapshot.credits.json` by default. It is written with the snapshot's rules, by a publisher that runs while the cache does. Every 10 seconds it looks at the snapshot, the meter and the two files above, and computes when one changed or one of the two that could not be opened opens again, when the last state reached its `valid_until`, at least every 60 seconds, and at once after a save on the page. It writes when the state changed, ignoring `computed_at` and the countdowns, and at least every 60 seconds, so a running Quota Cache never leaves `computed_at` more than about 70 seconds old. A save on the page is written before the save is answered. When the cache stops (disabled, quiesced or shut down), the meter stops first and the publisher writes once more over the stopped meter's file, so the last state written carries `api_credits.meter.stoppedAtEpoch`.
+Quota Cache publishes to `client.CreditsPath(cache-path)`, P + `.credits.json`, by default `plugins/data/quota-cache/snapshot.credits.json`. Every 10 seconds it checks the snapshot, meter, settings and organizations files. It recomputes on a change, a successful retry of a failed read, a clock rollback, expiry of `valid_until` or a heartbeat due after 60 seconds. It writes changed results, ignoring countdowns and `computed_at` alone, and refreshes the file on the heartbeat. At shutdown it tries to publish once more after the meter stops so readers can see `api_credits.meter.stoppedAtEpoch`.
+
+A changed save on the page commits the settings or organizations file and triggers a synchronous publication attempt. A 200 confirms the edit. If publication fails, the sidebar can show the new in-memory state while file readers still see the previous revision. Check the log and [verify publication](credit-settings.md#the-save-route) before relying on the file.
 
 **Schema 1.** Keys outside `api_credits` and `renewals` are snake_case, like the snapshot and the meter. Keys inside those two are the camelCase names of Quota Glance's [summary contract](../../quota-glance/docs/summary-contract.md), because Quota Glance passes them through to its document:
 
@@ -409,7 +424,7 @@ The organizations' credit as Quota Cache works it out: `client.CreditsPath(cache
 | `schema` | 1 |
 | `quota_cache_version` | The Quota Cache that wrote it |
 | `computed_at` | When it was computed, UTC, whole seconds |
-| `valid_until` | The soonest instant a figure changes with nothing else changing: an organization's next refill; for an organization with no refill date, a used reading's time plus 31 days; a reading dated ahead, at its time. `null` when none applies |
+| `valid_until` | The earliest of the next refill, the time of a future reading, or the first second a used reading without a refill date exceeds 31 days. A future-dated OpenAI report also expires the state at the next UTC midnight while settlement is capped by the current day. `null` when none applies |
 | `inputs` | Diagnostic: `snapshot_written_at` (the snapshot's `written_at`, or `null`), `meter_flushed_at` (`null` without a meter), `meter_error` (`""`, `missing` or `unreadable`) and `settings_revision` |
 | `settings` | `state` (`ok`, or `unreadable` while the settings file fails a rule or cannot be read), `editable` (`state` is `ok`) and `revision` (the settings file's, `""` without one) |
 | `api_credits` | Quota Glance's `apiCredits` block, field for field, computed at `computed_at`. `null` when no organization is listed |
@@ -423,17 +438,24 @@ The file holds what Quota Glance's document already held: labels, organization I
 ### Reading the credit state from another plugin
 
 ```go
-state, err := client.LoadCredits(client.CreditsPath(path))
-// errors.Is(err, client.ErrCreditsMissing): no Quota Cache 0.2.0 or newer writes
-// beside this snapshot yet; client.ErrUnavailable: unreadable, or another schema.
-seen := client.CreditsAt(state, now, client.DefaultCreditStaleAfter)
-for _, account := range seen.APICredits.Accounts { // APICredits is nil with no organization
-	_ = account.LeftText
+func creditSummary(path string) ([]client.CreditAccount, map[string]client.RenewalSetting, bool, error) {
+	state, err := client.LoadCredits(client.CreditsPath(path))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	now := time.Now().UTC()
+	seen := client.CreditsAt(state, now, client.DefaultCreditStaleAfter)
+	var accounts []client.CreditAccount
+	if seen.APICredits != nil {
+		accounts = seen.APICredits.Accounts
+	}
+	return accounts, seen.Renewals, state.Current(now, 3*time.Minute), nil
 }
-fresh := state.Current(now, 3*time.Minute) // computed recently, and before valid_until
 ```
 
-`client.CreditsAt` is the state as a reader sees it at `now`. It never changes the state it is given. It recomputes the countdowns, and re-applies the only rules that move with the clock alone: the state is stale when it, or its meter's last save, is older than the reader's `staleAfter`, or when `now` is past `valid_until` plus 2 minutes; and the estimate is a lower bound, with the `meterGap` issue, from 5 minutes after a meter stop. Stale changes labels and lower-bound flags, never an amount. Every other figure is Quota Cache's: do not price the meter yourself, so that every consumer shows the same numbers.
+`client.ErrCreditsMissing` means there is no published file yet. An unreadable or unsupported file returns `client.ErrUnavailable`. A readable file can have `api_credits: null` and still contain valid renewal dates. Sample the reader’s clock after loading so that a concurrent publish cannot appear to come from the future.
+
+`client.CreditsAt` is the state as a reader sees it at `now`. It never changes the state it is given. It recomputes the countdowns, and re-applies the only rules that move with the clock alone: the state is stale when its computation is dated ahead, when it or its meter's last save is older than the reader's `staleAfter`, or when `now` is past `valid_until` plus 2 minutes; and the estimate is a lower bound, with the `meterGap` issue, from 5 minutes after a meter stop. Stale changes labels and lower-bound flags, never an amount. Every other figure is Quota Cache's: do not price the meter yourself, so that every consumer shows the same numbers.
 
 The OpenAI API credit has a credit state file of its own, `client.OpenAICreditsPath(path)`, P + `.openai-credits.json`, read with the same functions and the same rules: `client.LoadCredits(client.OpenAICreditsPath(path))`, then `client.CreditsAt` on what it returns. Its `api_credits` names its provider, `openai-api`, where Claude's names none. `client.ErrCreditsMissing` is the normal answer of an install that lists no OpenAI organization ([OpenAI API credits](#openai-api-credits)). The Google Cloud credit's is `client.GoogleCreditsPath(path)`, P + `.google-credits.json`, read the same way; its `api_credits` names its provider, `google-cloud`, and its grant model, `stacking`, whose figures are rolled forward from a reading rather than taken against one monthly grant ([Google Cloud credits](#google-cloud-credits)).
 
@@ -463,7 +485,7 @@ An organization is named everywhere as OpenAI's `openai-organization` response h
 - `foreign`, `unattributed`, `last_unattributed_at` and `auth_ids_since` are always absent, and `auth_ids` is always `{}`: the OpenAI meter counts nothing as foreign or unattributed, and keeps no auth ID.
 - `received` counts every record CPA delivered while it counted, Claude's included.
 
-The OpenAI meter runs whenever the cache runs and its last configure was accepted, with or without an OpenAI organization listed, so it never stops with `no_items`. With none listed it watches: an organization a response names is noted under `unlinked`, and nothing is bucketed for an organization that was never listed. One removed from the page stays dormant, as a Claude one does. The file is written only once the meter has noted an organization, so a missing file means no response through CPA has named one yet; a stop before then is not recorded anywhere. An organization added while the meter runs gets its own `since` at the add, and its traffic before then is not counted.
+The OpenAI meter runs with an accepted cache configuration even when the list is empty. A never-linked organization appears in `unlinked` when seen, with no token buckets until its first link. The first successful save after a response names an organization or an operator adds one creates the file. A missing file may mean this save is pending. Removal leaves the organization dormant for up to 40 days, subject to the 32-entry cap. Its buckets and refusals keep updating while dormant, even after removing the last linked organization. Only linked attempts increment `counted`. Re-adding a retained organization restores its history.
 
 ### The OpenAI organizations and settings files
 
@@ -502,7 +524,7 @@ A full credit state, schema 1, read by `client.LoadCredits` with the 1 MiB cap, 
   | `accounts[].costReport.metered`, `meteredText` | What the meter priced the same days at, for comparison |
   | `accounts[].costReport.matchedBy` | `header` when the report's `openai-organization` header names the account's organization, `only` when it names none and the account's is the only one listed |
 
-  The account's `spent`, `used`, `left` and `reading.spentSince` then count the report's figure for those days in place of the meter's. An adjustment can make `spent` negative; `left` is then the whole monthly credit, never more. Two issues are the cost report's, between `readingUnused` and `claudeCodeRefused` in the issue order: `costsFailing`, when the entry's last poll failed (a retry under way after it, too), on the accounts the report applies to, or on each account before any report was read; and `costsOtherOrganization`, on each account while a report applies to no organization listed. Neither makes an estimate a lower bound. A reader that does not know them keeps and skips them, as it does any code.
+  The account's `spent`, `used`, `left` and `reading.spentSince` then count the report's figure for those days in place of the meter's. A negative cycle total restores the full grant on a credit basis. On a reading basis, `left` uses the reading less spend since that reading. If a grant exists, the ceiling is the greater of the reading and the grant. Use `basis` and `left` directly [when adjustments are negative](openai-credits.md#how-the-estimate-uses-it). Two issues are the cost report's, between `readingUnused` and `claudeCodeRefused` in the issue order: `costsFailing`, when the entry's last poll failed (a retry under way after it, too), on the accounts the report applies to, or on each account before any report was read; and `costsOtherOrganization`, on each account while a report applies to no organization listed. Neither makes an estimate a lower bound. A reader that does not know them keeps and skips them, as it does any code.
 
 `renewals` is always `{}`, and `organizations.config_items_ignored` always 0.
 
@@ -550,7 +572,7 @@ They have the [organizations file](#organizations-file)'s and the [settings file
                      "rev":"1797584400","updated_at":"2026-12-18T09:00:00Z"}]}
   ```
 
-- In the settings file, `apiCredits` is keyed by `gcb-` account ids, `renews` is the grant date, whose day of the month is what counts, and a reading is an AI Studio reading whose `organizationId` is the billing account ID. Its baseline is the merged hours of the account's credentials before the reading. One entered before the entry's `credentials_changed_at` is not used: its baseline is other credentials' usage. A baseline usage entry's `prompt` is absent or `over_200k`, and its `tier` absent or one of `flex`, `priority` and `unknown`.
+- In the settings file, `apiCredits` is keyed by `gcb-` account ids, `renews` is the grant date, whose day of the month is what counts, and a reading is an AI Studio reading whose `organizationId` is the billing account ID. Its baseline is the merged hours of the account's credentials before the reading, capped at 16 combinations. If 15 or 16 entries include a token-bearing `(other)` with no prompt class or tier, the original prices may have been lost. Schema 1 cannot distinguish an existing placeholder from an overflow in these shapes. The stored reading remains visible with `readingUnusedReason` set to `baselineIncomplete`, and the account has no estimate. One entered before the entry's `credentials_changed_at` is not used: its baseline is other credentials' usage. A baseline usage entry's `prompt` is absent or `over_200k`, and its `tier` absent or one of `flex`, `priority` and `unknown`.
 - `renewals` is always written `{}`. A Google settings file with any renewal date is unreadable.
 
 A Google file that cannot be read is handled as Claude's is, for its own lane alone: CPA's log says `quota-cache cannot read its saved Google Cloud credit settings; none apply until the file is moved aside` for the settings file.
@@ -563,7 +585,7 @@ A full credit state, schema 1, read by `client.LoadCredits` with the 1 MiB cap, 
 - `title` is `Google Cloud Credit`, and `pricing` is `{"asOf":"2026-12-24","source":"https://ai.google.dev/gemini-api/docs/pricing","cacheWrites":"5m"}`.
 - Accounts have `gcb-` ids, and `organizationId` is the billing account ID. `unlinked[].organizationId` is a credential's auth index: what the page lists under **Seen in traffic**.
 - An account's `basis` is `reading` or `""`: the estimate is always the reading rolled forward through the grants since it ([how the credit is worked out](google-credits.md#how-the-credit-is-worked-out)). `left` is the balance now, `overage` the spend past it, and `spent` and `reading.spentSince` everything since the reading. An account with an estimate also has `available` and `availableText` after `monthlyCreditSource`: the balance right after the latest grant since the reading, or the reading. `used` is `available` less `left`, and `remainingFraction` is `left` over `available`: with `available` $0.00, nothing is left, `remainingFraction` is 0 and `level` is `critical`.
-- `cycleStartEpoch` is the latest grant and `renewsAtEpoch` the next; `valid_until` is the soonest next grant, a used reading's time plus 40 days, when it grows older than the meter keeps, or a reading dated ahead, at its time.
+- `cycleStartEpoch` is the latest grant and `renewsAtEpoch` the next; `valid_until` is the soonest next grant, the first second a used reading exceeds 40 days, or a reading dated ahead, at its time.
 - The pool's `available` and `availableText`, after `monthlyCreditText`, sum the counted accounts'; its fraction is `left` over `available`, 0 and `critical` when that is $0.00. `nextRefill` is the soonest next grant that adds anything, its `gain` each refilling account's monthly credit, or what is left of 12 grants' worth when that is less, and `gainFraction` is the smaller of `gain` and the pool's `used`, over `available`, so with the pool's fraction it never passes 1. `fullAtEpoch` and `fullInSeconds` are always `null`.
 - `available` and `availableText` are absent from every account without an estimate, from a pool with nothing counted, and from every Claude and OpenAI state, so those have 0.9.0's keys.
 - Three issues are Google's, and only a Google account has them: `needsCredentials`, after `orgNotCounted` in the issue order, while the billing account lists no credential (it is pending); `needsReading`, after `needsRefillDate`, while there is no reading it can use (it needs settings); and `prepayEmpty`, after `refusedNearlySpent`, when a 402 came after the reading with no success since on any of its credentials. None makes an estimate a lower bound, and `prepayEmpty` changes no amount: the account is never `out`. A reader that does not know them keeps and skips them, as it does any code.
@@ -589,7 +611,7 @@ w, err := client.ReadWindow(path, provider, authIndex, "regular/primary", now, 3
 // Also rejects absent, not-yet-started, or expired windows. Check optional fields before use.
 ```
 
-A plugin that renders a dashboard should use `client.Load` and make its own staleness judgement from `observed_at`, `last_error`, `next_attempt`, and `failures`. `ReadFresh`, `ReadQuota`, and `ReadWindow` all return unavailable for stale, failed, or expired data, which is correct for a consumer that must not act on stale evidence and wrong for one that should show a value with a staleness badge instead of a blank.
+A dashboard can load the snapshot with `client.Load` and use `observed_at`, `last_error`, `next_attempt` and `failures` to label older values. `ReadQuota` checks the age and success of the extended observation as a whole. Individual windows can already have reset. Use `ReadWindow` to check the selected window’s start and expiry, and check balance resets separately. `ReadFresh` checks the top-level observation and its own reset.
 
 `ReadFresh` remains the compatibility reader for the regular weekly/pool observation. Old snapshots without `quota` still work with that reader. Extended readers wait until a successful poll supplies their fields.
 

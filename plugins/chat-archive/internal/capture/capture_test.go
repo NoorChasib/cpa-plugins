@@ -23,6 +23,7 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/plugin/plugintest"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/canon"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/fingerprint"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/mask"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
 )
@@ -93,13 +94,22 @@ func TestRemaskRequeue(t *testing.T) {
 	fp := canon.NewPiece(wire.PieceText, "", []byte("hello "+secret))
 	item := wire.Item{F: []byte(`{"type":"text"}`), P: &fp.Hash}
 	items := []wire.Item{item}
-	b := wire.ExchangeResponse{RequestID: "r", ObservedAt: canonTime(), StatusCode: 200, Headers: []wire.Header{},
+	b := wire.ExchangeResponse{RequestID: "r", ObservedAt: canonTime(), StatusCode: 200, Headers: []wire.Header{{Name: "x-codex-turn-state", SHA256: &fp.Hash, Len: len(fp.Bytes)}},
 		Body: wire.Body{Format: canon.FormatClaude, Items: items, N: 1, ListSHA: canon.ListSHA(canon.ItemIDs(items))}}
-	body, _ := canon.Marshal(b)
+	body, err := canon.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Future fields can carry the same digest or numbers too large for float64.
+	body = bytes.Replace(body, []byte(`"body":{`), []byte(`"future":"`+fp.Hash.String()+`","body":{"future":9007199254740993,`), 1)
+	body, _, err = canon.Canonicalize(body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	env := wire.Envelope{V: 1, Kind: wire.KindExchangeResponse, OutboxID: strings.Repeat("a", 32), Seq: 1, Key: "ex/r/response/0",
 		MaskVersion: "mask/v1", CanonVersion: "canon/v1", CreatedAt: canonTime(), Refs: []wire.Hash{fp.Hash}, Body: body}
 	raw, _ := canon.Marshal(env)
-	fpx := canonExact(secret)
+	fpx := fingerprint.ExactFP(secret)
 	m1, _ := mask.New(mask.Config{ExactFPs: [][32]byte{fpx}, ExactRev: 2})
 	h := capture.NewMaskerHolder(m0, 0, 1<<20)
 	h.Set(m1, 2)
@@ -110,7 +120,7 @@ func TestRemaskRequeue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if held != int64(len(out.Pieces[0].Bytes)) || pool.Used() != held {
+	if len(out.Pieces) != 1 || held != int64(len(out.Pieces[0].Bytes)) || pool.Used() != held {
 		t.Fatalf("held %d, pool %d: only the rewritten piece stays reserved", held, pool.Used())
 	}
 	pool.Release(held)
@@ -120,11 +130,18 @@ func TestRemaskRequeue(t *testing.T) {
 	if out.Refs[0] != out.Pieces[0].Hash || out.Key != env.Key || !out.CreatedAt.Equal(env.CreatedAt) || out.ExactRev != 2 {
 		t.Fatalf("remasked envelope = %+v", out)
 	}
+	if !bytes.Contains(out.Body, []byte(`"future":"`+fp.Hash.String()+`"`)) || !bytes.Contains(out.Body, []byte(`"future":9007199254740993`)) {
+		t.Error("remask lost unknown fields or changed their values")
+	}
 	v, err := wire.DecodeBody(wire.KindExchangeResponse, out.Body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	nb := v.(*wire.ExchangeResponse).Body
+	response := v.(*wire.ExchangeResponse)
+	if len(response.Headers) != 1 || response.Headers[0].SHA256 == nil || *response.Headers[0].SHA256 != fp.Hash || response.Headers[0].Len != len(fp.Bytes) {
+		t.Error("remask rewrote an unrelated header digest")
+	}
+	nb := response.Body
 	if *nb.Items[0].P != out.Pieces[0].Hash || nb.ListSHA != canon.ListSHA(canon.ItemIDs(nb.Items)) {
 		t.Fatal("item references or ListSHA not rewritten")
 	}
@@ -180,7 +197,7 @@ func TestRemaskRequeue(t *testing.T) {
 func TestMemoNeverServesAnotherMaskersResult(t *testing.T) {
 	secret := "registered-exact-value-0123456789"
 	m0, _ := mask.New(mask.Config{})
-	m1, _ := mask.New(mask.Config{ExactFPs: [][32]byte{canonExact(secret)}})
+	m1, _ := mask.New(mask.Config{ExactFPs: [][32]byte{fingerprint.ExactFP(secret)}})
 	h := capture.NewMaskerHolder(m0, 0, 1<<20)
 	old := h.Get()
 	var k wire.Hash
@@ -230,6 +247,28 @@ func TestClassify(t *testing.T) {
 	}
 }
 
+func archivedStreamParts(t *testing.T, h *plugintest.Harness) (map[string]wire.ExchangeResponse, map[string]wire.ExchangeCompletion) {
+	t.Helper()
+	resp, comp := map[string]wire.ExchangeResponse{}, map[string]wire.ExchangeCompletion{}
+	for _, r := range h.Srv.Envelopes(h.SourceID) {
+		switch r.Envelope.Kind {
+		case wire.KindExchangeResponse:
+			var x wire.ExchangeResponse
+			if err := json.Unmarshal(r.Envelope.Body, &x); err != nil {
+				t.Fatal(err)
+			}
+			resp[r.Envelope.Key] = x
+		case wire.KindExchangeDone:
+			var x wire.ExchangeCompletion
+			if err := json.Unmarshal(r.Envelope.Body, &x); err != nil {
+				t.Fatal(err)
+			}
+			comp[x.RequestID] = x
+		}
+	}
+	return resp, comp
+}
+
 func TestStreamCaptureClaudeAndWebSocketResponses(t *testing.T) {
 	h := plugintest.New(t, nil, "")
 	p := h.Plugin
@@ -264,19 +303,7 @@ func TestStreamCaptureClaudeAndWebSocketResponses(t *testing.T) {
 	var resp map[string]wire.ExchangeResponse
 	var comp map[string]wire.ExchangeCompletion
 	plugintest.WaitFor(t, "stream envelopes", func() bool {
-		resp, comp = map[string]wire.ExchangeResponse{}, map[string]wire.ExchangeCompletion{}
-		for _, r := range h.Srv.Envelopes(h.SourceID) {
-			switch r.Envelope.Kind {
-			case wire.KindExchangeResponse:
-				var x wire.ExchangeResponse
-				json.Unmarshal(r.Envelope.Body, &x)
-				resp[r.Envelope.Key] = x
-			case wire.KindExchangeDone:
-				var x wire.ExchangeCompletion
-				json.Unmarshal(r.Envelope.Body, &x)
-				comp[x.RequestID] = x
-			}
-		}
+		resp, comp = archivedStreamParts(t, h)
 		return len(resp) == 3 && len(comp) == 2
 	})
 	cl := resp["ex/st-1/response/0"]
@@ -359,19 +386,7 @@ func TestCanceledAfterTerminalEvent(t *testing.T) {
 	var comp map[string]wire.ExchangeCompletion
 	var resp map[string]wire.ExchangeResponse
 	plugintest.WaitFor(t, "completions", func() bool {
-		comp, resp = map[string]wire.ExchangeCompletion{}, map[string]wire.ExchangeResponse{}
-		for _, r := range h.Srv.Envelopes(h.SourceID) {
-			switch r.Envelope.Kind {
-			case wire.KindExchangeDone:
-				var x wire.ExchangeCompletion
-				json.Unmarshal(r.Envelope.Body, &x)
-				comp[x.RequestID] = x
-			case wire.KindExchangeResponse:
-				var x wire.ExchangeResponse
-				json.Unmarshal(r.Envelope.Body, &x)
-				resp[r.Envelope.Key] = x
-			}
-		}
+		resp, comp = archivedStreamParts(t, h)
 		return len(comp) == len(cases)
 	})
 	for _, c := range cases {
@@ -480,10 +495,8 @@ func TestNonStreamDecodedBodyWithUpstreamContentEncoding(t *testing.T) {
 		return []byte(`{"id":"` + id + `","type":"message","role":"assistant","model":"claude-test-model","content":[{"type":"text","text":"OK ` +
 			marker + ` ` + secret + `"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":4}}`)
 	}
-	var gz, fl bytes.Buffer
-	zw := gzip.NewWriter(&gz)
-	zw.Write(msg("msg_real_gzip"))
-	zw.Close()
+	gz := gzipN(msg("msg_real_gzip"), 1)
+	var fl bytes.Buffer
 	fw, _ := flate.NewWriter(&fl, flate.DefaultCompression)
 	fw.Write(msg("msg_still_deflate"))
 	fw.Close()
@@ -494,12 +507,12 @@ func TestNonStreamDecodedBodyWithUpstreamContentEncoding(t *testing.T) {
 		dropped, flag, respID string
 	}{
 		{"dec-pretty-array", "deflate", pretty, wire.DroppedParseError, "", ""},
-		{"real-gzip-lower-key", "gzip", gz.Bytes(), "", wire.FlagGunzipped, "msg_real_gzip"},
+		{"real-gzip-lower-key", "gzip", gz, "", wire.FlagGunzipped, "msg_real_gzip"},
 		{"dec-gzip", "gzip", msg("msg_dec_gzip"), "", wire.FlagEncodingIgnored, "msg_dec_gzip"},
 		{"dec-br", "br", msg("msg_dec_br"), "", wire.FlagEncodingIgnored, "msg_dec_br"},
 		{"dec-zstd", "zstd", msg("msg_dec_zstd"), "", wire.FlagEncodingIgnored, "msg_dec_zstd"},
 		{"dec-deflate", "deflate", msg("msg_dec_deflate"), "", wire.FlagEncodingIgnored, "msg_dec_deflate"},
-		{"real-gzip", "gzip", gz.Bytes(), "", wire.FlagGunzipped, "msg_real_gzip"},
+		{"real-gzip", "gzip", gz, "", wire.FlagGunzipped, "msg_real_gzip"},
 		{"still-deflate", "deflate", fl.Bytes(), "", wire.FlagContentDecoded, "msg_still_deflate"},
 	}
 	meta := plugintest.Meta("/v1/messages")
@@ -590,10 +603,7 @@ func TestBeginCompressedRequestBody(t *testing.T) {
 	marker := "request-marker-" + randomAlnum(8)
 	body := plugintest.ClaudeBody("Reply only OK. " + marker + " " + secret)
 	zw, _ := zstd.NewWriter(nil)
-	var gz, br bytes.Buffer
-	g := gzip.NewWriter(&gz)
-	g.Write(body)
-	g.Close()
+	var br bytes.Buffer
 	b := brotli.NewWriter(&br)
 	b.Write(body)
 	b.Close()
@@ -620,7 +630,7 @@ func TestBeginCompressedRequestBody(t *testing.T) {
 		{"req-zstd", "zstd", zw.EncodeAll(body, nil), "", wire.FlagContentDecoded},
 		{"req-br", "br", br.Bytes(), "", wire.FlagContentDecoded},
 		{"req-br-jsonish", "br", brJSONish, "", wire.FlagContentDecoded},
-		{"req-gzip", "gzip", gz.Bytes(), "", wire.FlagGunzipped},
+		{"req-gzip", "gzip", gzipN(body, 1), "", wire.FlagGunzipped},
 		{"req-bad-zstd", "zstd", []byte("\x28\xb5\x2f\xfd not a frame"), wire.DroppedParseError, ""},
 		{"req-gzip-x3", "gzip, gzip, gzip", gzipN(body, 3), "", wire.FlagGunzipped},
 		{"req-gzip-x4", "gzip, gzip, gzip, gzip", gzipN(body, 4), wire.DroppedParseError, ""},
@@ -704,5 +714,21 @@ func waitReleased(t *testing.T, e *hooks.Engine) {
 			t.Fatalf("state left: entries %d pool %d", e.Entries(), e.Pool.Used())
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestMetadataCaptureIncludesMaskedUsageFailure(t *testing.T) {
+	h := plugintest.New(t, nil, "capture: metadata\n")
+	secret := "ghp_" + randomAlnum(36)
+	h.Plugin.Hook(protocol.MethodUsageHandle, plugintest.Usage("metadata-usage", "synthetic", "synthetic", "failed token "+secret))
+	plugintest.WaitFor(t, "metadata usage attempt", func() bool { return len(h.Srv.Envelopes(h.SourceID)) == 1 })
+	env := h.Srv.Envelopes(h.SourceID)[0].Envelope
+	var usage wire.UsageAttempt
+	if err := json.Unmarshal(env.Body, &usage); err != nil || env.Kind != wire.KindUsage || !usage.Failed || usage.FailureBody == nil || !slices.Contains(env.Refs, *usage.FailureBody) {
+		t.Fatalf("missing failure body reference in %s: %v", env.Kind, err)
+	}
+	kind, raw, ok := h.Srv.Piece(*usage.FailureBody)
+	if !ok || kind != wire.PieceText || !bytes.HasPrefix(raw, []byte("failed token [masked:")) || bytes.Contains(raw, []byte(secret)) {
+		t.Fatal("missing or unmasked usage failure text")
 	}
 }

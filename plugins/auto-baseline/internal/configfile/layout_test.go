@@ -159,10 +159,8 @@ claude-header-defaults:
   user-agent: "claude-cli/2.1.250 (external, cli)"
 ` + layoutPlugins
 
-	// fixtureUpstreamLive is production's file after CPA v8.0.13's first
-	// /v8/management save (2026-10-04): v8.0.11+ moved the Claude block and
-	// Codex cloaking under upstream; Codex header-defaults did not move.
-	fixtureUpstreamLive = `config-version: 8
+	// The incident files differ only in the shadowed OAuth alias.
+	upstreamFixturePrefix = `config-version: 8
 server:
   port: 8317
 oauth:
@@ -170,7 +168,8 @@ oauth:
     codex:
       header-defaults:
         user-agent: "codex-tui/0.156.0 (Ubuntu 26.4.0; x86_64) xterm-ghostty (codex-tui; 0.156.0)"
-upstream:
+`
+	upstreamFixtureSuffix = `upstream:
   codex:
     disable-codex-cloaking: true
   claude:
@@ -181,33 +180,21 @@ upstream:
       timeout: "600"
 ` + layoutPlugins
 
+	// fixtureUpstreamLive is production's file after CPA v8.0.13's first
+	// /v8/management save (2026-10-04): v8.0.11+ moved the Claude block and
+	// Codex cloaking under upstream; Codex header-defaults did not move.
+	fixtureUpstreamLive = upstreamFixturePrefix + upstreamFixtureSuffix
+
 	// fixtureUpstreamShadowedAlias is the file 0.1.5 wrote at 2026-10-07
 	// 04:28:37.660: its promotion went to the oauth.providers alias, which
 	// the upstream block shadows leaf by leaf. CPA served 2.1.289 and its
 	// next load deleted the alias block.
-	fixtureUpstreamShadowedAlias = `config-version: 8
-server:
-  port: 8317
-oauth:
-  providers:
-    codex:
-      header-defaults:
-        user-agent: "codex-tui/0.156.0 (Ubuntu 26.4.0; x86_64) xterm-ghostty (codex-tui; 0.156.0)"
-    claude:
+	fixtureUpstreamShadowedAlias = upstreamFixturePrefix + `    claude:
       header-defaults:
         user-agent: "claude-cli/2.1.291 (external, cli)"
         package-version: "0.128.0"
         runtime-version: "v26.3.0"
-upstream:
-  codex:
-    disable-codex-cloaking: true
-  claude:
-    header-defaults:
-      user-agent: "claude-cli/2.1.289 (external, cli)"
-      package-version: "0.128.0"
-      runtime-version: "v26.3.0"
-      timeout: "600"
-` + layoutPlugins
+` + upstreamFixtureSuffix
 
 	// fixtureUpstreamThreeLayers resolves one leaf from each layer: the
 	// upstream root exists but carries only the user-agent, the alias block
@@ -290,20 +277,19 @@ var (
 )
 
 type readCase struct {
-	name                 string
-	yaml                 string
-	layout               Layout
-	upstream             bool
-	claudeUA             leafWant
-	claudePkg            leafWant
-	claudeRT             leafWant
-	claudeTarget         string
-	codexUA              leafWant
-	codexTarget          string
-	cloaking             bool
-	cloakingSource       Source
-	claudeUnsupported    string
-	claudeWantsNoCompare bool
+	name              string
+	yaml              string
+	layout            Layout
+	upstream          bool
+	claudeUA          leafWant
+	claudePkg         leafWant
+	claudeRT          leafWant
+	claudeTarget      string
+	codexUA           leafWant
+	codexTarget       string
+	cloaking          bool
+	cloakingSource    Source
+	claudeUnsupported string
 }
 
 func readCases() []readCase {
@@ -393,8 +379,8 @@ func readCases() []readCase {
 			// without an upstream root the plugin cannot tell which build
 			// runs, so it stays conservative.
 			name: "v8-parent-not-a-mapping", yaml: fixtureV8NullParent, layout: LayoutV8,
-			claudeUnsupported: "unsupported_config_shape", claudeWantsNoCompare: true,
-			codexUA: defaultCodexUA, codexTarget: "oauth.providers.codex.header-defaults",
+			claudeUnsupported: "unsupported_config_shape",
+			codexUA:           defaultCodexUA, codexTarget: "oauth.providers.codex.header-defaults",
 			cloakingSource: SourceDefault,
 		},
 		{
@@ -436,8 +422,8 @@ func readCases() []readCase {
 		},
 		{
 			name: "upstream-parent-not-a-mapping", yaml: fixtureUpstreamNullParent, layout: LayoutV8, upstream: true,
-			claudeUnsupported: "unsupported_config_shape", claudeWantsNoCompare: true,
-			codexUA: defaultCodexUA, codexTarget: "oauth.providers.codex.header-defaults",
+			claudeUnsupported: "unsupported_config_shape",
+			codexUA:           defaultCodexUA, codexTarget: "oauth.providers.codex.header-defaults",
 			cloakingSource: SourceDefault,
 		},
 	}
@@ -490,7 +476,7 @@ func TestReadResolvesBothLayoutsLeafByLeaf(t *testing.T) {
 			if !snap.PluginsEnabled || !snap.InstanceEnabled {
 				t.Error("plugin flags not read")
 			}
-			exportV8AuditFixture(t, tc.name, tc.yaml, legacyTwin(snap, !tc.claudeWantsNoCompare))
+			exportV8AuditFixture(t, tc.name, tc.yaml, legacyTwin(snap, tc.claudeUnsupported == ""))
 		})
 	}
 }
@@ -578,7 +564,6 @@ func TestApplySelectsWriteTargetPerLayout(t *testing.T) {
 		},
 		{
 			name: "v8 block with a merge key is refused", yaml: fixtureV8Merge, target: LayoutV8,
-			// The v8 block itself has a merge key, so it is refused below.
 		},
 		{
 			// Production on 2026-10-07: the write must land in the canonical
@@ -939,5 +924,77 @@ func exportV8AuditFixture(t *testing.T, name, content, twin string) {
 		if err := os.WriteFile(filepath.Join(dir, file), []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestEditsRefuseReferencedAnchors(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		toggle        bool
+	}{
+		{"toggle scalar", layoutPlugins + "      dry-run: &choice true\n      manage-codex: *choice\n", true},
+		{"toggle parent", strings.Replace(layoutPlugins, "auto-baseline:", "auto-baseline: &instance", 1) + "    other: *instance\n", true},
+		{"promotion scalar", strings.Replace(fixtureLegacyOnly, "package-version:", "package-version: &version", 1) + "      codex-min-version: *version\n", false},
+		{"promotion parent", strings.Replace(fixtureV8Only, "oauth:", "oauth: &shared", 1) + "other: {<<: *shared}\n", false},
+		{"promotion placeholder", "claude-header-defaults: &empty null\nother: *empty\n" + layoutPlugins, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPaths(t, tc.content)
+			var err error
+			if tc.toggle {
+				_, _, err = ApplyDryRun(p.config, p.backup, false, nil)
+			} else {
+				if _, previewErr := Preview(p.config, c290, nil); !errors.Is(previewErr, ErrNotEffective) {
+					t.Errorf("Preview = %v, want ErrNotEffective", previewErr)
+				}
+				_, err = Apply(p.config, p.backup, c290, nil)
+			}
+			if !errors.Is(err, ErrNotEffective) {
+				t.Errorf("edit = %v, want ErrNotEffective", err)
+			}
+			if mustReadFile(t, p.config) != tc.content {
+				t.Error("changed file despite shared value")
+			}
+			if _, err := os.Stat(BackupPath(p.backup)); !errors.Is(err, os.ErrNotExist) {
+				t.Error("backup made despite shared value")
+			}
+		})
+	}
+	t.Run("alias points to a different definition", func(t *testing.T) {
+		p := newPaths(t, "x: &choice true\ny: *choice\n"+layoutPlugins+"      dry-run: &choice true\n")
+		if _, changed, err := ApplyDryRun(p.config, p.backup, false, nil); err != nil || !changed {
+			t.Fatalf("toggle = %v, %v", changed, err)
+		}
+	})
+}
+
+func TestPruningPreservesAnchoredPathKeys(t *testing.T) {
+	for _, tc := range []struct{ name, shadowed string }{
+		{"only definition", "&name claude-header-defaults: {}\n"},
+		{"earlier definition", "  host: &name localhost\n&name claude-header-defaults: {}\n"},
+		{"anchor inside shadowed value", "  host: &name localhost\nclaude-header-defaults:\n  user-agent: [ &name claude-header-defaults ]\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := strings.Replace(fixtureV8Only, "oauth:", tc.shadowed+"oauth:", 1) + "      backup-dir: *name\n"
+			p := newPaths(t, content)
+			if _, err := Apply(p.config, p.backup, c290, nil); err != nil {
+				t.Fatal(err)
+			}
+			s, err := Read(p.config)
+			if err != nil || !CarriesCandidate(s.Claude, c290) {
+				t.Fatalf("read after promotion = %+v, %v", s.Claude, err)
+			}
+			var doc map[string]any
+			if err := yaml.Unmarshal([]byte(mustReadFile(t, p.config)), &doc); err != nil {
+				t.Fatal(err)
+			}
+			instance := doc["plugins"].(map[string]any)["configs"].(map[string]any)[pluginID].(map[string]any)
+			if got := instance["backup-dir"]; got != keyClaudeHeaderDefaults {
+				t.Errorf("backup-dir changed to %v", got)
+			}
+			if mustReadFile(t, BackupPath(p.backup)) != content {
+				t.Error("backup differs from input")
+			}
+		})
 	}
 }

@@ -2,15 +2,18 @@ package plugin
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	qc "github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
@@ -29,18 +32,17 @@ const (
 // inventory, with one credit, and the consume, with consume.
 type consumeHost struct {
 	*fakeHost
-	consume protocol.HostHTTPResponse
+	consume  protocol.HostHTTPResponse
+	creditID string
 }
 
 func (h *consumeHost) HTTPDo(ctx context.Context, request protocol.HostHTTPRequest) (protocol.HostHTTPResponse, error) {
-	if _, err := h.fakeHost.HTTPDo(ctx, request); err != nil {
-		return protocol.HostHTTPResponse{}, err
-	}
+	_, _ = h.fakeHost.HTTPDo(ctx, request)
 	if request.Method == http.MethodPost {
 		return h.consume, nil
 	}
 	expires := time.Now().Add(20 * 24 * time.Hour).UTC().Format(time.RFC3339)
-	return protocol.HostHTTPResponse{StatusCode: 200, Body: []byte(`{"credits":[{"id":"credit-a","status":"available","expires_at":"` + expires + `"}]}`)}, nil
+	return protocol.HostHTTPResponse{StatusCode: 200, Body: []byte(`{"credits":[{"id":"` + h.creditID + `","status":"available","expires_at":"` + expires + `"}]}`)}, nil
 }
 
 // publishCredits writes the credit state a Quota Cache 0.2.0 or newer
@@ -101,6 +103,7 @@ func refreshPlugin(t *testing.T, authIndex string, consume protocol.HostHTTPResp
 	host := &consumeHost{
 		fakeHost: &fakeHost{files: []protocol.HostAuthFileEntry{{AuthIndex: authIndex, Provider: "codex"}}},
 		consume:  consume,
+		creditID: "credit-a",
 	}
 	p := New(host)
 	t.Cleanup(p.Shutdown)
@@ -122,25 +125,70 @@ func refreshPlugin(t *testing.T, authIndex string, consume protocol.HostHTTPResp
 	return p, host, cachePath
 }
 
+// Reconfiguring a running plugin keeps both its ledger and its claim
+// journal. A different instance can spend another credit with the same
+// browser press ID, even when it opens the very same data directory.
+func TestPressAndClaimReplayAreLocalToOneInstance(t *testing.T) {
+	p, host, path := refreshPlugin(t, refreshAuth, protocol.HostHTTPResponse{StatusCode: 504})
+	press := func(plugin *Plugin, id string) protocol.ManagementResponse {
+		t.Helper()
+		body := `{"credentialId":"` + refreshAuth + `","confirmed":true,"pressId":"` + id + `"}`
+		return resource(t, plugin, "/spend", http.Header{
+			"Authorization":        {"Bearer test-token"},
+			"X-Quota-Glance-Spend": {base64.RawURLEncoding.EncodeToString([]byte(body))},
+		})
+	}
+	const original = "aaaaaaaaaaaaaaaaaaaaaa"
+	if res := press(p, original); res.StatusCode != 502 || decode(t, res)["error"] != "outcome_unknown" {
+		t.Fatalf("first claim=%d %s", res.StatusCode, res.Body)
+	}
+	config := fixtureConfig(path)
+	if _, err := reconfigure(t, p, config); err != nil {
+		t.Fatal(err)
+	}
+	if res := press(p, original); res.StatusCode != 502 || res.Headers.Get("X-Quota-Glance-Replayed") != "1" || len(host.providerRequests()) != 2 {
+		t.Fatalf("expected local replay, got %d, %d provider calls", res.StatusCode, len(host.providerRequests()))
+	}
+	host.creditID = "credit-b"
+	if res := press(p, "bbbbbbbbbbbbbbbbbbbbbb"); res.StatusCode != 502 || len(host.providerRequests()) != 3 {
+		t.Fatalf("expected a repeat without inventory, got %d, %d provider calls", res.StatusCode, len(host.providerRequests()))
+	}
+	p.Shutdown()
+	next := New(host)
+	t.Cleanup(next.Shutdown)
+	if _, err := configure(t, next, config); err != nil {
+		t.Fatal(err)
+	}
+	next.Rebuild()
+	host.consume = protocol.HostHTTPResponse{StatusCode: 200, Body: []byte(`{"code":"reset"}`)}
+	if res := press(next, original); res.StatusCode != 200 || res.Headers.Get("X-Quota-Glance-Replayed") != "" || decode(t, res)["outcome"] != "reset" {
+		t.Fatalf("new instance = %d %s", res.StatusCode, res.Body)
+	}
+	requests := host.providerRequests()
+	if len(requests) != 5 || requests[0].Method != "GET" || requests[3].Method != "GET" {
+		t.Fatalf("expected two inventories and three consumes, got %d calls", len(requests))
+	}
+	claim := func(i int) map[string]string {
+		t.Helper()
+		var c map[string]string
+		if requests[i].Method != "POST" || json.Unmarshal(requests[i].Body, &c) != nil || c["redeem_request_id"] == "" {
+			t.Fatalf("missing claim at request %d", i)
+		}
+		return c
+	}
+	first, retry, fresh := claim(1), claim(2), claim(4)
+	if first["credit_id"] != "credit-a" || retry["credit_id"] != "credit-a" || first["redeem_request_id"] != retry["redeem_request_id"] ||
+		fresh["credit_id"] != "credit-b" || fresh["redeem_request_id"] == first["redeem_request_id"] {
+		t.Fatal("provider identity did not reflect the claim journal lifetime")
+	}
+}
+
 // pressReset sends one confirmed press for authIndex down the console door and
 // returns the answer.
 func pressReset(t *testing.T, p *Plugin, authIndex string) (int, map[string]any) {
 	t.Helper()
-	raw, _ := json.Marshal(protocol.ManagementRequest{
-		Method: "POST", Path: "/v0/management/plugins/quota-glance/redeem",
-		Headers: http.Header{"Content-Type": {"application/json"}},
-		Body:    []byte(`{"credentialId":"` + authIndex + `","confirmed":true}`),
-	})
-	result, err := p.Handle(protocol.MethodManagementHandle, raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res := result.(protocol.ManagementResponse)
-	var body map[string]any
-	if err := json.Unmarshal(res.Body, &body); err != nil {
-		t.Fatalf("answer is not JSON: %s", res.Body)
-	}
-	return res.StatusCode, body
+	res := postJSON(t, p, "/v0/management/plugins/quota-glance/redeem", []byte(`{"credentialId":"`+authIndex+`","confirmed":true}`))
+	return res.StatusCode, decode(t, res)
 }
 
 // refreshRequests is what Quota Cache would read beside the snapshot.
@@ -191,8 +239,11 @@ func TestASpentResetAsksQuotaCacheToRefreshThatAccount(t *testing.T) {
 		t.Fatalf("refreshRequestedAtEpoch = %v, want the request's %d", body["refreshRequestedAtEpoch"], got.At.Unix())
 	}
 	info, err := os.Stat(qc.RefreshRequestPath(cachePath))
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("refresh request file: %v, mode %v", err, info.Mode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("refresh request file mode %v", info.Mode())
 	}
 	if lines := refreshLogLines(host); len(lines) != 0 {
 		t.Fatalf("logged %v after a request that was written", lines)
@@ -202,7 +253,8 @@ func TestASpentResetAsksQuotaCacheToRefreshThatAccount(t *testing.T) {
 	if _, body := pressReset(t, p, refreshAuth); body["refreshRequested"] != true {
 		t.Fatalf("second answer = %v", body)
 	}
-	if requests := refreshRequests(t, cachePath); len(requests) != 2 || requests[0].ID == requests[1].ID {
+	if requests := refreshRequests(t, cachePath); len(requests) != 2 || requests[0] != got || requests[0].ID == requests[1].ID ||
+		requests[1].Provider != "codex" || requests[1].AuthIndex != refreshAuth || requests[1].Reason != qc.RefreshReasonReset {
 		t.Fatalf("after two presses: %+v", requests)
 	}
 }
@@ -268,7 +320,7 @@ func TestARefreshThatCannotBeWrittenLeavesTheAnswerAndLogsOnce(t *testing.T) {
 		p, host, cachePath := refreshPlugin(t, setup.authIndex, spent)
 		setup.breakIt(t, cachePath)
 		status, body := pressReset(t, p, setup.authIndex)
-		if status != http.StatusOK || fmt.Sprint(body) != fmt.Sprint(want) {
+		if status != http.StatusOK || !reflect.DeepEqual(body, want) {
 			t.Fatalf("%s: answer = %d %v, want %v", name, status, body, want)
 		}
 		lines := refreshLogLines(host)
@@ -345,6 +397,29 @@ func TestARefreshIsPromisedOnlyWhileQuotaCacheReadsIt(t *testing.T) {
 			t.Fatalf("%s: with Quota Cache publishing again, answer = %v", name, body)
 		}
 	}
+}
+
+func TestRefreshPromiseRequiresARecentHeartbeatAtOrBeforeReadTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := New(nil)
+		path := filepath.Join(t.TempDir(), "snapshot.json")
+		p.settings.cachePath = path
+		writeRefreshSnapshot(t, path, refreshAuth, -time.Minute, -50*time.Second)
+		now := time.Now().UTC()
+		for i, tc := range []struct {
+			age  time.Duration
+			want bool
+		}{{-time.Second, false}, {0, true}, {3 * time.Minute, true}, {3*time.Minute + time.Second, false}} {
+			publishCredits(t, path, now.Add(-tc.age))
+			at, ok := (quotaCacheRefresh{p}).RequestRefresh("codex", refreshAuth)
+			if ok != tc.want || (ok && !at.Equal(now)) || (!ok && !at.IsZero()) {
+				t.Errorf("heartbeat age %s: promised=%t at=%v, want promised=%t", tc.age, ok, at, tc.want)
+			}
+			if got := len(refreshRequests(t, path)); got != i+1 {
+				t.Fatalf("heartbeat age %s: wrote %d requests, want %d", tc.age, got, i+1)
+			}
+		}
+	})
 }
 
 // Quota Cache polls the account at its next free slot, which a request does

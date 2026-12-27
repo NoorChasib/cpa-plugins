@@ -74,14 +74,9 @@ func (m *Masker) scanCtx(ctx context.Context, s string, lower *[]byte) ([]span, 
 			cands = append(cands, c)
 		}
 	}
-	accepted := resolve(rs, cands)
+	accepted := resolve(cands)
 	if m.exactEnabled() {
-		if len(s) >= exactMinLen {
-			accepted = m.addExact(s, accepted)
-		}
-		if v != nil && len(v.text) >= exactMinLen {
-			accepted = m.addExactMapped(v.text, accepted, v)
-		}
+		accepted = m.addExact(s, accepted, v)
 	}
 	return accepted, nil
 }
@@ -91,12 +86,8 @@ func (rs *ruleset) ruleCandidates(ctx context.Context, s string, lower *[]byte) 
 	return rs.candidatesCtx(ctx, newText(s), rs.windowsInto(s, lower))
 }
 
-// windows returns the merged scan windows of every rule with a keyword hit, sorted by rule then start.
-func (rs *ruleset) windows(s string) []scanWin {
-	return rs.windowsInto(s, nil)
-}
-
-// windowsInto is windows with a reusable buffer for the lowercase copy (nil allocates one).
+// windowsInto returns merged windows sorted by rule then start. It
+// reuses buf for the lowercase copy when supplied, otherwise allocates.
 func (rs *ruleset) windowsInto(s string, buf *[]byte) []scanWin {
 	var lower []byte
 	if buf != nil {
@@ -161,21 +152,7 @@ func (rs *ruleset) windowsInto(s string, buf *[]byte) []scanWin {
 }
 
 // tokenByte is the token-run class windows never cut: [A-Za-z0-9._~+/=%-].
-var tokenByte = func() (t [256]bool) {
-	for c := 'a'; c <= 'z'; c++ {
-		t[c] = true
-	}
-	for c := 'A'; c <= 'Z'; c++ {
-		t[c] = true
-	}
-	for c := '0'; c <= '9'; c++ {
-		t[c] = true
-	}
-	for _, c := range "._~+/=%-" {
-		t[c] = true
-	}
-	return t
-}()
+var tokenByte = alnumClass("._~+/=%-")
 
 // extendRight moves a window end that falls inside a token run to the run's end, at most to lim.
 func extendRight(s string, we, lim int) int {
@@ -377,7 +354,7 @@ func (r *rule) groups(match string) []int {
 }
 
 // allowed is gitleaks' checkFindingAllowed for the finding-level checks (regexes and stopwords). The
-// match is s[a:b] of t.
+// caller has rejected empty secrets and matches, so s[a:b] and its containing line are nonempty.
 func (t *text) allowed(lists []allowlist, secret, match string, a, b int) bool {
 	for i := range lists {
 		al := &lists[i]
@@ -388,7 +365,7 @@ func (t *text) allowed(lists []allowlist, secret, match string, a, b int) bool {
 			k := lineKey{al, ls, le}
 			v, ok := t.memo[k]
 			if !ok {
-				v = le > ls && matchAny(al.res, t.s[ls:le])
+				v = matchAny(al.res, t.s[ls:le])
 				if t.memo == nil {
 					t.memo = map[lineKey]bool{}
 				}
@@ -396,11 +373,11 @@ func (t *text) allowed(lists []allowlist, secret, match string, a, b int) bool {
 			}
 			regexOK = v
 		case "match":
-			regexOK = match != "" && matchAny(al.res, match)
+			regexOK = matchAny(al.res, match)
 		default:
-			regexOK = secret != "" && matchAny(al.res, secret)
+			regexOK = matchAny(al.res, secret)
 		}
-		stopOK := al.stops != nil && secret != "" && al.stops.MatchFirst(asciiLowerUnicode(secret)) != nil
+		stopOK := al.stops != nil && al.stops.MatchFirst(asciiLowerUnicode(secret)) != nil
 		if al.and {
 			ok := true
 			if len(al.res) > 0 {
@@ -432,7 +409,7 @@ func matchAny(res []*regexp.Regexp, target string) bool {
 // the earlier position. A candidate that overlaps accepted spans is merged with them into one span
 // covering the union, labelled with the accepted span that won (dropping the
 // shorter candidate could leave the part of a secret outside the longer span visible).
-func resolve(rs *ruleset, cands []span) []span {
+func resolve(cands []span) []span {
 	if len(cands) == 0 {
 		return nil
 	}
@@ -441,7 +418,7 @@ func resolve(rs *ruleset, cands []span) []span {
 		if li != lj {
 			return li > lj
 		}
-		if oi, oj := rs.rules[cands[i].rule].order, rs.rules[cands[j].rule].order; oi != oj {
+		if oi, oj := cands[i].rule, cands[j].rule; oi != oj {
 			return oi < oj
 		}
 		return cands[i].start < cands[j].start
@@ -576,12 +553,6 @@ func insidePlaceholders(phs [][]int, a, b int) bool {
 		}
 	}
 	return false
-}
-
-// isPlaceholder reports whether s is exactly one placeholder.
-func isPlaceholder(s string) bool {
-	m := placeholderSpans(s)
-	return len(m) == 1 && m[0][0] == 0 && m[0][1] == len(s)
 }
 
 // shannonEntropy is gitleaks' detect/utils.go shannonEntropy: counts over runes, divided by the byte

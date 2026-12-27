@@ -9,7 +9,7 @@ import { SUPPORTED_SCHEMA, type Summary } from "../lib/types"
  * is to know which ones they are looking at.
  */
 const STALE_MESSAGES: Record<string, string> = {
-  neverObserved: "No credential has been polled yet — these figures are not in yet.",
+  neverObserved: "No credential has a successful poll yet.",
   cacheMissing: "The quota cache could not be read. Showing the last document that was.",
   cacheStale: "The quota cache has not been updated recently. These figures are older than they should be.",
   snapshotSchemaUnsupported: "The quota cache is newer than this dashboard — update the plugin.",
@@ -43,20 +43,15 @@ function Strip({
 export function Banners({
   summary,
   offline,
-  refused,
+  sessionLoss,
   unanswered,
   onSignIn,
   onRetry,
 }: {
   summary: Summary | undefined
   offline: boolean
-  /**
-   * The last poll found no way in, and what this browser held was refused —
-   * while the figures from before are still on screen. Said in place of
-   * "can’t reach the plugin", which would send the reader looking at the
-   * server when the fix is to sign in again.
-   */
-  refused: boolean
+  /** The cards are cached and the last read found no usable sign-in. */
+  sessionLoss: "refused" | "signedOut" | null
   /**
    * The last read through the console session got no answer, and reads have
    * stopped until the reader asks again: CPA may have counted that request
@@ -81,7 +76,7 @@ export function Banners({
           it as a failed sign-in, so the page has stopped asking until you try again.
           {summary ? " Everything below is the last data that arrived." : ""}
         </Strip>
-      ) : refused ? (
+      ) : sessionLoss ? (
         <Strip
           tone="crit"
           action={
@@ -90,7 +85,8 @@ export function Banners({
             </button>
           }
         >
-          Your sign-in was refused. Everything below is the last data that arrived.
+          {sessionLoss === "refused" ? "Your sign-in was refused." : "You’re signed out. Sign in again to refresh these figures."}{" "}
+          Everything below is the last data that arrived.
         </Strip>
       ) : (
         offline && (

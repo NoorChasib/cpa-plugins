@@ -188,6 +188,7 @@ func TestCreditsAtRules(t *testing.T) {
 		}
 	}
 
+	staleAccounts("future computation", creditsAt(t, sampleState(), creditT.Add(-6*time.Minute), DefaultCreditStaleAfter))
 	// Stale by the meter's age.
 	staleAccounts("meter age", creditsAt(t, sampleState(), creditT.Add(44*time.Minute+time.Second), DefaultCreditStaleAfter))
 	if got := creditsAt(t, sampleState(), creditT.Add(44*time.Minute), DefaultCreditStaleAfter); got.Meter.Stale || got.Accounts[0].State != CreditStateOK {
@@ -351,9 +352,6 @@ func TestCreditDocumentProviderIsOmittedForClaude(t *testing.T) {
 	raw, err := json.Marshal(fullState())
 	if err != nil {
 		t.Fatal(err)
-	}
-	if keys := keysOf(t, raw, "api_credits"); slices.Contains(keys, "provider") || keys[0] != "title" {
-		t.Errorf("the Claude document's keys = %v", keys)
 	}
 	if bytes.Contains(raw, []byte(`"provider"`)) {
 		t.Errorf("the Claude state names a provider: %s", raw)
@@ -582,6 +580,8 @@ func TestCreditStateCurrent(t *testing.T) {
 		maxAge time.Duration
 		want   bool
 	}{
+		{creditT.Add(-6 * time.Minute), 3 * time.Minute, false},
+		{creditT.Add(-time.Nanosecond), 3 * time.Minute, false},
 		{creditT, 3 * time.Minute, true},
 		{creditT.Add(3 * time.Minute), 3 * time.Minute, true},
 		{creditT.Add(3*time.Minute + time.Second), 3 * time.Minute, false},

@@ -5,6 +5,7 @@ import base64
 import calendar
 import copy
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -37,7 +38,7 @@ shell = native['call'](api, 'management.handle', {'Method':'GET','Path':'/v0/res
 html = base64.b64decode(shell['Body'])
 now = datetime.now(timezone.utc)
 iso = lambda d: d.isoformat().replace('+00:00','Z')
-state = {'mode':'populated', 'reads':0, 'keyless':0, 'posts':[], 'answers':[], 'escaped':False}
+state = {'mode':'populated', 'reads':0, 'keyless':0, 'requests':[], 'warmups':0, 'posts':[], 'answers':[], 'escaped':False}
 fixture = copy.deepcopy(base)
 fixture['provider_cooldown'] = {'claude':iso(now+timedelta(minutes=12))}
 fixture['entries'] = {}
@@ -98,7 +99,7 @@ org_account = lambda organization: 'org-' + hashlib.sha256(organization.encode()
 ESCAPED_LABEL = "o'neil & co"
 ESCAPED_ISSUE = "Quota Cache's meter was full & dropped records, so this is a lower bound."
 def account(order, label, organization, state_, monthly='', renews='', reading=None, issue='', issues=(),
-            editable=True, reason='', used='$40.00', left='$160.00', credit='$200.00', estimate=True, remaining=80, revision=''):
+            used='$40.00', left='$160.00', credit='$200.00', estimate=True, remaining=80, revision=''):
     # The values are the ones entered on the page; the config fields stay
     # empty, as Quota Cache publishes them.
     start, end = cycle_of(int(renews[8:10])) if renews else (None, None)
@@ -111,7 +112,7 @@ def account(order, label, organization, state_, monthly='', renews='', reading=N
         'renewsSource': 'dashboard' if renews else 'none', 'reading': None, 'cacheWriteExtra': 0, 'cacheWriteExtraText': '', 'unpriced': [],
         'refusals': {'total': 0, 'lastAtEpoch': None, 'claudeCodeTotal': 0, 'claudeCodeLastAtEpoch': None},
         'meterSinceEpoch': epoch(now - timedelta(days=3)), 'lastSeenEpoch': epoch(now - timedelta(minutes=5)), 'dataIssues': list(issues), 'issue': issue,
-        'settings': {'editable': editable, 'notEditableReason': reason, 'revision': revision, 'monthlyUsd': monthly, 'configMonthlyUsd': '',
+        'settings': {'editable': True, 'notEditableReason': '', 'revision': revision, 'monthlyUsd': monthly, 'configMonthlyUsd': '',
             'configMonthlyUsdInvalid': False, 'renews': renews, 'configRenews': '', 'configRenewsInvalid': False, 'reading': reading,
             'readingUnusedReason': '', 'updatedAtEpoch': epoch(now - timedelta(days=1)) if revision else None}}
 def editor_state():
@@ -256,10 +257,9 @@ def escape_values(value):
     if isinstance(value, dict):
         return {key: escape_values(item) for key, item in value.items()}
     return value
-def saved(raw):
+def saved(body):
     # What Quota Cache would answer a save that commits, applied to the
     # editor's status so the page's next read shows it.
-    body = json.loads(raw)
     state_ = editor['credit_state']
     if body['kind'] == 'apiCredits':
         blocks = {}
@@ -274,6 +274,7 @@ def saved(raw):
             s_ = found[0]['settings']
             s_['monthlyUsd'] = item['monthlyUsd'] or ''
             found[0]['monthlyCreditSource'] = 'dashboard' if item['monthlyUsd'] else 'none'
+            found[0]['monthlyCreditText'] = f"${Decimal(item['monthlyUsd']):,.2f}" if item['monthlyUsd'] else ''
             s_['revision'] = '13'
             blocks[item['id']] = s_
         return 200, {'ok': True, 'unchanged': False, 'revision': '13', 'settings': blocks}
@@ -361,13 +362,19 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *unused):
         pass
 
-    def do_GET(self):
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        state['requests'].append((self.command, self.path))
+        return True
+
+    def route_path(self):
         # /a and /b stand for two CPAs behind this one origin under different
         # prefixes; both answer exactly as the unprefixed one does.
-        path = self.path
-        for prefix in ('/a/', '/b/'):
-            if path.startswith(prefix + 'v0/'):
-                path = path[len(prefix)-1:]
+        return self.path[2:] if self.path.startswith(('/a/v0/', '/b/v0/')) else self.path
+
+    def do_GET(self):
+        path = self.route_path()
         if path == '/v0/resource/plugins/quota-cache/status':
             self.send_response(200)
             for name,values in shell['Headers'].items():
@@ -377,6 +384,9 @@ class Handler(BaseHTTPRequestHandler):
             # Refusals carry CPA's own messages (AuthenticateManagementKey),
             # which the page uses to explain why it stopped asking.
             state['reads'] += 1
+            gate = state.get('hold_status')
+            if gate is not None:
+                assert gate.wait(8), 'test did not release the held status response'
             if state['mode'] in ('drop', 'slowdrop'):
                 # The link drops after the request went out: no status at all;
                 # slowdrop first waits long enough to open a card meanwhile.
@@ -429,14 +439,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         # The save route. Every request is recorded with the headers the page
         # sent; the answer is the next queued one, else a committed save.
-        path = self.path
-        for prefix in ('/a/', '/b/'):
-            if path.startswith(prefix + 'v0/'):
-                path = path[len(prefix)-1:]
+        path = self.route_path()
         raw = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+        if path == '/v0/management/plugins/quota-cache/warmup':
+            assert self.headers.get('Authorization') == 'Bearer synthetic-sidebar-key'
+            state['warmups'] += 1
+            self.send_response(202); self.end_headers()
+            return
         if path != '/v0/management/plugins/quota-cache/settings':
             self.send_response(404); self.end_headers(); return
-        state['posts'].append({'auth': self.headers.get('Authorization'), 'type': self.headers.get('Content-Type'), 'site': self.headers.get('Sec-Fetch-Site'), 'body': json.loads(raw)})
+        body = json.loads(raw)
+        state['posts'].append({'auth': self.headers.get('Authorization'), 'type': self.headers.get('Content-Type'), 'site': self.headers.get('Sec-Fetch-Site'), 'body': body})
         headers = {}
         if self.headers.get('Authorization') is None:
             state['keyless'] += 1
@@ -449,7 +462,7 @@ class Handler(BaseHTTPRequestHandler):
         elif state['answers']:
             code, data, headers = state['answers'].pop(0)
         else:
-            code, data = saved(raw)
+            code, data = saved(body)
         if state['escaped']:
             data = escape_values(data)
         out = json.dumps(data).encode()
@@ -550,7 +563,7 @@ def posted(count, message):
     until(lambda: len(state['posts']) == count, message)
     time.sleep(.3)
     assert len(state['posts']) == count, message
-    return state['posts'][-1] if count else None
+    return state['posts'][-1]
 
 def refreshed():
     # Refresh view, then wait until the status it read has been drawn: the
@@ -566,18 +579,95 @@ def tick_drawn():
     # the Organizations card shows.
     items = editor['editor']['organizations']['items']
     label = items[0]['label']
-    items[0]['label'] = label + '-drawn'
-    ticks(1)
-    check("%s.includes(%s)" % (text_of('#organizations'), json.dumps(label + '-drawn')))
-    items[0]['label'] = label
+    marker = label + '-drawn-' + str(state['reads'] + 1)
+    items[0]['label'] = marker
+    try:
+        ticks(1)
+        check("document.querySelector('#organizations').textContent.includes(%s) && !document.querySelector('#refresh').disabled" % json.dumps(marker))
+    finally:
+        items[0]['label'] = label
 
-def editor_checks():
-    """The editor's cards, against the editor status."""
+def partial_renewal():
+    press('#renewals', 'Set renewal dates')
+    check("document.activeElement === document.querySelector('#qc-renewal-0')")
+    browser('focus', '#qc-renewal-1')
+    browser('press', '1')
+    browser('press', '0')
+    browser('eval', "window.__date = document.querySelector('#qc-renewal-1')")
+    check("window.__date.validity.badInput && document.activeElement === window.__date")
+
+def deferred_view_checks():
+    """A warm-up cannot replace partly typed date digits while updates are paused."""
     global editor
+    editor = editor_state()
+    editor['warmup'] = {'enabled': True, 'hours': '00:00-24:00', 'timezone': 'UTC',
+                        'model': 'synthetic', 'effort': 'low', 'accounts': []}
+    state.update(mode='editor', escaped=False, answers=[])
+    refreshed()
+    for in_flight in (False, True):
+        reads, warmups = state['reads'], state['warmups']
+        if in_flight:
+            # Hold the response until the draft has opened.
+            gate = threading.Event()
+            state['hold_status'] = gate
+            browser('eval', 'performance.clearResourceTimings()')
+        else:
+            partial_renewal()
+        browser('eval', "document.querySelector('#warm-all').click()")
+        until(lambda: state['warmups'] == warmups + 1, 'missing authenticated warm-up')
+        check("!document.querySelector('#warm-all').disabled && document.querySelector('#warmup-result').textContent.includes('Queued idle accounts')")
+        if in_flight:
+            try:
+                until(lambda: state['reads'] == reads + 1, 'warm-up did not refresh the idle view')
+                partial_renewal()
+            finally:
+                state.pop('hold_status')
+                gate.set()
+            check("performance.getEntriesByType('resource').some(e => e.name.endsWith('/quota-cache/status') && e.responseEnd)")
+        ticks(1)
+        check("window.__date.isConnected && window.__date.validity.badInput && document.activeElement === window.__date")
+        assert state['reads'] == reads + int(in_flight), 'a visible draft was refreshed'
+        press('#renewals .edit-foot', 'Cancel')
+        until(lambda: state['reads'] == reads + int(in_flight) + 1, 'deferred update did not run after Cancel')
+        check("!document.querySelector('#refresh').disabled && !document.querySelector('#renewals form')")
+        assert state['reads'] == reads + int(in_flight) + 1, 'duplicate deferred update'
+
+    # A lost save pauses the timer independently of a visible editor.
+    posts, reads = len(state['posts']), state['reads']
+    state['answers'] = ['drop']
+    press('#api-credits', 'Edit credits and dates')
+    browser('fill', '#qc-credit-0-monthly', '291')
+    press('#api-credits', 'Save')
+    posted(posts + 1, 'missing dropped save')
+    check("%s.includes('No answer came back')" % text_of('#api-credits .edit-foot'))
+    press('#api-credits .edit-foot', 'Cancel')
+    check("!document.querySelector('#refresh').disabled && !document.querySelector('#api-credits form')")
+    ticks(3)
+    assert state['reads'] == reads and len(state['posts']) == posts + 1, 'Cancel resumed a lost save or status timer'
+    refreshed()
+    assert state['reads'] == reads + 1 and len(state['posts']) == posts + 1
+    ticks(1)
+    assert state['reads'] == reads + 2, 'manual refresh did not resume the timer'
+
+def desktop_editor():
     browser('set', 'viewport', '1280', '900')
     browser('set', 'media', 'light')
     state.update(mode='editor', escaped=False, answers=[])
     refreshed()
+
+def check_fragments(*sections):
+    browser('set', 'viewport', '1280', '600')
+    for section in sections:
+        browser('eval', "scrollTo(0, 0); history.replaceState(null, '', location.pathname + '#%s')" % section)
+        browser('reload')
+        check("!document.querySelector('#content').hidden && scrollY > 0 && document.querySelector('#%s').getBoundingClientRect().top < innerHeight / 2" % section)
+    browser('eval', "history.replaceState(null, '', location.pathname); scrollTo(0, 0)")
+    browser('set', 'viewport', '1280', '900')
+
+def editor_checks():
+    """The editor's cards, against the editor status."""
+    global editor
+    desktop_editor()
     check("!document.querySelector('#organizations').hidden && !document.querySelector('#api-credits').hidden && !document.querySelector('#renewals').hidden")
     # At rest: the organizations, their notes, and the cards' rows with the
     # marks that say where each value comes from.
@@ -613,15 +703,10 @@ def editor_checks():
     check("%s.includes('$331.00 left') && document.activeElement.id === 'qc-credits-edit' && document.activeElement.kept !== true" % text_of('#api-credits .section-head'))
     editor['credit_state']['api_credits']['pool']['leftText'] = '$332.00'
     tick_drawn()
+    check("%s.includes('$332.00 left')" % text_of('#api-credits .section-head'))
     # Quota Glance's Edit in Quota Cache links name a section, which the page
     # scrolls to once the first status has drawn it.
-    browser('set', 'viewport', '1280', '600')
-    for section in ('renewals', 'api-credits'):
-        browser('eval', "scrollTo(0, 0); history.replaceState(null, '', location.pathname + '#%s')" % section)
-        browser('reload')
-        check("!document.querySelector('#content').hidden && scrollY > 0 && document.querySelector('#%s').getBoundingClientRect().top < innerHeight / 2" % section)
-    browser('eval', "history.replaceState(null, '', location.pathname); scrollTo(0, 0)")
-    browser('set', 'viewport', '1280', '900')
+    check_fragments('renewals', 'api-credits')
     reads = state['reads']
 
     # Edit, change a credit, save: exactly one POST, JSON, with the
@@ -692,19 +777,13 @@ def editor_checks():
     assert post['body'] == {'kind': 'apiCredits', 'items': [{'id': org_account(org_id(1)), 'baseRevision': '11', 'monthlyUsd': '275', 'renews': '2026-09-29', 'reading': None}]}, post['body']
     check("!document.querySelector('#api-credits form') && %s.includes('Saved 1 change')" % text_of('#api-credits'))
     until(lambda: state['reads'] > reads, 'the view was not read again after a save')
-    check("%s.includes('entered here') && !document.querySelector('#refresh').disabled" % text_of('#api-credits tbody tr'))
+    check("(t => t.includes('$275.00') && t.includes('entered here'))(%s) && !document.querySelector('#refresh').disabled"
+          % text_of('#api-credits tbody tr:first-child td:nth-child(2)'))
     check("document.activeElement === document.querySelector('#qc-credits-edit')")
     # The saved line goes after 20 seconds. That redraws only the cards at
     # rest: a card being edited keeps its nodes, so a date typed halfway,
     # which no draft can hold, and focus stay as they were.
-    press('#renewals', 'Set renewal dates')
-    check("document.activeElement === document.querySelector('#qc-renewal-0')")
-    # Key by key, as a reader types: a date control takes no inserted text.
-    browser('focus', '#qc-renewal-1')
-    browser('press', '1')
-    browser('press', '0')
-    browser('eval', "window.__date = document.querySelector('#qc-renewal-1')")
-    check("window.__date.validity.badInput && document.activeElement === window.__date")
+    partial_renewal()
     time.sleep(21)
     check("!%s.includes('Saved 1 change') && window.__date.isConnected && window.__date.validity.badInput && document.activeElement === window.__date" % text_of('#api-credits'))
     # So does the Accounts table's provider filter, which draws the same
@@ -785,9 +864,15 @@ def editor_checks():
     press('#api-credits', 'Undo')
     check("window.__foot.every(e => e.isConnected) && window.__foot[0] === document.querySelector('#api-credits .edit-foot [role=alert]') && window.__foot[1] === document.querySelector('#api-credits .edit-foot .count') && window.__foot[1].textContent === 'no changes' && document.querySelector('#qc-credit-0-monthly').value !== '2610'")
     check("(() => { window.__watch.takeRecords().forEach(r => { window.__readded ||= [...r.addedNodes].some(n => window.__foot.includes(n)); }); window.__watch.disconnect(); return !window.__readded; })()")
+    # Undo emptied the batch. Restore one otherwise valid change so the
+    # forced submit has to pass the session check before it could send.
+    browser('fill', '#qc-credit-0-monthly', '261')
+    check("%s.includes('1 change') && %s.includes('Sign in to CPA’s management console')" %
+          (text_of('#api-credits .edit-foot .count'), text_of('#api-credits .edit-foot')))
     browser('eval', "document.querySelector('#api-credits form').requestSubmit()")
     time.sleep(.5)
     assert len(state['posts']) == 2, 'the editor saved without a remembered session'
+    check("document.querySelector('#qc-credit-0-monthly').value === '261' && document.querySelector('#qc-credits-save').disabled")
     browser('eval', OBFUSCATED)
     browser('fill', '#qc-credit-0-monthly', '262')
     check("!document.querySelector('#api-credits button.save').disabled")
@@ -825,7 +910,11 @@ def editor_checks():
     browser('fill', '#qc-credit-0-monthly', '290')
     pick_date('#qc-credit-2-refill', '2026-10-15')
     press('#api-credits', 'Save')
-    posted(4, 'a save whose answer was lost was not sent once')
+    lost = posted(4, 'a save whose answer was lost was not sent once')['body']
+    assert lost == {'kind': 'apiCredits', 'items': [
+        {'id': org_account(org_id(1)), 'baseRevision': '13', 'monthlyUsd': '290', 'renews': '2026-09-29', 'reading': None},
+        {'id': org_account(org_id(3)), 'baseRevision': '10', 'monthlyUsd': '100', 'renews': '2026-10-15', 'reading': None},
+    ]}, lost
     check("%s.includes('No answer came back, so this may or may not have saved.') && %s.includes('Try again') && document.activeElement === document.querySelector('#qc-credits-save')" % (text_of('#api-credits .edit-foot'), text_of('#api-credits button.save')))
     time.sleep(.5)
     assert len(state['posts']) == 4, 'a lost save was sent again on its own'
@@ -833,6 +922,7 @@ def editor_checks():
         'current': {org_account(org_id(1)): dict(editor['credit_state']['api_credits']['accounts'][0]['settings'], monthlyUsd='280', revision='14')}}, {})]
     press('#api-credits', 'Try again')
     post = posted(5, 'a conflicting save was not sent once')
+    assert post['body'] == lost, 'retry changed the original draft'
     # The conflict takes the other device's value, says so under it, and
     # keeps the other row's change.
     check("(t => t.includes('Not saved. Another device saved first.') && t.includes('Changed from another device'))(%s) && document.querySelector('#qc-credit-0-monthly').value === '280' && document.querySelector('#qc-credit-2-refill').value === '2026-10-15'" % text_of('#api-credits'))
@@ -840,7 +930,7 @@ def editor_checks():
     reads = state['reads']
     press('#api-credits', 'Try again')
     post = posted(6, 'Try again did not send once')
-    assert [item['id'] for item in post['body']['items']] == [org_account(org_id(3))], post['body']
+    assert post['body'] == {'kind': 'apiCredits', 'items': [lost['items'][1]]}, post['body']
     check("!document.querySelector('#api-credits form')")
     # The plugin answered, so the pause the lost answer put on the view ends.
     until(lambda: state['reads'] > reads, 'the view was not read again after a save that followed a lost answer')
@@ -1086,14 +1176,15 @@ def editor_checks():
     refreshed()
     press('#api-credits', 'Enter Console reading for charlie')
     browser('fill', '#qc-credit-2-amount', '31.80')
-    browser('eval', "(e => { const at = new Date(Date.now() + 120000), pad = n => String(n).padStart(2, '0'); e.value = at.getFullYear() + '-' + pad(at.getMonth() + 1) + '-' + pad(at.getDate()) + 'T' + pad(at.getHours()) + ':' + pad(at.getMinutes()); e.dispatchEvent(new Event('input', {bubbles: true})); })(document.querySelector('#qc-credit-2-at'))")
+    selected = browser('eval', "(e => { const at = new Date(Date.now() + 120000), pad = n => String(n).padStart(2, '0'); e.value = at.getFullYear() + '-' + pad(at.getMonth() + 1) + '-' + pad(at.getDate()) + 'T' + pad(at.getHours()) + ':' + pad(at.getMinutes()); e.dispatchEvent(new Event('input', {bubbles: true})); return new Date(e.value).toISOString().replace('.000Z', 'Z'); })(document.querySelector('#qc-credit-2-at'))")['result']
     check("%s.includes('1 change') && !document.querySelector('#api-credits button.save').disabled" % text_of('#api-credits .edit-foot'))
     press('#api-credits', 'Save')
     post = posted(19, 'a reading taken after the card opened was not sent once')
+    assert post['body']['items'][0]['reading']['at'] == selected, post['body']
     assert [(item['id'], item['reading']['remainingUsd']) for item in post['body']['items']] == [(org_account(org_id(3)), '31.80')], post['body']
     check("!document.querySelector('#api-credits form')")
     editor = editor_state()
-    old_reading = epoch((now - timedelta(hours=50)).replace(second=0, microsecond=0))
+    old_reading = epoch((now - timedelta(hours=50)).replace(second=25, microsecond=0))
     editor['credit_state']['api_credits']['accounts'][1]['settings']['reading'] = {'remainingUsd': '180.00', 'atEpoch': old_reading, 'enteredAtEpoch': old_reading}
     refreshed()
     press('#api-credits', 'Edit credits and dates')
@@ -1262,16 +1353,14 @@ def editor_checks():
     openai_editor_checks(screenshot, audit)
     google_editor_checks(screenshot, audit)
     cost_report_checks(screenshot, audit)
+    deferred_view_checks()
 
 def openai_editor_checks(screenshot, audit):
     """The OpenAI API credit's cards and meter panel, against the editor status."""
     global editor
     editor = editor_state()
-    browser('set', 'viewport', '1280', '900')
-    browser('set', 'media', 'light')
-    state.update(mode='editor', escaped=False, answers=[])
     posts = len(state['posts'])
-    refreshed()
+    desktop_editor()
     # Both cards and the meter panel, after Claude's, in OpenAI's words.
     check("!document.querySelector('#openai-organizations').hidden && !document.querySelector('#openai-api-credits').hidden && !document.querySelector('#openai-meter-section').hidden")
     check("(t => t.includes('1 OpenAI API organization') && t.includes('Organization in responses') && t.includes('user-AbCd…UvWx') && t.includes('Seen in traffic') && t.includes('acme-x1wegt·7 requests·last seen') && !t.includes('Console'))(%s)" % text_of('#openai-organizations'))
@@ -1281,13 +1370,7 @@ def openai_editor_checks(screenshot, audit):
     screenshot('openai-rest.png')
     audit('openai-rest')
     # Quota Glance links to either OpenAI card by its fragment.
-    browser('set', 'viewport', '1280', '600')
-    for section in ('openai-organizations', 'openai-api-credits'):
-        browser('eval', "scrollTo(0, 0); history.replaceState(null, '', location.pathname + '#%s')" % section)
-        browser('reload')
-        check("!document.querySelector('#content').hidden && scrollY > 0 && document.querySelector('#%s').getBoundingClientRect().top < innerHeight / 2" % section)
-    browser('eval', "history.replaceState(null, '', location.pathname); scrollTo(0, 0)")
-    browser('set', 'viewport', '1280', '900')
+    check_fragments('openai-organizations', 'openai-api-credits')
 
     # Add, from Seen in traffic, opens the card with the organization on its
     # add row and focus on its label; the help says where it came from, and
@@ -1367,12 +1450,9 @@ def google_editor_checks(screenshot, audit):
     """The Google Cloud credit's cards and meter panel, against the editor status."""
     global editor
     editor = editor_state()
-    browser('set', 'viewport', '1280', '900')
-    browser('set', 'media', 'light')
-    state.update(mode='editor', escaped=False, answers=[])
     posts = len(state['posts'])
     ultra, pro, seen = gcb_account(GOOGLE_ULTRA), gcb_account(GOOGLE_PRO), short_key(GOOGLE_SEEN)
-    refreshed()
+    desktop_editor()
     # Both cards and the meter panel, after OpenAI's, in Google's words: each
     # billing account with its keys, the key seen in traffic with Assign, and
     # the stacking credit's left of available.
@@ -1386,13 +1466,7 @@ def google_editor_checks(screenshot, audit):
     screenshot('google-rest.png')
     audit('google-rest')
     # Quota Glance links to either Google card by its fragment.
-    browser('set', 'viewport', '1280', '600')
-    for section in ('google-billing-accounts', 'google-cloud-credits'):
-        browser('eval', "scrollTo(0, 0); history.replaceState(null, '', location.pathname + '#%s')" % section)
-        browser('reload')
-        check("!document.querySelector('#content').hidden && scrollY > 0 && document.querySelector('#%s').getBoundingClientRect().top < innerHeight / 2" % section)
-    browser('eval', "history.replaceState(null, '', location.pathname); scrollTo(0, 0)")
-    browser('set', 'viewport', '1280', '900')
+    check_fragments('google-billing-accounts', 'google-cloud-credits')
 
     # Assign, with two billing accounts listed, opens the card on where the
     # key is assigned, with neither picked; picking Pro sends a credentials op
@@ -1517,9 +1591,19 @@ def cost_report_checks(screenshot, audit):
     """OpenAI's cost report on the OpenAI API meter panel and the OpenAI API credits card."""
     global editor
     editor = editor_state()
-    browser('set', 'viewport', '1280', '900')
-    browser('set', 'media', 'light')
-    state.update(mode='editor', escaped=False, answers=[])
+    desktop_editor()
+    # Unlike weekly observations, openai-costs is dated by quota.observed_at.
+    cost_key = 'openai-costs:synthetic-report'
+    cost_entry = {'provider': 'openai-costs', 'auth_index': 'synthetic-report', 'observed_at': '0001-01-01T00:00:00Z',
+                  'used_percent': 0, 'last_error': '', 'quota': {'schema': 1}}
+    fixture['entries'][cost_key] = cost_entry
+    browser('select', '#provider', 'openai-costs')
+    for minutes, label in ((4, 'Fresh'), (31, 'Stale')):
+        cost_entry['quota']['observed_at'] = iso(datetime.now(timezone.utc) - timedelta(minutes=minutes))
+        refreshed()
+        check("document.querySelectorAll('#accounts tr').length === 1 && document.querySelector('#accounts tr td:last-child .pill').textContent === %s" % json.dumps(label))
+    del fixture['entries'][cost_key]
+    browser('select', '#provider', 'all')
     refreshed()
     # Without openai-admin-key the OpenAI credit state carries no report.
     check("document.querySelector('#openai-costs').hidden && !%s.includes('cost report')" % text_of('#openai-api-credits'))
@@ -1660,13 +1744,10 @@ try:
     browser('click','#accounts summary')
     check("document.querySelector('#accounts').innerText.includes('0.00000000000000000001 credits') && document.querySelector('#accounts').innerText.includes('allowed: false') && document.querySelector('#accounts').innerText.includes('0% used')")
     browser('select','#provider','all')
-    count = native['counts']['http']
     for _ in range(3):
-        before = state['reads']
-        browser('click','#refresh')
-        check("!document.querySelector('#refresh').disabled")
-        assert state['reads']>before
-    assert native['counts']['http']==count, 'view refresh sent provider requests'
+        before = len(state['requests'])
+        refreshed()
+        assert state['requests'][before:] == [('GET', '/v0/management/plugins/quota-cache/status')], state['requests'][before:]
     browser('set','media','dark')
     browser('screenshot',str(args.artifacts/'dark.png'),'--full')
     audit = browser('a11y','--tags','wcag2a,wcag2aa')
@@ -1773,6 +1854,5 @@ finally:
     if not args.serve_only:
         subprocess.run([binary,'--session',session,'close'],stdout=subprocess.DEVNULL,check=False,timeout=30)
     server.shutdown()
-    native['api'] = api
     api.shutdown()
     tmp.cleanup()

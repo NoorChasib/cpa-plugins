@@ -111,7 +111,7 @@ var (
 
 func field(name string) error { return fmt.Errorf("invalid %s", name) }
 
-// Parse decodes and validates the plugin config YAML. Errors name the key, never its value.
+// Parse decodes and validates the plugin config YAML. Decode failures are generic. Field checks name the key, never its value.
 func Parse(raw []byte) (Config, error) {
 	c := Default()
 	if len(raw) == 0 || len(raw) > 64<<10 {
@@ -148,7 +148,7 @@ func Parse(raw []byte) (Config, error) {
 	if c.ArchiveURL != "" {
 		u, err := url.Parse(c.ArchiveURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil ||
-			u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || strings.ContainsAny(c.ArchiveURL, "\x00\r\n") ||
+			u.RawQuery != "" || u.ForceQuery || strings.ContainsAny(c.ArchiveURL, "#\x00\r\n") ||
 			len(c.ArchiveURL) > 2048 {
 			return c, field("archive-url")
 		}
@@ -178,15 +178,13 @@ func Parse(raw []byte) (Config, error) {
 	if !keyIDRE.MatchString(c.HMACKeyID) {
 		return c, field("hmac-key-id")
 	}
-	fps := make([]string, 0, len(d.ExactFingerprints))
 	for _, fp := range d.ExactFingerprints {
 		if !hex64RE.MatchString(fp) {
 			return c, field("exact-fingerprints")
 		}
-		fps = append(fps, fp)
 	}
-	sort.Strings(fps)
-	c.ExactFingerprints = strings.Join(fps, ",")
+	sort.Strings(d.ExactFingerprints)
+	c.ExactFingerprints = strings.Join(d.ExactFingerprints, ",")
 	if len(d.AccountLabels) > 256 {
 		return c, field("account-labels")
 	}
@@ -230,7 +228,7 @@ func cleanAbs(p string) bool {
 }
 
 func isTokenUsageDir(p string) bool {
-	return strings.HasSuffix(p, tokenUsageD) || strings.Contains(p+string(filepath.Separator), tokenUsageD+string(filepath.Separator))
+	return strings.Contains(p+string(filepath.Separator), tokenUsageD+string(filepath.Separator))
 }
 
 // encodeLabels gives a canonical, comparable form of the labels map.
@@ -310,9 +308,6 @@ func (c Config) Resolve() (Secrets, error) {
 	}
 	if len(key) < 32 {
 		return s, field("hmac-key (at least 32 bytes)")
-	}
-	if tok == "" {
-		return s, field("source-token (empty)")
 	}
 	s.SourceToken, s.HMACKey = tok, []byte(key)
 	if c.PushoverAppTokenEnv != "" || c.PushoverAppTokenFile != "" {

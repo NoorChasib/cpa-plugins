@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -111,6 +112,16 @@ func TestTheButtonGoesOnlyWhereItCannotWork(t *testing.T) {
 	}
 }
 
+func TestDisabledCredentialLosesCountWhenRemovedFromTheSnapshot(t *testing.T) {
+	for _, provider := range []string{"codex", "claude"} {
+		id := Identity{AuthIndex: provider + "-disabled@example.com.json", Provider: provider, Disabled: true}
+		doc := Build(Input{Identities: []Identity{id}, Snapshot: qc.Snapshot{Schema: 1, Entries: map[string]qc.Entry{}}, Redeemable: true}, at(t, 0))
+		if c := credentialOf(t, doc, id.AuthIndex); c.Status != StatusDisabled || c.ResetCredits != nil {
+			t.Fatalf("pruned %s account: %+v", provider, c)
+		}
+	}
+}
+
 // A Claude press names the kind it spends, so the count itself never carries
 // the button there: each kind does. Codex keeps its one button on the count
 // and has no kinds, whatever the snapshot says.
@@ -152,17 +163,17 @@ func TestClaudeResetKindsAreCarriedKindByKind(t *testing.T) {
 		// account's would be.
 		{Kind: qc.ResetKindFull, AvailableCount: 1, Redeemable: true},
 		{Kind: qc.ResetKindFable, AvailableCount: 2, Redeemable: true, Hold: "cooldown",
-			ExpiresAtEpoch: ptr(soon.Unix()), ExpiresInSeconds: ptr(int64(26 * 3600)), HoldUntilEpoch: ptr(cooling.Unix())},
+			ExpiresAtEpoch: new(soon.Unix()), ExpiresInSeconds: new(int64(26 * 3600)), HoldUntilEpoch: new(cooling.Unix())},
 		// Counted, never offered: neither is a kind a press may name.
-		{Kind: qc.ResetKindUnknown, AvailableCount: 1, ExpiresAtEpoch: ptr(later.Unix()), ExpiresInSeconds: ptr(int64(9 * 24 * 3600))},
+		{Kind: qc.ResetKindUnknown, AvailableCount: 1, ExpiresAtEpoch: new(later.Unix()), ExpiresInSeconds: new(int64(9 * 24 * 3600))},
 		{Kind: "monthly", AvailableCount: 1},
 	}
 	if len(got.Kinds) != len(want) {
 		t.Fatalf("kinds = %+v, want %d entries", got.Kinds, len(want))
 	}
 	for i := range want {
-		if !sameKind(got.Kinds[i], want[i]) {
-			t.Fatalf("kinds[%d] = %s, want %s", i, kindString(got.Kinds[i]), kindString(want[i]))
+		if !reflect.DeepEqual(got.Kinds[i], want[i]) {
+			t.Fatalf("kinds[%d] = %s, want %s", i, jsonOf(t, got.Kinds[i]), jsonOf(t, want[i]))
 		}
 	}
 
@@ -349,17 +360,6 @@ func checkExpiries(t *testing.T, name string, credits *ResetCredits) {
 	}
 }
 
-func sameKind(a, b ResetKind) bool {
-	same := func(x, y *int64) bool { return (x == nil) == (y == nil) && (x == nil || *x == *y) }
-	return a.Kind == b.Kind && a.AvailableCount == b.AvailableCount && a.Redeemable == b.Redeemable && a.Hold == b.Hold &&
-		same(a.ExpiresAtEpoch, b.ExpiresAtEpoch) && same(a.ExpiresInSeconds, b.ExpiresInSeconds) && same(a.HoldUntilEpoch, b.HoldUntilEpoch)
-}
-
-func kindString(k ResetKind) string {
-	raw, _ := json.Marshal(k)
-	return string(raw)
-}
-
 // quota-cache's hold arrives in this document's vocabulary. A cooldown already
 // over is dropped with its instant, as an expired expiry is; a hold this build
 // does not know is dropped rather than shown raw.
@@ -374,7 +374,7 @@ func TestHoldsAreTranslatedAndExpire(t *testing.T) {
 	}{
 		"not limited":        {hold: "not_limited", want: "notLimited"},
 		"not limited, dated": {hold: "not_limited", until: &later, want: "notLimited"},
-		"cooldown":           {hold: "cooldown", until: &later, want: "cooldown", wantUntil: ptr(later.Unix())},
+		"cooldown":           {hold: "cooldown", until: &later, want: "cooldown", wantUntil: new(later.Unix())},
 		"cooldown, undated":  {hold: "cooldown", want: "cooldown"},
 		"cooldown over":      {hold: "cooldown", until: &earlier, want: ""},
 		"cooldown ends now":  {hold: "cooldown", until: &now, want: ""},
@@ -406,8 +406,6 @@ func TestHoldsAreTranslatedAndExpire(t *testing.T) {
 	}
 }
 
-func ptr(v int64) *int64 { return &v }
-
 // The renewal instant is carried while it is ahead of us and dropped once it
 // is not: a renewal behind us is a poll that has not yet seen the next one.
 func TestRenewalIsCarriedOnlyWhileItIsAhead(t *testing.T) {
@@ -417,7 +415,7 @@ func TestRenewalIsCarriedOnlyWhileItIsAhead(t *testing.T) {
 		renewal *time.Time
 		want    *int64
 	}{
-		"ahead":   {&ahead, ptr(ahead.Unix())},
+		"ahead":   {&ahead, new(ahead.Unix())},
 		"behind":  {&behind, nil},
 		"now":     {&now, nil},
 		"unknown": {nil, nil},
@@ -454,15 +452,25 @@ func TestCreditsAreReadFromEachProvidersOwnBalance(t *testing.T) {
 			&Credits{Display: "Unlimited", Unlimited: true, Unit: "credits"}},
 		"codex exponent": {"codex", map[string]qc.Balance{"credits": {Unit: "credits", Remaining: "1.5e3"}},
 			&Credits{Display: "1,500", Amount: "1500", Unit: "credits"}},
-		"codex no amount":    {"codex", map[string]qc.Balance{"credits": {Unit: "credits", HasCredits: &yes}}, nil},
-		"codex wrong unit":   {"codex", map[string]qc.Balance{"credits": {Unit: "usd", Remaining: "5"}}, nil},
-		"codex not reported": {"codex", map[string]qc.Balance{"spend_control": {Unit: "usd", Remaining: "5"}}, nil},
+		"codex tiny": {"codex", map[string]qc.Balance{"credits": {Unit: "credits", Remaining: "1e-19"}},
+			&Credits{Display: "0", Amount: "0.0000000000000000001", Unit: "credits"}},
+		"codex fine precision": {"codex", map[string]qc.Balance{"credits": {Unit: "credits", Remaining: "1.2345678901234567895"}},
+			&Credits{Display: "1.23", Amount: "1.2345678901234567895", Unit: "credits"}},
+		"codex out of bounds": {"codex", map[string]qc.Balance{"credits": {Unit: "credits", Remaining: "1e-999999"}}, nil},
+		"codex no amount":     {"codex", map[string]qc.Balance{"credits": {Unit: "credits", HasCredits: &yes}}, nil},
+		"codex wrong unit":    {"codex", map[string]qc.Balance{"credits": {Unit: "usd", Remaining: "5"}}, nil},
+		"codex not reported":  {"codex", map[string]qc.Balance{"spend_control": {Unit: "usd", Remaining: "5"}}, nil},
 		"grok prepaid": {"xai", map[string]qc.Balance{"prepaid": {Unit: "usd_cents", Remaining: "1240"}},
 			&Credits{Display: "$12.40", Amount: "12.40", Unit: "usd"}},
 		"grok large": {"xai", map[string]qc.Balance{"prepaid": {Unit: "usd_cents", Remaining: "123456789"}},
 			&Credits{Display: "$1,234,567.89", Amount: "1234567.89", Unit: "usd"}},
 		"grok sub-cent": {"xai", map[string]qc.Balance{"prepaid": {Unit: "usd_cents", Remaining: "1240.5"}},
 			&Credits{Display: "$12.41", Amount: "12.405", Unit: "usd"}},
+		"grok tiny cents": {"xai", map[string]qc.Balance{"prepaid": {Unit: "usd_cents", Remaining: "1e-19"}},
+			&Credits{Display: "$0.00", Amount: "0.000000000000000000001", Unit: "usd"}},
+		"grok precision limit": {"xai", map[string]qc.Balance{"prepaid": {Unit: "usd_cents", Remaining: "1e-1022"}},
+			&Credits{Display: "$0.00", Amount: "0." + strings.Repeat("0", 1023) + "1", Unit: "usd"}},
+		"grok beyond precision limit": {"xai", map[string]qc.Balance{"prepaid": {Unit: "usd_cents", Remaining: "1e-1023"}}, nil},
 		"grok empty": {"xai", map[string]qc.Balance{"prepaid": {Unit: "usd_cents", Remaining: "0"}},
 			&Credits{Display: "$0.00", Amount: "0.00", Unit: "usd"}},
 		// Grok's allowance and on-demand cap are limits, not money held.
@@ -474,7 +482,7 @@ func TestCreditsAreReadFromEachProvidersOwnBalance(t *testing.T) {
 		identity := Identity{AuthIndex: one.provider + "-a@example.com.json", Provider: one.provider}
 		got := oneCredential(t, identity, qc.Entry{Quota: &qc.Quota{Schema: 1, Balances: one.balances}}, true).Credits
 		if (got == nil) != (one.want == nil) || (got != nil && *got != *one.want) {
-			t.Fatalf("%s: credits = %+v, want %+v", name, got, one.want)
+			t.Errorf("%s: credits = %+v, want %+v", name, got, one.want)
 		}
 	}
 	// No observation at all is no balance at all.

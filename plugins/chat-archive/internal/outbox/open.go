@@ -67,16 +67,34 @@ type Outbox struct {
 	dec       *zstd.Decoder
 	blobBytes atomic.Int64
 	closed    atomic.Bool
+	pageSize  int
+	bulkWAL   atomic.Bool
+
+	removeBlob  func(string) error
+	syncBlobDir func(string) error
 
 	// writeMu serializes every transaction that allocates seqs or reads next_seq (Write, Requeue,
 	// Replay), from reading meta.NextSeq through Commit and the meta update. MaxOpenConns(1)
 	// serializes the transactions but not the meta snapshot taken before BeginTx, so without it
-	// two writers could pick the same seq.
+	// two writers could pick the same seq. It also protects blob ownership through
+	// publication, rollback and post-commit unlink. Take it before a SQL transaction.
 	writeMu sync.Mutex
+	// Only the next successful large Write may continue a burst, under writeMu.
+	lastHistory time.Time
 
 	mu   sync.Mutex
 	meta Meta
 	run  string
+	// mu protects the map pointer. Only Write accesses the entries,
+	// under writeMu. GC can discard the map without touching its entries.
+	fresh     freshPieces
+	lastBurst time.Time // set by a committed full-history burst, never by Apply
+
+	// Protected by mu. Only a complete Stats snapshot with no overlapping
+	// commit may certify that even future retries and tombstones are absent.
+	pendingGeneration uint64
+	pendingCommits    int
+	pendingEmpty      bool
 
 	// StatsCalls counts Stats queries (test hook: the status route must never trigger one).
 	StatsCalls atomic.Uint64
@@ -100,6 +118,11 @@ func owned(path string, directory bool, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
+	return validateOwned(info, directory, mode)
+}
+
+// Validate the same file metadata used to account for its bytes.
+func validateOwned(info os.FileInfo, directory bool, mode os.FileMode) error {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || st.Uid != uint32(os.Geteuid()) || info.Mode().Perm() != mode || info.Mode()&os.ModeSymlink != 0 ||
 		info.IsDir() != directory || (!directory && (!info.Mode().IsRegular() || st.Nlink != 1)) {
@@ -115,7 +138,7 @@ func ensureDir(p string) error {
 	return owned(p, true, 0o700)
 }
 
-func prepare(path string) (*os.File, error) {
+func prepare(ctx context.Context, path string) (*os.File, error) {
 	dir := filepath.Dir(path)
 	for p := dir; ; p = filepath.Dir(p) {
 		info, err := os.Lstat(p)
@@ -143,8 +166,12 @@ func prepare(path string) (*os.File, error) {
 	case 0x6969, 0x517b, 0xff534d42, 0xfe534d42:
 		return nil, errors.New("network filesystem unsupported")
 	}
+	var hasWAL, hasJournal, hasIndex bool
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal", ".lock"} {
 		if _, err := os.Lstat(path + suffix); err == nil {
+			hasWAL = hasWAL || suffix == "-wal"
+			hasJournal = hasJournal || suffix == "-journal"
+			hasIndex = hasIndex || suffix == "-shm"
 			if err = owned(path+suffix, false, 0o600); err != nil {
 				return nil, err
 			}
@@ -160,6 +187,12 @@ func prepare(path string) (*os.File, error) {
 		lock.Close()
 		return nil, errors.New("outbox already owned")
 	}
+	if hasWAL || hasJournal || hasIndex {
+		if err := verifyJournalOwner(ctx, path, hasWAL, hasJournal); err != nil {
+			lock.Close()
+			return nil, err
+		}
+	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		lock.Close()
@@ -167,6 +200,74 @@ func prepare(path string) (*os.File, error) {
 	}
 	file.Close()
 	return lock, nil
+}
+
+// A writable connection can checkpoint even when the schema check rejects
+// the file. Read the committed WAL first, without taking ownership of it.
+// OpenContext rechecks the identity on the writer before making changes.
+func verifyJournalOwner(ctx context.Context, path string, hasWAL, hasJournal bool) error {
+	// SQLite's Unix VFS can still rebuild the shared index with mode=ro.
+	// readonly_shm uses a private in-memory index for crash recovery but
+	// requires a file to lock. Supply an empty one only when missing.
+	if hasWAL {
+		shm, err := os.OpenFile(path+"-shm", os.O_CREATE|os.O_EXCL|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+		if err == nil {
+			defer releaseEmptyIndex(shm)
+		} else if !os.IsExist(err) {
+			return err
+		}
+	}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&readonly_shm=1&_busy_timeout=100"}
+	if !hasWAL && !hasJournal {
+		// A lone shared index carries no committed changes. Only in this
+		// case can we inspect the main file without creating a new WAL.
+		u.RawQuery += "&immutable=1"
+	}
+	db, err := sql.Open("sqlite3", u.String())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	version, err := schemaVersion(ctx, db)
+	if err != nil || version == 0 && (hasWAL || !hasJournal) {
+		return ErrUnavailable
+	}
+	if version == 0 {
+		// An interrupted initial migration can leave a cold journal next
+		// to a readable, empty database. A hot journal failed the read.
+		return nil
+	}
+	return (&Outbox{db: db}).loadMeta(ctx)
+}
+
+// Accept only an empty starting point or a version to validate in full.
+func schemaVersion(ctx context.Context, db *sql.DB) (int, error) {
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return 0, err
+	}
+	if version == 0 {
+		// GLOB treats the underscore in SQLite's reserved prefix literally.
+		var occupied bool
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*')").Scan(&occupied); err != nil || occupied {
+			return 0, ErrUnavailable
+		}
+	} else if version != 1 {
+		return 0, ErrUnavailable
+	}
+	return version, nil
+}
+
+// Only clean up our own still-empty placeholder.
+func releaseEmptyIndex(f *os.File) {
+	defer f.Close()
+	created, err := f.Stat()
+	if err != nil {
+		return
+	}
+	if info, err := os.Lstat(f.Name()); err == nil && info.Size() == 0 && os.SameFile(info, created) {
+		_ = os.Remove(f.Name())
+	}
 }
 
 // WriteCacheKiB is the write connection's page cache (SQLite's default is 2 MiB). A group of
@@ -180,6 +281,9 @@ func dsn(path string, read bool) string {
 	q := url.Values{"mode": {"rw"}, "_busy_timeout": {"100"}, "_foreign_keys": {"on"}, "_synchronous": {"FULL"}}
 	if read {
 		q.Set("_query_only", "true")
+		// Reuse the pending, reference and stats plans. The driver clears
+		// bindings when it returns a statement to this per-reader cache.
+		q.Set("_stmt_cache_size", "4")
 	} else {
 		q.Set("_stmt_cache_size", "32")
 		q.Set("_cache_size", strconv.Itoa(-WriteCacheKiB)) // negative: KiB, not pages
@@ -248,14 +352,15 @@ func OpenContext(ctx context.Context, opts Options) (o *Outbox, err error) {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	o = &Outbox{opts: opts, path: filepath.Join(opts.Dir, "outbox.sqlite"), blobDir: filepath.Join(opts.Dir, "blobs")}
+	o = &Outbox{opts: opts, path: filepath.Join(opts.Dir, "outbox.sqlite"), blobDir: filepath.Join(opts.Dir, "blobs"),
+		removeBlob: os.Remove, syncBlobDir: syncDirectory}
 	defer func() {
 		if err != nil {
 			o.Close()
 			o, err = nil, ErrUnavailable
 		}
 	}()
-	if o.lock, err = prepare(o.path); err != nil {
+	if o.lock, err = prepare(ctx, o.path); err != nil {
 		return
 	}
 	if err = ensureDir(o.blobDir); err != nil {
@@ -264,30 +369,22 @@ func OpenContext(ctx context.Context, opts Options) (o *Outbox, err error) {
 	if err = ensureDir(filepath.Join(o.blobDir, "tmp")); err != nil {
 		return
 	}
-	if o.db, err = sql.Open("sqlite3", dsn(o.path, false)); err != nil {
-		return
+	// A recovered log can be checkpointed yet still occupy the full burst
+	// allocation. Trim it on reuse even if this process sees only small
+	// writes. The checkpoint interval and burst timestamps stay at defaults.
+	if wal, statErr := os.Lstat(o.path + "-wal"); statErr == nil && wal.Size() > 1<<20 {
+		o.bulkWAL.Store(true)
 	}
+	o.db = sql.OpenDB(writerConnector{dsn(o.path, false), &o.bulkWAL})
 	o.db.SetMaxOpenConns(1)
 	if err = o.db.PingContext(ctx); err != nil {
 		return
 	}
-	var version int
-	if err = o.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return
-	}
-	if version < 0 || version > 1 {
-		err = ErrUnavailable
+	version, err := schemaVersion(ctx, o.db)
+	if err != nil {
 		return
 	}
 	if version == 0 {
-		var tables int
-		if err = o.db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").Scan(&tables); err != nil {
-			return
-		}
-		if tables != 0 {
-			err = ErrUnavailable
-			return
-		}
 		if _, err = o.db.ExecContext(ctx, "PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
 			return
 		}
@@ -310,6 +407,11 @@ func OpenContext(ctx context.Context, opts Options) (o *Outbox, err error) {
 			}
 		}
 	}
+	// Even switching to WAL changes the file. A matching user_version is
+	// insufficient to adopt a database without our schema and identity.
+	if err = o.loadMeta(ctx); err != nil {
+		return
+	}
 	var journal string
 	if err = o.db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journal); err != nil {
 		return
@@ -326,10 +428,7 @@ func OpenContext(ctx context.Context, opts Options) (o *Outbox, err error) {
 		err = ErrUnavailable
 		return
 	}
-	if _, err = o.db.ExecContext(ctx, "PRAGMA wal_autocheckpoint=256"); err != nil {
-		return
-	}
-	if err = o.validateSchema(ctx); err != nil {
+	if err = o.db.QueryRowContext(ctx, "PRAGMA page_size").Scan(&o.pageSize); err != nil {
 		return
 	}
 	if _, err = o.db.ExecContext(ctx, statsIndex); err != nil {
@@ -339,9 +438,6 @@ func OpenContext(ctx context.Context, opts Options) (o *Outbox, err error) {
 		return
 	}
 	if _, err = o.db.ExecContext(ctx, completionNumberingTable); err != nil {
-		return
-	}
-	if err = o.loadMeta(ctx); err != nil {
 		return
 	}
 	if err = o.startRun(ctx); err != nil {
@@ -404,18 +500,14 @@ type queryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-type execer interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}
-
 func get(ctx context.Context, q queryer, key string) (string, error) {
 	var v string
 	err := q.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key=?", key).Scan(&v)
 	return v, err
 }
 
-func put(ctx context.Context, e execer, key, value string) error {
-	_, err := e.ExecContext(ctx, "INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, value)
+func put(ctx context.Context, tx *sql.Tx, key, value string) error {
+	_, err := tx.ExecContext(ctx, "INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, value)
 	return err
 }
 
@@ -447,6 +539,9 @@ func (o *Outbox) validateSchema(ctx context.Context) error {
 }
 
 func (o *Outbox) loadMeta(ctx context.Context) error {
+	if err := o.validateSchema(ctx); err != nil {
+		return err
+	}
 	var m Meta
 	var err error
 	if m.OutboxID, err = get(ctx, o.db, "outbox_id"); err != nil {
@@ -463,7 +558,7 @@ func (o *Outbox) loadMeta(ctx context.Context) error {
 		p *uint64
 	}{
 		{"epoch_seen", &m.EpochSeen}, {"next_seq", &m.NextSeq}, {"hw", &m.HW},
-		{"replay_gap_from", &m.ReplayGapFrom}, {"replay_gap_to", &m.ReplayGapTo}, {"unclean_runs", &m.UncleanRuns},
+		{"replay_gap_from", &m.ReplayGapFrom}, {"replay_gap_to", &m.ReplayGapTo},
 	} {
 		if *f.p, err = getUint(ctx, o.db, f.k); err != nil {
 			return err
@@ -473,7 +568,7 @@ func (o *Outbox) loadMeta(ctx context.Context) error {
 		return ErrUnavailable
 	}
 	var maxSeq sql.NullInt64
-	if err = o.db.QueryRowContext(ctx, "SELECT max(seq) FROM (SELECT seq FROM envelopes UNION ALL SELECT seq FROM tombstones)").Scan(&maxSeq); err != nil {
+	if err = o.db.QueryRowContext(ctx, "SELECT max(seq) FROM (SELECT max(seq) AS seq FROM envelopes UNION ALL SELECT max(seq) FROM tombstones)").Scan(&maxSeq); err != nil {
 		return err
 	}
 	if maxSeq.Valid && uint64(maxSeq.Int64) >= m.NextSeq {
@@ -511,7 +606,7 @@ func (o *Outbox) startRun(ctx context.Context) error {
 	if _, err = tx.ExecContext(ctx, "INSERT INTO runs VALUES(?,?,NULL,0)", o.run, o.opts.Now().UTC().UnixNano()); err != nil {
 		return err
 	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM runs WHERE id NOT IN (SELECT id FROM runs ORDER BY started_at DESC LIMIT 128)"); err != nil {
+	if _, err = tx.ExecContext(ctx, "DELETE FROM runs WHERE id NOT IN (SELECT id FROM runs ORDER BY id=? DESC, started_at DESC LIMIT 128)", o.run); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
@@ -530,7 +625,11 @@ func (o *Outbox) Meta() Meta {
 
 // DiskBytes is the size of the database and its companions.
 func (o *Outbox) DiskBytes() (int64, error) {
-	var size int64
+	size, _, err := o.diskUsage()
+	return size, err
+}
+
+func (o *Outbox) diskUsage() (size, wal int64, err error) {
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal", ".lock"} {
 		p := o.path + suffix
 		info, err := os.Lstat(p)
@@ -538,14 +637,17 @@ func (o *Outbox) DiskBytes() (int64, error) {
 			continue
 		}
 		if err != nil {
-			return 0, ErrUnavailable
+			return 0, 0, ErrUnavailable
 		}
-		if err = owned(p, false, 0o600); err != nil {
-			return 0, ErrUnavailable
+		if err = validateOwned(info, false, 0o600); err != nil {
+			return 0, 0, ErrUnavailable
 		}
 		size += info.Size()
+		if suffix == "-wal" {
+			wal = info.Size()
+		}
 	}
-	return size, nil
+	return size, wal, nil
 }
 
 // TotalBytes is DiskBytes plus the blob files' stored bytes, which the outbox cap and the pressure levels count.
@@ -555,12 +657,6 @@ func (o *Outbox) TotalBytes() int64 {
 		return 0
 	}
 	return d + o.blobBytes.Load()
-}
-
-// Retryable reports SQLITE_BUSY and SQLITE_LOCKED.
-func Retryable(err error) bool {
-	var e sqlite.Error
-	return errors.As(err, &e) && (e.Code == sqlite.ErrBusy || e.Code == sqlite.ErrLocked)
 }
 
 // errEncode wraps an envelope that does not encode, which no retry of the same envelopes can fix.
@@ -592,9 +688,9 @@ const CloseTimeout = 5 * time.Second
 // Close marks the run clean and closes the databases and the lock. It is idempotent.
 func (o *Outbox) Close() error { return o.CloseContext(context.Background()) }
 
-// CloseContext is Close with the clean mark and the WAL checkpoint bounded by ctx as well as by
-// CloseTimeout. When ctx ends first the run stays marked unclean; the databases and the lock are
-// closed either way.
+// CloseContext gives the clean mark and then the WAL checkpoint a shared
+// deadline from ctx and CloseTimeout. A checkpoint timeout leaves a completed
+// clean mark in place. Both databases and the lock are closed either way.
 func (o *Outbox) CloseContext(ctx context.Context) error {
 	if o == nil || o.closed.Swap(true) {
 		return nil

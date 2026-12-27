@@ -38,7 +38,6 @@ type Alerter struct {
 	mu          sync.Mutex
 	last        map[string]time.Time
 	prevDropped map[string]uint64
-	Sent        []string // kinds sent (tests)
 }
 
 // New returns an alerter; ok is false when Pushover is not configured.
@@ -113,8 +112,5 @@ func (a *Alerter) Send(ctx context.Context, due map[string]string) {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
 		}
-		a.mu.Lock()
-		a.Sent = append(a.Sent, k)
-		a.mu.Unlock()
 	}
 }

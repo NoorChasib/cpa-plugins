@@ -1,7 +1,6 @@
 package aggregate
 
 import (
-	"encoding/json"
 	"testing"
 	"time"
 
@@ -30,26 +29,19 @@ func openAICostsEntries(now time.Time) map[string]qc.Entry {
 // every other entry up by credential, so the document is byte for byte the
 // one built without it, in the happy and the degraded contract alike.
 func TestOpenAICostsEntryChangesNothing(t *testing.T) {
-	for name, build := range map[string]func(qc.Snapshot) Document{
-		"seven-credentials": func(snapshot qc.Snapshot) Document {
-			return Build(Input{Snapshot: snapshot, Identities: fixtureRoster(), StaleAfter: 45 * time.Minute, Redeemable: true,
-				BalanceWarnBelow: 5, Credits: fixtureCredits(t, "seven-credentials")}, at(t, 0))
-		},
-		"degraded-states": func(snapshot qc.Snapshot) Document {
-			return Build(Input{Snapshot: snapshot, Identities: degradedRoster(), Samples: degradedSamples(t), StaleAfter: 45 * time.Minute,
-				Redeemable: true, BalanceWarnBelow: 5, Credits: fixtureCredits(t, "degraded-states"),
-				OpenAICredits: fixtureOpenAICredits(t, "degraded-states")}, at(t, 0))
-		},
+	for name, input := range map[string]func(*testing.T) Input{
+		"seven-credentials": fixtureInput, "degraded-states": degradedInput,
 	} {
-		plain := build(loadSnapshot(t, name+".json"))
-		snapshot := loadSnapshot(t, name+".json")
+		plain := Build(input(t), at(t, 0))
+		in := input(t)
 		for key, entry := range openAICostsEntries(at(t, 0)) {
-			snapshot.Entries[key] = entry
+			in.Snapshot.Entries[key] = entry
 		}
-		with := build(snapshot)
-		a, _ := json.Marshal(plain)
-		b, _ := json.Marshal(with)
-		if string(a) != string(b) {
+		with := Build(in, at(t, 0))
+		if name == "degraded-states" && plain.GoogleCloudCredits == nil {
+			t.Fatal("degraded fixture lost its Google card")
+		}
+		if jsonOf(t, plain) != jsonOf(t, with) {
 			t.Errorf("%s: an openai-costs entry changed the summary", name)
 		}
 		for _, balance := range with.Balances {

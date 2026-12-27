@@ -70,16 +70,7 @@ func (b *MetaBudget) TryCharge(k MetaKind, n int64) bool {
 	if n < 0 {
 		return false
 	}
-	for {
-		u := b.used.Load()
-		if u+n > b.limit[k] {
-			return false
-		}
-		if b.used.CompareAndSwap(u, u+n) {
-			b.peak.Observe(u + n)
-			return true
-		}
-	}
+	return reserveWithPeak(&b.used, &b.peak, n, b.limit[k])
 }
 
 // Adjust adds n bytes (n may be negative) without a limit. Test-only: production charges go through
@@ -164,7 +155,11 @@ func BeginCharge(b *Begin) int64 {
 // ResponseCharge is a queued metadata-only response's charge: its struct, strings, decoded response
 // headers and its fixed cost. A hook's response carries no stream events or flags.
 func ResponseCharge(r *Response) int64 {
-	n := controlItemBytes + responseStructBytes + headerBytes(r.Headers) + int64(len(r.RequestID)+len(r.SourceFormat)+len(r.Model)+
+	return responseFieldCharge(r) + headerBytes(r.Headers)
+}
+
+func responseFieldCharge(r *Response) int64 {
+	n := controlItemBytes + responseStructBytes + int64(len(r.RequestID)+len(r.SourceFormat)+len(r.Model)+
 		len(r.ContentType)+len(r.ContentEncoding)+len(r.MetaOnly)+len(r.ResponseID)+len(r.PrevResponseID)+len(r.TerminalStatus)+
 		len(r.IncompleteReason)) + metaStringBytes(&r.Meta)
 	n += int64(cap(r.Flags)) * stringHeaderBytes
@@ -185,7 +180,7 @@ var (
 // It is reserved with the body's 4 ×, so a queued stream response is charged for its fields as a hook's
 // response is.
 func StreamResponseCharge(r *Response) int64 {
-	n := ResponseCharge(r) - headerBytes(r.Headers) + int64(cap(r.Events))*streamEventStructBytes
+	n := responseFieldCharge(r) + int64(cap(r.Events))*streamEventStructBytes
 	for _, ev := range r.Events {
 		n += int64(len(ev.Type) + len(ev.SteerID) + len(ev.PrevResponseID))
 	}

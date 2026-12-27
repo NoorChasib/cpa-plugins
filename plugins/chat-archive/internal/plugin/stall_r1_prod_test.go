@@ -103,9 +103,9 @@ func (r *r1Run) bodies(seed int64, mibPerMin float64, d time.Duration, stop <-ch
 			size := int(math.Round(prodBodyMedian * math.Exp(prodSigma*rng.NormFloat64())))
 			size = min(max(size, prodBodyMinSize), prodBodyMax)
 			off := rng.Intn(len(text) - size)
-			p.add(size)
-			// The ClaudeBody wrapper adds about 150 bytes to the text.
-			r.nonStream(text[off:off+size-200], "synthetic small answer")
+			// Pace by the sampled size but credit only the request actually sent.
+			n, _ := r.nonStream(text[off:off+size-200], "synthetic small answer")
+			p.add(n)
 			next = next.Add(time.Duration(float64(size) / bps * float64(time.Second)))
 			select {
 			case <-time.After(time.Until(next)):
@@ -161,7 +161,7 @@ func TestStallR1PoolSustain(t *testing.T) {
 			var poolAtShed int64
 			reason := "limit"
 			for tick := time.NewTicker(20 * time.Millisecond); ; <-tick.C {
-				if d := nonZeroDrops(e.Stats.Dropped()); len(d) != 0 {
+				if d := nonZero(e.Stats.Dropped()); len(d) != 0 {
 					sustained, poolAtShed = time.Since(start), e.Pool.Used()
 					reason = fmt.Sprint(d)
 					tick.Stop()
@@ -189,14 +189,4 @@ func TestStallR1PoolSustain(t *testing.T) {
 			}
 		})
 	}
-}
-
-func nonZeroDrops(d map[string]uint64) map[string]uint64 {
-	out := map[string]uint64{}
-	for k, v := range d {
-		if v != 0 {
-			out[k] = v
-		}
-	}
-	return out
 }

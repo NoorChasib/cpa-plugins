@@ -37,10 +37,10 @@ var offOthers = map[string]bool{
 	"cpa-sonnet": false, "gpt-image-2": false, "claude-opus-5-5": false,
 }
 
-func fixtureBody(keep func(slug string) (raw string, ok bool)) string {
+func fixtureBody(keep func(slug, raw string) (string, bool)) string {
 	var parts []string
 	for _, e := range fixture {
-		if raw, ok := keep(e.slug); ok {
+		if raw, ok := keep(e.slug, e.raw); ok {
 			parts = append(parts, raw)
 		}
 	}
@@ -48,16 +48,7 @@ func fixtureBody(keep func(slug string) (raw string, ok bool)) string {
 }
 
 func fullBody() []byte {
-	return []byte(fixtureBody(func(slug string) (string, bool) { return rawOf(slug), true }))
-}
-
-func rawOf(slug string) string {
-	for _, e := range fixture {
-		if e.slug == slug {
-			return e.raw
-		}
-	}
-	panic(slug)
+	return []byte(fixtureBody(func(slug, raw string) (string, bool) { return raw, true }))
 }
 
 func mustRules(t *testing.T, models map[string]bool, enableNew bool, action Action) *Rules {
@@ -98,7 +89,7 @@ func (d decoded) slugs(visibility string) []string {
 func TestRemoveDropsSwitchedOffEntriesAndKeepsTheRestVerbatim(t *testing.T) {
 	r := mustRules(t, offOthers, true, Remove)
 	got := r.Rewrite(fullBody())
-	want := fixtureBody(func(slug string) (string, bool) { return rawOf(slug), r.Allows(slug) })
+	want := fixtureBody(func(slug, raw string) (string, bool) { return raw, r.Allows(slug) })
 	if string(got) != want {
 		t.Fatalf("remove output differs\n got: %s\nwant: %s", got, want)
 	}
@@ -114,8 +105,7 @@ func TestRemoveDropsSwitchedOffEntriesAndKeepsTheRestVerbatim(t *testing.T) {
 func TestHideRewritesOnlyVisibilityOfSwitchedOffEntries(t *testing.T) {
 	r := mustRules(t, offOthers, true, Hide)
 	got := r.Rewrite(fullBody())
-	want := fixtureBody(func(slug string) (string, bool) {
-		raw := rawOf(slug)
+	want := fixtureBody(func(slug, raw string) (string, bool) {
 		if !r.Allows(slug) {
 			raw = strings.Replace(raw, `"visibility":"list"`, `"visibility":"hide"`, 1)
 		}
@@ -218,28 +208,43 @@ func TestPassesThroughAnythingElse(t *testing.T) {
 	r := mustRules(t, map[string]bool{"claude-x": false, "grok-4.7": false, "claude-fable-5-1": false}, true, Remove)
 	full := string(fullBody())
 	cases := map[string]string{
-		"openai list":             `{"object":"list","data":[{"id":"gpt-6-sol","object":"model"},{"id":"claude-fable-5-1","object":"model"}]}`,
-		"claude list":             `{"data":[{"id":"claude-fable-5-1","type":"model","display_name":"Claude"}],"has_more":false,"first_id":"claude-fable-5-1","last_id":"claude-fable-5-1"}`,
-		"gemini list":             `{"models":[{"name":"models/gemini-3-pro","displayName":"Gemini 3 Pro"},{"name":"models/claude-x"}]}`,
-		"malformed":               `{"models":[{"slug":"gpt-6-sol","visibility":"list"},{"slug":"claude-x"`,
-		"trailing garbage":        full + `x`,
-		"two documents":           full + ` {}`,
-		"not an object":           `[{"slug":"claude-x"}]`,
-		"empty":                   ``,
-		"empty models":            `{"models":[]}`,
-		"models not an array":     `{"models":{"slug":"claude-x"}}`,
-		"entry without slug":      `{"models":[{"slug":"gpt-6-sol","visibility":"list"},{"name":"claude-x"}]}`,
-		"entry not an object":     `{"models":[{"slug":"gpt-6-sol","visibility":"list"},"claude-x"]}`,
-		"non-string slug":         `{"models":[{"slug":"gpt-6-sol","visibility":"list"},{"slug":7}]}`,
-		"empty slug":              `{"models":[{"slug":"gpt-6-sol","visibility":"list"},{"slug":""}]}`,
-		"duplicate slug":          `{"models":[{"slug":"gpt-6-sol","visibility":"list"},{"slug":"claude-x","slug":"gpt-5.5"}]}`,
-		"duplicate visibility":    `{"models":[{"slug":"gpt-6-sol","visibility":"list"},{"slug":"claude-x","visibility":"list","visibility":"hide"}]}`,
-		"duplicate models":        `{"models":[{"slug":"claude-x","visibility":"list"}],"models":[{"slug":"gpt-6-sol","visibility":"list"}]}`,
+		"openai list":               `{"object":"list","data":[{"id":"gpt-6-sol","object":"model"},{"id":"claude-fable-5-1","object":"model"}]}`,
+		"claude list":               `{"data":[{"id":"claude-fable-5-1","type":"model","display_name":"Claude"}],"has_more":false,"first_id":"claude-fable-5-1","last_id":"claude-fable-5-1"}`,
+		"gemini list":               `{"models":[{"name":"models/gemini-3-pro","displayName":"Gemini 3 Pro"},{"name":"models/claude-x"}]}`,
+		"malformed":                 `{"models":[{"slug":"gpt-6-sol","visibility":"list"},{"slug":"claude-x"`,
+		"trailing garbage":          full + `x`,
+		"two documents":             full + ` {}`,
+		"not an object":             `[{"slug":"claude-x"}]`,
+		"empty":                     ``,
+		"empty models":              `{"models":[]}`,
+		"models not an array":       `{"models":{"slug":"claude-x"}}`,
+		"entry without slug":        `{"models":[{"slug":"gpt-6-sol","visibility":"list"},{"name":"claude-x"}]}`,
+		"entry not an object":       `{"models":[{"slug":"gpt-6-sol","visibility":"list"},"claude-x"]}`,
+		"non-string slug":           `{"models":[{"slug":"gpt-6-sol","visibility":"list"},{"slug":7}]}`,
+		"empty slug":                `{"models":[{"slug":"gpt-6-sol","visibility":"list"},{"slug":""}]}`,
+		"duplicate slug":            `{"models":[{"slug":"gpt-6-sol","visibility":"list"},{"slug":"claude-x","slug":"gpt-5.5"}]}`,
+		"escaped duplicate slug":    `{"models":[{"slug":"x","s\u006cug":"y"}]}`,
+		"duplicate null visibility": `{"models":[{"slug":"x","visibility":null,"visibility":"list"}]}`,
+		"duplicate visibility":      `{"models":[{"slug":"gpt-6-sol","visibility":"list"},{"slug":"claude-x","visibility":"list","visibility":"hide"}]}`,
+		"duplicate after empty":     `{"models":[],"models":[{"slug":"x","visibility":"list"}]}`,
+		"duplicate models":          `{"models":[{"slug":"claude-x","visibility":"list"}],"models":[{"slug":"gpt-6-sol","visibility":"list"}]}`,
+	}
+	for name, body := range cases {
+		if _, ok := Summarize([]byte(body)); ok {
+			t.Errorf("%s: summarized malformed input", name)
+		}
+		if got := r.Rewrite([]byte(body)); got != nil {
+			t.Errorf("%s: rewrote to %s", name, got)
+		}
+	}
+	for name, body := range map[string]string{
 		"nothing to change":       `{"models":[{"slug":"gpt-6-sol","visibility":"list"},{"slug":"codex-auto-review","visibility":"hide"}]}`,
 		"nothing would be listed": `{"models":[{"slug":"claude-x","visibility":"list"},{"slug":"codex-auto-review","visibility":"hide"}]}`,
 		"nothing would remain":    `{"models":[{"slug":"claude-x","visibility":"list"},{"slug":"grok-4.7","visibility":"list"}]}`,
-	}
-	for name, body := range cases {
+	} {
+		if _, ok := Summarize([]byte(body)); !ok {
+			t.Errorf("%s: valid no-op rejected", name)
+		}
 		if got := r.Rewrite([]byte(body)); got != nil {
 			t.Errorf("%s: rewrote to %s", name, got)
 		}
@@ -300,6 +305,27 @@ func TestSummarizeListsEntriesInOrder(t *testing.T) {
 	}
 }
 
+func TestSummarizeAndRewrite(t *testing.T) {
+	body := fullBody()
+	want, _ := Summarize(body)
+	for _, r := range []*Rules{nil, mustRules(t, offOthers, true, Remove), mustRules(t, offOthers, true, Hide), mustRules(t, nil, false, Remove)} {
+		got, filtered := r.SummarizeAndRewrite(body)
+		if !slices.Equal(got, want) || string(filtered) != string(r.Rewrite(body)) {
+			t.Fatalf("summary or rewrite differed for %+v", r)
+		}
+	}
+	r := mustRules(t, map[string]bool{"x": false}, true, Remove)
+	if entries, filtered := r.SummarizeAndRewrite([]byte(`{"models":[{"slug":"x","slug":"y"}]}`)); entries != nil || filtered != nil {
+		t.Fatal("ambiguous catalog was remembered or changed")
+	}
+	const kept = `{"slug":"a","visibility":"list"}`
+	large := []byte(`{"models":[` + strings.Repeat(`{"slug":"x"},`, maxEntries) + kept + `]}`)
+	entries, filtered := r.SummarizeAndRewrite(large)
+	if entries != nil || string(filtered) != `{"models":[`+kept+`]}` {
+		t.Fatal("a catalog above the summary limit must still be filtered")
+	}
+}
+
 func BenchmarkRewriteRemove(b *testing.B) {
 	r, _ := NewRules(offOthers, true, Remove)
 	body := fullBody()
@@ -307,5 +333,18 @@ func BenchmarkRewriteRemove(b *testing.B) {
 		if r.Rewrite(body) == nil {
 			b.Fatal("no rewrite")
 		}
+	}
+}
+
+func TestSummarizeAndHideLargeFields(t *testing.T) {
+	r := mustRules(t, map[string]bool{"drop": false}, true, Hide)
+	large := strings.Repeat("a", 300<<10)
+	body := " \n" + `{"other":[{"nested":"` + large + `"}], "models": [ {"slug":"keep","visibility":"list","display_name":"Kept","DISPLAY_NAME":null}, {"payload":{"text":"` + large + `"}, "slug":"drop","display_name":"Dropped", "visibility" : 12345} ]}` + " \n"
+	entries, got := r.SummarizeAndRewrite([]byte(body))
+	if string(got) != strings.Replace(body, "12345", `"hide"`, 1) {
+		t.Fatal("unexpected change outside visibility")
+	}
+	if len(entries) != 2 || entries[0].DisplayName != "" || entries[1].DisplayName != "Dropped" || entries[1].Visibility != "" {
+		t.Fatalf("summary=%+v", entries)
 	}
 }

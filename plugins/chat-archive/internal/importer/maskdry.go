@@ -3,6 +3,7 @@ package importer
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/importer/synth"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/mask"
@@ -49,24 +51,27 @@ type dryInput struct {
 	share float64 // its share of the input's profiled time
 }
 
+// Both local masking commands also work before enrollment.
+func (e *Env) maskFiles(root string) ([]fileRef, error) {
+	cfg, err := loadConfig(pathsFor(e.Home))
+	if errors.Is(err, errNotEnrolled) {
+		cfg.Roots = DefaultRoots(e.Home)
+	} else if err != nil {
+		return nil, err
+	}
+	roots, err := selectRoots(cfg.Roots, root)
+	if err != nil {
+		return nil, err
+	}
+	return discover(roots)
+}
+
 // maskDryRun masks every input through the importer's own record and file builders, without
 // uploading, and prints matches per rule and per GB, MB/s per rule and cold times per input class:
 // counts, sizes, rule ids and timings only, never content or paths. Inputs are processed one at a time
 // on one goroutine, each with a fresh memo (cold).
 func (e *Env) maskDryRun(o dryRunOpts) error {
-	p := pathsFor(e.Home)
-	cfg, err := loadConfig(p)
-	if err != nil && !errors.Is(err, errNotEnrolled) {
-		return err
-	}
-	roots := cfg.Roots
-	if len(roots) == 0 {
-		roots = DefaultRoots(e.Home)
-	}
-	if roots, err = selectRoots(roots, o.root); err != nil {
-		return err
-	}
-	files, err := discover(roots)
+	files, err := e.maskFiles(o.root)
 	if err != nil {
 		return err
 	}
@@ -124,6 +129,9 @@ func (e *Env) maskDryRun(o dryRunOpts) error {
 		sampled += in.size
 		if in.synth != "" {
 			synthBytes += in.size
+		}
+		if in.err {
+			continue
 		}
 		acc := map[string]time.Duration{}
 		pc0, _ := threadCPU()
@@ -253,17 +261,17 @@ func (e *Env) maskDryRun(o dryRunOpts) error {
 	for _, in := range big[:min(10, len(big))] {
 		row(in)
 	}
-	worstOK := true
+	worst := "unmeasured"
 	if len(big) > 0 {
 		rate := mbps(big[0].size, big[0].dur)
 		at := func(n int64) time.Duration {
 			return time.Duration(float64(n) / 1e6 / math.Max(rate, 1e-9) * float64(time.Second))
 		}
-		worstOK = at(gateSmallBytes) <= gateSmallLimit && at(gateLargeBytes) <= gateLargeLimit
+		worst = passFail(at(gateSmallBytes) <= gateSmallLimit && at(gateLargeBytes) <= gateLargeLimit)
 		fmt.Fprintf(w, "worst real density (%.2f MB/s) extrapolated: 8.5 MB in %.1fs (budget 3s), 50 MB in %.1fs (budget 20s): %s\n",
-			rate, at(gateSmallBytes).Seconds(), at(gateLargeBytes).Seconds(), passFail(worstOK))
+			rate, at(gateSmallBytes).Seconds(), at(gateLargeBytes).Seconds(), worst)
 	}
-	fmt.Fprintf(w, "gate (class inputs): %s; at the worst real density: %s\n", passFail(pass), passFail(worstOK))
+	fmt.Fprintf(w, "gate (class inputs): %s; at the worst real density: %s\n", passFail(pass), worst)
 	return nil
 }
 
@@ -325,13 +333,13 @@ func dryInputRun(b *builder, in *dryInput) error {
 	f := in.ref
 	fh, err := openContent(f)
 	if err != nil {
-		return nil
+		return err
 	}
 	defer fh.Close()
 	if f.Whole {
 		data, err := io.ReadAll(fh)
 		if err != nil {
-			return nil
+			return err
 		}
 		_, err = b.fileBody(f, data, func(fileRef) map[[32]byte]bool { return nil })
 		if errors.Is(err, errSkip) {
@@ -348,8 +356,11 @@ func dryInputRun(b *builder, in *dryInput) error {
 	rd := bufio.NewReaderSize(fh, 1<<20)
 	for n := int64(1); ; n++ {
 		line, err := rd.ReadBytes('\n')
-		if err != nil {
+		if errors.Is(err, io.EOF) {
 			return nil
+		}
+		if err != nil {
+			return err
 		}
 		line = line[:len(line)-1]
 		if len(strings.TrimSpace(string(line))) == 0 {
@@ -390,12 +401,6 @@ func forEachString(f fileRef, fn func(string)) {
 		return
 	}
 	defer fh.Close()
-	if f.Whole && f.Role != FileWorkflowRun && f.Role != FileAgentMeta {
-		if data, err := io.ReadAll(fh); err == nil {
-			fn(string(data))
-		}
-		return
-	}
 	var walk func(any)
 	walk = func(v any) {
 		switch x := v.(type) {
@@ -411,6 +416,20 @@ func forEachString(f fileRef, fn func(string)) {
 				walk(e)
 			}
 		}
+	}
+	if f.Whole {
+		data, err := io.ReadAll(fh)
+		if err != nil {
+			return
+		}
+		if (f.Role == FileWorkflowRun || f.Role == FileAgentMeta) && json.Valid(data) {
+			if v, err := decodeAny(data); err == nil {
+				walk(v)
+			}
+		} else {
+			fn(string(data))
+		}
+		return
 	}
 	rd := bufio.NewReaderSize(fh, 1<<20)
 	for {
@@ -553,19 +572,7 @@ func (e *Env) maskReview(rule string, n int, root string) error {
 	if !isTTY(e.Stdout) || e.getenv("CHAT_ARCHIVE_MASK_REVIEW_OPERATOR") != "1" {
 		return errors.New("mask-review prints unmasked text and runs only in the operator's own terminal: stdout must be a terminal and CHAT_ARCHIVE_MASK_REVIEW_OPERATOR=1 must be set")
 	}
-	p := pathsFor(e.Home)
-	cfg, err := loadConfig(p)
-	if err != nil && !errors.Is(err, errNotEnrolled) {
-		return err
-	}
-	roots := cfg.Roots
-	if len(roots) == 0 {
-		roots = DefaultRoots(e.Home)
-	}
-	if roots, err = selectRoots(roots, root); err != nil {
-		return err
-	}
-	files, err := discover(roots)
+	files, err := e.maskFiles(root)
 	if err != nil {
 		return err
 	}
@@ -611,6 +618,11 @@ func reviewSpans(orig, out, rule string) []string {
 			return res
 		}
 		i += len(lit)
+		if placeholder := out[loc[0]:loc[1]]; strings.HasPrefix(orig[i:], placeholder) {
+			// A literal placeholder already present in the source is not a hit.
+			i, j = i+len(placeholder), loc[1]
+			continue
+		}
 		next := len(out)
 		if k+1 < len(locs) {
 			next = locs[k+1][0]
@@ -625,7 +637,15 @@ func reviewSpans(orig, out, rule string) []string {
 			end = i + idx
 		}
 		if out[loc[2]:loc[3]] == rule {
-			lo, hi := max(0, i-40), min(len(orig), end+40)
+			lo, hi := i, end
+			for n := 0; n < 40 && lo > 0; n++ {
+				_, size := utf8.DecodeLastRuneInString(orig[:lo])
+				lo -= size
+			}
+			for n := 0; n < 40 && hi < len(orig); n++ {
+				_, size := utf8.DecodeRuneInString(orig[hi:])
+				hi += size
+			}
 			res = append(res, fmt.Sprintf("%q [[%q]] %q", orig[lo:i], orig[i:end], orig[end:hi]))
 		}
 		i, j = end, loc[1]

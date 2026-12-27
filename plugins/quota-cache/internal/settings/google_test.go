@@ -111,7 +111,7 @@ func TestGoogleSettingsFileLoadRules(t *testing.T) {
 	if again, err := decodeFor(Google, encoded); err != nil || !reflect.DeepEqual(again, v) {
 		t.Fatalf("round trip: %+v, %v", again, err)
 	}
-	if _, err := decode(raw); err == nil {
+	if _, err := decodeFor(Claude, raw); err == nil {
 		t.Error("the Claude rules loaded the Google file")
 	}
 	if _, err := decodeFor(OpenAI, raw); err == nil {
@@ -203,7 +203,6 @@ func TestGoogleOrganizationsFileLoadRules(t *testing.T) {
 	if !Google.ListsCredentials() || Claude.ListsCredentials() || OpenAI.ListsCredentials() {
 		t.Fatal("only Google lists credentials")
 	}
-	// The file encodes to the bytes it loaded from, credentials and all.
 	encoded, err := encodeOrganizationsFor(Google, o)
 	if err != nil {
 		t.Fatal(err)
@@ -219,7 +218,7 @@ func TestGoogleOrganizationsFileLoadRules(t *testing.T) {
 	if _, err := decodeOrganizationsFor(OpenAI, raw); err == nil {
 		t.Error("the OpenAI rules loaded a file with credentials")
 	}
-	if _, err := decodeOrganizations(raw); err == nil {
+	if _, err := decodeOrganizationsFor(Claude, raw); err == nil {
 		t.Error("the Claude rules loaded a file with credentials")
 	}
 	withoutCredentials := googleOrganizations()
@@ -337,11 +336,7 @@ func TestGoogleOrganizationsBatch(t *testing.T) {
 	}
 
 	base := RevisionText(orgFirst)
-	before := readFile(t, s.Path())
-	for name, tc := range map[string]struct {
-		op          OrganizationOp
-		code, field string
-	}{
+	checkRejectedOperations(t, s, base, map[string]rejectedOperation{
 		"a billing id of the wrong shape": {googleAdd("Other", "0123-4567"), CodeInvalidOrganizationID, "organizationId"},
 		"a billing id listed already":     {googleAdd("Other", billingMain), CodeDuplicateOrganization, "organizationId"},
 		"an invalid credential":           {googleAdd("Other", "0A1B2C-3D4E5F-6A7B8C", "nope"), CodeInvalidCredentials, "credentials"},
@@ -354,16 +349,7 @@ func TestGoogleOrganizationsBatch(t *testing.T) {
 		"an upper-case credential":        {googleCredentials(billingSide, strings.ToUpper(credThree)), CodeInvalidCredentials, "credentials"},
 		"an unknown account":              {googleCredentials("0A1B2C-3D4E5F-6A7B8C", credThree), CodeUnknownID, "id"},
 		"an OpenAI account id":            {OrganizationOp{Op: OpCredentials, ID: openAIAccount, Credentials: []string{credThree}}, CodeUnknownID, "id"},
-	} {
-		_, err := s.Apply(OrganizationsBatch{BaseRevision: base, Ops: []OrganizationOp{tc.op}}, orgNow.Add(time.Second))
-		var fail *OpError
-		if !errors.As(err, &fail) || *fail != (OpError{Code: tc.code, Op: 0, Field: tc.field}) {
-			t.Errorf("%s: %v", name, err)
-		}
-	}
-	if after := readFile(t, s.Path()); !bytes.Equal(after, before) {
-		t.Fatal("a refused batch wrote the file")
-	}
+	})
 
 	// Moving a credential takes it off one account, then onto the other, in
 	// one batch; a rename keeps the credentials.
@@ -373,7 +359,7 @@ func TestGoogleOrganizationsBatch(t *testing.T) {
 		googleCredentials(billingSide, credThree, credTwo),
 		{Op: OpRename, ID: googleAccount, Label: "Ultra 20x"},
 	}}, later)
-	if err != nil || result != (OrganizationsResult{Revision: orgFirst + 1, Renamed: 1, Credentials: 2}) {
+	if err != nil || result.Revision != orgFirst+1 || !reflect.DeepEqual(result, OrganizationsResult{Organizations: s.Current(), Renamed: 1, Credentials: 2}) {
 		t.Fatalf("moved %+v, %v", result, err)
 	}
 	want = []Organization{
@@ -558,6 +544,8 @@ func TestParseOrganizationsBatchGoogleKind(t *testing.T) {
 		"a credentials op for Claude":           {Claude, `{"kind":"organizations","baseRevision":"","ops":[{"op":"credentials","id":"` + accountA + `","credentials":[]}]}`},
 		"null credentials on an add":            {Google, `{"kind":"googleOrganizations","baseRevision":"","ops":[{"op":"add","label":"A","organizationId":"` + billingMain + `","credentials":null}]}`},
 		"a string for credentials":              {Google, `{"kind":"googleOrganizations","baseRevision":"","ops":[{"op":"credentials","id":"` + googleAccount + `","credentials":"` + credOne + `"}]}`},
+		"null element on add":                   {Google, strings.Replace(google, `["`+credOne+`"]`, `[null]`, 1)},
+		"null element on credentials op":        {Google, strings.Replace(google, `"credentials":[]`, `"credentials":[null]`, 1)},
 		"a number among the credentials":        {Google, `{"kind":"googleOrganizations","baseRevision":"","ops":[{"op":"credentials","id":"` + googleAccount + `","credentials":[1]}]}`},
 		"a credentials op without them":         {Google, `{"kind":"googleOrganizations","baseRevision":"","ops":[{"op":"credentials","id":"` + googleAccount + `"}]}`},
 		"a credentials op with a label":         {Google, `{"kind":"googleOrganizations","baseRevision":"","ops":[{"op":"credentials","id":"` + googleAccount + `","label":"x","credentials":[]}]}`},
@@ -681,5 +669,81 @@ func TestAGoogleReadingTakesTheMergedBaseline(t *testing.T) {
 		if _, err := OpenFor(Google, snapshotIn(t.TempDir())).Apply(Batch{Kind: KindGoogleCloudCredits, APICredits: []APICreditItem{bad}}, meter, now); !errors.As(err, &refused) {
 			t.Errorf("organization %q: %v", organization, err)
 		}
+	}
+}
+
+func TestGoogleAddWithUnreadableRetainedSettings(t *testing.T) {
+	snapshot := snapshotIn(t.TempDir())
+	place(t, client.GoogleSettingsPath(snapshot), []byte("unreadable"))
+	s := OpenOrganizationsFor(Google, snapshot)
+	if _, err := s.Apply(OrganizationsBatch{Ops: []OrganizationOp{googleAdd("Ultra", billingMain, credOne)}}, orgNow); !errors.Is(err, ErrUnavailable) || exists(s.Path()) {
+		t.Fatalf("cannot safely order a retained reading: %v", err)
+	}
+}
+
+func TestOrganizationBatchesIsolateCredentialLists(t *testing.T) {
+	s := OpenOrganizationsFor(Google, snapshotIn(t.TempDir()))
+	keys := []string{credTwo, credOne}
+	added, err := s.Apply(OrganizationsBatch{Ops: []OrganizationOp{
+		googleAdd("main", billingMain, keys...), googleAdd("side", billingSide),
+	}}, orgNow)
+	if err != nil || !slices.Equal(keys, []string{credTwo, credOne}) {
+		t.Fatalf("add changed its input: %v, %v", keys, err)
+	}
+	base := RevisionText(added.Revision)
+	keys[0], added.Items[0].Credentials[0] = credThree, credThree
+	old := s.Current()
+	if !slices.Equal(old.Items[0].Credentials, []string{credOne, credTwo}) {
+		t.Fatalf("add shared credentials with caller: %+v", old)
+	}
+
+	// Release a key, then fail on the second operation. The old file and
+	// published list must still assign both keys to the first account.
+	before := readFile(t, s.Path())
+	_, err = s.Apply(OrganizationsBatch{BaseRevision: base, Ops: []OrganizationOp{
+		googleCredentials(billingMain, credOne), googleCredentials(billingSide, credOne),
+	}}, orgNow)
+	var refused *OpError
+	if !errors.As(err, &refused) || refused.Op != 1 || refused.Code != CodeDuplicateCredential ||
+		!reflect.DeepEqual(s.Current(), old) || !bytes.Equal(readFile(t, s.Path()), before) {
+		t.Fatalf("failed operation changed the store: %v", err)
+	}
+
+	renamed, err := s.Apply(OrganizationsBatch{BaseRevision: base, Ops: []OrganizationOp{
+		{Op: OpRename, ID: googleAccount, Label: "new"},
+	}}, orgNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renamed.Items[0].Credentials[0] = credThree
+	_, err = s.Apply(OrganizationsBatch{BaseRevision: base}, orgNow)
+	var conflict *OrganizationsConflictError
+	if !errors.As(err, &conflict) {
+		t.Fatalf("stale revision: %v", err)
+	}
+	conflict.Organizations.Items[0].Credentials[1] = credThree
+	if !slices.Equal(s.Current().Items[0].Credentials, []string{credOne, credTwo}) {
+		t.Fatal("a rename or conflict exposed the stored credential slice")
+	}
+}
+
+func TestUnreadableSettingsPreserveExistingGoogleAssignment(t *testing.T) {
+	snapshot := snapshotIn(t.TempDir())
+	s := OpenOrganizationsFor(Google, snapshot)
+	added, err := s.Apply(OrganizationsBatch{Ops: []OrganizationOp{googleAdd("main", billingMain, credOne)}}, orgNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	place(t, client.GoogleSettingsPath(snapshot), []byte("unreadable"))
+	apply := func(op OrganizationOp) error {
+		_, err := s.Apply(OrganizationsBatch{BaseRevision: RevisionText(added.Revision), Ops: []OrganizationOp{op}}, orgNow)
+		return err
+	}
+	before := readFile(t, s.Path())
+	if err := apply(googleCredentials(billingMain, credTwo)); !errors.Is(err, ErrUnavailable) || !bytes.Equal(before, readFile(t, s.Path())) {
+		t.Fatalf("key change with unreadable settings: %v", err)
+	}
+	if err := apply(OrganizationOp{Op: OpRename, ID: googleAccount, Label: "new"}); err != nil {
+		t.Fatal("a rename does not change the reading's baseline", err)
 	}
 }

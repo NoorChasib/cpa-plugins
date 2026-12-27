@@ -500,9 +500,7 @@ export function forgiveConsole(env: Env): boolean {
  * second — or null when the message does not say.
  */
 export function parseBanSeconds(text: string): number | null {
-  const match = /Try again in ((?:\d+h)?(?:\d+m)?(?:\d+(?:\.\d+)?s)?)\s*$/.exec(text)
-  if (!match || match[1] === "" || match[1] === undefined) return null
-  const parts = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?$/.exec(match[1])
+  const parts = /Try again in (?=\d)(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?\s*$/.exec(text)
   if (!parts) return null
   const seconds = Number(parts[1] ?? 0) * 3600 + Number(parts[2] ?? 0) * 60 + Number(parts[3] ?? 0)
   // A day at most. CPA's ban is thirty minutes; a figure past a day is not
@@ -675,13 +673,10 @@ export function encodeSpendHeader(body: SpendBody): string {
 /**
  * Press ids awaiting an answer, per credential and kind.
  *
- * A press whose answer was lost keeps its id, so pressing again within ten
- * minutes sends the same id and the plugin's ledger answers it with whatever
- * the first copy came to rather than spending again. The plugin's own answer
- * settles the id, and so does a new press turned away before the plugin ran;
- * the next press is then a new one. A repeat turned away keeps the id, because
- * it says nothing about the press it repeated. Memory only: a reload forgets,
- * which is no worse than the plugin restarting.
+ * A press whose answer was lost keeps its id for up to ten minutes. Only
+ * the same running plugin can replay the recorded answer. A reload loses
+ * this book. The plugin's answer settles the id, as does an initial press
+ * turned away before it ran. A repeat turned away leaves the id pending.
  *
  * Kept per kind as well as per credential, because the id is the press: a
  * lost Fable press's id sent again with a full reset's button would be a
@@ -779,14 +774,8 @@ function request(
 }
 
 async function errorOf(response: ResponseLike): Promise<{ json: boolean; body: unknown; error: string | null }> {
-  let text: string
   try {
-    text = await response.text()
-  } catch {
-    return { json: false, body: undefined, error: null }
-  }
-  try {
-    const body: unknown = JSON.parse(text)
+    const body: unknown = JSON.parse(await response.text())
     const error = isObject(body) && typeof body.error === "string" ? body.error : null
     return { json: true, body, error }
   } catch {
@@ -929,8 +918,7 @@ export interface SpendTargets {
 
 /** What came of one press, before it is put into words. */
 export type SpendAnswer =
-  /** Nothing left this page. */
-  | { sent: false; code: "no_session" | RefusalCode; status: number }
+  | Unsent
   /** The request went out and nothing came back: the fetch itself failed. */
   | { sent: true; door: DoorKind; answered: false }
   | {
@@ -942,6 +930,8 @@ export type SpendAnswer =
       /** Whether the body parsed as JSON; `body` is undefined when it did not. */
       json: boolean
       body: unknown
+      /** Only a nonblank outcome can settle a successful press. */
+      outcome: string | null
       replayed: boolean
       refusal: Classified | null
       /**
@@ -987,7 +977,11 @@ export async function spendThrough(
     reused: boolean,
   ): Promise<SpendAnswer> => {
     // The plugin's own answer to this press: an outcome, or one of its codes.
-    const fromPlugin = refusal === null && (response.ok ? read.json : PLUGIN_ERRORS.has(read.error ?? ""))
+    const outcome =
+      response.ok && isObject(read.body) && typeof read.body.outcome === "string" && read.body.outcome.trim() !== ""
+        ? read.body.outcome
+        : null
+    const fromPlugin = refusal === null && (response.ok ? outcome !== null : PLUGIN_ERRORS.has(read.error ?? ""))
     // Turned away before the plugin acted: a refusal, or a 4xx it did not
     // write. Anything else — a 5xx it did not write above all, which is what a
     // gateway sends when the plugin was slow rather than idle — is an answer
@@ -1003,6 +997,7 @@ export async function spendThrough(
       ok: response.ok,
       json: read.json,
       body: read.body,
+      outcome,
       replayed: response.headers.get(REPLAYED_HEADER) === "1",
       refusal,
       kept,
@@ -1068,6 +1063,7 @@ export async function spendThrough(
         ok: false,
         json: false,
         body: undefined,
+        outcome: null,
         replayed: false,
         refusal,
         kept: reused,

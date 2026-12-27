@@ -102,17 +102,18 @@ public struct LogoMark: Equatable {
 
     static func bounds(of commands: [Command]) -> Rect? {
         var xs: [Double] = [], ys: [Double] = []
-        var current = Point(0, 0)
+        var current = Point(0, 0), start = Point(0, 0)
         for command in commands {
             switch command {
             case let .move(p), let .line(p):
+                if case .move = command { start = p }
                 xs.append(p.x); ys.append(p.y); current = p
             case let .curve(c1, c2, p):
                 xs.append(contentsOf: cubicExtremes(current.x, c1.x, c2.x, p.x))
                 ys.append(contentsOf: cubicExtremes(current.y, c1.y, c2.y, p.y))
                 current = p
             case .close:
-                break
+                current = start
             }
         }
         guard let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() else { return nil }
@@ -144,7 +145,7 @@ public struct LogoMark: Equatable {
 
 // MARK: - Affine transforms
 
-struct Affine: Equatable {
+struct Affine {
     var a = 1.0, b = 0.0, c = 0.0, d = 1.0, e = 0.0, f = 0.0
 
     static let identity = Affine()
@@ -257,7 +258,7 @@ struct PathScanner {
             else if chars[i] == ".", !dot { dot = true; i += 1 }
             else { break }
         }
-        guard digits else { index = start; return nil }
+        guard digits else { return nil }
         if i < chars.count, chars[i] == "e" || chars[i] == "E" {
             var j = i + 1
             if j < chars.count, chars[j] == "+" || chars[j] == "-" { j += 1 }
@@ -279,15 +280,11 @@ enum PathData {
         var out: [LogoMark.Command] = []
         var current = Point(0, 0), start = Point(0, 0)
         var lastCubic: Point?, lastQuad: Point?
-        var command: Character?
+        var repeated: Character?
         while !s.atEnd {
-            if let next = s.command() {
-                command = next
-            } else if command == nil || command == "Z" || command == "z" {
-                // Numbers with no command, or after a close, would never be consumed.
-                throw LogoMark.ParseError.badPathData(d)
-            }
-            guard let cmd = command else { break }
+            // Numbers before any command or after a close have nothing to repeat.
+            guard let cmd = s.command() ?? repeated else { throw LogoMark.ParseError.badPathData(d) }
+            repeated = cmd
             let relative = cmd.isLowercase
             let base = relative ? current : Point(0, 0)
             func point() throws -> Point {
@@ -305,7 +302,7 @@ enum PathData {
                 start = current
                 out.append(.move(current))
                 // Further pairs after a move are implicit line-tos.
-                command = relative ? "l" : "L"
+                repeated = relative ? "l" : "L"
             case "L":
                 current = try point()
                 out.append(.line(current))
@@ -346,6 +343,7 @@ enum PathData {
             case "Z":
                 out.append(.close)
                 current = start
+                repeated = nil
             default:
                 throw LogoMark.ParseError.badPathData(d)
             }
@@ -412,8 +410,10 @@ enum PathData {
 final class SVGReader: NSObject, XMLParserDelegate {
     struct Style {
         var fill = true
+        var fillVisible = true
         var evenOdd = false
         var stroke = false
+        var strokeVisible = true
         var strokeWidth = 1.0
         var cap = LogoMark.LineCap.butt
         var join = LogoMark.LineJoin.miter
@@ -457,8 +457,8 @@ final class SVGReader: NSObject, XMLParserDelegate {
         do {
             guard let commands = try geometry(element, attrs), !commands.isEmpty else { return }
             let placed = commands.map { transform($0, style.transform) }
-            if style.fill { shapes.append(.init(commands: placed, paint: .fill(evenOdd: style.evenOdd))) }
-            if style.stroke, style.strokeWidth > 0 {
+            if style.fill, style.fillVisible { shapes.append(.init(commands: placed, paint: .fill(evenOdd: style.evenOdd))) }
+            if style.stroke, style.strokeVisible, style.strokeWidth > 0 {
                 shapes.append(.init(commands: placed, paint: .stroke(width: style.strokeWidth * style.transform.scale, cap: style.cap, join: style.join)))
             }
         } catch let failure as LogoMark.ParseError {
@@ -486,10 +486,16 @@ final class SVGReader: NSObject, XMLParserDelegate {
         if let rule = attrs["fill-rule"] { style.evenOdd = rule.trimmingCharacters(in: .whitespaces) == "evenodd" }
         if let cap = attrs["stroke-linecap"].flatMap({ LogoMark.LineCap(rawValue: $0.trimmingCharacters(in: .whitespaces)) }) { style.cap = cap }
         if let join = attrs["stroke-linejoin"].flatMap({ LogoMark.LineJoin(rawValue: $0.trimmingCharacters(in: .whitespaces)) }) { style.join = join }
-        for key in ["opacity", "fill-opacity"] where Double(attrs[key] ?? "") == 0 {
-            if key == "opacity" { style.visible = false } else { style.fill = false }
+        // Paint and its opacity inherit independently. A child can override
+        // fill or stroke opacity, but cannot undo an invisible group.
+        func nonzeroOpacity(_ key: String) -> Bool? {
+            guard var value = attrs[key]?.trimmingCharacters(in: .whitespaces) else { return nil }
+            if value.hasSuffix("%") { value.removeLast() }
+            return Double(value).map { $0 > 0 }
         }
-        if Double(attrs["stroke-opacity"] ?? "") == 0 { style.stroke = false }
+        if nonzeroOpacity("opacity") == false { style.visible = false }
+        if let visible = nonzeroOpacity("fill-opacity") { style.fillVisible = visible }
+        if let visible = nonzeroOpacity("stroke-opacity") { style.strokeVisible = visible }
         if attrs["display"] == "none" || attrs["visibility"] == "hidden" { style.visible = false }
         if let t = attrs["transform"] { style.transform = style.transform.concatenating(Affine.parse(t)) }
     }

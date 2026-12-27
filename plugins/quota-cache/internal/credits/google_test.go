@@ -1,10 +1,8 @@
 package credits
 
 import (
-	"bytes"
-	"encoding/json"
+	"fmt"
 	"math/big"
-	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -104,33 +102,7 @@ func googleInputOf(t *testing.T) Input {
 // The committed Google state is what quota-cache publishes for the fixture's
 // Google lane. Quota Glance's tests read it as published input.
 func TestGoldenGoogleCreditStates(t *testing.T) {
-	raw, err := json.MarshalIndent(Compute(googleInputOf(t)), "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw = append(raw, '\n')
-	if *update {
-		if err := os.WriteFile(googleFixtureGolden, raw, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		return
-	}
-	want, err := os.ReadFile(googleFixtureGolden)
-	if err != nil {
-		t.Fatalf("%v (run go test ./internal/credits -update to write it)", err)
-	}
-	if !bytes.Equal(raw, want) {
-		t.Errorf("%s differs from the committed state; if the change is intended, rerun with -update and review the diff", googleFixtureGolden)
-	}
-	state, err := client.LoadCredits(googleFixtureGolden)
-	if err != nil || !reflect.DeepEqual(state, Compute(googleInputOf(t))) {
-		t.Errorf("%s does not load back to the state it was written from: %v", googleFixtureGolden, err)
-	}
-	for _, key := range []string{`"provider": "google-cloud"`, `"grantModel": "stacking"`, `"renewals": {}`, `"config_items_ignored": 0`} {
-		if !bytes.Contains(want, []byte(key)) {
-			t.Errorf("%s has no %s", googleFixtureGolden, key)
-		}
-	}
+	checkProviderGolden(t, googleInputOf, googleFixtureGolden, `"provider": "google-cloud"`, `"grantModel": "stacking"`)
 }
 
 // The fixture's billing accounts come out as designed, as published and as a
@@ -560,12 +532,6 @@ func TestGoogleRules(t *testing.T) {
 		{"a reading on a grant day", client.CreditStateOK, client.CreditIssueReadingOnRefillDay,
 			"This AI Studio reading was taken on a grant day. If AI Studio did not show that day's grant yet, enter a new reading once it does.",
 			googleCase{org: healthy(), stored: googleStored(t, "100", "2026-09-01", "500.00", "2026-10-01T09:00:00Z")}},
-		{"a reading for another billing account", client.CreditStateNeedsSettings, client.CreditIssueNeedsReading, "",
-			googleCase{org: healthy(), stored: func() *settings.APICredit {
-				s := googleStored(t, "100", "2026-10-20", "500.00", "2026-10-01T09:00:00Z")
-				s.Reading.OrganizationID = "012345-567890-ABCDEF"
-				return s
-			}()}},
 		{"a reading dated ahead", client.CreditStateNeedsSettings, client.CreditIssueNeedsReading, "",
 			googleCase{org: healthy(), stored: googleStored(t, "100", "2026-10-20", "500.00", "2026-10-09T13:00:00Z")}},
 		{"a reading of 40 days ago and a second", client.CreditStateNeedsSettings, client.CreditIssueNeedsReading, "",
@@ -614,7 +580,14 @@ func TestGoogleRules(t *testing.T) {
 			t.Errorf("%s: %q", at, sentence)
 		}
 	}
-	other := &creditAccount{provider: Google, issues: map[string]bool{}, unused: client.CreditReadingOtherOrganization}
+	mismatch := googleStored(t, "100", "2026-10-20", "500.00", "2026-10-01T09:00:00Z")
+	mismatch.Reading.OrganizationID = "012345-567890-ABCDEF"
+	wrong := googleCase{org: healthy(), stored: mismatch}.build(t)
+	if wrong.State != client.CreditStateNeedsSettings || wrong.HasEstimate || wrong.Settings.ReadingUnusedReason != client.CreditReadingOtherOrganization ||
+		!slices.Equal(wrong.DataIssues, []string{client.CreditIssueNeedsReading, client.CreditIssueReadingUnused}) {
+		t.Fatalf("mismatched billing account: %s", jsonOf(t, wrong))
+	}
+	other := &creditAccount{provider: Google, issues: map[string]bool{}, unused: wrong.Settings.ReadingUnusedReason}
 	if sentence := other.issueSentenceOf(client.CreditIssueReadingUnused, nil); sentence != "Your AI Studio reading was for a different billing account, so it is not used." {
 		t.Errorf("another billing account: %q", sentence)
 	}
@@ -632,15 +605,6 @@ func TestGoogleRules(t *testing.T) {
 
 // googleWords are what a Google account's sentence must never say.
 var googleWords = []string{"Console", "Anthropic", "Claude", "organization", "OpenAI", "API Platform", "refill"}
-
-func namesAnotherProvider(sentence string) bool {
-	for _, word := range googleWords {
-		if strings.Contains(strings.ToLower(sentence), strings.ToLower(word)) {
-			return true
-		}
-	}
-	return false
-}
 
 // A reading taken before a billing account's keys changed is not used: its
 // baseline is the old keys' spend, and what the account counts now is the new
@@ -701,9 +665,16 @@ func TestAReadingBeforeItsKeysChangedIsNotUsed(t *testing.T) {
 		t.Errorf("the sentence %q", sentence)
 	}
 
-	read("58.00", "2026-10-08T15:00:00Z", meterAt("2026-10-08T15:00:00Z", twelve))
+	afterChange := meterAt("2026-10-08T15:00:00Z", twelve)
+	retained := afterChange.Organizations[kept]
+	retained.Hours = []client.MeterBucket{bucket(t, "2026-10-08T12:00:00Z", twelve.Usage[0])}
+	afterChange.Organizations[kept] = retained
+	read("58.00", "2026-10-08T15:00:00Z", afterChange)
+	if r := values.Current().APICredits[id].Reading; r == nil || !slices.Equal(r.Baseline.Usage, twelve.Usage) {
+		t.Fatalf("retained key baseline: %+v", r)
+	}
 	if got := account("2026-10-09T09:00:00Z", meterAt("2026-10-09T08:59:00Z", twelve, bucket(t, "2026-10-09T00:00:00Z", client.MeterUsage{Model: "gemini-3.6-flash", Requests: 1, Input: 4_000_000}))); got.State != client.CreditStateOK ||
-		got.Settings.ReadingUnusedReason != "" || got.LeftText != "$43.00" {
+		got.Settings.ReadingUnusedReason != "" || got.LeftText != "$55.00" {
 		t.Errorf("a new reading: %s", jsonOf(t, got))
 	}
 
@@ -719,6 +690,46 @@ func TestAReadingBeforeItsKeysChangedIsNotUsed(t *testing.T) {
 	change("2026-10-09T10:05:00Z", settings.OrganizationOp{Op: settings.OpCredentials, ID: id, Credentials: []string{kept}})
 	if got := account("2026-10-09T10:06:00Z", meterAt("2026-10-09T10:05:30Z", twelve)); got.Settings.ReadingUnusedReason != client.CreditReadingCredentialsChanged {
 		t.Errorf("keys changed in the second the reading was saved: %s", jsonOf(t, got))
+	}
+	for _, separate := range []bool{false, true} {
+		const at = "2026-10-09T11:00:00Z"
+		path := filepath.Join(t.TempDir(), "snapshot.json")
+		list = settings.OpenOrganizationsFor(settings.Google, path)
+		values = settings.OpenFor(settings.Google, path)
+		add := settings.OrganizationOp{Op: settings.OpAdd, Label: "Ultra", OrganizationID: googleBilling, Credentials: []string{taken}}
+		remove := settings.OrganizationOp{Op: settings.OpRemove, ID: id}
+		change(at, add)
+		read("37.00", at, meterAt(at))
+		if got := account(at, meterAt(at)); !got.HasEstimate || got.Settings.ReadingUnusedReason != "" {
+			t.Fatal("valid reading rejected", got)
+		}
+		add.Credentials = []string{kept}
+		if separate {
+			change(at, remove)
+			list.Close()
+			list = settings.OpenOrganizationsFor(settings.Google, path)
+			change(at, add)
+		} else {
+			change(at, remove, add)
+		}
+		list.Close()
+		values.Close()
+		list = settings.OpenOrganizationsFor(settings.Google, path)
+		values = settings.OpenFor(settings.Google, path)
+		if got := account(at, meterAt(at, twelve)); got.HasEstimate || got.Settings.ReadingUnusedReason != client.CreditReadingCredentialsChanged {
+			t.Fatalf("separate saves %t: re-added key reused old reading (%s)", separate, got.Settings.ReadingUnusedReason)
+		}
+		read("36.00", at, meterAt(at, twelve))
+		if got := account(at, meterAt(at, twelve)); !got.HasEstimate || got.Settings.ReadingUnusedReason != "" {
+			t.Fatal("replacement reading rejected", got)
+		}
+		// A request can sample its clock before a concurrent reading but
+		// commit the key change afterward. Commit order must win.
+		read("35.00", "2026-10-09T11:01:00Z", meterAt("2026-10-09T11:01:00Z", twelve))
+		change("2026-10-09T11:00:59Z", settings.OrganizationOp{Op: settings.OpCredentials, ID: id, Credentials: []string{taken}})
+		if got := account("2026-10-09T11:02:00Z", meterAt("2026-10-09T11:02:00Z")); got.HasEstimate || got.Settings.ReadingUnusedReason != client.CreditReadingCredentialsChanged {
+			t.Fatalf("earlier request clock revived the old keys' reading: %s", got.LeftText)
+		}
 	}
 }
 
@@ -753,7 +764,7 @@ func TestGoogleSentencesNameAIStudio(t *testing.T) {
 					}
 					a.out.Basis, a.out.OverageText = basis, "$1.00"
 					a.out.Unpriced = []client.CreditUnpriced{{Model: "vertex/gemini-2.5-pro", Tokens: 1_200_000}}
-					if sentence := a.issueSentenceOf(issue, credit); sentence == "" || namesAnotherProvider(sentence) {
+					if sentence := a.issueSentenceOf(issue, credit); sentence == "" || containsProviderWord(sentence, googleWords) {
 						t.Errorf("%s (basis %q, reading %q, flags %v): %q", issue, basis, unused, flags, sentence)
 					}
 				}
@@ -769,7 +780,7 @@ func TestGoogleSentencesNameAIStudio(t *testing.T) {
 		published := Compute(in)
 		for _, later := range []time.Duration{0, time.Hour, 6 * time.Hour} {
 			for _, a := range client.CreditsAt(published, in.Now.Add(later), client.DefaultCreditStaleAfter).APICredits.Accounts {
-				if namesAnotherProvider(a.Issue) {
+				if containsProviderWord(a.Issue, googleWords) {
 					t.Errorf("%s %v later: %q", a.Label, later, a.Issue)
 				}
 				for _, issue := range a.DataIssues {
@@ -921,46 +932,10 @@ func TestGoogleDocumentNamesItsProvider(t *testing.T) {
 // or valid_until covers: the grants and every reading's 40th day.
 func TestGoogleOverlayEqualsRecompute(t *testing.T) {
 	in := googleInputOf(t)
-	stopped := *in.Meter
-	stoppedAt := stopped.FlushedAt
-	stopped.StoppedAt, stopped.StopReason = &stoppedAt, client.MeterStopQuiesce
-	checked := 0
-	for name, meter := range map[string]*client.APIMeter{"google": in.Meter, "google stopped": &stopped} {
-		c := overlayCase{name: name, in: in, floor: meter.FlushedAt}
-		c.in.Meter = meter
-		boundaries := []time.Time{c.floor, c.floor.Add(client.MeterBriefGap)}
-		for _, sa := range overlayStaleAfters {
-			boundaries = append(boundaries, c.floor.Add(sa))
-		}
-		for _, stored := range in.Settings.APICredits {
-			for months := range 3 {
-				if cycle, err := client.CreditCycleAt(stored.Renews, c.floor.AddDate(0, months, 0)); err == nil {
-					boundaries = append(boundaries, cycle.End)
-				}
-			}
-			if r := stored.Reading; r != nil {
-				boundaries = append(boundaries, r.At.Add(stackingReadingMaxAge))
-			}
-		}
-		for _, b := range boundaries {
-			for _, t1 := range []time.Time{b.Add(-time.Second), b, b.Add(time.Second), b.Add(time.Hour)} {
-				for _, sa := range overlayStaleAfters {
-					if ok, _ := checkOverlay(t, c, c.floor, t1, sa); ok {
-						checked++
-					}
-					if ok, _ := checkOverlay(t, c, c.floor.Add(time.Minute), t1, sa); ok {
-						checked++
-					}
-				}
-			}
-		}
-	}
-	if checked < 100 {
-		t.Fatalf("only %d instants could be checked", checked)
-	}
+	checkProviderOverlay(t, "google", in)
 	// valid_until is where it stops: at the Sep 12 grant, Prepay's left
 	// grows.
-	in.Now = stopped.FlushedAt
+	in.Now = in.Meter.FlushedAt
 	published := Compute(in)
 	in.Now = *published.ValidUntil
 	if reflect.DeepEqual(client.CreditsAt(published, in.Now, 0).APICredits.Accounts, Compute(in).APICredits.Accounts) {
@@ -980,14 +955,16 @@ func TestGoogleFixtureMeterKeepsTheMetersInvariants(t *testing.T) {
 	if len(m.AuthIDs) != 0 || m.AuthIDsSince != nil || len(m.Auths) != 0 || m.Foreign != 0 || m.Unattributed != 0 || m.LastUnattributedAt != nil {
 		t.Errorf("auths %v, auth ids %v, foreign %d, unattributed %d", m.Auths, m.AuthIDs, m.Foreign, m.Unattributed)
 	}
-	firstHour := client.MeterHourStart(m.FlushedAt).Add(-client.MeterHours * time.Hour)
 	tiers := map[string]bool{"": true, client.MeterTierFlex: true, client.MeterTierPriority: true, client.MeterTierUnknown: true}
 	for credential, org := range m.Organizations {
 		if !client.ValidGoogleCredential(credential) {
 			t.Errorf("%q is not a credential", credential)
 		}
-		for _, buckets := range [][]client.MeterBucket{org.Days, org.Hours} {
+		for kind, buckets := range map[string][]client.MeterBucket{"day": org.Days, "hour": org.Hours} {
 			for i, b := range buckets {
+				if (kind == "day" && !b.Start.Equal(client.MeterDayStart(b.Start))) || (kind == "hour" && !b.Start.Equal(client.MeterHourStart(b.Start))) {
+					t.Errorf("%s: misaligned %s bucket %v", credential, kind, b.Start)
+				}
 				merged := []client.MeterUsage{}
 				for _, u := range b.Usage {
 					merged = client.MergeMeterUsage(merged, u)
@@ -1000,30 +977,78 @@ func TestGoogleFixtureMeterKeepsTheMetersInvariants(t *testing.T) {
 				}
 			}
 		}
-		for _, hour := range org.Hours {
-			if hour.Start.Before(firstHour) {
-				t.Errorf("%s: hour %s is older than the meter keeps", credential, hour.Start)
-			}
-			day := client.MeterDayStart(hour.Start)
-			inDay := []client.MeterUsage{}
-			for _, d := range org.Days {
-				if d.Start.Equal(day) {
-					inDay = d.Usage
-				}
-			}
-			hours, _ := org.UsageInHours(day, day.Add(24*time.Hour), m.FlushedAt)
-			for _, h := range hours {
-				i := slices.IndexFunc(inDay, func(d client.MeterUsage) bool { return d.Model == h.Model && d.Prompt == h.Prompt && d.Tier == h.Tier })
-				if i < 0 || h.Requests > inDay[i].Requests || h.Failed > inDay[i].Failed || h.Input > inDay[i].Input || h.Output > inDay[i].Output ||
-					h.CacheRead > inDay[i].CacheRead || h.CacheWrite > inDay[i].CacheWrite {
-					t.Errorf("%s: the hours of %s hold more than the day: %+v", credential, day.Format(time.DateOnly), h)
-				}
-			}
-		}
+		checkMeterHours(t, credential, org, m.FlushedAt)
 	}
 	for _, u := range m.Unlinked {
 		if _, linked := m.Organizations[u.OrganizationID]; linked || !client.ValidGoogleCredential(u.OrganizationID) || u.LastSeenAt.Before(u.FirstSeenAt) {
 			t.Errorf("unlinked %+v", u)
 		}
+	}
+}
+
+func TestLostGoogleReadingDayPreservesSpendBeforeGrant(t *testing.T) {
+	stored := googleStored(t, "100", "2026-10-05", "200.00", "2026-10-01T09:00:00Z")
+	stored.Reading.Baseline.Usage = []client.MeterUsage{{Model: "gemini-3.6-flash", Input: 8_000_000}, {Model: "unknown-model", Input: 200}}
+	day := flashDay(t, "2026-10-02", 3)
+	day.Usage = append(day.Usage, client.MeterUsage{Model: "unknown-model", Input: 23})
+	org := googleOrgWith(t, day)
+	org.Since = day.Start
+	got := googleCase{org: org, stored: stored}.build(t)
+	if got.SpentText != "$3.00" || got.LeftText != "$297.00" || !got.LowerBound || !slices.Contains(got.DataIssues, client.CreditIssueMeterStartedLate) || !slices.Equal(got.Unpriced, []client.CreditUnpriced{{Model: "unknown-model", Tokens: 23}}) {
+		t.Fatalf("spent %s left %s unpriced %+v issues %v", got.SpentText, got.LeftText, got.Unpriced, got.DataIssues)
+	}
+}
+
+func TestGoogleReadingWithTruncatedMergedBaselineDoesNotInventSpend(t *testing.T) {
+	at := instant(t, "2026-12-24T12:00:00Z")
+	id := client.GoogleCreditAccount(googleBilling)
+	keys := []string{googleCredential, "a213c14d9f327e2e"}
+	var usage []client.MeterUsage
+	for _, model := range []string{"gemini-4-neon", "gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash"} {
+		for _, tier := range []string{"", client.MeterTierFlex, client.MeterTierPriority} {
+			usage = append(usage, client.MeterUsage{Model: model, Tier: tier, Requests: 1, Input: 200_000})
+		}
+	}
+	for _, tier := range []string{"", client.MeterTierPriority} {
+		usage = append(usage, client.MeterUsage{Model: "gemini-4-carbon", Tier: tier, Requests: 1, Input: 100_000})
+	}
+	// When an existing (other) entry is in the top fifteen, the excess
+	// merges into it and the stored list has only fifteen rows.
+	usage = append(usage, client.MeterUsage{Model: client.MeterOtherModel, Requests: 1, Input: 250_000})
+	for _, n := range []int{16, 17, 18} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			orgs := map[string]client.MeterOrganization{}
+			for i, part := range [][]client.MeterUsage{usage[:9], usage[9:n]} {
+				orgs[keys[i]] = client.MeterOrganization{Since: at.Add(-24 * time.Hour), LastSeenAt: &at,
+					Days: []client.MeterBucket{bucket(t, "2026-12-24T00:00:00Z", part...)}, Hours: []client.MeterBucket{bucket(t, "2026-12-24T11:00:00Z", part...)}}
+			}
+			meter := meterOf(at, orgs)
+			path := filepath.Join(t.TempDir(), "snapshot.json")
+			s := settings.OpenFor(settings.Google, path)
+			monthly, renews := "100", "2026-12-20"
+			item := settings.APICreditItem{ID: id, OrganizationID: googleBilling, Credentials: keys, MonthlyUSD: &monthly, Renews: &renews, Reading: &settings.ReadingInput{At: at.Format(time.RFC3339), RemainingUSD: "100"}}
+			if _, err := s.Apply(settings.Batch{Kind: settings.KindGoogleCloudCredits, APICredits: []settings.APICreditItem{item}}, meter, at); err != nil {
+				t.Fatal(err)
+			}
+			s.Close()
+			in := Input{Provider: Google, Now: at, Meter: meter, Settings: settings.OpenFor(settings.Google, path).Current(),
+				Items: []Item{{ID: id, Credit: &client.APICredit{Label: "Ultra", OrganizationID: googleBilling}, Credentials: keys}}}
+			wantRows := 16
+			if n == 18 {
+				wantRows = 15
+			}
+			if r := in.Settings.APICredits[id].Reading; in.Settings.Unreadable || r == nil || len(r.Baseline.Usage) != wantRows {
+				t.Fatal("changed the schema-1 baseline cap")
+			}
+			d := Compute(in).APICredits
+			a := d.Accounts[0]
+			if n == 16 {
+				if !a.HasEstimate || a.LeftText != "$100.00" || a.SpentText != "$0.00" {
+					t.Fatal("complete reading lost", a)
+				}
+			} else if a.HasEstimate || a.Counted || a.State != client.CreditStateNeedsSettings || a.Settings.ReadingUnusedReason != "baselineIncomplete" || a.Settings.Reading == nil || d.Pool.HasEstimate || !strings.Contains(a.Issue, "baseline") {
+				t.Fatalf("incomplete reading published left=%q spent=%q reason=%q issue=%q", a.LeftText, a.SpentText, a.Settings.ReadingUnusedReason, a.Issue)
+			}
+		})
 	}
 }

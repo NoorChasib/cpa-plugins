@@ -1,6 +1,5 @@
 // Package packaging encodes the CPA Plugin Store artifact and registry
-// naming rules so they can be validated in CI before release workflows
-// exist. Rules audited against CLIProxyAPI commit
+// naming rules. The original audit used CLIProxyAPI commit
 // 81e1b5374f99c212f196f34956eeed964a46b8fa and the official
 // CLIProxyAPI-Plugins-Store registry (schema_version 1), and re-checked
 // against v8.0.4 (d33f63f), whose store changes since then only add GitHub
@@ -12,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -32,11 +32,8 @@ func ValidatePluginID(id string) error {
 
 // LibraryExtension returns the shared-library extension for a GOOS.
 //
-// The accepted set is exactly the GOOS values in ReleasePlatforms. FreeBSD is
-// deliberately absent: README.md and docs/release.md both document it as a
-// non-target, no release job builds it, and these CGO c-shared libraries are
-// never cross-compiled, so naming a .so for it would only produce an artifact
-// that is never built, published, or checksummed.
+// Only name libraries for the native CGO builds in ReleasePlatforms.
+// ArchiveName separately validates the architecture.
 func LibraryExtension(goos string) (string, error) {
 	switch goos {
 	case "linux":
@@ -65,12 +62,10 @@ func LibraryBasename(id, goos string) (string, error) {
 
 // ValidateReleasePlatform enforces the exact v0.1.0 native build matrix.
 func ValidateReleasePlatform(goos, goarch string) error {
-	switch goos + "/" + goarch {
-	case "linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "windows/amd64":
-		return nil
-	default:
+	if !slices.Contains(ReleasePlatforms, Platform{GOOS: goos, GOARCH: goarch}) {
 		return fmt.Errorf("unsupported release platform %q", goos+"/"+goarch)
 	}
+	return nil
 }
 
 // ArchiveName returns the required release ZIP name for GitHub-release

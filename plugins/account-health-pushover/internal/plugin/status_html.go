@@ -37,7 +37,6 @@ type statusPageData struct {
 	Warnings            []string
 	Pushover            pagePushover
 	NextScan            pageTime
-	LastScan            pageTime
 	LastSuccessfulScan  pageTime
 	StateFileHealth     string
 	StateFileClass      string
@@ -48,7 +47,6 @@ type statusPageData struct {
 	AttentionCount      int
 	QuotaAlerts         bool
 	QuotaWarningPercent string
-	LastQuotaPoll       pageTime
 	NextQuotaPoll       pageTime
 	LastQuotaPollError  string
 	QuotaNearLimitCount int
@@ -63,7 +61,6 @@ type pagePushover struct {
 	LastSend   pageTime
 	LastError  string
 	Queue      int
-	Dropped    uint64
 }
 
 type pageProvider struct {
@@ -92,14 +89,13 @@ type pageAccount struct {
 // pageQuota is the per-account weekly usage cell. Set is false until the
 // first successful poll; Class colors the usage pill by threshold.
 type pageQuota struct {
-	Set        bool
-	Percent    string
-	Class      string
-	ResetAt    pageTime
-	ObservedAt pageTime
-	LastError  string
-	Warned     bool
-	Exhausted  bool
+	Set       bool
+	Percent   string
+	Class     string
+	ResetAt   pageTime
+	LastError string
+	Warned    bool
+	Exhausted bool
 }
 
 // pageTime carries one instant in the forms the template needs. A zero value
@@ -172,7 +168,6 @@ button:disabled{opacity:.55;cursor:default}
 .stat .hint{font-size:12px;color:var(--muted);margin-top:2px}
 .alert{border-radius:10px;padding:10px 14px;margin:12px 0;border:1px solid var(--err-bd);background:var(--err-bg);color:var(--err-fg)}
 .alert.warn{border-color:var(--warn-bd);background:var(--warn-bg);color:var(--warn-fg)}
-.alert.info{border-color:var(--info-bd);background:var(--info-bg);color:var(--info-fg)}
 .alert ul{margin:4px 0 0;padding-left:18px}
 .section{margin-top:26px}
 .section-head{display:flex;align-items:baseline;gap:10px;margin-bottom:10px}
@@ -203,7 +198,6 @@ time .d,time .t{white-space:nowrap}
 .error-text{color:var(--err-fg)}
 .empty{padding:18px 14px;color:var(--muted);font-style:italic}
 .footnote{margin-top:28px;padding-top:14px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);line-height:1.55}
-.footnote code{font-size:11px}
 </style>
 </head>
 <body>
@@ -353,11 +347,9 @@ func buildStatusPageData(status monitor.Status, authenticated bool, now time.Tim
 		LastMonitoringError: status.LastMonitoringError,
 		Warnings:            status.Warnings,
 		NextScan:            when(status.NextScan),
-		LastScan:            when(status.LastScan),
 		LastSuccessfulScan:  when(status.LastSuccessfulScan),
 		QuotaAlerts:         status.QuotaAlerts,
 		QuotaWarningPercent: formatPagePercent(status.QuotaWarningPercent),
-		LastQuotaPoll:       when(status.LastQuotaPoll),
 		NextQuotaPoll:       when(status.NextQuotaPoll),
 		LastQuotaPollError:  status.LastQuotaPollError,
 		StateFileHealth:     status.StateFileHealth,
@@ -370,7 +362,6 @@ func buildStatusPageData(status monitor.Status, authenticated bool, now time.Tim
 			LastSend:   when(status.Notifier.LastSuccessfulSend),
 			LastError:  status.Notifier.LastError,
 			Queue:      status.Notifier.NotificationQueue,
-			Dropped:    status.Notifier.NotificationDropped,
 		},
 	}
 	data.GeneratedAt.Relative = ""
@@ -381,6 +372,10 @@ func buildStatusPageData(status monitor.Status, authenticated bool, now time.Tim
 		data.StateFileHealth = "unknown"
 	}
 
+	exhaustedAt := status.QuotaExhaustedPercent
+	if exhaustedAt <= 0 {
+		exhaustedAt = config.DefaultQuotaExhaustedPercent
+	}
 	groups := make(map[string]int)
 	for _, account := range status.Accounts {
 		name := providerName(account.Provider)
@@ -389,6 +384,13 @@ func buildStatusPageData(status monitor.Status, authenticated bool, now time.Tim
 			index = len(data.Providers)
 			groups[name] = index
 			data.Providers = append(data.Providers, pageProvider{Name: name})
+		}
+		quota := buildPageQuota(account.Quota, status.QuotaWarningPercent, exhaustedAt, when)
+		switch quota.Class {
+		case "err":
+			data.QuotaExhaustedCount++
+		case "warn":
+			data.QuotaNearLimitCount++
 		}
 		data.Providers[index].Accounts = append(data.Providers[index].Accounts, pageAccount{
 			Label:          account.Label,
@@ -405,16 +407,8 @@ func buildStatusPageData(status monitor.Status, authenticated bool, now time.Tim
 			LastAlert:      when(account.LastAlertAt),
 			NextReminder:   when(account.NextReminderAt),
 			RemovedAt:      when(account.RemovedAt),
-			Quota:          buildPageQuota(account.Quota, status.QuotaWarningPercent, when),
+			Quota:          quota,
 		})
-		if account.Quota != nil && account.Quota.Percent != nil {
-			switch {
-			case *account.Quota.Percent >= 100:
-				data.QuotaExhaustedCount++
-			case status.QuotaWarningPercent > 0 && *account.Quota.Percent >= status.QuotaWarningPercent:
-				data.QuotaNearLimitCount++
-			}
-		}
 		data.AccountCount++
 		switch {
 		case account.Health == health.Healthy:
@@ -428,16 +422,15 @@ func buildStatusPageData(status monitor.Status, authenticated bool, now time.Tim
 	return data
 }
 
-func buildPageQuota(q *monitor.QuotaStatus, warnAt float64, when func(time.Time) pageTime) pageQuota {
+func buildPageQuota(q *monitor.QuotaStatus, warnAt, exhaustedAt float64, when func(time.Time) pageTime) pageQuota {
 	if q == nil {
 		return pageQuota{}
 	}
 	out := pageQuota{
-		LastError:  q.LastError,
-		ResetAt:    when(q.ResetAt),
-		ObservedAt: when(q.ObservedAt),
-		Warned:     !q.WarningSentAt.IsZero(),
-		Exhausted:  !q.ExhaustedSentAt.IsZero(),
+		LastError: q.LastError,
+		ResetAt:   when(q.ResetAt),
+		Warned:    !q.WarningSentAt.IsZero(),
+		Exhausted: !q.ExhaustedSentAt.IsZero(),
 	}
 	if q.Percent == nil {
 		return out
@@ -445,7 +438,7 @@ func buildPageQuota(q *monitor.QuotaStatus, warnAt float64, when func(time.Time)
 	out.Set = true
 	out.Percent = formatPagePercent(*q.Percent)
 	switch {
-	case *q.Percent >= 100:
+	case *q.Percent >= exhaustedAt:
 		out.Class = "err"
 	case warnAt > 0 && *q.Percent >= warnAt:
 		out.Class = "warn"
@@ -508,9 +501,6 @@ func relativeTime(t, now time.Time) string {
 func displayZoneName(configured string, loc *time.Location) string {
 	if strings.EqualFold(strings.TrimSpace(configured), "local") {
 		return "host local time (" + loc.String() + ")"
-	}
-	if loc == nil || loc.String() == "" {
-		return "UTC"
 	}
 	return loc.String()
 }

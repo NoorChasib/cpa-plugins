@@ -13,7 +13,7 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 
-import { cappedByWeekly, foldFlags, foldNotes, weeklyNote } from "../src/lib/pool.ts"
+import { cappedByWeekly, foldFlags, foldNotes, recoveryVerb, weeklyNote } from "../src/lib/pool.ts"
 import type { RowEntry } from "../src/lib/types.ts"
 
 /** An entry as an older plugin sends it: none of heldOut, pooledFraction, pooledPercent. */
@@ -39,6 +39,18 @@ function entry(fields: Partial<RowEntry> = {}): RowEntry {
     ...fields,
   }
 }
+
+test("recovery wording distinguishes refills, weekly unlocks and mixed groups", () => {
+  const refill = entry({ resetsNext: true, recoveryKind: "session" })
+  const returning = entry({ resetsNext: true, recoveryKind: "weekly", heldOut: true })
+  assert.equal(recoveryVerb([refill]), "resets")
+  assert.equal(recoveryVerb([refill, refill]), "reset")
+  assert.equal(recoveryVerb([returning, entry()]), "becomes available")
+  assert.equal(recoveryVerb([returning, returning]), "become available")
+  assert.equal(recoveryVerb([refill, returning], 1), "regain capacity")
+  assert.equal(recoveryVerb([entry({ resetsNext: true })]), "resets")
+  assert.equal(recoveryVerb([entry({ resetsNext: true })], 1), "becomes available")
+})
 
 describe("weeklyNote", () => {
   test("an older plugin's entry has no note", () => {

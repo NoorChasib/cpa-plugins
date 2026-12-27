@@ -37,7 +37,7 @@ func TestWarmupSettingsAreOfferedAndApplyWithoutRestart(t *testing.T) {
 	}
 	configure("warmup-enabled: true\nwarmup-model: claude-future-model\nwarmup-effort: medium\nwarmup-hours: 09:00-17:00\nwarmup-timezone: Australia/Sydney\n")
 	state := p.warmup.Status(time.Now())
-	if p.cache != before || !state.Enabled || state.Model != "claude-future-model" || state.Effort != "medium" || state.Hours != "09:00-17:00" {
+	if p.cache != before || !state.Enabled || state.Model != "claude-future-model" || state.Effort != "medium" || state.Hours != "09:00-17:00" || state.Timezone != "Australia/Sydney" {
 		t.Fatalf("live settings = %+v", state)
 	}
 	configure("warmup-enabled: true\nwarmup-cli-path: /opt/claude\nwarmup-profile-root: /data/claude-profiles\n")
@@ -139,5 +139,60 @@ func TestWarmupAllowlistRejectsMalformedSettingsAndDisablesWarmup(t *testing.T) 
 		if err := configure(bad); err == nil || p.warmup.Status(time.Now()).Enabled {
 			t.Errorf("failed to stop on %q", bad)
 		}
+	}
+}
+
+type pendingModelHost struct {
+	*claudeHost
+	started, release chan struct{}
+	calls            atomic.Int32
+}
+
+func (h *pendingModelHost) ListAuth(ctx context.Context) ([]protocol.HostAuthFileEntry, error) {
+	entry, err := h.GetRuntime(ctx, "00000000000000a1")
+	return []protocol.HostAuthFileEntry{entry}, err
+}
+func (*pendingModelHost) GetRuntime(_ context.Context, index string) (protocol.HostAuthFileEntry, error) {
+	return protocol.HostAuthFileEntry{ID: "synthetic.json", AuthIndex: index, Provider: "claude", AccountType: "oauth", Email: "synthetic@example.invalid"}, nil
+}
+func (*pendingModelHost) HTTPCancel(context.Context, string) error { return nil }
+func (h *pendingModelHost) ExecuteModel(context.Context, protocol.HostModelExecutionRequest) (protocol.HostModelExecutionResponse, error) {
+	if h.calls.Add(1) != 1 {
+		return protocol.HostModelExecutionResponse{}, errors.New("unexpected second model callback")
+	}
+	close(h.started)
+	<-h.release
+	return protocol.HostModelExecutionResponse{StatusCode: 200, Body: []byte(`{"type":"message"}`)}, nil
+}
+
+func TestOutstandingWarmupReleasesPollGateButKeepsRunnerBusy(t *testing.T) {
+	h := &pendingModelHost{claudeHost: newClaudeHost(), started: make(chan struct{}), release: make(chan struct{})}
+	h.bodies[usageURL] = `{"five_hour":{"utilization":0},"seven_day":{"utilization":10}}`
+	p := New(h)
+	defer p.Shutdown()
+	defer close(h.release)
+	path := filepath.Join(t.TempDir(), "cache", "snapshot.json")
+	raw, err := json.Marshal(protocol.LifecycleRequest{SchemaVersion: 6, ConfigYAML: []byte("cache-path: " + path + "\nwarmup-enabled: true\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Handle(protocol.MethodPluginRegister, raw); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-h.started:
+	case <-time.After(8 * time.Second):
+		t.Fatal("model callback never started")
+	}
+	p.warmup.Disable()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	gate := gatedHost{Host: h, gate: &p.providerGate}
+	if _, err := gate.HTTPDo(ctx, protocol.HostHTTPRequest{URL: usageURL}); err != nil {
+		t.Fatal("poll remained blocked after cancellation", err)
+	}
+	id := warmup.Identity{AuthIndex: "00000000000000a1", ID: "synthetic.json", Email: "synthetic@example.invalid", Plan: "max"}
+	if err := p.warmer.Warm(ctx, warmup.Defaults(), id); err == nil || err.Error() != "runner_busy" {
+		t.Fatalf("pending callback allowed a second warm-up: %v", err)
 	}
 }

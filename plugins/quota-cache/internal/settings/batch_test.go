@@ -25,8 +25,8 @@ func TestParseBatchReadsBothKinds(t *testing.T) {
 	if err != nil || len(b.Renewals) != 2 || *b.Renewals[0].Date != "2026-10-29" || !b.Renewals[1].Clears() {
 		t.Fatalf("%+v %v", b, err)
 	}
-	if ids := b.IDs(); len(ids) != 2 || ids[1] != "fedcba9876543210" {
-		t.Fatalf("ids = %v", ids)
+	if len(b.APICredits) != 0 || b.Renewals[0].ID != "0123456789abcdef" || b.Renewals[1].ID != "fedcba9876543210" {
+		t.Fatalf("renewal batch = %+v", b)
 	}
 }
 

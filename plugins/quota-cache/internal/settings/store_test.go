@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -37,6 +38,15 @@ func ptr(s string) *string { return &s }
 
 // snapshotIn is a snapshot path in dir; the store's files sit beside it.
 func snapshotIn(dir string) string { return filepath.Join(dir, "snapshot.json") }
+
+func malformedFile(t *testing.T, file map[string]any, change func(map[string]any)) []byte {
+	t.Helper()
+	if change == nil {
+		return append(marshal(t, file), " {}"...)
+	}
+	change(file)
+	return marshal(t, file)
+}
 
 // validFile is a settings file with one of everything.
 func validFile() map[string]any {
@@ -98,11 +108,7 @@ func place(t *testing.T, path string, raw []byte) {
 // testdata/legacy.
 func legacyFixture(t *testing.T, name string) []byte {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("testdata", "legacy", name+".json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
+	return readFile(t, filepath.Join("testdata", "legacy", name+".json"))
 }
 
 func readFile(t *testing.T, path string) []byte {
@@ -213,15 +219,7 @@ func TestEachShapeRule(t *testing.T) {
 		"too many renewals":   func(f map[string]any) { fill(f, "renewals", MaxRenewals+1) },
 	} {
 		dir := t.TempDir()
-		f := validFile()
-		var raw []byte
-		if break_ == nil {
-			raw, _ = json.Marshal(f)
-			raw = append(raw, []byte(` {}`)...)
-		} else {
-			break_(f)
-			raw, _ = json.Marshal(f)
-		}
+		raw := malformedFile(t, validFile(), break_)
 		if err := os.WriteFile(FilePath(snapshotIn(dir)), raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -686,6 +684,33 @@ func creditItem(id, base string, monthly, renews *string, reading *ReadingInput)
 	return APICreditItem{ID: id, BaseRevision: base, MonthlyUSD: monthly, Renews: renews, Reading: reading, OrganizationID: orgA}
 }
 
+// Keep the old file open across a successful save. A reader already
+// holding it must still see the complete previous document.
+func checkReplacement(t *testing.T, path string) func() {
+	t.Helper()
+	before := readFile(t, path)
+	old, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { old.Close() })
+	return func() {
+		t.Helper()
+		info, err := old.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		current, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held, err := io.ReadAll(old)
+		if err != nil || !bytes.Equal(held, before) || os.SameFile(info, current) || bytes.Equal(before, readFile(t, path)) {
+			t.Fatalf("save did not replace the file atomically: %v", err)
+		}
+	}
+}
+
 // A save writes the whole file by rename, synced, directory included, and
 // counts the revision, from the time in Unix seconds for a file written where
 // there was none; each row records the revision that wrote it.
@@ -710,7 +735,9 @@ func TestApplyCommitsAtomicallyAndCountsRevisions(t *testing.T) {
 		t.Fatalf("temporary files left behind: %v", entries)
 	}
 
+	replaced := checkReplacement(t, s.Path())
 	result, err = s.Apply(Batch{Kind: KindRenewals, Renewals: []RenewalItem{{ID: renewalA, Date: ptr("2026-10-29")}}}, nil, now.Add(time.Second))
+	replaced()
 	if err != nil || result.Revision != first+1 {
 		t.Fatalf("second: %+v %v", result, err)
 	}
@@ -811,17 +838,19 @@ func TestCommittedWritesAreThrottled(t *testing.T) {
 	if err := save(writeLimit, now.Add(40*time.Second)); !errors.Is(err, ErrTooManyWrites) {
 		t.Fatalf("save past the limit: %v", err)
 	}
-	// A clock set back forgets the commits it put ahead of now, rather than
-	// refusing every save until it passes them.
-	if err := save(writeLimit, now.Add(-time.Hour)); err != nil {
-		t.Fatalf("a clock set back: %v", err)
-	}
 	// An unchanged batch is not a write, and is still answered.
 	if _, err := s.Apply(Batch{Kind: KindRenewals, Renewals: []RenewalItem{{ID: renewalA, Date: ptr(s.Current().Renewals[renewalA].Date)}}}, nil, now.Add(41*time.Second)); err != nil {
 		t.Fatalf("an unchanged batch: %v", err)
 	}
-	if err := save(writeLimit+1, now.Add(61*time.Second)); err != nil {
-		t.Fatalf("after the minute: %v", err)
+	if err := save(writeLimit, now.Add(59*time.Second)); !errors.Is(err, ErrTooManyWrites) {
+		t.Fatalf("before expiry: %v", err)
+	}
+	if err := save(writeLimit, now.Add(60*time.Second)); err != nil {
+		t.Fatalf("at expiry: %v", err)
+	}
+	// The log is full again. A clock setback must independently release it.
+	if err := save(writeLimit+1, now.Add(-time.Hour)); err != nil {
+		t.Fatalf("clock rollback: %v", err)
 	}
 }
 
@@ -868,9 +897,9 @@ func TestBoundsEvictOrphanRenewalsFirst(t *testing.T) {
 }
 
 // meterFor is a meter flushed at flushed holding one organization's hours.
-func meterFor(t *testing.T, flushed string, hours ...client.MeterBucket) *client.APIMeter {
+func meterFor(t *testing.T, key, flushed string, hours ...client.MeterBucket) *client.APIMeter {
 	return &client.APIMeter{Schema: 1, FlushedAt: at(t, flushed), Organizations: map[string]client.MeterOrganization{
-		orgA: {Since: at(t, "2026-09-01T00:00:00Z"), Days: []client.MeterBucket{}, Hours: hours},
+		key: {Since: at(t, "2026-09-01T00:00:00Z"), Days: []client.MeterBucket{}, Hours: hours},
 	}}
 }
 
@@ -879,7 +908,7 @@ func meterFor(t *testing.T, flushed string, hours ...client.MeterBucket) *client
 func TestANewReadingTakesItsBaseline(t *testing.T) {
 	s, _ := newStore(t)
 	now := at(t, "2026-10-09T14:00:00Z")
-	meter := meterFor(t, "2026-10-09T13:59:00Z",
+	meter := meterFor(t, orgA, "2026-10-09T13:59:00Z",
 		client.MeterBucket{Start: at(t, "2026-10-08T23:00:00Z"), Usage: []client.MeterUsage{{Model: "claude-sonnet-5-5", Input: 999}}},
 		client.MeterBucket{Start: at(t, "2026-10-09T09:00:00Z"), Usage: []client.MeterUsage{{Model: "claude-sonnet-5-5", Requests: 3, Input: 1200, Output: 800}}},
 		client.MeterBucket{Start: at(t, "2026-10-09T13:00:00Z"), Usage: []client.MeterUsage{{Model: "claude-sonnet-5-5", Input: 50}}},
@@ -901,7 +930,7 @@ func TestANewReadingTakesItsBaseline(t *testing.T) {
 	// moved on: the baseline and the time it was entered stay.
 	later := now.Add(24 * time.Hour)
 	if _, err := s.Apply(Batch{Kind: KindAPICredits, APICredits: []APICreditItem{creditItem(accountA, RevisionText(uint64(now.Unix())), ptr("300"), nil, reading)}},
-		meterFor(t, "2026-10-10T13:59:00Z"), later); err != nil {
+		meterFor(t, orgA, "2026-10-10T13:59:00Z"), later); err != nil {
 		t.Fatal(err)
 	}
 	if again := s.Current().APICredits[accountA].Reading; again != got {
@@ -940,7 +969,7 @@ func TestAReadingTakenNowTakesItsHoursUsage(t *testing.T) {
 	} {
 		s, _ := newStore(t)
 		if _, err := s.Apply(Batch{Kind: KindAPICredits, APICredits: []APICreditItem{creditItem(accountA, "", nil, nil, &ReadingInput{RemainingUSD: "97.00", At: tc.at})}},
-			meterFor(t, tc.saved, hours...), at(t, tc.saved)); err != nil {
+			meterFor(t, orgA, tc.saved, hours...), at(t, tc.saved)); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		got := s.Current().APICredits[accountA].Reading.Baseline
@@ -958,7 +987,7 @@ func TestAnUncoveredBaselineIsRefused(t *testing.T) {
 	s, _ := newStore(t)
 	now := at(t, "2026-10-09T14:00:00Z")
 	// A meter whose clock ran three days ahead keeps no hour of Oct 9.
-	meter := meterFor(t, "2026-10-12T14:00:00Z")
+	meter := meterFor(t, orgA, "2026-10-12T14:00:00Z")
 	_, err := s.Apply(Batch{Kind: KindAPICredits, APICredits: []APICreditItem{
 		creditItem(accountA, "", nil, nil, &ReadingInput{RemainingUSD: "1.00", At: "2026-10-09T13:20:00Z"}),
 	}}, meter, now)
@@ -1003,7 +1032,7 @@ func TestAStoppedMeterTakesAReading(t *testing.T) {
 	s, _ := newStore(t)
 	now := at(t, "2026-10-09T13:00:00Z")
 	stopped := at(t, "2026-10-09T09:00:00Z")
-	meter := meterFor(t, "2026-10-09T09:00:00Z",
+	meter := meterFor(t, orgA, "2026-10-09T09:00:00Z",
 		client.MeterBucket{Start: at(t, "2026-10-09T08:00:00Z"), Usage: []client.MeterUsage{{Model: "claude-sonnet-5-5", Requests: 2, Input: 700}}},
 		client.MeterBucket{Start: at(t, "2026-10-09T09:00:00Z"), Usage: []client.MeterUsage{{Model: "claude-sonnet-5-5", Input: 5}}},
 	)
@@ -1021,7 +1050,7 @@ func TestAStoppedMeterTakesAReading(t *testing.T) {
 	}
 	// A meter that stopped the day before has none of the reading's day.
 	s2, _ := newStore(t)
-	yesterday := meterFor(t, "2026-10-08T20:00:00Z",
+	yesterday := meterFor(t, orgA, "2026-10-08T20:00:00Z",
 		client.MeterBucket{Start: at(t, "2026-10-08T19:00:00Z"), Usage: []client.MeterUsage{{Model: "claude-sonnet-5-5", Input: 9}}})
 	if _, err := s2.Apply(Batch{Kind: KindAPICredits, APICredits: []APICreditItem{creditItem(accountA, "", nil, nil, reading)}}, yesterday, now); err != nil {
 		t.Fatal(err)
@@ -1039,7 +1068,7 @@ func TestAStoppedMeterTakesAReading(t *testing.T) {
 func TestABaselineIsStoredInAFormThisBuildLoads(t *testing.T) {
 	s, _ := newStore(t)
 	now := at(t, "2026-10-09T14:00:00Z")
-	meter := meterFor(t, "2026-10-09T13:59:00Z",
+	meter := meterFor(t, orgA, "2026-10-09T13:59:00Z",
 		client.MeterBucket{Start: at(t, "2026-10-09T09:00:00Z"), Usage: []client.MeterUsage{
 			{Model: "Claude-Sonnet-5-5", Requests: 1, Input: 10},
 			{Model: "claude-haiku-5-5", Prompt: client.MeterPromptOver100K, Requests: 1, Input: 200000},
@@ -1112,30 +1141,31 @@ func TestACommitThisBuildCouldNotLoadIsRefused(t *testing.T) {
 	}
 }
 
-// Close waits for a save already inside Apply, then refuses every later
-// write: no file is written once the cache, and its writer lock, are gone.
-func TestCloseWaitsForASaveAndRefusesLater(t *testing.T) {
-	s, _ := newStore(t)
-	now := at(t, "2026-10-09T14:00:00Z")
+// checkCloseWaits holds a real file replacement open while Close runs.
+func checkCloseWaits(t *testing.T, write *func(string, []byte) error, closeStore func(), save func() error) {
+	t.Helper()
 	entered, release := make(chan struct{}), make(chan struct{})
-	s.write = func(path string, raw []byte) error {
+	*write = func(path string, raw []byte) error {
 		close(entered)
 		<-release
 		return writeFile(path, raw)
 	}
 	saved := make(chan error, 1)
-	go func() {
-		_, err := s.Apply(Batch{Kind: KindRenewals, Renewals: []RenewalItem{{ID: renewalA, Date: ptr("2026-10-29")}}}, nil, now)
-		saved <- err
-	}()
-	<-entered
+	go func() { saved <- save() }()
+	select {
+	case <-entered:
+	case err := <-saved:
+		t.Fatalf("save returned before writing: %v", err)
+	}
 	closed := make(chan struct{})
 	go func() {
-		s.Close()
+		closeStore()
 		close(closed)
 	}()
 	select {
 	case <-closed:
+		close(release)
+		<-saved
 		t.Fatal("Close returned while a save was in flight")
 	case <-time.After(50 * time.Millisecond):
 	}
@@ -1144,6 +1174,17 @@ func TestCloseWaitsForASaveAndRefusesLater(t *testing.T) {
 		t.Fatalf("the save in flight: %v", err)
 	}
 	<-closed
+}
+
+// Close waits for a save already inside Apply, then refuses every later
+// write: no file is written once the cache, and its writer lock, are gone.
+func TestCloseWaitsForASaveAndRefusesLater(t *testing.T) {
+	s, _ := newStore(t)
+	now := at(t, "2026-10-09T14:00:00Z")
+	checkCloseWaits(t, &s.write, s.Close, func() error {
+		_, err := s.Apply(Batch{Kind: KindRenewals, Renewals: []RenewalItem{{ID: renewalA, Date: ptr("2026-10-29")}}}, nil, now)
+		return err
+	})
 	if first := uint64(now.Unix()); Load(s.Path()).Revision != first || s.Current().Revision != first {
 		t.Fatalf("the save in flight was lost: file %+v, memory %+v", Load(s.Path()), s.Current())
 	}
@@ -1168,13 +1209,13 @@ func TestCloseWaitsForASaveAndRefusesLater(t *testing.T) {
 func TestReadingBaselineComesFromTheGivenMeter(t *testing.T) {
 	now := at(t, "2026-10-09T14:00:00Z")
 	reading := &ReadingInput{RemainingUSD: "143.20", At: "2026-10-09T13:20:00Z"}
-	meter := meterFor(t, "2026-10-09T13:59:00Z",
+	meter := meterFor(t, orgA, "2026-10-09T13:59:00Z",
 		client.MeterBucket{Start: at(t, "2026-10-09T02:00:00Z"), Usage: []client.MeterUsage{{Model: "claude-opus-5-5", Requests: 1, Input: 10, CacheRead: 4}}},
 		client.MeterBucket{Start: at(t, "2026-10-09T12:00:00Z"), Usage: []client.MeterUsage{{Model: "claude-sonnet-5-5", Requests: 2, Output: 30}}},
 		client.MeterBucket{Start: at(t, "2026-10-09T13:00:00Z"), Usage: []client.MeterUsage{{Model: "claude-sonnet-5-5", Input: 99}}},
 	)
 	want, _ := meter.Organizations[orgA].UsageInHours(at(t, "2026-10-09T00:00:00Z"), at(t, "2026-10-09T13:00:00Z"), meter.FlushedAt)
-	other := meterFor(t, "2026-10-09T13:59:00Z",
+	other := meterFor(t, orgA, "2026-10-09T13:59:00Z",
 		client.MeterBucket{Start: at(t, "2026-10-09T05:00:00Z"), Usage: []client.MeterUsage{{Model: "claude-haiku-5-5", Requests: 7, Input: 70}}})
 	for name, tc := range map[string]struct {
 		meter *client.APIMeter

@@ -48,7 +48,13 @@ func TestFableConfirmedThenFirstCleanPoll(t *testing.T) {
 		return a.Document().Credentials[0].LastFableReset
 	}
 	for name, alter := range map[string]func(*aggregate.Document){
-		"old":   func(d *aggregate.Document) { d.Credentials[0].LastObservedEpoch = fablePressAt - 1 },
+		"old": func(d *aggregate.Document) {
+			*d = fablePoll(fablePressAt-1, .99)
+			d.GeneratedAtEpoch = fablePressAt + 1
+		},
+		"unreported kinds": func(d *aggregate.Document) {
+			d.Credentials[0].ResetCredits = &aggregate.ResetCredits{AvailableCount: 2}
+		},
 		"stale": func(d *aggregate.Document) { d.Stale = true },
 		"same inventory": func(d *aggregate.Document) {
 			d.Credentials[0].ResetCredits = &aggregate.ResetCredits{Kinds: []aggregate.ResetKind{{Kind: "fable", AvailableCount: 1}}}
@@ -66,9 +72,9 @@ func TestFableConfirmedThenFirstCleanPoll(t *testing.T) {
 			t.Errorf("%s resolved a reset: %+v", name, r)
 		}
 	}
-	r := publish(fablePoll(fablePressAt+5, .08))
+	r := publish(fablePoll(fablePressAt, .08))
 	if r == nil || r.WeeklyBeforePercent != 0 || r.CachedBefore || r.WeeklyAfterPercent == nil || *r.WeeklyAfterPercent != 8 ||
-		r.SessionAfterPercent == nil || *r.SessionAfterPercent != 98 || r.ObservedAtEpoch != fablePressAt+5 {
+		r.SessionAfterPercent == nil || *r.SessionAfterPercent != 98 || r.ObservedAtEpoch != fablePressAt {
 		t.Fatalf("first fresh poll with no grants left: %+v", r)
 	}
 	send()

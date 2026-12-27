@@ -2,6 +2,7 @@ package canon
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/jsontext"
 	"errors"
 	"io"
@@ -122,21 +123,23 @@ var errTrailing = errors.New("canon: data after the top-level JSON value")
 
 // parser decodes one JSON value with literal numbers and records the canon/v1 flags.
 type parser struct {
-	dec  *jsontext.Decoder
-	dup  bool // a duplicate object key was seen
-	bad  bool // invalid UTF-8 or a lone surrogate was replaced by U+FFFD
-	left int  // values that may still be parsed; < 0 means no limit (Options.MaxNodes)
+	ctx     context.Context
+	visited int
+	dec     *jsontext.Decoder
+	dup     bool // a duplicate object key was seen
+	bad     bool // invalid UTF-8 or a lone surrogate was replaced by U+FFFD
+	left    int  // values that may still be parsed; < 0 means no limit (Options.MaxNodes)
 }
 
 // parse decodes exactly one JSON value (surrounding whitespace allowed).
 func parse(b []byte) (*node, parser, error) {
-	return parseBudget(b, -1)
+	return parseBudget(context.Background(), b, -1)
 }
 
 // parseBudget is parse with at most budget values (every object, array, string, number and literal;
 // budget < 0 means no limit). Past it, it fails with ErrBodyBudget. p.left is the budget left.
-func parseBudget(b []byte, budget int) (*node, parser, error) {
-	p := parser{dec: jsontext.NewDecoder(bytes.NewReader(b),
+func parseBudget(ctx context.Context, b []byte, budget int) (*node, parser, error) {
+	p := parser{ctx: ctx, dec: jsontext.NewDecoder(bytes.NewReader(b),
 		jsontext.AllowInvalidUTF8(true), jsontext.AllowDuplicateNames(true)), left: budget}
 	n, err := p.value()
 	if err != nil {
@@ -152,6 +155,13 @@ func parseBudget(b []byte, budget int) (*node, parser, error) {
 }
 
 func (p *parser) value() (*node, error) {
+	// A large numeric array never reaches the string masker's checkpoints.
+	p.visited++
+	if p.visited%1024 == 0 {
+		if err := p.ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if p.left == 0 {
 		return nil, ErrBodyBudget
 	}
@@ -376,12 +386,10 @@ func (e *encoder) value(n *node) {
 		e.buf = append(e.buf, "true"...)
 	case kFalse:
 		e.buf = append(e.buf, "false"...)
-	case kNumber:
+	case kNumber, kRaw:
 		e.buf = append(e.buf, n.s...)
 	case kString:
 		e.buf = appendString(e.buf, e.str(n.s))
-	case kRaw:
-		e.buf = append(e.buf, n.s...)
 	case kArray:
 		e.buf = append(e.buf, '[')
 		for i, el := range n.elems {

@@ -45,9 +45,13 @@ A trusted release tag builds and tests the app, signs and notarizes the app and
 DMG, and uses Sparkle's `generate_appcast` on that final DMG. The signing secret
 is written to a temporary private file and removed on exit. The generator signs
 the archive and feed; `sign_update --verify` verifies the feed. An actual
-SPUUpdater probes a local copy of the signed feed using the packaged app's key
-and confirms an altered feed is rejected. No updater installation is attempted
-by this probe.
+SPUUpdater probes a local copy of the signed feed using the packaged app's key.
+The test server must deliver both the signed feed and an altered copy. For
+the altered copy the probe requires Sparkle's appcast parse error with an
+underlying validation error, as returned by
+[SUAppcastDriver](https://github.com/sparkle-project/Sparkle/blob/2.10.0/Sparkle/SUAppcastDriver.m)
+and [SUSignatureVerifier](https://github.com/sparkle-project/Sparkle/blob/2.10.0/Autoupdate/SUSignatureVerifier.m).
+A network failure fails the check. The probe never installs an update.
 
 The publish job first creates the public release with its DMG, ZIP, signed feed,
 and checksums, then publishes the feed unchanged. It checks release visibility,

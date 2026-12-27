@@ -100,7 +100,7 @@ func decodeGoogle(raw []byte, received time.Time) (e event, keep, rejected bool)
 	// its input is kept as reported, with no input.
 	total, cacheRead, cacheWrite := uint64(d.InputTokens), uint64(d.CacheReadTokens), uint64(d.CacheCreationTokens)
 	e = event{at: completedAt(w.RequestedAt, w.Latency, received), failed: w.Failed, org: w.AuthIndex,
-		input: total - min(total, cacheRead+cacheWrite), output: addSaturating(uint64(d.OutputTokens), uint64(d.ReasoningTokens)),
+		input: total - min(total, cacheRead+cacheWrite), output: uint64(d.OutputTokens) + uint64(d.ReasoningTokens),
 		cacheRead: cacheRead, cacheWrite: cacheWrite}
 	e.model = googleMeterModel(w.Model, w.ResponseModel, w.Provider == googleVertex)
 	// The pricing page's "prompts > 200k tokens", judged on the whole input.

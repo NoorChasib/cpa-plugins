@@ -38,15 +38,13 @@ func WriteDeterministicZip(w io.Writer, files []ArchiveFile) error {
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 
 	zw := zip.NewWriter(w)
-	seen := make(map[string]bool, len(sorted))
-	for _, f := range sorted {
+	for i, f := range sorted {
 		if f.Name == "" || strings.ContainsAny(f.Name, "/\\") {
 			return fmt.Errorf("entry %q must be a bare root filename", f.Name)
 		}
-		if seen[f.Name] {
+		if i > 0 && sorted[i-1].Name == f.Name {
 			return fmt.Errorf("duplicate entry %q", f.Name)
 		}
-		seen[f.Name] = true
 		header := &zip.FileHeader{
 			Name:     f.Name,
 			Method:   zip.Deflate,
@@ -151,10 +149,8 @@ type Platform struct {
 // String renders the canonical goos_goarch form.
 func (p Platform) String() string { return p.GOOS + "_" + p.GOARCH }
 
-// ReleasePlatforms is the exact v0.1.0 release matrix. Linux uses matching-
-// architecture runners and manylinux2014 containers; macOS and Windows use
-// matching native runners. CGO c-shared builds are not cross-compiled, so
-// windows/arm64 and freebsd are intentionally absent.
+// ReleasePlatforms is the historical five-target native build matrix.
+// The active publisher selects Linux amd64 separately.
 var ReleasePlatforms = []Platform{
 	{GOOS: "linux", GOARCH: "amd64"},
 	{GOOS: "linux", GOARCH: "arm64"},
@@ -325,7 +321,7 @@ func verifyReleaseDir(dir, id, version string, required []Platform, requireSidec
 			if !ok {
 				return nil, fmt.Errorf("%s has no entry for bare filename %q", source, name)
 			}
-			if err := requireCanonicalChecksums(sidecarRaw, map[string]string{name: want}, source); err != nil {
+			if err := requireCanonicalChecksums(sidecarRaw, sidecar, source); err != nil {
 				return nil, err
 			}
 			if want != sum {

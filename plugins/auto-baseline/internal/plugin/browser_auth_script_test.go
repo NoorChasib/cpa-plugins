@@ -75,6 +75,7 @@ const results = cases.map((c) => {
 	return {
 		name: c.name,
 		key: key,
+		path: auth.managementPath("/status/html"),
 		authorization: Object.prototype.hasOwnProperty.call(headers, "Authorization") ? headers.Authorization : null,
 		extra: headers["X-Extra"],
 		storage: Object.fromEntries(store),
@@ -90,10 +91,12 @@ type browserAuthCase struct {
 	UserAgent string            `json:"userAgent"`
 	Storage   map[string]string `json:"storage"`
 	want      string
+	prefix    string
 }
 
 type browserAuthResult struct {
 	Name          string            `json:"name"`
+	Path          string            `json:"path"`
 	Key           *string           `json:"key"`
 	Authorization *string           `json:"authorization"`
 	Extra         string            `json:"extra"`
@@ -164,12 +167,22 @@ func TestBrowserAuthScriptRecoversConsoleSessions(t *testing.T) {
 		cases[i].Pathname = pathname
 	}
 
+	for _, prefix := range []string{"", "/proxy/subpath"} {
+		for _, path := range []string{pathname, mgmtPrefix + managementStatusPagePath} {
+			for _, slash := range []string{"", "/"} {
+				cases = append(cases, browserAuthCase{Name: prefix + path + slash, Host: consoleTestHost, Pathname: prefix + path + slash, UserAgent: consoleTestUserAgent, prefix: prefix})
+			}
+		}
+	}
 	results := runBrowserAuthScript(t, node, "autoBaselineAuth", cases)
 	if len(results) != len(cases) {
 		t.Fatalf("got %d results for %d cases", len(results), len(cases))
 	}
 	for i, tc := range cases {
 		got := results[i]
+		if want := tc.prefix + "/v0/management/plugins/auto-baseline/status/html"; got.Path != want {
+			t.Errorf("%s: managementPath = %q, want %q", tc.Name, got.Path, want)
+		}
 		if got.Name != tc.Name {
 			t.Fatalf("result %d is %q, want %q", i, got.Name, tc.Name)
 		}
@@ -240,4 +253,26 @@ func describeJSString(value *string) string {
 		return "null"
 	}
 	return `"` + *value + `"`
+}
+
+func TestBrowserManagementActions(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not on PATH")
+	}
+	pages := renderedBrowserAuthPages(t)
+	if !strings.Contains(pages[mgmtPrefix+managementStatusPagePath], managementActionsScript) || !strings.Contains(pages["/v0/resource/plugins/auto-baseline/status"], resourceBootstrapScript) {
+		t.Fatal("page does not contain shipped script")
+	}
+	for _, scenario := range []string{"resource", "promote"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, node, "testdata/browser-actions.cjs", scenario)
+			cmd.Stdin = bytes.NewReader(mustMarshal(t, map[string]string{"resource": resourceBootstrapScript, "actions": managementActionsScript}))
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, output)
+			}
+		})
+	}
 }

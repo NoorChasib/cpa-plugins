@@ -191,6 +191,9 @@ func (s *splitter) split(in Input, response bool) (*Split, error) {
 	}
 	media := strings.HasPrefix(in.Format, FormatMediaPrefix) && len(in.Format) > len(FormatMediaPrefix)
 	n, p, err := s.parse(body)
+	if cerr := s.ctx.Err(); cerr != nil {
+		return nil, cerr
+	}
 	if errors.Is(err, ErrBodyBudget) {
 		return nil, err
 	}
@@ -212,7 +215,6 @@ func (s *splitter) split(in Input, response bool) (*Split, error) {
 	}
 	if err != nil {
 		if media && response { // speech audio and other raw media bodies: one attachment
-			s.startUnit()
 			s.frameOnly(&s.items, s.attach(body, in.ContentType, "raw"))
 			return s.finish(sp)
 		}
@@ -227,7 +229,6 @@ func (s *splitter) split(in Input, response bool) (*Split, error) {
 		return s.finish(sp)
 	case !n.isObject() || !knownJSONFormat(in.Format):
 		sp.Format = FormatOpaque
-		s.startUnit()
 		s.skeletonPiece(n)
 		return s.finish(sp)
 	}
@@ -279,10 +280,16 @@ func isGzip(b []byte) bool { return len(b) >= 2 && b[0] == 0x1f && b[1] == 0x8b 
 
 // opaqueRaw stores an unparsable body as one text piece when it is valid UTF-8, else as one attachment.
 func (s *splitter) opaqueRaw(body []byte, contentType string) {
-	s.startUnit()
 	if utf8.Valid(body) {
 		text := string(body)
 		s.finishBlock(&s.items, typeNode("text"), &text, nil, nil)
+		return
+	}
+	if strings.HasPrefix(normMediaType(contentType), "multipart/") {
+		// Broken forms can mix text fields with arbitrary binary bytes.
+		// Mask the valid runs even though the overall MIME type is binary.
+		mime := s.mediaType(contentType, body)
+		s.frameOnly(&s.items, s.storeAttachment(s.maskRuns(body), mime, "raw", true))
 		return
 	}
 	s.frameOnly(&s.items, s.attach(body, contentType, "raw"))
@@ -298,7 +305,7 @@ func multipartBoundary(contentType string) (string, bool) {
 
 type formPart struct {
 	name, filename, contentType string
-	hasFilename, file           bool
+	hasFilename                 bool
 	data                        []byte
 }
 
@@ -308,8 +315,16 @@ func readMultipart(body []byte, boundary string) ([]formPart, error) {
 	var parts []formPart
 	for {
 		p, err := r.NextPart()
-		if errors.Is(err, io.EOF) {
-			return parts, nil
+		if err == io.EOF {
+			// NextPart also returns a bare EOF for a truncated header after
+			// an opening delimiter. Only a closing delimiter ends the form.
+			end := []byte("--" + boundary + "--")
+			for line := range bytes.Lines(body) {
+				if bytes.Equal(bytes.TrimRight(line, " \t\r\n"), end) {
+					return parts, nil
+				}
+			}
+			return nil, io.ErrUnexpectedEOF
 		}
 		if err != nil {
 			return nil, err
@@ -322,7 +337,6 @@ func readMultipart(body []byte, boundary string) ([]formPart, error) {
 		if _, params, err := mime.ParseMediaType(p.Header.Get("Content-Disposition")); err == nil {
 			fp.filename, fp.hasFilename = params["filename"]
 		}
-		fp.file = fp.hasFilename || fp.contentType != ""
 		parts = append(parts, fp)
 	}
 }
@@ -333,14 +347,13 @@ func (s *splitter) multipart(parts []formPart) {
 	fields := objNode()
 	for _, p := range parts {
 		name := s.validString(p.name)
-		if !p.file {
+		if !p.hasFilename && p.contentType == "" {
 			if fields.has(name) {
 				s.flag(wire.FlagDupKeys)
 			}
 			fields.set(name, strNode(s.validString(string(p.data))))
 			continue
 		}
-		s.startUnit()
 		f := objNode()
 		f.set("data", s.attach(p.data, p.contentType, "raw"))
 		if p.hasFilename {
@@ -350,7 +363,6 @@ func (s *splitter) multipart(parts []formPart) {
 		f.set("type", strNode("file"))
 		s.frameOnly(&s.items, f)
 	}
-	s.startUnit()
 	s.skeletonPiece(fields)
 }
 

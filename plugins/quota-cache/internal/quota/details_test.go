@@ -2,7 +2,6 @@ package quota
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/internal/protocol"
 	"strings"
@@ -32,7 +31,7 @@ func TestClaudeExtendedWindowsAndOptionalValues(t *testing.T) {
 	if b.Enabled == nil || *b.Enabled || b.Used != "0" || b.Limit != "0" || b.UsedPercent != nil {
 		t.Fatalf("balance=%+v", b)
 	}
-	raw, _ := json.Marshal(q)
+	raw := mustJSON(t, q)
 	if strings.Contains(string(raw), "synthetic-secret") {
 		t.Fatal("unselected credential field persisted")
 	}
@@ -73,7 +72,7 @@ func TestExtendedMetadataIsBoundedAndMalformedOptionalValuesAreOmitted(t *testin
 	if !o.Quota.Truncated || len(o.Quota.Windows) > maxDetails || len(o.Quota.Limits) > maxDetails || o.Quota.Plan != "" || len(o.Quota.Balances) != 0 {
 		t.Fatal("bounds or optional field validation failed")
 	}
-	raw, _ := json.Marshal(o.Quota)
+	raw := mustJSON(t, o.Quota)
 	if strings.Contains(string(raw), "bad") || strings.Contains(string(raw), "NaN") {
 		t.Fatal("malformed metadata retained")
 	}

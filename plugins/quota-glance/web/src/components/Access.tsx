@@ -67,7 +67,7 @@ function consoleText(state: AccessState, latch: ConsoleLatch | null): string {
     return "None found in this browser. Sign in to the CPA console on this address with Remember password ticked to use it here."
   }
   if (latch === null) {
-    return state.reading === "token" ? "Found. Used only when no dashboard password is saved." : "In use."
+    return state.reading === "token" ? "Found. Used if the dashboard password is missing or refused." : "In use."
   }
   switch (latch.reason) {
     case "refused":
@@ -159,7 +159,7 @@ function AccessDialog({
           </>
         ) : state.tokenRefused ? (
           <>
-            <Text>Saved, but the plugin refused it. Enter the current dashboard password.</Text>
+            <Text>The plugin refused the password. Enter the current dashboard password.</Text>
             <Actions>
               <button type="button" className="qg-btn qg-btn-go" onClick={enterPassword}>
                 Enter password
@@ -171,7 +171,11 @@ function AccessDialog({
           </>
         ) : (
           <>
-            <Text>Saved in this browser. Used to read this page and to use banked resets.</Text>
+            <Text>
+              {state.tokenTemporary
+                ? "This browser could not save the password. It works on this page until you reload."
+                : "Saved in this browser. Used to read this page and to use banked resets."}
+            </Text>
             <Actions>
               <button type="button" className="qg-btn" onClick={signOut}>
                 Sign out

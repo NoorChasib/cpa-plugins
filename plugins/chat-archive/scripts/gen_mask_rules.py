@@ -117,7 +117,6 @@ def kept_allowlist(a, where):
 
 class Emitter:
     def __init__(self):
-        self.lines = []
         self.stopword_vars = []  # (name, words)
 
     def allow(self, a, owner):
@@ -149,7 +148,7 @@ def generate(data):
     globals_.extend(doc.get("allowlists", []))
 
     em = Emitter()
-    out = em.lines
+    out = []
     dropped_rules = []
     dropped_allow = []
 

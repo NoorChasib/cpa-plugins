@@ -154,6 +154,10 @@ def request(base, path, key=MANAGEMENT_KEY, body=None):
             return response.status, response.read()
     except HTTPError as error:
         with error:
+            # Readiness loops retry transport failures. A rejected fixture
+            # key is terminal, while negative auth tests inspect the response.
+            if error.code in (401, 403) and key == MANAGEMENT_KEY and path.startswith("/v0/management/"):
+                raise RuntimeError(f"management request refused with HTTP {error.code}") from None
             return error.code, error.read()
 
 

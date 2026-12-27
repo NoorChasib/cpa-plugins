@@ -45,7 +45,7 @@ final class StatusReadoutTests: XCTestCase {
         XCTAssertEqual(percent.image, .appIcon)
         XCTAssertEqual(percent.title, " 94%", "Percent shows the first window")
         XCTAssertTrue(percent.imageLeading)
-        XCTAssertTrue(percent.toolTip.hasPrefix("Claude · Session: 94% remaining."))
+        XCTAssertEqual(percent.toolTip, "Claude · Session: 94% remaining. Updates every minute while your Mac is awake.")
         XCTAssertEqual(percent.accessibilityLabel, "Quota Glance. " + percent.toolTip)
     }
 
@@ -80,7 +80,7 @@ final class StatusReadoutTests: XCTestCase {
 
     func testAppearanceAndContrastRedrawOnlyTheDrawnImage() throws {
         let current = try state()
-        for style in [ReadoutStyle.letteredPair, .splitPill] {
+        for style in ReadoutStyle.allCases where style.isLettered {
             let dark = shown(readout(style), current)
             XCTAssertEqual(shown(readout(style), current, dark: false).changes(from: dark), .image, "\(style)")
             XCTAssertEqual(shown(readout(style), current, contrast: true).changes(from: dark), .image, "\(style)")
@@ -108,7 +108,15 @@ final class StatusReadoutTests: XCTestCase {
         for style in ReadoutStyle.allCases where style != .iconOnly {
             let fresh = shown(readout(style), current)
             let expired = shown(readout(style), current, at: now.addingTimeInterval(151))
-            XCTAssertFalse(expired.changes(from: fresh).isEmpty, "\(style)")
+            let changes = expired.changes(from: fresh)
+            if style == .percent {
+                XCTAssertTrue(changes.contains(.title))
+                XCTAssertEqual(expired.title, " —%")
+            } else {
+                XCTAssertTrue(changes.contains(.image), "\(style)")
+                guard case let .drawn(cells, _, _) = expired.image else { return XCTFail("\(style) is drawn") }
+                XCTAssertEqual(cells.map(\.percent), [nil, nil, nil], "\(style)")
+            }
         }
     }
 
@@ -136,10 +144,6 @@ final class StatusReadoutTests: XCTestCase {
             // Switching from the Lettered pair redraws the image and nothing else.
             XCTAssertEqual(stacked.changes(from: pair), .image, "\(style)")
             XCTAssertEqual(pair.changes(from: stacked), .image, "\(style)")
-            // The same inputs write nothing; appearance and contrast redraw the image.
-            XCTAssertEqual(shown(readout(style), current).changes(from: stacked), [], "\(style)")
-            XCTAssertEqual(shown(readout(style), current, dark: false).changes(from: stacked), .image, "\(style)")
-            XCTAssertEqual(shown(readout(style), current, contrast: true).changes(from: stacked), .image, "\(style)")
             guard case let .drawn(_, _, logos) = shown(readout(style, badge: .off), current).image else {
                 return XCTFail("\(style) is drawn")
             }

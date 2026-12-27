@@ -23,6 +23,8 @@ package plugin
 //
 // The recovered key is only ever sent to same-origin CPA management routes;
 // nothing is persisted or exported anywhere else.
+// A current console record supersedes a legacy entry, including on logout,
+// opt-out or an unreadable record.
 const browserAuthScript = `
 (function (global) {
 	"use strict";
@@ -76,10 +78,17 @@ const browserAuthScript = `
 
 	function managementKey() {
 		try {
-			var persisted = parseLoose(deobfuscate(global.localStorage.getItem("cli-proxy-auth")));
-			if (persisted && typeof persisted === "object" && persisted.state &&
-				typeof persisted.state.managementKey === "string" && persisted.state.managementKey !== "") {
-				return persisted.state.managementKey;
+			if (global.localStorage.getItem("isLoggedIn") === "false") {
+				return null;
+			}
+			var current = global.localStorage.getItem("cli-proxy-auth");
+			if (current !== null) {
+				var persisted = parseLoose(deobfuscate(current));
+				var state = persisted && persisted.state;
+				if (!state || state.rememberPassword !== true || state.isAuthenticated === false) {
+					return null;
+				}
+				return typeof state.managementKey === "string" && state.managementKey !== "" ? state.managementKey : null;
 			}
 			var legacy = parseLoose(deobfuscate(global.localStorage.getItem("managementKey")));
 			if (typeof legacy === "string" && legacy !== "") {

@@ -1,7 +1,6 @@
 package capture
 
-// K10 harness pins for design revisions 3 and 4 (R4b's units): how plugin 0.1.5's stop accounts for
-// a stream it cuts. Each pins current behaviour that the 0.1.6 design changes.
+// Stream accounting during drain and sequencer exit.
 
 import (
 	"testing"
@@ -101,10 +100,8 @@ func TestStopDrainCountsQueuedChunksEach(t *testing.T) {
 	}
 }
 
-// TestStopDrainLeavesPendingCompletionUncounted: a completion the stream goroutine holds because
-// its stream items are not all processed (seqState.pend) is neither written nor counted when the
-// drain bound has passed: finishStreams returns before settling it, and the goroutine's exit path
-// counts one stopped per open accumulator, never the held completions.
+// After the drain deadline finishStreams leaves held completions untouched.
+// The sequencer's deferred exit counts each one and releases its charge.
 func TestStopDrainLeavesPendingCompletionUncounted(t *testing.T) {
 	r := newRig(t, rigOpts{})
 	rid := "drain-pend"

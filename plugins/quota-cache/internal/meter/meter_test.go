@@ -139,7 +139,7 @@ func authID(m *Meter, id string) (client.MeterAuthID, bool) {
 func testMeter(t *testing.T, linked []string, now time.Time) (*Meter, *fakeLog) {
 	t.Helper()
 	log := &fakeLog{}
-	m := newMeter(filepath.Join(t.TempDir(), "snapshot.meter.json"), log)
+	m := newMeterFor(Claude, filepath.Join(t.TempDir(), "snapshot.meter.json"), log)
 	m.restore(linked, now)
 	return m, log
 }
@@ -183,10 +183,7 @@ func checkEntries(t *testing.T, m *Meter) {
 // the expected event, and every key the meter reads is in the bytes, so a
 // field renamed upstream fails here rather than silently counting nothing.
 func TestGoldenRecordDecodesAndNamesEveryFieldRead(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("testdata", "usage-record-v8.0.22.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := fixture(t, "usage-record-v8.0.22.json")
 	for _, key := range []string{"Provider", "AuthIndex", "AuthType", "AuthID", "Model", "ResponseModel", "SessionID", "RequestedAt", "Latency", "Failed",
 		"Failure", "StatusCode", "Body", "Detail", "InputTokens", "OutputTokens", "CacheReadTokens", "CacheCreationTokens", "ResponseHeaders", "Anthropic-Organization-Id"} {
 		if !strings.Contains(string(raw), `"`+key+`":`) {
@@ -240,7 +237,7 @@ func TestCanariesNeverLeaveTheRecord(t *testing.T) {
 }
 
 // Only Claude API-key records are counted. An OAuth record, Claude's
-// subscription traffic, is dropped before its headers are read, so the
+// subscription traffic, is dropped before attribution, so the
 // claude.ai organization they carry is never counted, listed or learned.
 func TestOnlyClaudeAPIKeyRecordsAreCounted(t *testing.T) {
 	m, _ := testMeter(t, []string{orgA}, base)
@@ -333,6 +330,7 @@ func TestCompletionTimeIsClampedAndABadTimestampIsNotRejected(t *testing.T) {
 		{"a little ahead of the clock", received.Add(4 * time.Minute).Format(time.RFC3339), 0, received},
 		{"too far ahead", received.Add(6 * time.Minute).Format(time.RFC3339), 0, received},
 		{"a day old", received.Add(-23 * time.Hour).Format(time.RFC3339), 0, received.Add(-23 * time.Hour)},
+		{"oldest start plus over a day", received.Add(-24 * time.Hour).Format(time.RFC3339), int64(24*time.Hour + time.Nanosecond), received},
 		{"too old", received.Add(-25 * time.Hour).Format(time.RFC3339), 0, received},
 		{"negative latency", base.Format(time.RFC3339Nano), -1, received},
 		{"text", "x", 0, received},
@@ -405,7 +403,7 @@ func TestOfferNeverBlocksAndDropsAreWarnedSparingly(t *testing.T) {
 	// warned about when they happened. The next warning needs a drop in
 	// this run, and then names the whole count.
 	restarted := &fakeLog{}
-	again := newMeter(m.path, restarted)
+	again := newMeterFor(Claude, m.path, restarted)
 	again.restore([]string{orgA}, base.Add(time.Hour))
 	again.flushIfDue(base.Add(time.Hour + time.Minute))
 	if warned := dropWarnings(restarted); len(warned) != 0 || again.dropped.Load() != 2 {
@@ -712,7 +710,7 @@ func TestAuthIDsLearnCapAndAge(t *testing.T) {
 
 	// Saved and restored whole.
 	m.flushIfDue(base.Add(time.Minute))
-	again := newMeter(m.path, &fakeLog{})
+	again := newMeterFor(Claude, m.path, &fakeLog{})
 	again.restore([]string{orgA}, base.Add(time.Hour))
 	if !reflect.DeepEqual(again.data.AuthIDs, m.data.AuthIDs) {
 		t.Fatalf("restored %v\nwant %v", again.data.AuthIDs, m.data.AuthIDs)
@@ -754,7 +752,7 @@ func TestAuthIDsLearnCapAndAge(t *testing.T) {
 	if err := os.WriteFile(m.path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	again = newMeter(m.path, &fakeLog{})
+	again = newMeterFor(Claude, m.path, &fakeLog{})
 	again.restore([]string{orgA}, base.Add(time.Hour))
 	if _, kept := again.data.AuthIDs[id(0xffd)]; kept || len(again.data.AuthIDs) != client.MaxMeterAuthIDs || !reflect.DeepEqual(again.data.AuthIDs, m.data.AuthIDs) {
 		t.Fatalf("restored %d auth IDs over the cap", len(again.data.AuthIDs))
@@ -901,7 +899,7 @@ func TestAuthIDOutcomes(t *testing.T) {
 			t.Fatalf("the file carries %q", text)
 		}
 	}
-	again := newMeter(m.path, &fakeLog{})
+	again := newMeterFor(Claude, m.path, &fakeLog{})
 	again.restore([]string{orgA}, base.Add(time.Hour))
 	if got, want := again.data.AuthIDs[keyA], m.data.AuthIDs[keyA]; !reflect.DeepEqual(got, want) {
 		t.Fatalf("restored %+v, want %+v", got, want)
@@ -1053,15 +1051,16 @@ func TestGapsAreCappedBriefOnesFirst(t *testing.T) {
 	// Through the meter: nine restores leave eight gaps.
 	path := filepath.Join(t.TempDir(), "snapshot.meter.json")
 	log := &fakeLog{}
-	for i := 0; i <= client.MaxMeterGaps; i++ {
+	for i := 0; i < 10; i++ {
 		at := base.Add(time.Duration(i) * time.Hour)
-		m := newMeter(path, log)
+		m := newMeterFor(Claude, path, log)
 		m.restore([]string{orgA}, at)
 		go m.work()
 		m.Stop(client.MeterStopDisabled, at.Add(time.Second))
 	}
-	if meter := load(t, path); len(meter.Gaps) != client.MaxMeterGaps || meter.Restarts != client.MaxMeterGaps {
-		t.Fatalf("gaps=%d restarts=%d", len(meter.Gaps), meter.Restarts)
+	if meter := load(t, path); len(meter.Gaps) != 8 || meter.Restarts != 9 ||
+		!meter.Gaps[0].From.Equal(base.Add(time.Second)) || !meter.Gaps[0].To.Equal(base.Add(2*time.Hour)) {
+		t.Fatalf("gaps=%+v restarts=%d", meter.Gaps, meter.Restarts)
 	}
 }
 
@@ -1109,15 +1108,22 @@ func TestDormantOrganizationsAreEvictedPastTheCap(t *testing.T) {
 		}
 		return out
 	}
-	// Sixteen linked, then sixteen others: the first sixteen go dormant.
-	m.SetLinked(ids(0, 16), base)
-	m.SetLinked(ids(16, 32), base.Add(time.Minute))
+	// Slide a sixteen-item list, giving each dormant ID a distinct age.
+	for i := 0; i <= 16; i++ {
+		m.SetLinked(ids(i, i+16), base.Add(time.Duration(i+15)*time.Minute))
+	}
 	if len(m.data.Organizations) != client.MaxMeterOrganizations {
 		t.Fatalf("%d organizations", len(m.data.Organizations))
 	}
 	// Then sixteen more, each later than the last: the oldest dormant go.
 	for i := 32; i < 48; i++ {
-		m.SetLinked(append(ids(16, 32), ids(32, i+1)...), base.Add(time.Duration(i)*time.Minute))
+		m.SetLinked(ids(i-15, i+1), base.Add(time.Duration(i)*time.Minute))
+		if _, kept := m.data.Organizations[ids(i-32, i-31)[0]]; kept {
+			t.Fatal("oldest dormant organization survived eviction", i)
+		}
+		if _, kept := m.data.Organizations[ids(i-31, i-30)[0]]; !kept {
+			t.Fatal("next oldest was evicted too soon", i)
+		}
 	}
 	if len(m.data.Organizations) != client.MaxMeterOrganizations {
 		t.Fatalf("%d organizations", len(m.data.Organizations))
@@ -1162,7 +1168,7 @@ func TestEveryStopBecomesAGapAtRestore(t *testing.T) {
 	m, _ := testMeter(t, []string{orgA}, base)
 	feed(m, apiKeyRecord(orgA, base).bytes(), base)
 	m.flushIfDue(base.Add(time.Minute))
-	again := newMeter(m.path, &fakeLog{})
+	again := newMeterFor(Claude, m.path, &fakeLog{})
 	again.restore([]string{orgA}, base.Add(10*time.Minute))
 	if gaps := again.data.Gaps; len(gaps) != 1 || !gaps[0].From.Equal(base.Add(time.Minute)) || !gaps[0].To.Equal(base.Add(10*time.Minute)) || gaps[0].Reason != client.MeterGapUncleanStop {
 		t.Fatalf("gaps=%+v", gaps)
@@ -1179,7 +1185,7 @@ func TestOrganizationsAddedAfterTheFirstKeepTheirTrafficSinceIt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "snapshot.meter.json")
 	old := Open(path, []string{orgA, orgB}, base, &fakeLog{})
 	old.Stop(client.MeterStopQuiesce, base.Add(time.Minute))
-	m := newMeter(path, &fakeLog{})
+	m := newMeterFor(Claude, path, &fakeLog{})
 	m.restore([]string{orgA}, base.Add(time.Hour))
 	if b := org(t, m, orgB); b.UnlinkedAt == nil || !b.UnlinkedAt.Equal(base.Add(time.Hour)) {
 		t.Fatalf("orgB after the first add %+v", b)
@@ -1234,7 +1240,7 @@ func TestSavesWhenDirtyAndAsAHeartbeat(t *testing.T) {
 func TestAnUnwritableMeterWarnsOncePerTenMinutes(t *testing.T) {
 	log := &fakeLog{}
 	dir := t.TempDir()
-	m := newMeter(filepath.Join(dir, "gone", "snapshot.meter.json"), log)
+	m := newMeterFor(Claude, filepath.Join(dir, "gone", "snapshot.meter.json"), log)
 	m.restore([]string{orgA}, base)
 	for _, at := range []time.Duration{time.Minute, 2 * time.Minute, 11 * time.Minute, 12 * time.Minute} {
 		m.flushIfDue(base.Add(at))
@@ -1257,18 +1263,14 @@ func TestAnUnwritableMeterWarnsOncePerTenMinutes(t *testing.T) {
 
 func TestAnUnreadableFileStartsFreshWithOneWarning(t *testing.T) {
 	for name, content := range map[string]string{
-		"garbage":   "not json",
-		"schema 2":  `{"schema":2,"organizations":{}}`,
-		"oversize":  `{"schema":1,"organizations":{}}` + strings.Repeat(" ", client.MaxMeterBytes),
-		"directory": "",
+		"garbage":  "not json",
+		"schema 2": `{"schema":2,"organizations":{}}`,
+		"oversize": `{"schema":1,"organizations":{}}` + strings.Repeat(" ", client.MaxMeterBytes),
+		"symlink":  "",
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "snapshot.meter.json")
 			if content == "" {
-				if err := os.Mkdir(path, 0700); err != nil {
-					t.Fatal(err)
-				}
-				path = filepath.Join(t.TempDir(), "snapshot.meter.json")
 				if err := os.Symlink(filepath.Join(t.TempDir(), "elsewhere.json"), path); err != nil {
 					t.Fatal(err)
 				}
@@ -1377,8 +1379,6 @@ func TestAWorkerPanicStopsTheMeterAndIsLoggedOnce(t *testing.T) {
 	}
 }
 
-// Writing the meter marks nothing but the meter: the snapshot beside it is
-// untouched, and counters not yet saved survive a restore from the file.
 func TestRestoreCarriesCountersOn(t *testing.T) {
 	m, _ := testMeter(t, []string{orgA}, base)
 	for i := 0; i < 3; i++ {
@@ -1386,10 +1386,63 @@ func TestRestoreCarriesCountersOn(t *testing.T) {
 	}
 	m.Offer([]byte("junk"), base)
 	m.flushIfDue(base.Add(time.Minute))
-	again := newMeter(m.path, &fakeLog{})
+	again := newMeterFor(Claude, m.path, &fakeLog{})
 	again.restore([]string{orgA}, base.Add(time.Hour))
 	if again.received.Load() != 4 || again.rejected.Load() != 1 || again.lastRejectedAt.Load() != base.Unix() || again.data.Counted != 3 || again.entries != 2 {
 		t.Fatalf("restored received=%d rejected=%d counted=%d entries=%d", again.received.Load(), again.rejected.Load(), again.data.Counted, again.entries)
 	}
 	checkEntries(t, again)
+}
+
+func TestActiveForeignAuthDoesNotExpire(t *testing.T) {
+	m, _ := testMeter(t, []string{orgA}, base)
+	for _, at := range []time.Time{base, base.Add(39 * 24 * time.Hour), base.Add(40*24*time.Hour + time.Second)} {
+		record := apiKeyRecord("", at)
+		record.Failed = at.After(base.Add(40 * 24 * time.Hour))
+		feed(m, record.bytes(), at)
+	}
+	if m.data.Foreign != 3 || m.data.Unattributed != 0 || m.data.LastUnattributedAt != nil {
+		t.Fatalf("foreign=%d unattributed=%d", m.data.Foreign, m.data.Unattributed)
+	}
+}
+
+func TestExtremeClaudeCountsCannotWrapToZero(t *testing.T) {
+	w := apiKeyRecord("", base)
+	w.Model = "claude-haiku-5-5"
+	w.Detail.InputTokens, w.Detail.CacheReadTokens, w.Detail.CacheCreationTokens = math.MaxInt64, math.MaxInt64, 2
+	if e, keep, rejected := decode(w.bytes(), base); !keep || rejected || e.prompt != client.MeterPromptOver100K {
+		t.Errorf("wrapped prompt class: %q", e.prompt)
+	}
+	w.Failed = true
+	w.Detail.OutputTokens, w.Detail.CacheReadTokens, w.Detail.CacheCreationTokens = math.MaxInt64, 2, 0
+	m, _ := testMeter(t, []string{orgA}, base)
+	feed(m, w.bytes(), base)
+	if m.data.Unattributed != 1 || m.data.LastUnattributedAt == nil || !m.data.LastUnattributedAt.Equal(base) {
+		t.Error("failed token-bearing request lost its warning time")
+	}
+}
+
+func checkMeterLog(t *testing.T, log *fakeLog, want ...logLine) {
+	t.Helper()
+	if got := log.logged(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected meter log: %+v, want %+v", got, want)
+	}
+}
+
+func TestMeterCannotReplaceDirectory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snapshot.meter.json")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	log := &fakeLog{}
+	m := Open(path, []string{orgA}, base, log)
+	m.Offer(apiKeyRecord(orgA, base).bytes(), base)
+	m.Stop(client.MeterStopShutdown, base.Add(time.Minute))
+	checkMeterLog(t, log,
+		logLine{"warn", "quota-cache could not read its API meter file and starts counting again", nil},
+		logLine{"info", "quota-cache API meter counting Claude API-key traffic", map[string]any{"organizations": 1}},
+		logLine{"warn", "quota-cache cannot save its API meter; Claude API credit estimates may lose recent spend", nil})
+	if st, err := os.Lstat(path); err != nil || !st.IsDir() {
+		t.Fatal("destination directory replaced", err)
+	}
 }

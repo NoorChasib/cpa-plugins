@@ -8,7 +8,7 @@ Keep CPA-reported token usage in SQLite and view statistics from the CPA sidebar
 2. Add the store source below to the existing `plugins.store-sources` list, then install the plugin from CPA's Plugin Store.
 3. Merge the configuration below into your existing configuration, enable the plugin, and follow CPA's restart prompt. Do not create a second `plugins:` mapping.
 
-This source lists all five plugins from this repository, including the optional quota-cache preview. If this plugin is already installed from an old source, follow the [migration guide](../../docs/migration.md) before switching; CPA v7.2.155 will otherwise reject the source change.
+The combined catalog lists all plugins in this repository. If this plugin is already installed from an old source, follow the [migration guide](../../docs/migration.md) before switching. CPA v7.2.155 will otherwise reject the source change.
 
 ```yaml
 plugins:
@@ -22,7 +22,7 @@ plugins:
 
 ## First use and data
 
-The published v0.1.1 targets **Linux amd64**, ABI 1 / RPC schema 6; its documented CPA target is v7.2.155. Check the [compatibility reference](REFERENCE.md#compatibility-and-verification) before using another host/platform.
+Token Usage targets **Linux amd64**, ABI 1 and RPC schema 6. To read a remembered session saved by Management Center v1.27.0 or later, use **Token Usage 0.1.4 or later**. See the [compatibility reference](REFERENCE.md#compatibility-and-verification) for the tested CPA and console versions.
 
 Sign into CPA with **Remember password** enabled, then click **Token Usage** in the sidebar. The page uses the compatible remembered session on the same origin. It shows the last 24 hours by default; choose another interval or provider/model filter as needed.
 

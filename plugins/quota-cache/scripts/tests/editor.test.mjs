@@ -98,6 +98,8 @@ describe('unescapeHost: CPA escapes management strings below schema 6', () => {
     assert.equal(status.entries['claude:a&amp;b'], '&')
     assert.equal(Object.getPrototypeOf(status), Object.prototype)
     assert.equal(status.polluted, undefined)
+    assert.ok(Object.hasOwn(status, '__proto__'))
+    assert.equal(status.__proto__.polluted, '&')
     page.decodeStatus({strings_escaped: false})
   })
 })
@@ -193,10 +195,11 @@ describe('Console readings: the window and the refill', () => {
     assert.deepEqual([reading.atError, reading.amount.error, reading.changed], [null, null, true])
     assert.equal(reading.desired.remainingUsd, '143.20')
     assert.equal(reading.desired.at, L.rfc3339(Math.floor(at / 60) * 60))
-    const old = L.readingField(settings(), {kind: 'set', amount: '1', at: L.localInputValue(NOW - L.READING_MAX_AGE - 120)}, context)
-    assert.equal(old.atError, L.READING_TIME_MESSAGE)
-    const ahead = L.readingField(settings(), {kind: 'set', amount: '1', at: L.localInputValue(NOW + L.READING_MAX_AHEAD + 120)}, context)
-    assert.equal(ahead.atError, L.READING_TIME_MESSAGE)
+    for (const [offset, error] of [[-48 * 3600, null], [-48 * 3600 - 1, L.READING_TIME_MESSAGE],
+      [5 * 60, null], [5 * 60 + 1, L.READING_TIME_MESSAGE]]) {
+      const result = L.readingField(settings(), {kind: 'set', amount: '1', at: L.localInputValue(NOW + offset)}, context)
+      assert.equal(result.atError, error, String(offset))
+    }
     const edge = L.readingField(settings(), {kind: 'set', amount: '1', at: L.localInputValue(NOW + 240)}, context)
     assert.equal(edge.atError, null, 'four minutes ahead is inside the five allowed')
   })
@@ -576,9 +579,10 @@ describe('organizations: the rules the save route applies to an organizations ba
 describe('every answer the save route gives has copy', () => {
   test('each plugin code is said in its own words', () => {
     const generic = L.saveErrorText('', 500)
+    const unknown400 = L.saveErrorText('', 400)
     for (const code of L.PLUGIN_CODES) {
       const text = L.FIELD_CODES.has(code) || L.OPERATION_CODES.has(code) ? L.fieldMessage(code) : L.saveErrorText(code, 400)
-      assert.ok(text && text !== generic && text !== 'Check this value.', code)
+      assert.ok(text && text !== generic && text !== unknown400 && text !== 'Check this value.', code)
     }
     for (const code of ['cache_stopped', 'cross_site', 'unsupported_media_type', 'invalid_request', 'settings_unavailable', 'organizations_unavailable', 'not_editable', 'conflict', 'too_many_writes', 'settings_full', 'settings_unwritable',
       'invalid_monthly_usd', 'invalid_renews', 'invalid_date', 'invalid_reading_amount', 'invalid_reading_time', 'reading_before_refill', 'invalid_label', 'duplicate_label', 'invalid_organization_id', 'duplicate_organization', 'too_many_organizations', 'unknown_id']) {
@@ -657,4 +661,56 @@ describe('saved values', () => {
     assert.deepEqual(L.creditOrphansOf(null, editor).map(orphan => orphan.id), ['org-a'])
     assert.equal(L.creditOrphansOf(null, null).length, 0)
   })
+})
+
+test('stored readings keep their original seconds until their time changes', () => {
+  const original = NOW - 3 * 86400 + 25
+  const saved = settings({reading: {atEpoch: original, remainingUsd: '80'}})
+  const edit = L.readingEdit(saved.reading, NOW, true)
+  const result = L.readingField(saved, edit, {now: NOW})
+  assert.equal(result.atError, null)
+  assert.equal(result.changed, false)
+  assert.equal(result.desired.at, '2026-10-08T12:00:25Z')
+})
+
+test('generated and edited local times distinguish both sides of the repeated hour', () => {
+  const previous = process.env.TZ
+  try {
+    process.env.TZ = 'America/New_York'
+    const context = {now: utc('2026-11-01T06:32:00Z')}
+    const at = '2026-11-01T01:30'
+    const edit = {kind: 'set', amount: '80', at}
+    const choices = [utc('2026-11-01T05:30:00Z'), utc('2026-11-01T06:30:00Z')]
+    for (const atEpoch of choices) {
+      const generated = L.readingEdit(null, atEpoch + 20)
+      assert.equal(generated.at, at)
+      assert.equal(L.readingField(settings(), {...generated, amount: '80'}, context).desired.at, L.rfc3339(atEpoch))
+      const result = L.readingField(settings(), {...edit, atEpoch}, context)
+      assert.equal(result.atError, null)
+      assert.equal(result.desired.at, L.rfc3339(atEpoch))
+    }
+    const repeated = L.readingField(settings(), edit, context)
+    assert.match(repeated.atError, /twice/)
+    assert.deepEqual([...repeated.choices], choices)
+    const gap = L.readingField(settings(), {...edit, at: '2026-03-08T02:30'}, {now: utc('2026-03-08T07:31:00Z')})
+    assert.equal(gap.at, null)
+    assert.ok(gap.atError)
+    process.env.TZ = 'Australia/Lord_Howe'
+    assert.deepEqual([...L.localInstants('2026-04-05T01:45')], [utc('2026-04-04T14:45:00Z'), utc('2026-04-04T15:15:00Z')])
+  } finally {
+    if (previous === undefined) delete process.env.TZ
+    else process.env.TZ = previous
+  }
+})
+
+test('organization adds and renames follow Go simple lowercase per code point', () => {
+  const limits = {maxItems: 16, maxOps: 16, maxBytes: 4096}
+  for (const [existing, label, duplicate] of [['ΟΣ', 'Οσ', true], ['ΟΣ', 'Ος', false], ['İ', 'i', true], ['İ', 'i\u0307', false]]) {
+    const items = [{id: 'a', label: existing}, {id: 'b', label: 'other'}]
+    const plan = changes => L.organizationsPlan(items, {...L.emptyOrganizationsDraft(), ...changes}, '1', limits)
+    const add = plan({add: {label, organizationId: '00000000-0000-4000-8000-000000000001'}})
+    const rename = plan({rename: {b: label}})
+    assert.equal(Boolean(add.errors['add:label']), duplicate, 'add ' + label)
+    assert.equal(Boolean(rename.errors['b:label']), duplicate, 'rename ' + label)
+  }
 })

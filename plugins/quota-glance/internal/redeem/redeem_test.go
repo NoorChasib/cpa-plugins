@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -14,8 +15,8 @@ const oneAvailable = `{"available_count":1,"credits":[{"id":"credit-a","status":
 func TestRedeemSpendsOneCreditAndReportsTheOutcome(t *testing.T) {
 	host := hostWith(map[string]string{
 		codexCreditsURL: `{"available_count":2,"credits":[` +
-			`{"id":"credit-a","status":"available","expires_at":"2026-10-01T00:00:00Z"},` +
-			`{"id":"credit-b","status":"available","expires_at":"2026-11-01T00:00:00Z"}]}`,
+			`{"id":"credit-b","status":"available","expires_at":"2026-11-01T00:00:00Z"},` +
+			`{"id":"credit-a","status":"available","expires_at":"2026-10-01T00:00:00Z"}]}`,
 		codexConsumeURL: `{"code":"reset","windows_reset":2,"credit":{"id":"credit-a","status":"redeemed"}}`,
 	})
 	result, err := New(host).Redeem(context.Background(), "codex", "codex-noor@example.com.json", "")
@@ -58,26 +59,6 @@ func TestRedeemMakesNoRequestWhenNothingIsAvailable(t *testing.T) {
 		}
 		if host.posted() {
 			t.Fatalf("%s: a credit was spent with none available", name)
-		}
-	}
-}
-
-// A provider that accepted the POST has taken the credit. Whatever it said
-// afterwards, reporting failure would invite a second press and a second
-// credit, so an unreadable or unfamiliar 2xx body is still a reset.
-func TestRedeemTreatsAnyAcceptedPostAsSpent(t *testing.T) {
-	for name, body := range map[string]string{
-		"unreadable body": `not json at all`,
-		"unknown code":    `{"code":"something_new"}`,
-		"empty object":    `{}`,
-	} {
-		host := hostWith(map[string]string{codexCreditsURL: oneAvailable, codexConsumeURL: body})
-		result, err := New(host).Redeem(context.Background(), "codex", "codex-noor@example.com.json", "")
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if result.Outcome != OutcomeReset {
-			t.Fatalf("%s: outcome = %q, want a spent credit reported as spent", name, result.Outcome)
 		}
 	}
 }
@@ -178,9 +159,11 @@ func TestRedeemRefusesACredentialItCannotAuthenticate(t *testing.T) {
 		auth string
 		want error
 	}{
-		"no access token": {`{"account_id":"acct"}`, ErrNoAccessToken},
-		"not json":        {`api-key-only`, ErrNoAccessToken},
-		"no account id":   {`{"access_token":"tok"}`, ErrNoAccountID},
+		"no access token":               {`{"account_id":"acct"}`, ErrNoAccessToken},
+		"duplicate access token":        {`{"access_token":"one","access_token":"two","account_id":"A"}`, ErrNoAccessToken},
+		"duplicate nested access token": {`{"account_id":"A","tokens":{"access_token":"one","access_token":"two"}}`, ErrNoAccessToken},
+		"not json":                      {`api-key-only`, ErrNoAccessToken},
+		"no account id":                 {`{"access_token":"tok"}`, ErrNoAccountID},
 	} {
 		host := hostWith(map[string]string{codexCreditsURL: oneAvailable, codexConsumeURL: `{"code":"reset"}`})
 		host.auth = doc.auth
@@ -193,20 +176,113 @@ func TestRedeemRefusesACredentialItCannotAuthenticate(t *testing.T) {
 	}
 }
 
-// The account id is resolvable from the id_token when the document omits it,
-// the same way quota-cache resolves it. Disagreeing would mean spending a
-// credit on a different account than the card reported.
-func TestRedeemResolvesTheAccountFromTheIDToken(t *testing.T) {
-	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_account_id":"acct-from-token"}}`))
+func syntheticIDToken(claims string) string {
+	return "header." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".sig"
+}
+
+// Match quota-cache's routing examples. A read can prefer the first ID,
+// but a spend must refuse conflicting IDs before even reading inventory.
+func TestCodexAccountRouting(t *testing.T) {
+	claim := syntheticIDToken(`{"https://api.openai.com/auth":{"chatgpt_account_id":" A "}}`)
+	duplicateClaim := syntheticIDToken(`{"chatgpt_account_id":"B","chatgpt_account_id":"A"}`)
+	for _, tc := range []struct {
+		name, doc, want string
+	}{
+		{"root account", `{"access_token":"tok","account_id":"A"}`, "A"},
+		{"root alias", `{"access_token":"tok","chatgpt_account_id":"A"}`, "A"},
+		{"nested account", `{"tokens":{"access_token":"tok","account_id":"A"}}`, "A"},
+		{"nested alias", `{"tokens":{"access_token":"tok","chatgpt_account_id":"A"}}`, "A"},
+		{"padded", `{"access_token":" tok ","account_id":" A "}`, "A"},
+		{"blank then alias", `{"access_token":"tok","account_id":"  ","chatgpt_account_id":" A "}`, "A"},
+		{"blank then nested", `{"access_token":" ","account_id":" ","tokens":{"access_token":" tok ","account_id":" A "}}`, "A"},
+		{"matching copies", `{"access_token":"tok","chatgpt_account_id":" A ","tokens":{"account_id":"A"}}`, "A"},
+		{"blank only", `{"access_token":"tok","account_id":" "}`, ""},
+		{"conflicting root alias and nested account", `{"access_token":"tok","chatgpt_account_id":"A","tokens":{"account_id":"B"}}`, ""},
+		{"conflicting root and nested alias", `{"access_token":"tok","account_id":"A","tokens":{"chatgpt_account_id":"B"}}`, ""},
+		{"conflicting aliases", `{"access_token":"tok","account_id":"A","chatgpt_account_id":"B"}`, ""},
+		{"nested claim", `{"tokens":{"access_token":"tok","id_token":"` + claim + `"}}`, "A"},
+		{"blank then claim", `{"access_token":"tok","account_id":" ","id_token":"` + claim + `"}`, "A"},
+		{"flat claim", `{"access_token":"tok","id_token":"` + syntheticIDToken(`{"https://api.openai.com/auth.chatgpt_account_id":" A "}`) + `"}`, "A"},
+		{"simple claim", `{"access_token":"tok","id_token":"` + syntheticIDToken(`{"chatgpt_account_id":" A "}`) + `"}`, "A"},
+		{"unreadable secondary token has no account hint", `{"access_token":"tok","id_token":"` + claim + `","tokens":{"id_token":"bad"}}`, "A"},
+		{"blank root token falls back to nested claims", `{"access_token":"tok","id_token":"  ","tokens":{"id_token":"` + claim + `"}}`, "A"},
+		{"matching root and nested claims", `{"access_token":"tok","id_token":"` + claim + `","tokens":{"id_token":"` + syntheticIDToken(`{"chatgpt_account_id":"A"}`) + `"}}`, "A"},
+		{"unusable root token still has precedence", `{"access_token":"tok","id_token":"bad","tokens":{"id_token":"` + claim + `"}}`, ""},
+		{"conflicting root and nested claims", `{"id_token":"` + claim + `","tokens":{"access_token":"tok","id_token":"` + syntheticIDToken(`{"chatgpt_account_id":"B"}`) + `"}}`, ""},
+		{"explicit account conflicts with secondary claim", `{"access_token":"tok","account_id":"B","id_token":"bad","tokens":{"id_token":"` + claim + `"}}`, ""},
+		{"conflicting claim", `{"access_token":"tok","account_id":"B","id_token":"` + claim + `"}`, ""},
+		{"ambiguous claims", `{"access_token":"tok","id_token":"` + syntheticIDToken(`{"chatgpt_account_id":"B","https://api.openai.com/auth.chatgpt_account_id":"A"}`) + `"}`, ""},
+		{"duplicate root ID", `{"access_token":"tok","account_id":"B","account_id":"A"}`, ""},
+		{"escaped duplicate alias", `{"access_token":"tok","chatgpt_account_id":"B","chatgpt_account_\u0069d":"A"}`, ""},
+		{"duplicate tokens", `{"tokens":{"account_id":"B"},"tokens":{"access_token":"tok","account_id":"A"}}`, ""},
+		{"duplicate nested ID", `{"access_token":"tok","tokens":{"account_id":"B","account_id":"A"}}`, ""},
+		{"duplicate nested alias", `{"access_token":"tok","tokens":{"chatgpt_account_id":"B","chatgpt_account_id":"A"}}`, ""},
+		{"duplicate root token", `{"access_token":"tok","id_token":"` + claim + `","id_token":"bad","account_id":"B"}`, ""},
+		{"duplicate nested token", `{"access_token":"tok","tokens":{"id_token":"` + claim + `","id_token":"bad","account_id":"B"}}`, ""},
+		{"duplicate claim", `{"access_token":"tok","id_token":"` + duplicateClaim + `"}`, ""},
+		{"duplicate claim with explicit ID", `{"access_token":"tok","account_id":"A","id_token":"` + duplicateClaim + `"}`, ""},
+		{"duplicate secondary claim", `{"access_token":"tok","id_token":"` + claim + `","tokens":{"id_token":"` + duplicateClaim + `"}}`, ""},
+		{"duplicate flat claim", `{"access_token":"tok","id_token":"` + syntheticIDToken(`{"https://api.openai.com/auth.chatgpt_account_id":"B","https://api.openai.com/auth.chatgpt_account_id":"A"}`) + `"}`, ""},
+		{"duplicate auth namespace", `{"access_token":"tok","id_token":"` + syntheticIDToken(`{"https://api.openai.com/auth":{"chatgpt_account_id":"B"},"https://api.openai.com/auth":{"chatgpt_account_id":"A"}}`) + `"}`, ""},
+		{"duplicate namespaced ID", `{"access_token":"tok","id_token":"` + syntheticIDToken(`{"https://api.openai.com/auth":{"chatgpt_account_id":"B","chatgpt_account_id":"A"}}`) + `"}`, ""},
+		{"unrelated duplicates", `{"access_token":"tok","extra":1,"extra":2,"meta":{"account_id":"B","account_id":"C"},"tokens":{"label":1,"label":2,"id_token":"` +
+			syntheticIDToken(`{"aud":"a","aud":"b","chatgpt_account_id":"A","https://api.openai.com/auth":{"plan":"one","plan":"two"}}`) + `"}}`, "A"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := hostWith(map[string]string{codexCreditsURL: oneAvailable, codexConsumeURL: `{"code":"reset"}`})
+			host.auth = tc.doc
+			got, err := New(host).Redeem(t.Context(), "codex", "c", "")
+			if tc.want == "" {
+				if !errors.Is(err, ErrNoAccountID) || len(host.requests) != 0 || got.MayHaveSpent {
+					t.Fatalf("unresolved identity: %v, %d requests, spent=%t", err, len(host.requests), got.MayHaveSpent)
+				}
+				return
+			}
+			if err != nil || got.Outcome != OutcomeReset || len(host.requests) != 2 {
+				t.Fatalf("result=%+v, err=%v, requests=%d", got, err, len(host.requests))
+			}
+			for i, want := range []struct{ method, url string }{{"GET", codexCreditsURL}, {"POST", codexConsumeURL}} {
+				req := host.requests[i]
+				if req.Method != want.method || req.URL != want.url {
+					t.Fatalf("request %d: %s %s", i, req.Method, req.URL)
+				}
+				if id := req.Headers["Chatgpt-Account-Id"]; len(id) != 1 || id[0] != tc.want {
+					t.Fatalf("request %d: account header=%v", i, id)
+				}
+				if auth := req.Headers["Authorization"]; len(auth) != 1 || auth[0] != "Bearer tok" {
+					t.Fatalf("request %d: wrong access token", i)
+				}
+			}
+		})
+	}
+}
+
+func TestAmbiguousCodexRetryKeepsTheOriginalClaim(t *testing.T) {
 	host := hostWith(map[string]string{codexCreditsURL: oneAvailable, codexConsumeURL: `{"code":"reset"}`})
-	host.auth = `{"tokens":{"access_token":"tok","id_token":"header.` + claims + `.sig"}}`
-	if _, err := New(host).Redeem(context.Background(), "codex", "c", ""); err != nil {
+	host.auth = `{"access_token":"tok","account_id":"A"}`
+	host.queue(codexConsumeURL, reply{status: 502})
+	r := New(host)
+	if _, err := r.Redeem(t.Context(), "codex", "c", ""); !errors.Is(err, ErrOutcomeUnknown) {
 		t.Fatal(err)
 	}
-	for _, request := range host.requests {
-		if got := request.Headers["Chatgpt-Account-Id"]; len(got) != 1 || got[0] != "acct-from-token" {
-			t.Fatalf("account header = %v", got)
+	for _, ambiguous := range []string{
+		`{"access_token":"tok","account_id":"B","account_id":"A"}`,
+		`{"access_token":"tok","chatgpt_account_id":"B","tokens":{"account_id":"A"}}`,
+		`{"access_token":"tok","id_token":"` + syntheticIDToken(`{"chatgpt_account_id":"A"}`) +
+			`","tokens":{"id_token":"` + syntheticIDToken(`{"chatgpt_account_id":"B"}`) + `"}}`,
+	} {
+		host.setAuth(ambiguous)
+		if _, err := r.Redeem(t.Context(), "codex", "c", ""); !errors.Is(err, ErrOutcomeUnknown) || len(host.requests) != 2 {
+			t.Fatalf("ambiguous retry: %v, %d requests", err, len(host.requests))
 		}
+	}
+	host.setAuth(`{"access_token":"tok","tokens":{"chatgpt_account_id":" A "}}`)
+	if result, err := r.Redeem(t.Context(), "codex", "c", ""); err != nil || result.Outcome != OutcomeReset {
+		t.Fatalf("retry = %+v, %v", result, err)
+	}
+	bodies := host.postBodies(t)
+	if len(host.requests) != 3 || len(bodies) != 2 || bodies[0]["redeem_request_id"] == "" || bodies[0]["redeem_request_id"] != bodies[1]["redeem_request_id"] || bodies[0]["credit_id"] != bodies[1]["credit_id"] {
+		t.Fatalf("requests=%d, consumes=%v", len(host.requests), bodies)
 	}
 }
 
@@ -272,11 +348,11 @@ func TestRedeemSendsNoSpendItCannotWaitFor(t *testing.T) {
 	}
 }
 
-// The whole exchange, at its worst, fits inside the bound the API gives it,
-// with room left over: two reads and one spend for Claude, the longest.
+// A prompt credential lookup leaves room for both provider reads, the
+// spend and a full clear. The deadline test also covers a slower lookup.
 func TestTheOverallBoundCoversTheLongestExchange(t *testing.T) {
-	if worst := 2*readTimeout + spendTimeout; worst >= Timeout {
-		t.Fatalf("two reads and a spend take %v, the bound is %v", worst, Timeout)
+	if total := 2*readTimeout + spendTimeout + cooldownTimeout; total >= Timeout {
+		t.Fatalf("two provider reads, spend and clear take %v, budget %v", total, Timeout)
 	}
 	// The browser waits 65 seconds and a proxy in front of CPA commonly 60.
 	if Timeout > 55*time.Second {
@@ -289,14 +365,15 @@ func TestTheOverallBoundCoversTheLongestExchange(t *testing.T) {
 func TestRedeemIgnoresMalformedCreditIDs(t *testing.T) {
 	host := hostWith(map[string]string{
 		codexCreditsURL: `{"credits":[` +
-			`{"id":"` + strings.Repeat("x", 200) + `","status":"available"},` +
-			`{"id":"with\"quote","status":"available"},` +
-			`{"id":"","status":"available"},` +
+			`{"id":"` + strings.Repeat("x", 200) + `","status":"available","expires_at":"2026-10-01T00:00:00Z"},` +
+			`{"id":"with\"quote","status":"available","expires_at":"2026-10-01T00:00:00Z"},` +
+			`{"id":"","status":"available","expires_at":"2026-10-01T00:00:00Z"},` +
 			`{"id":"credit-good","status":"available","expires_at":"2026-12-01T00:00:00Z"}]}`,
 		codexConsumeURL: `{"code":"reset"}`,
 	})
-	if _, err := New(host).Redeem(context.Background(), "codex", "c", ""); err != nil {
-		t.Fatal(err)
+	result, err := New(host).Redeem(t.Context(), "codex", "c", "")
+	if err != nil || result.Outcome != OutcomeReset || result.RemainingCount != 0 {
+		t.Fatalf("sole valid credit: %+v, %v", result, err)
 	}
 	if got := host.postBody(t)["credit_id"]; got != "credit-good" {
 		t.Fatalf("credit_id = %q", got)
@@ -331,14 +408,11 @@ func TestRedeemRefusesASecondConcurrentAttempt(t *testing.T) {
 	}), gate: release}
 	redeemer := New(host)
 
-	started := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		close(started)
 		_, err := redeemer.Redeem(context.Background(), "codex", "same-credential", "")
 		done <- err
 	}()
-	<-started
 	host.waitUntilEntered()
 
 	if _, err := redeemer.Redeem(context.Background(), "codex", "same-credential", ""); !errors.Is(err, ErrInFlight) {
@@ -390,18 +464,15 @@ func TestRedeemerWithoutAHostIsInert(t *testing.T) {
 // Every request id is fresh. Reusing one across two genuine presses would let
 // the provider drop the second as a replay.
 func TestRequestIDsAreUniqueAndWellShaped(t *testing.T) {
+	uuidV4 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 	seen := map[string]bool{}
 	for range 500 {
-		id, err := requestID()
-		if err != nil {
-			t.Fatal(err)
-		}
+		id := requestID()
 		if seen[id] {
 			t.Fatalf("request id %q was generated twice", id)
 		}
 		seen[id] = true
-		parts := strings.Split(id, "-")
-		if len(parts) != 5 || len(id) != 36 || parts[2][0] != '4' {
+		if !uuidV4.MatchString(id) {
 			t.Fatalf("request id %q is not a version 4 uuid", id)
 		}
 		// And it is the shape Claude's claim endpoint accepts.

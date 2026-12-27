@@ -1,6 +1,7 @@
 import { ROUTING_LABELS } from "../lib/accounts"
 import { useChecks } from "../lib/checking"
 import { isChecking } from "../lib/checks"
+import { LEVEL_INK } from "../lib/levels"
 import { useNowSeconds } from "../lib/now"
 import { weeklyNote } from "../lib/pool"
 import { formatReset } from "../lib/time"
@@ -54,19 +55,10 @@ function Bar({
 const STATE_LABELS: Record<string, string> = {
   error: "failed",
   stale: "stale",
-  // The three that carry no reading at all. They say what is missing rather
-  // than what is wrong, because in none of them is anything wrong: a window
-  // this plan does not have, a credential CPA has only just learned about, a
-  // provider quota-cache does not poll.
+  // An initial failed poll also leaves the credential pending.
   noData: "not reported",
-  pending: "not polled yet",
+  pending: "no successful poll yet",
   unsupported: "no poller",
-}
-
-/** The row's figure ink, from the level the server computed for this entry. */
-const LEVEL_INK: Record<string, string> = {
-  low: "text-warn",
-  critical: "text-crit",
 }
 
 /**
@@ -116,8 +108,7 @@ export function CredentialRow({
         </span>
         {weekly && <span className="qg-chip qg-chip-weekly">{weekly.text}</span>}
         {parked && <span className="qg-chip qg-chip-route">{parked}</span>}
-        {/* Last, and the first to give up width: it is gone within a minute,
-          * and the chips before it explain the figures that stay. */}
+        {/* The temporary check yields space to the name and persistent chips. */}
         {checking && <CheckingPill />}
       </span>
 

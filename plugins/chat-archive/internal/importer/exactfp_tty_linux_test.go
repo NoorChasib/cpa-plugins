@@ -43,9 +43,13 @@ func openPTY(t *testing.T) (master, slave *os.File) {
 // echoed back, the terminal is restored, and stdout is only the fingerprint.
 func TestExactFPTerminalEchoOff(t *testing.T) {
 	master, slave := openPTY(t)
+	var kernel syscall.Termios
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, slave.Fd(), syscall.TCGETS, uintptr(unsafe.Pointer(&kernel))); errno != 0 || kernel.Lflag&syscall.ECHO == 0 {
+		t.Skipf("pty without echo: %v", errno)
+	}
 	before, err := getTermios(slave.Fd())
-	if err != nil || before.Lflag&syscall.ECHO == 0 {
-		t.Skipf("pty without echo: %v", err)
+	if err != nil || before.Lflag != kernel.Lflag {
+		t.Fatalf("terminal query disagrees with TCGETS: %v", err)
 	}
 	x := newH(t)
 	x.env.Stdin = slave

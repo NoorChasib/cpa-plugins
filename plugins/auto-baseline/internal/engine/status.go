@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"maps"
 	"sort"
 	"time"
 
@@ -146,18 +147,14 @@ type EffectiveStatus struct {
 
 // Status publishes the current snapshot.
 func (e *Engine) Status(pluginID, pluginVersion string) Snapshot {
-	faulted, faultReason := e.isFaulted()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if faulted && e.state.LastError == "" {
-		e.state.LastError = faultReason
-		e.state.LastErrorAt = e.clk.Now()
-	}
+	faulted, faultReason := e.syncFaultLocked(false)
 	now := e.clk.Now()
 	snap := Snapshot{
 		Plugin:               pluginID,
 		Version:              pluginVersion,
-		GeneratedAt:          now,
+		GeneratedAt:          now.UTC(),
 		Enabled:              e.cfg.Enabled,
 		Stopped:              e.stopped || !e.started,
 		Faulted:              faulted,
@@ -172,7 +169,7 @@ func (e *Engine) Status(pluginID, pluginVersion string) Snapshot {
 			Exists:          e.configExists,
 			Writable:        e.configWritable,
 			Error:           e.configError,
-			ReadAt:          e.configReadAt,
+			ReadAt:          e.configReadAt.UTC(),
 			SHA256:          e.configHash,
 			Mode:            e.mode.Name,
 			ModeReason:      e.mode.Reason,
@@ -187,7 +184,7 @@ func (e *Engine) Status(pluginID, pluginVersion string) Snapshot {
 		State: StateStatus{
 			Dir:             e.cfg.StateDir,
 			Loaded:          e.stateLoaded,
-			SavedAt:         e.stateSaveAt,
+			SavedAt:         e.stateSaveAt.UTC(),
 			Error:           e.stateError,
 			RestoredDropped: e.restoredDropped,
 		},
@@ -199,10 +196,10 @@ func (e *Engine) Status(pluginID, pluginVersion string) Snapshot {
 			ClaudeEntrypoints:     append([]string(nil), e.cfg.ClaudeEntrypoints...),
 			RequireClaudeCodeBeta: e.cfg.RequireClaudeCodeBeta,
 		},
-		Counters:    copyCounters(e.state.Counters),
+		Counters:    e.state.Counters.Clone(),
 		Warnings:    append([]string(nil), e.cfg.Warnings...),
 		LastError:   e.state.LastError,
-		LastErrorAt: e.state.LastErrorAt,
+		LastErrorAt: e.state.LastErrorAt.UTC(),
 		CPAVersion:  fingerprint.CompiledCPAVersion,
 	}
 	if e.cfg.DryRun {
@@ -223,6 +220,10 @@ func (e *Engine) Status(pluginID, pluginVersion string) Snapshot {
 			Managed:    e.cfg.Manages(p),
 			MinVersion: e.cfg.MinVersion(p),
 			Pending:    e.learner.Summarize(p),
+		}
+		for i := range ps.Pending {
+			ps.Pending[i].FirstSeen = ps.Pending[i].FirstSeen.UTC()
+			ps.Pending[i].LastSeen = ps.Pending[i].LastSeen.UTC()
 		}
 		if eff, ok := e.effective[p]; ok {
 			ps.Effective = EffectiveStatus{
@@ -247,11 +248,12 @@ func (e *Engine) Status(pluginID, pluginVersion string) Snapshot {
 			ps.Effective = compiledEffective(p)
 		}
 		if lp := e.state.LastPromotion[p]; lp != nil {
-			cp := *lp
+			cp := promotionUTC(*lp)
 			ps.LastPromotion = &cp
 		}
 		if pause := e.state.Paused[p]; pause != nil {
 			cp := *pause
+			cp.At = cp.At.UTC()
 			ps.Paused = &cp
 			if pause.ConfigSHA256 != "" {
 				ps.Warnings = append(ps.Warnings, "promotion is paused (decision: "+pause.Reason+"): "+pause.Detail)
@@ -267,7 +269,7 @@ func (e *Engine) Status(pluginID, pluginVersion string) Snapshot {
 		}
 		if last, ok := e.state.LastWriteAt[p]; ok && e.cfg.PromotionCooldown > 0 {
 			if until := last.Add(e.cfg.PromotionCooldown); until.After(now) {
-				ps.NextWriteAfter = until
+				ps.NextWriteAfter = until.UTC()
 			}
 		}
 		if p == fingerprint.ProviderCodex {
@@ -298,23 +300,31 @@ func (e *Engine) Status(pluginID, pluginVersion string) Snapshot {
 		snap.Baselines = append(snap.Baselines, ps)
 	}
 	history := append([]statefile.Promotion(nil), e.state.History...)
+	for i := range history {
+		history[i] = promotionUTC(history[i])
+	}
 	sort.Slice(history, func(i, j int) bool { return history[i].At.After(history[j].At) })
 	snap.History = history
 	return snap
 }
 
+// Normalize only the published copy. Cooldown arithmetic and saved records
+// retain the clock's original readings.
+func promotionUTC(p statefile.Promotion) statefile.Promotion {
+	p.At = p.At.UTC()
+	p.ConfirmedAt = p.ConfirmedAt.UTC()
+	p.NotEffectiveAt = p.NotEffectiveAt.UTC()
+	return p
+}
+
 // effectiveSources maps each managed leaf to its source.
 func effectiveSources(eff configfile.Effective) map[string]configfile.Source {
-	out := make(map[string]configfile.Source, 3)
-	for key, source := range map[string]configfile.Source{
+	out := map[string]configfile.Source{
 		"user-agent":      eff.UserAgentSource,
 		"package-version": eff.PackageVersionSource,
 		"runtime-version": eff.RuntimeVersionSource,
-	} {
-		if source != "" {
-			out[key] = source
-		}
 	}
+	maps.DeleteFunc(out, func(_ string, source configfile.Source) bool { return source == "" })
 	if len(out) == 0 {
 		return nil
 	}
@@ -331,17 +341,4 @@ func compiledEffective(p fingerprint.Provider) EffectiveStatus {
 		PackageVersion: fingerprint.CompiledClaudePackageVersion,
 		RuntimeVersion: fingerprint.CompiledClaudeRuntimeVersion,
 	}
-}
-
-func copyCounters(c statefile.Counters) statefile.Counters {
-	out := c
-	out.RejectReasons = make(map[string]uint64, len(c.RejectReasons))
-	for k, v := range c.RejectReasons {
-		out.RejectReasons[k] = v
-	}
-	out.Decisions = make(map[string]uint64, len(c.Decisions))
-	for k, v := range c.Decisions {
-		out.Decisions[k] = v
-	}
-	return out
 }

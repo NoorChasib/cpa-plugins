@@ -21,11 +21,9 @@ export const ROUTING_LABELS: Record<string, string> = {
  * when it is in the bucket in progress, else an upper bound on the instant,
  * else null when there is nothing to date it by.
  *
- * The ring counts per bucket, so the only instant the document carries is
- * `lastRequestAtEpoch`, the end of the newest busy bucket. A failure in an
- * older bucket ended a whole number of buckets before that one, which is all
- * this subtracts: the server's own instant, moved back by the server's own
- * bucket width. Null when the window holds no failure at all.
+ * A completed bucket is dated at its end. A busy current bucket is
+ * clamped to the build clock, so align it to its start before stepping
+ * back over completed buckets.
  */
 export function lastFailure(
   activity: Pick<Activity, "buckets" | "bucketSeconds" | "failed" | "lastRequestAtEpoch">,
@@ -42,7 +40,11 @@ export function lastFailure(
   if (failedAt < 0) return { live: false, atEpoch: null }
   if (failedAt === activity.buckets.length - 1) return { live: true, atEpoch: activity.lastRequestAtEpoch }
   if (activity.lastRequestAtEpoch === null) return { live: false, atEpoch: null }
-  return { live: false, atEpoch: activity.lastRequestAtEpoch - (busyAt - failedAt) * activity.bucketSeconds }
+  const width = activity.bucketSeconds
+  if (width <= 0) return { live: false, atEpoch: null }
+  const current = busyAt === activity.buckets.length - 1
+  const end = current ? (Math.floor(activity.lastRequestAtEpoch / width) + 1) * width : activity.lastRequestAtEpoch
+  return { live: false, atEpoch: end - (busyAt - failedAt) * width }
 }
 
 /**

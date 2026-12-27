@@ -40,7 +40,7 @@ func FetchOpenRouter(ctx context.Context, doer Doer, key string, now time.Time) 
 	if key == "" {
 		return Observation{}, ErrNoAccessToken
 	}
-	response, err := doer.HTTPDo(ctx, protocol.HostHTTPRequest{
+	response, err := readPrimary(ctx, doer, protocol.HostHTTPRequest{
 		Method: "GET",
 		URL:    openRouterCreditsURL,
 		Headers: map[string][]string{
@@ -50,12 +50,6 @@ func FetchOpenRouter(ctx context.Context, doer Doer, key string, now time.Time) 
 	})
 	if err != nil {
 		return Observation{}, err
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return Observation{}, HTTPStatusError{StatusCode: response.StatusCode}
-	}
-	if len(response.Body) > maxResponseBytes {
-		return Observation{}, ErrInvalidResponse
 	}
 	root, err := decodeObject(response.Body)
 	if err != nil {

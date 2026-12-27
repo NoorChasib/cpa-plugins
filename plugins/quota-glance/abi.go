@@ -73,18 +73,16 @@ import (
 )
 
 var (
-	nativeLifecycleMu  sync.Mutex
-	globalMu           sync.RWMutex
-	globalPlugin       *pluginimpl.Plugin
-	hostCalls          hostCallGate
-	clearStoredHostAPI = func() { C.clear_host_api() }
+	nativeLifecycleMu sync.Mutex
+	globalMu          sync.RWMutex
+	globalPlugin      *pluginimpl.Plugin
+	hostCalls         hostCallGate
 )
 
 type hostCallGate struct {
-	mu          sync.Mutex
-	stopping    bool
-	calls       sync.WaitGroup
-	waitStarted func()
+	mu       sync.Mutex
+	stopping bool
+	calls    sync.WaitGroup
 }
 
 func (g *hostCallGate) reset() {
@@ -100,8 +98,7 @@ func (g *hostCallGate) begin() (func(), bool) {
 		return nil, false
 	}
 	g.calls.Add(1)
-	var once sync.Once
-	return func() { once.Do(g.calls.Done) }, true
+	return g.calls.Done, true
 }
 
 func (g *hostCallGate) stopAccepting() {
@@ -111,9 +108,6 @@ func (g *hostCallGate) stopAccepting() {
 }
 
 func (g *hostCallGate) wait() {
-	if g.waitStarted != nil {
-		g.waitStarted()
-	}
 	g.calls.Wait()
 }
 
@@ -218,7 +212,6 @@ func cliproxyPluginFree(ptr unsafe.Pointer, length C.size_t) {
 	if ptr != nil {
 		C.free(ptr)
 	}
-	_ = length
 }
 
 //export cliproxyPluginShutdown
@@ -230,17 +223,15 @@ func cliproxyPluginShutdown() {
 	globalPlugin = nil
 	globalMu.Unlock()
 
-	// Close native host-call admission before stopping the Go plugin. Monitor
-	// shutdown drains every reconciliation that was already admitted, and the
-	// gate below additionally covers any host call outside monitor lifecycle
-	// accounting. The host API pointer is cleared only after all callbacks have
-	// returned, so CPA may safely free its table and unload the shared object.
+	// Stop new calls, drain the watcher, then wait for admitted host
+	// callbacks, including cancellation and cooldown clears. A host may
+	// free its callback table as soon as shutdown returns.
 	hostCalls.stopAccepting()
 	if current != nil {
 		current.Shutdown()
 	}
 	hostCalls.wait()
-	clearStoredHostAPI()
+	C.clear_host_api()
 }
 
 // Everything quota-glance does on a schedule uses two host callbacks: the
@@ -281,8 +272,8 @@ func (hostBridge) GetAuth(ctx context.Context, authIndex string) ([]byte, error)
 }
 
 // HTTPDo performs one upstream HTTP request through CPA's proxy-aware client.
-// It is reached only from the redeem path, on the request goroutine of a POST
-// the operator confirmed; no timer and no rebuild in this plugin calls it.
+// Only a confirmed POST /redeem or GET /spend can reach this bridge.
+// Timers and rebuilds never call it.
 //
 // The call into the host is synchronous and takes no deadline: ctx is checked
 // once on the way in and never again, and CPA runs the request on a context of
@@ -394,15 +385,9 @@ func callHost(ctx context.Context, method string, payload any) (json.RawMessage,
 	cMethod := C.CString(method)
 	defer C.free(unsafe.Pointer(cMethod))
 	var response C.cliproxy_buffer
-	var requestPtr *C.uint8_t
-	if len(rawPayload) > 0 {
-		allocated := C.CBytes(rawPayload)
-		if allocated == nil {
-			return nil, errors.New("allocate host callback request")
-		}
-		defer C.free(allocated)
-		requestPtr = (*C.uint8_t)(allocated)
-	}
+	allocated := C.CBytes(rawPayload)
+	defer C.free(allocated)
+	requestPtr := (*C.uint8_t)(allocated)
 	code := C.call_host_api(cMethod, requestPtr, C.size_t(len(rawPayload)), &response)
 	var rawResponse []byte
 	if response.len > 4<<20 {
@@ -451,11 +436,11 @@ func callbackFailure(method string, failure *protocol.EnvelopeError) error {
 }
 
 func okEnvelope(result any) ([]byte, error) {
-	raw, err := json.Marshal(result)
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(protocol.Envelope{OK: true, Result: raw})
+	// Encode the response once. Even a nil success has an explicit result.
+	return json.Marshal(struct {
+		OK     bool `json:"ok"`
+		Result any  `json:"result"`
+	}{OK: true, Result: result})
 }
 
 func errorEnvelope(code, message string) []byte {
@@ -473,11 +458,7 @@ func writeResponse(response *C.cliproxy_buffer, raw []byte) {
 	if response == nil || len(raw) == 0 {
 		return
 	}
-	ptr := C.CBytes(raw)
-	if ptr == nil {
-		return
-	}
-	response.ptr = ptr
+	response.ptr = C.CBytes(raw)
 	response.len = C.size_t(len(raw))
 }
 
@@ -497,7 +478,6 @@ func sanitizeError(err error) string {
 		"cache-path cannot be resolved", "data-dir cannot be resolved",
 		"quota-cache snapshot is unreadable at cache-path; check that quota-cache is installed and that cache-path matches its own",
 		"quota-glance data directory is not configured", "quota-glance data directory cannot be created",
-		"web token cannot be generated",
 		"web token cannot be persisted; set web-token in configuration or make data-dir writable",
 		"filesystem watcher cannot be created", "watch requires a path and a change handler",
 		"cache path cannot be resolved", "credit state path cannot be resolved",

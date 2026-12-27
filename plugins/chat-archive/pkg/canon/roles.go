@@ -2,7 +2,6 @@ package canon
 
 import (
 	"bytes"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,11 +165,10 @@ func PieceRoles(kind wire.Kind, body json.RawMessage, toolPrefixes []string, hea
 type roleHash wire.Hash
 
 func (h *roleHash) UnmarshalText(b []byte) error {
-	if len(b) != 64 || bytes.ContainsFunc(b, func(r rune) bool { return !('0' <= r && r <= '9' || 'a' <= r && r <= 'f') }) {
+	if err := (*wire.Hash)(h).UnmarshalText(b); err != nil {
 		return fmt.Errorf("invalid piece hash")
 	}
-	_, err := hex.Decode(h[:], b)
-	return err
+	return nil
 }
 
 type roleItem struct {
@@ -350,10 +348,8 @@ func blockRole(format string, f, msg frameInfo) (Role, string) {
 			return RoleThinking, ""
 		case "tool_use", "server_tool_use", "mcp_tool_use":
 			return RoleToolInput, ""
-		case "tool_result", "mcp_tool_result":
-			return RoleToolResult, f.toolUseID
 		}
-		if strings.HasSuffix(f.typ, "_tool_result") {
+		if f.typ == "tool_result" || strings.HasSuffix(f.typ, "_tool_result") {
 			return RoleToolResult, f.toolUseID
 		}
 	case FormatOpenAIChat:

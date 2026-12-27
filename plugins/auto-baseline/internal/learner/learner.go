@@ -102,16 +102,12 @@ type Learner struct {
 // tracked; others are reported as unmanaged.
 func New(settings Settings, managed []fingerprint.Provider, now func() time.Time) *Learner {
 	l := &Learner{
-		settings: settings,
 		now:      now,
-		managed:  make(map[fingerprint.Provider]bool, len(managed)),
 		baseline: make(map[fingerprint.Provider]fingerprint.Version),
 		blocked:  make(map[fingerprint.Provider]string),
 		pending:  make(map[fingerprint.Provider]map[string]*Pending),
 	}
-	for _, p := range managed {
-		l.managed[p] = true
-	}
+	l.Reconfigure(settings, managed)
 	return l
 }
 
@@ -148,7 +144,7 @@ func (l *Learner) SetBaseline(provider fingerprint.Provider, v fingerprint.Versi
 		return
 	}
 	for key, p := range l.pending[provider] {
-		if !l.eligibleLocked(p.Candidate) {
+		if l.rejectionLocked(p.Candidate) != "" {
 			delete(l.pending[provider], key)
 		}
 	}
@@ -161,38 +157,32 @@ func (l *Learner) Blocked(provider fingerprint.Provider) string {
 	return l.blocked[provider]
 }
 
-// eligibleLocked reports whether a candidate is strictly newer than the
-// effective baseline and not below the floor. A blocked provider is still
-// "eligible" for tracking (evidence is retained); readiness is gated
-// separately.
-func (l *Learner) eligibleLocked(c fingerprint.Candidate) bool {
+// rejectionLocked returns the reason a candidate cannot be tracked, or
+// empty when eligible. A provider block gates readiness separately.
+func (l *Learner) rejectionLocked(c fingerprint.Candidate) string {
 	if !l.managed[c.Provider] {
-		return false
+		return DecisionProviderUnmanaged
 	}
 	if floor, ok := l.settings.MinVersion[c.Provider]; ok && floor.Newer(c.Version) {
-		return false
+		return DecisionBelowFloor
 	}
 	base, ok := l.baseline[c.Provider]
 	if !ok {
-		// Unknown baseline: be conservative and treat the floor as the
-		// baseline so nothing at or below it is ever tracked.
+		// Without a known baseline the candidate must strictly exceed the floor.
 		base = l.settings.MinVersion[c.Provider]
 	}
-	return c.Version.Newer(base)
+	if !c.Version.Newer(base) {
+		return DecisionNotNewer
+	}
+	return ""
 }
 
 // Observe counts one observation. An empty sessionID is anonymous.
 func (l *Learner) Observe(c fingerprint.Candidate, sessionID string, at time.Time) Decision {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if !l.managed[c.Provider] {
-		return Decision{Reason: DecisionProviderUnmanaged}
-	}
-	if floor, ok := l.settings.MinVersion[c.Provider]; ok && floor.Newer(c.Version) {
-		return Decision{Reason: DecisionBelowFloor}
-	}
-	if !l.eligibleLocked(c) {
-		return Decision{Reason: DecisionNotNewer}
+	if reason := l.rejectionLocked(c); reason != "" {
+		return Decision{Reason: reason}
 	}
 	blocked := l.blocked[c.Provider]
 	byKey := l.pending[c.Provider]
@@ -258,25 +248,25 @@ func (l *Learner) countLocked(p *Pending, now time.Time) (int, int) {
 		}
 	}
 	// Zero the tail so dropped records do not linger in the backing array.
-	for i := len(kept); i < len(p.Records); i++ {
-		p.Records[i] = Record{}
-	}
+	clear(p.Records[len(kept):])
 	p.Records = kept
+	// Remove empty candidates even if the caller later skips them for
+	// eligibility. They must not look like restorable evidence on disk.
+	if len(kept) == 0 {
+		delete(l.pending[p.Candidate.Provider], p.Key)
+	}
 	return len(kept), len(sessions)
 }
 
 func evictStalestLocked(byKey map[string]*Pending) {
 	var stalestKey string
 	var stalest time.Time
-	first := true
 	for key, p := range byKey {
-		if first || p.LastSeen.Before(stalest) {
-			stalestKey, stalest, first = key, p.LastSeen, false
+		if stalestKey == "" || p.LastSeen.Before(stalest) {
+			stalestKey, stalest = key, p.LastSeen
 		}
 	}
-	if stalestKey != "" {
-		delete(byKey, stalestKey)
-	}
+	delete(byKey, stalestKey)
 }
 
 // Ready returns the highest-version candidate for a provider that currently
@@ -289,15 +279,11 @@ func (l *Learner) Ready(provider fingerprint.Provider) (fingerprint.Candidate, b
 		return fingerprint.Candidate{}, false
 	}
 	now := l.now()
-	l.pruneEmptyLocked(provider, now)
 	var best *Pending
 	bestObs := 0
 	for _, p := range l.pending[provider] {
-		if !l.eligibleLocked(p.Candidate) {
-			continue
-		}
 		obs, sessions := l.countLocked(p, now)
-		if !l.quorumLocked(obs, sessions) {
+		if obs == 0 || l.rejectionLocked(p.Candidate) != "" || !l.quorumLocked(obs, sessions) {
 			continue
 		}
 		if best == nil || p.Candidate.Version.Newer(best.Candidate.Version) ||
@@ -325,17 +311,6 @@ func (l *Learner) Reset() {
 	l.pending = make(map[fingerprint.Provider]map[string]*Pending)
 }
 
-// pruneEmptyLocked drops candidates whose records have all aged out of the
-// window. Keeping them would make them look like restorable evidence on the
-// next save and then count as "dropped" on restore.
-func (l *Learner) pruneEmptyLocked(provider fingerprint.Provider, now time.Time) {
-	for key, p := range l.pending[provider] {
-		if obs, _ := l.countLocked(p, now); obs == 0 {
-			delete(l.pending[provider], key)
-		}
-	}
-}
-
 // Export returns a deep copy of pending state for persistence. Candidates
 // with no records inside the window are pruned and never exported.
 func (l *Learner) Export() []Pending {
@@ -343,9 +318,11 @@ func (l *Learner) Export() []Pending {
 	defer l.mu.Unlock()
 	now := l.now()
 	var out []Pending
-	for provider, byKey := range l.pending {
-		l.pruneEmptyLocked(provider, now)
+	for _, byKey := range l.pending {
 		for _, p := range byKey {
+			if obs, _ := l.countLocked(p, now); obs == 0 {
+				continue
+			}
 			cp := *p
 			cp.Records = append([]Record(nil), p.Records...)
 			out = append(out, cp)
@@ -377,7 +354,7 @@ func (l *Learner) Import(items []Pending, now time.Time) (dropped int) {
 			dropped++
 			continue
 		}
-		if !l.eligibleLocked(item.Candidate) {
+		if l.rejectionLocked(item.Candidate) != "" {
 			continue
 		}
 		byKey := l.pending[item.Candidate.Provider]
@@ -390,10 +367,8 @@ func (l *Learner) Import(items []Pending, now time.Time) (dropped int) {
 			if len(byKey) >= MaxPendingPerProvider {
 				evictStalestLocked(byKey)
 			}
-			cp := item
-			cp.Records = append([]Record(nil), item.Records...)
-			byKey[item.Key] = &cp
-			existing = &cp
+			existing = &item
+			byKey[item.Key] = existing
 		} else {
 			existing.Records = mergeRecords(existing.Records, item.Records)
 			if item.FirstSeen.Before(existing.FirstSeen) {
@@ -452,10 +427,14 @@ func mergeRecords(a, b []Record) []Record {
 	out := make([]Record, 0, len(a)+len(b))
 	for _, list := range [][]Record{a, b} {
 		for _, r := range list {
-			if _, dup := seen[r]; dup {
+			// JSON discards monotonic readings and may change the Location.
+			// Compare instants without changing the retained observation.
+			key := r
+			key.At = r.At.UTC()
+			if _, dup := seen[key]; dup {
 				continue
 			}
-			seen[r] = struct{}{}
+			seen[key] = struct{}{}
 			out = append(out, r)
 		}
 	}
@@ -468,17 +447,19 @@ func (l *Learner) Summarize(provider fingerprint.Provider) []Evidence {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	l.pruneEmptyLocked(provider, now)
 	var out []Evidence
 	for _, p := range l.pending[provider] {
 		obs, sessions := l.countLocked(p, now)
+		if obs == 0 {
+			continue
+		}
 		out = append(out, Evidence{
 			Candidate:        p.Candidate,
 			Observations:     obs,
 			DistinctSessions: sessions,
 			FirstSeen:        p.FirstSeen,
 			LastSeen:         p.LastSeen,
-			QuorumMet:        l.quorumLocked(obs, sessions) && l.eligibleLocked(p.Candidate),
+			QuorumMet:        l.quorumLocked(obs, sessions) && l.rejectionLocked(p.Candidate) == "",
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {

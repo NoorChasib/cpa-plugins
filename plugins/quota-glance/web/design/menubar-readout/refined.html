@@ -123,7 +123,6 @@ table.lt{border-collapse:collapse;width:100%;margin:4px 0 8px;font-size:12px}
 .zoomwrap{border-radius:6px;overflow:hidden}
 .zoom{zoom:3}
 .z2{zoom:2}
-.na{display:flex;align-items:center;justify-content:center;border-radius:6px;border:1px dashed var(--line);color:var(--faint);font-size:11.5px;text-align:center;padding:0 10px}
 .upg{margin-top:16px;border-top:1px solid var(--line);padding-top:12px;display:grid;grid-template-columns:136px minmax(0,1fr);column-gap:16px;align-items:start}
 .upgc{display:flex;flex-wrap:wrap;gap:12px 18px;align-items:flex-start}
 .upg .cell{display:flex;flex-direction:column;gap:4px}
@@ -280,7 +279,7 @@ details.build > summary small{font-weight:400;color:var(--faint);font-size:12px;
 </style>
 </head>
 <body>
-<!-- PROVIDER LOGOS (the app's bundled files). To use the real logos, replace these three
+<!-- PROVIDER LOGOS (the app's bundled files). To change the logos, replace these three
      <symbol> elements: keep the ids logo-claude, logo-codex and logo-xai, use a
      square viewBox, and draw in one colour with fill/stroke set to currentColor.
      Every live badge and menu image on this board uses them via <use>, so the
@@ -387,7 +386,7 @@ const COMBOS = [
   {id: 'codexw-claudew', name: 'Codex Weekly + Claude Weekly', tags: [['You named this', 'you'], ['Both read W', 'warn']], sel: ['codex/weekly', 'claude/weekly'],
    note: 'Both windows are weekly, so both read W, and the badge is the only thing that tells Codex from Claude. This is the case the badge exists for, so judge its 1× column hardest. “Always” and “When providers differ” both keep the badges here; with the badge Off, Settings warns (drawn in the Settings section).'},
   {id: 'xaic-claudew', name: 'xAI Credits + Claude Weekly', tags: [['Shows the xAI badge', '']], sel: ['xai/credits', 'claude/weekly'],
-   note: 'xAI’s only window in the summary is Credits (rowId <code>credits</code>), so it reads C, with the xAI/Grok placeholder badge.'},
+   note: 'xAI’s only window in the summary is Credits (rowId <code>credits</code>), so it reads C, with the Grok badge.'},
   {id: 'three', name: 'Claude Session + Claude Weekly + Codex Weekly', tags: [['Three slots', 'warn']], sel: ['claude/session', 'claude/weekly', 'codex/weekly'],
    note: 'The widest case. Use its width to decide whether three slots are worth the room; the widths table also has an all-Claude S W F triple.'},
 ];
@@ -808,7 +807,6 @@ function pxBar(key, bi, dens){
 const pxW = key => (SPR ? SPR.layout.rects[`${key}#0`][2] : PXI[key].cw) * M;
 function pxCol(key, dens){
   const it = PXI[key];
-  if (dens === 1 && it.no1x) return `<div class="na" style="width:${pxW(key)}px;height:${it.bars.reduce((a, b) => a + b.h * M + 4, -4)}px">Notched MacBooks are always Retina: no 1× display exists.</div>`;
   return `<div class="pxcol">${it.bars.map((b, bi) => pxBar(key, bi, dens)).join('')}</div>`;
 }
 
@@ -913,7 +911,7 @@ function snapBadges(root){
 const WRAP_PAD = 64, CARD_PAD = 46, LABEL_COL = 136 + 16;
 const contentW = () => Math.min(1600, document.documentElement.clientWidth) - WRAP_PAD;
 const cardW = () => contentW() - CARD_PAD;
-function rowSet(rows, {compact = false} = {}){
+function rowSet(rows){
   const real = rows.filter(r => !r.sep);
   const stripW = Math.ceil(Math.max(...real.map(r => measureHTML(r.strips.join('')))));
   const pw = Math.max(...real.map(r => pxW(r.key)));
@@ -921,8 +919,8 @@ function rowSet(rows, {compact = false} = {}){
   const sb = `style="width:${fits ? stripW + 'px' : '100%'}"`;
   const h = SPR ? [`1× pixels, magnified ${M}×`, 'non-Retina display', `2× pixels, magnified ${M}× in points`, 'Retina display; each pixel is 1.5 screen pixels here']
                 : ['1× vector re-render', 'pixel captures missing or out of date', '2× vector re-render', ''];
-  let out = `<div class="rw hd"><div></div><div class="cells"><div class="blk" ${sb}><div class="ch">Actual size<small>1pt = 1px, with neighbours${compact ? ' (time-only clock)' : ''}</small></div></div>
-    ${fits ? '' : ''}<div class="blk" style="width:${pw}px"><div class="ch">${h[0]}<small>${h[1]}</small></div></div><div class="blk" style="width:${pw}px"><div class="ch">${h[2]}<small>${h[3]}</small></div></div></div></div>`;
+  let out = `<div class="rw hd"><div></div><div class="cells"><div class="blk" ${sb}><div class="ch">Actual size<small>1pt = 1px, with neighbours (time-only clock)</small></div></div>
+    <div class="blk" style="width:${pw}px"><div class="ch">${h[0]}<small>${h[1]}</small></div></div><div class="blk" style="width:${pw}px"><div class="ch">${h[2]}<small>${h[3]}</small></div></div></div></div>`;
   for (const r of rows) {
     if (r.sep) { out += `<div class="sep">${r.sep}</div>`; continue; }
     out += `<div class="rw"><div class="slabel">${r.label}${r.sub ? `<small>${r.sub}</small>` : ''}${r.w ? `<span class="w">${r.w}</span>` : ''}</div>
@@ -971,9 +969,8 @@ function pillCompare(){
 function pill100(){
   const cfgOf = (st, b) => base(SW, 'pill', {state: st, badge: b});
   const halves = cfg => { const hs = pillHalves(cfg); return `${fmt(width(cfg))} · ${hs.map(h => h.hw).join(' + ')}${hs[0].grows ? ' · grown for 100' : ''}`; };
-  const mini = cfg => `<div class="pxcol">${['dark', 'light'].map(t => `<div class="mb mini ${t} flat" style="padding:0 6px;border-radius:5px">${item(readout(cfg))}</div>`).join('')}</div>`;
   const BS = [['always', 'Badges on', 'the default'], ['off', 'Badges off', 'also “When providers differ” on an all-Claude pill']];
-  const glance = BS.map(([b, t, s]) => `<div class="p1lab">${t}<small>${s}</small></div>${P100.map(r => `<div class="fig"><div class="fc"><b>${r.label}</b><br>${halves(cfgOf(r.st, b))}</div>${mini(cfgOf(r.st, b))}</div>`).join('')}`).join('');
+  const glance = BS.map(([b, t, s]) => `<div class="p1lab">${t}<small>${s}</small></div>${P100.map(r => actualFig(cfgOf(r.st, b), `<b>${r.label}</b><br>${halves(cfgOf(r.st, b))}`)).join('')}`).join('');
   const cell = (r, b) => {
     const key = `p100-${r.st}-${b}`, cfg = cfgOf(r.st, b), mw = `style="max-width:${pxW(key)}px"`;
     return `<div class="p1c"><div class="fc" ${mw}><b>${r.label}</b> · ${b === 'off' ? 'badges off' : 'badges on'} · <b>${fmt(width(cfg))}</b> wide, halves ${pillHalves(cfg).map(h => h.hw).join(' + ')}pt</div>
@@ -998,7 +995,7 @@ function pill100(){
 }
 
 function header(){
-  const pw = width(base(SW, 'pair')), iw = width(base(SW, 'pill'));
+  const iw = width(base(SW, 'pill'));
   const pick = (s, title, body, extra) => {
     const cfg = base(SW, s);
     return `<div class="pick"><div class="pk">Style ${s === 'pair' ? '1' : '2'}</div><h3>${title}</h3>
@@ -1022,7 +1019,7 @@ function header(){
         <li><i>3</i><span><b>The pill reads “S94 | W59”:</b> the letter sits beside the number, at the same size, in lighter ink.</span></li>
         <li><i>4</i><span><b>No gauge bars; bigger type instead.</b> The pill’s number goes from 10.5 to 12.5pt bold, and the letter is 12.5pt too. The box keeps round 1’s height, corners, fill, divider and equal halves, and round 1’s ${fmt(PAD)} from the ink to each edge of the widest half, so it is longer only by what the halves hold: ${fmt(iw)} against round 1’s 49pt (see the side-by-side, and <a href="#s-p100">Split pill at 100</a>).</span></li>
         <li><i>5</i><span><b>The letter follows the window:</b> S session, W weekly, F weekly (Fable), C xAI credits. Per-model rows add the model’s initial in small type (Codex spark: Ss and Ws), so no two rows of one provider look alike (see Rules).</span></li>
-        <li><i>6</i><span><b>Provider badge</b> at the top-right of each number, 9pt, raised above the digits like a superscript. On by default (<b>Always</b>, your form); Settings also offers <b>When providers differ</b> and <b>Off</b>. The logos are placeholders until you send the real SVGs.</span></li>
+        <li><i>6</i><span><b>Provider badge</b> at the top-right of each number, 9pt, raised above the digits like a superscript. On by default (<b>Always</b>, your form); Settings also offers <b>When providers differ</b> and <b>Off</b>. The symbols match the SVGs bundled with the app.</span></li>
         <li><i>7</i><span><b>One ink at every level.</b> No red, no amber, no dimming: 3% looks exactly like 94%. A stale or missing reading shows “—” in the same ink.</span></li>
         <li class="alt"><i>+</i><span><b>Also changed from round 1’s A:</b> Lettered pair now reads “S94” (the letter touches its number and matches its size) instead of “S 94” (a smaller letter and a 3pt gap). Single digits now pad before the letter, not between letter and number.</span></li>
       </ul>
@@ -1046,7 +1043,7 @@ function header(){
 
 let _sysW;
 function sysW(){
-  if (_sysW == null) { host.innerHTML = `<div class="mb dark" style="width:max-content;padding:0">${SYS}</div>`; _sysW = Math.round([...host.querySelectorAll('.si')].reduce((a, e) => a + Math.ceil(e.getBoundingClientRect().width), 0)); }
+  if (_sysW == null) { host.innerHTML = `<div class="mb dark" style="width:max-content;padding:0">${SYS}</div>`; _sysW = [...host.querySelectorAll('.si')].reduce((a, e) => a + Math.ceil(e.getBoundingClientRect().width), 0); }
   return _sysW;
 }
 function widthNote(){
@@ -1105,7 +1102,7 @@ function rules(){
           <li><b>When providers differ</b>: badges only when the chosen windows span more than one provider. An all-Claude readout drops them and saves width.</li>
           <li><b>Off</b>: letters only.</li>
         </ul>
-        <p>Swapping in the real logos means replacing the three <code>&lt;symbol&gt;</code>s at the top of this file, then running <code>./capture.sh</code> in this folder, because the pixel captures are embedded images. Until then the board warns and shows vector re-renders.</p>
+        <p>Changing the logos means replacing the three <code>&lt;symbol&gt;</code>s at the top of this file, then running <code>./capture.sh</code> in this folder, because the pixel captures are embedded images. Until then the board warns and shows vector re-renders.</p>
       </div>
       <div class="rule"><h3>One ink, at every level</h3>
         <p>Numbers, letters, badges and the pill’s fill never change with the level: <b>no red, no amber, no dimming</b>. A spent window reads “0” in the same ink as “94”.</p>
@@ -1124,7 +1121,7 @@ function rules(){
 
 function badgeStudy(){
   const rows = [sepRow('Logos alone')];
-  rows.push({label: 'Placeholders', sub: `Claude · Codex · xAI at ${LOGO_SIZES.join(', ')}pt`, key: 'logos', strips: [strip(logosInner(), 'dark', true), strip(logosInner(), 'light', true)]});
+  rows.push({label: 'Bundled logos', sub: `Claude · Codex · xAI at ${LOGO_SIZES.join(', ')}pt`, key: 'logos', strips: [strip(logosInner(), 'dark', true), strip(logosInner(), 'light', true)]});
   let last = '';
   for (const r of STUDY_ROWS) {
     const f = FORMS[r.form];
@@ -1134,9 +1131,9 @@ function badgeStudy(){
   }
   return `<section class="sec" id="s-badge">
     <h2>Badge size and form at real 1× and 2×</h2>
-    <p class="sub">One readout with all three providers, Claude Session + Codex Weekly + xAI Credits, in four badge forms. The placeholders are simple on purpose: an eight-point spark for Claude, a hexagon ring for Codex/OpenAI and a slashed X for xAI/Grok, close to the real marks’ silhouettes. Judge the 1× column hardest: that is a non-Retina external display, the worst case.</p>
+    <p class="sub">Compare four badge placements on Claude Session, Codex Weekly and xAI Credits. The drawings use the bundled Claude spark, OpenAI blossom for Codex and Grok mark for xAI. Compare the 1× and 2× captures at the display scale you use.</p>
     <div class="opt" style="margin-top:12px">
-      ${rowSet(rows, {compact: true})}
+      ${rowSet(rows)}
       <div class="bgrid" id="badge-verdict" style="border-top:1px solid var(--line);padding-top:12px;margin-top:16px">
         <div><h4>At 1× (non-Retina)</h4>${VERDICT.x1}</div>
         <div><h4>At 2× (Retina)</h4>${VERDICT.x2}</div>
@@ -1168,7 +1165,7 @@ function comboCard(c, n){
   return `<section class="opt" id="combo-${c.id}">
     <div class="ohead"><div><h2><span class="num">${n}</span>${c.name}${c.tags.map(tagHTML).join('')}</h2><p class="pitch">${c.note}</p></div>
       <div class="badges"><span class="badge">Letters <b>${ws.map(letterOf).join(' ')}</b></span><span class="badge">Lettered pair <b>${fmt(pw)}</b> · slot 1 at 100 ${fmt(width(base(c.sel, 'pair', {state: 'max1'})))}</span><span class="badge">Split pill <b>${fmt(iw)}</b> · ${width(base(c.sel, 'pill', {state: 'max'})) === iw ? 'same at 100' : `${fmt(width(base(c.sel, 'pill', {state: 'max'})))} at 100`}</span></div></div>
-    ${rowSet(rows, {compact})}
+    ${rowSet(rows)}
     ${c.id === 'sw' ? upgrade() : ''}
   </section>`;
 }
@@ -1369,8 +1366,8 @@ function questions(){
       <div class="oq"><h3>Questions</h3>
         <p style="margin-top:6px"><b>Split pill: equal halves, with round 1’s ${fmt(PAD)} padding on the widest half: the default pill is ${fmt(pill)} (${pillHalves(base(SW, 'pill')).map(h => h.hw).join(' + ')}), ${fmt(pillOff)} without badges.</b></p>
         <ol>
-          <li><b>Logos.</b> Please send single-colour SVGs (the small glyph versions if they exist) for Claude, Codex/OpenAI and xAI. By “Grok”, do you mean the Grok mark or the xAI mark? The summary’s provider is xAI. The main risk to check: Claude’s real mark is a starburst, and after a number it may read as an asterisk, “S94*”, a footnote. The placeholder already does at 1×. If the real one does too, the badge before the letter (see Badge size and form) avoids it.</li>
-          <li><b>Do you use a non-Retina external display?</b> At 1× no top-right logo is recognisable as a brand: the 9pt raised badge reads as a distinct mark, the 7pt one as punctuation. On Retina screens the top-right badge works. If you do use a 1× display, consider the badge before the letter.</li>
+          <li><b>Logos.</b> Can you distinguish the Claude spark, OpenAI blossom and Grok mark without relying on their letters? Check the spark after a number, where it might look like a footnote.</li>
+          <li><b>Non-Retina display.</b> Compare the 9pt raised badge with the larger badge before the letter. Look for missing strokes and gaps at 1×.</li>
           <li><b>Two or three windows?</b> Three slots make the Split pill ${fmt(three)} on the bar, ${Math.round(three / free * 100)}% of the room third-party items share on a 14-inch MacBook Pro. Allow three, or cap at two?</li>
         </ol>
       </div>
@@ -1404,7 +1401,7 @@ function build(){
         <p>A template image has one alpha per pixel, so the light and dark fills need different images: regenerate when <code>button.effectiveAppearance</code> changes (KVO). On Tahoe that also happens when the wallpaper behind the bar changes brightness.</p></div>
       <div><h4>Badge</h4>
         <p>${f.B}×${f.B}pt, ${f.gap}pt after the number’s advance, top ${f.over}pt above the cap height: <code>y = round(baseline + capHeight + ${f.over} − ${f.B})</code> in a non-flipped image, rounded so a 1× badge lands on whole pixels.</p>
-        <p>Give each logo a hand-tuned ${f.B}×${f.B}px bitmap representation for 1× next to the vector one for 2×; AppKit picks the 1× bitmap on non-Retina displays. The placeholders show that a shape’s crispness at 1× depends on where its strokes fall on the pixel grid, not on odd or even sizes.</p></div>
+        <p>Give each logo a hand-tuned ${f.B}×${f.B}px bitmap representation for 1× next to the vector one for 2×; AppKit picks the 1× bitmap on non-Retina displays. Check how the strokes of each bundled mark align with the 1× pixel grid.</p></div>
       <div><h4>Increase Contrast and width</h4>
         <p>When <code>NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast</code> is on, draw letters at alpha 1 (Lettered pair: semibold) and the fill at 0.25 / 0.19; observe <code>accessibilityDisplayOptionsDidChangeNotification</code>. The template image bakes its alphas in, so the system can’t do this for you.</p>
         <p>Lettered pair: each number box is two tabular digits; a third digit widens that slot. Split pill: equal halves, sized for the widest half’s two digits with ${fmt(PAD)} from the ink to each edge; ${pill100Fits() ? `a 100 uses that padding and leaves at least ${fmt(ROOM)}, so the image never changes width` : 'where a 100 doesn’t fit, every half grows by the same amount while it shows'}. Narrower readings, single digits and “—” are centred in their half.</p>
@@ -1435,9 +1432,9 @@ function reviewNotes(){
 
 // ---------------------------------------------------------------------------
 const VERDICT = {
-  x1: '<p><b>Top-right 7pt reads as punctuation:</b> “S94*” (an asterisk, as in a footnote), “W66°” (degrees) and “C32×” (times).</p><p><b>Top-right 9pt, raised</b> reads as a mark rather than punctuation, and the ring and the X are clear. But the Claude spark still reads as an asterisk, and an X after a number still suggests “times”. At 1× no top-right badge is recognisable as a brand.</p><p><b>Before the letter (11pt)</b> and <b>one per provider (12pt)</b> read as icons: nothing follows the number to be mistaken for a symbol. The 12pt spark blurs because its centre falls between pixels; a hand-tuned 1× bitmap fixes that.</p>',
-  x2: '<p>Every form is recognisable as its shape. The 9pt raised badge reads as a superscript logo; the 7pt one is legible but small.</p><p>The Claude spark still looks like an asterisk even at 2×, and Claude’s real starburst may too. That is the main thing to check when the real SVGs arrive. The Codex ring and the xAI X read as marks.</p>',
-  pick: `<p><b>Your form, top-right at ${FORMS.sup.B}pt</b>, its top ${FORMS.sup.over}pt above the digits. It fits inside the 18pt pill with 1.5pt to spare and costs ${FORMS.sup.B + FORMS.sup.gap}pt per slot, 2pt more than the first draft’s 7pt.</p><p>If the real Claude mark reads as a footnote, or you use a non-Retina display, switch to <b>before the letter, 11pt</b>: about 3pt more per slot, and it reads as an icon at 1×.</p>`,
+  x1: '<p><b>At 7pt,</b> the top-right badge has just seven pixels per side. Check whether the Claude spark resembles punctuation and whether the gaps in the OpenAI blossom and the Grok mark survive.</p><p><b>At 9pt,</b> compare the raised badge with the 11pt badge before the letter and the 12pt group badge. These larger options keep the logo clear of the trailing digit.</p>',
+  x2: '<p>A 9pt badge has 18 pixels per side at 2×. Compare the shapes with the bundled marks above and check whether you can tell the providers apart on both menu bar backgrounds.</p>',
+  pick: `<p><b>Your form, top-right at ${FORMS.sup.B}pt</b>, its top ${FORMS.sup.over}pt above the digits. It fits inside the 18pt pill with 1.5pt to spare and costs ${FORMS.sup.B + FORMS.sup.gap}pt per slot, 2pt more than the first draft’s 7pt.</p><p>If the spark looks like a footnote on your display, try <b>before the letter, 11pt</b>: about 3pt more per slot, with the icon clear of the number.</p>`,
 };
 
 const params = new URLSearchParams(location.search);
@@ -1445,7 +1442,6 @@ const only = params.get('only');
 const capture = params.get('capture');
 
 function render(){
-  tw('0', 'pi-n');                     // creates the meter
   host = document.createElement('div');
   host.style.cssText = 'position:absolute;left:-9999px;top:40px';
   document.body.appendChild(host);
@@ -1473,11 +1469,13 @@ function render(){
   snapBadges(app);
 }
 
-(document.fonts ? document.fonts.ready : Promise.resolve()).then(() => {
+const fonts = document.fonts;
+(fonts?.ready ?? Promise.resolve()).then(() => {
+  if (!fonts?.load) return;
   const loads = ['500 12px Inter', '600 12px Inter', '600 10px Inter', '600 12.5px Inter', '700 12.5px Inter', '600 10.5px Inter', '700 10.5px Inter', '400 13px Inter', '600 18px Inter', '600 13px Inter', '400 11px Inter']
-    .map(f => document.fonts.load(f, '0123456789SWFCo—%· hm'));
-  return Promise.all(loads).catch(() => {});
-}).then(measureInk).then(() => { render(); return capture ? null : fillPads(); }).then(() => { if (!capture) resnap(document.getElementById('app')); document.documentElement.dataset.ready = '1'; });
+    .map(f => fonts.load(f, '0123456789SWFCo—%· hm'));
+  return Promise.all(loads);
+}).catch(() => {}).then(measureInk).then(() => { render(); return capture ? null : fillPads(); }).then(() => { if (!capture) resnap(document.getElementById('app')); document.documentElement.dataset.ready = '1'; });
 </script>
 </body>
 </html>

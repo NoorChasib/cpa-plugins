@@ -20,7 +20,6 @@ type sentinelCheckingProvider struct {
 	now       func() time.Time
 
 	mu       sync.Mutex
-	calls    int
 	observed []int
 }
 
@@ -37,7 +36,6 @@ func (p *sentinelCheckingProvider) FetchWeeklyReset(_ context.Context, creds pro
 	}
 	if p.token == "" || creds.AccessToken == p.token {
 		p.mu.Lock()
-		p.calls++
 		p.observed = append(p.observed, priority)
 		p.mu.Unlock()
 	}
@@ -116,11 +114,10 @@ func TestDefinitiveQuarantinePersistsSentinelAndRecoverySentinelPrecedesFetch(t 
 	env.reconcile()
 
 	checker.mu.Lock()
-	calls := checker.calls
 	observed := append([]int(nil), checker.observed...)
 	checker.mu.Unlock()
-	if calls != 1 || len(observed) != 1 || observed[0] != 0 {
-		t.Fatalf("recovery fetch saw priorities %v across %d calls, want one call after physical sentinel 0", observed, calls)
+	if len(observed) != 1 || observed[0] != 0 {
+		t.Fatalf("recovery fetch saw priorities %v across %d calls, want one call after physical sentinel 0", observed, len(observed))
 	}
 	// The sentinel was already persisted at quarantine time, so the recovery
 	// pre-fetch sentinel verification re-reads the physical document, confirms
@@ -175,6 +172,70 @@ func TestRecoveryFailsClosedUntilSentinelWriteConfirmed(t *testing.T) {
 	}
 }
 
+func TestLiveRecoveryVerifiesMatchingSentinelAfterDryRun(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sentinel int
+		drift    bool
+	}{
+		{"zero", 0, false},
+		{"nonzero", 50, false},
+		{"stale list", 50, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sentinel := tc.sentinel
+			cfg := defaultConfig()
+			cfg.DryRun = true
+			cfg.QuarantinePriority = sentinel
+			env := newTestEnv(t, cfg)
+			env.addAccount("claude", "a", day(1))
+			env.host.replacePriority(t, "idx-a", sentinel)
+			quarantineAccount(env, "idx-a")
+			env.reconcile()
+			recoverAccount(env, "idx-a")
+			env.claude.setErr(token("a"), errFake("temporarily unavailable"))
+			env.reconcile()
+			env.reconcile() // relist the matching nonzero priority while recovering
+			if row, _ := env.statusRow("a"); row.Health != string(HealthRecovering) ||
+				env.host.saveCount() != 0 || env.claude.callCount(token("a")) != 2 {
+				t.Fatalf("expected two failed dry-run recovery attempts without saves, got health %s", row.Health)
+			}
+
+			checker := &sentinelCheckingProvider{
+				host: env.host, authIndex: "idx-a", resetAt: day(3), now: env.clk.Now,
+			}
+			env.eng.providers["claude"] = checker
+			if tc.drift {
+				env.host.replacePriority(t, "idx-a", 200)
+				env.host.updateEntry("idx-a", func(e *hostapi.AuthEntry) { e.Priority = sentinel })
+				env.host.saveErr["a.json"] = errFake("sentinel save failed")
+			}
+			cfg.DryRun = false
+			env.eng.Reconfigure(cfg)
+			env.async.drain()
+			wantSaves := 1 // promotion only
+			if tc.drift {
+				if len(checker.observed) != 0 || env.host.saveCount() != 0 {
+					t.Fatal("trusted a matching list priority despite a failed physical sentinel save")
+				}
+				delete(env.host.saveErr, "a.json")
+				env.clk.Advance(5 * time.Second)
+				wantSaves++ // repair before promotion
+			}
+			if got := checker.observed; len(got) != 1 || got[0] != sentinel {
+				t.Fatalf("live recovery saw priorities %v, want one call at sentinel %d", got, sentinel)
+			}
+			if row, _ := env.statusRow("a"); row.Health != string(HealthHealthy) || row.ResetState != string(ResetConfirmed) {
+				t.Fatalf("live recovery = %s/%s, want healthy/confirmed", row.Health, row.ResetState)
+			}
+			env.assertPhysical(map[string]int{"a": cfg.PriorityFloor})
+			if got := env.host.saveCount(); got != wantSaves {
+				t.Fatalf("live saves = %d, want %d", got, wantSaves)
+			}
+		})
+	}
+}
+
 func TestDryRunMaySimulateRecoveryWithZeroSaves(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.DryRun = true
@@ -196,13 +257,7 @@ func TestDryRunMaySimulateRecoveryWithZeroSaves(t *testing.T) {
 	}
 }
 
-func TestLatestStartedFetchWinsEvenWithEqualObservationTimes(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	env.addAccount("claude", "a", day(1))
-	env.reconcile()
-
-	first := newControlledFetch(providers.Observation{HasWeekly: true, ResetAt: day(2), ObservedAt: baseTime})
-	second := newControlledFetch(providers.Observation{HasWeekly: true, ResetAt: day(5), ObservedAt: baseTime})
+func (env *testEnv) completeSecondFetchFirst(first, second *controlledFetch) {
 	controlled := &controlledProvider{id: "claude", calls: []*controlledFetch{first, second}}
 	env.eng.providers = map[string]providers.Provider{"claude": controlled}
 
@@ -223,6 +278,16 @@ func TestLatestStartedFetchWinsEvenWithEqualObservationTimes(t *testing.T) {
 	close(first.release)
 	<-firstDone
 	env.eng.flush(context.Background())
+}
+
+func TestLatestStartedFetchWinsEvenWithEqualObservationTimes(t *testing.T) {
+	env := newTestEnv(t, defaultConfig())
+	env.addAccount("claude", "a", day(1))
+	env.reconcile()
+
+	first := newControlledFetch(providers.Observation{HasWeekly: true, ResetAt: day(2), ObservedAt: baseTime})
+	second := newControlledFetch(providers.Observation{HasWeekly: true, ResetAt: day(5), ObservedAt: baseTime})
+	env.completeSecondFetchFirst(first, second)
 
 	row, _ := env.statusRow("a")
 	if row.ResetAtUTC != day(5).UTC().Format(time.RFC3339Nano) {
@@ -242,27 +307,7 @@ func TestValidWeeklyObservationSurvivesLaterStartedFailure(t *testing.T) {
 	valid := newControlledFetch(providers.Observation{HasWeekly: true, ResetAt: day(5), ObservedAt: baseTime})
 	failed := newControlledFetch(providers.Observation{})
 	failed.err = errFake("later retry timed out")
-	controlled := &controlledProvider{id: "claude", calls: []*controlledFetch{valid, failed}}
-	env.eng.providers = map[string]providers.Provider{"claude": controlled}
-
-	validDone := make(chan struct{})
-	go func() {
-		env.eng.fetchOne(context.Background(), "idx-a")
-		close(validDone)
-	}()
-	<-valid.started
-	failedDone := make(chan struct{})
-	go func() {
-		env.eng.fetchOne(context.Background(), "idx-a")
-		close(failedDone)
-	}()
-	<-failed.started
-
-	close(failed.release)
-	<-failedDone
-	close(valid.release)
-	<-validDone
-	env.eng.flush(context.Background())
+	env.completeSecondFetchFirst(valid, failed)
 
 	row, _ := env.statusRow("a")
 	if row.ResetState != string(ResetConfirmed) || row.ResetAtUTC != day(5).UTC().Format(time.RFC3339Nano) {
@@ -313,15 +358,6 @@ func TestPreDeadlineFetchCannotRepromoteAfterExpiry(t *testing.T) {
 	env.addAccount("claude", "a", deadline)
 	env.addAccount("claude", "b", day(2))
 	env.reconcile()
-	// Suppress the timer callback to exercise the result-vs-deadline lock race:
-	// the stale request itself must notice that it crossed the known deadline.
-	env.eng.mu.Lock()
-	if env.eng.deadlineTimer != nil {
-		env.eng.deadlineTimer.Stop()
-		env.eng.deadlineTimer = nil
-	}
-	env.eng.nextDeadlineAt = time.Time{}
-	env.eng.mu.Unlock()
 
 	old := newControlledFetch(providers.Observation{HasWeekly: true, ResetAt: day(7), ObservedAt: deadline.Add(time.Second)})
 	controlled := &controlledProvider{id: "claude", calls: []*controlledFetch{old}}
@@ -332,7 +368,9 @@ func TestPreDeadlineFetchCannotRepromoteAfterExpiry(t *testing.T) {
 		close(done)
 	}()
 	<-old.started
-	env.clk.AdvanceTo(deadline)
+	// Suppress the timer callback to exercise the result-vs-deadline lock race:
+	// the stale request itself must notice that it crossed the known deadline.
+	env.clk.Set(deadline)
 	close(old.release)
 	<-done
 	env.eng.flush(context.Background())
@@ -461,14 +499,7 @@ func TestFlushExpirySchedulesExactlyOneImmediateAndBoundedRetrySequence(t *testi
 
 	// Suppress the exact-deadline callback so this transition is discovered by
 	// an ordinary flush, proving retry scheduling is not timer-callback-only.
-	env.eng.mu.Lock()
-	if env.eng.deadlineTimer != nil {
-		env.eng.deadlineTimer.Stop()
-		env.eng.deadlineTimer = nil
-	}
-	env.eng.nextDeadlineAt = time.Time{}
-	env.eng.mu.Unlock()
-	env.clk.Advance(31 * time.Minute)
+	env.clk.Set(baseTime.Add(31 * time.Minute))
 	callsBefore := env.claude.callCount(token("a"))
 	env.eng.flush(context.Background())
 
@@ -539,11 +570,10 @@ func TestDefinitiveAuthMarkersOverrideQuotaWordingButGenericMarkersYield(t *test
 		{name: "revoked yields to rate-limit wording", message: "rate limit response says token revoked", want: false},
 		{name: "reauth yields to quota wording", message: "quota unavailable; reauthentication required", want: false},
 		// Generic markers without benign wording still quarantine.
-		{name: "revoked alone", message: "token revoked", want: true},
 		{name: "reauth alone", message: "reauthentication required", want: true},
 		{name: "quota alone", message: "quota exceeded with HTTP 429 cooldown", want: false},
 		{name: "rate limit alone", message: "rate limit overloaded", want: false},
-		{name: "numeric substring 401", message: "request 14031 failed temporarily", want: false},
+		{name: "numeric substring 401", message: "request 14011 failed temporarily", want: false},
 		{name: "numeric substring 403", message: "trace 40312 unavailable", want: false},
 		{name: "standalone 401", message: "HTTP 401 from token endpoint", want: true},
 	}

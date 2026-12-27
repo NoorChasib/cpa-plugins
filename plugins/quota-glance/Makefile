@@ -1,5 +1,5 @@
 SHELL := /bin/bash
-VERSION ?= 0.16.0
+VERSION ?= 0.17.0
 
 # The dashboard. Its build output is committed, because `go build` embeds it and
 # must never need Node; web-verify is what stops that committed copy drifting.
@@ -9,7 +9,8 @@ WEB_SCRATCH := $(WEB_DIR)/.verify
 
 .PHONY: ci build fmt-check test race vet golden smoke web web-verify web-dev web-test
 fmt-check:
-	@test -z "$$(gofmt -l .)"
+	@files="$$(gofmt -l .)" || exit $$?; \
+	test -z "$$files" || { printf 'Run gofmt on:\n%s\n' "$$files" >&2; exit 1; }
 vet:
 	go vet ./...
 test:

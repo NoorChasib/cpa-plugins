@@ -467,23 +467,28 @@ func TestSummarizeOrdersNewestFirst(t *testing.T) {
 
 func TestExpiredCandidatesArePrunedNotExported(t *testing.T) {
 	now := t0
-	l := newLearner(&now)
 	c := claude("2.1.258", "0.112.1")
-	l.Observe(c, "s1", now)
-	if len(l.Export()) != 1 {
-		t.Fatal("precondition: one pending candidate")
+	ready := func() *Learner {
+		l := newLearner(&now)
+		for _, s := range []string{"s1", "s2", "s3"} {
+			l.Observe(c, s, now)
+		}
+		if got, ok := l.Ready(c.Provider); !ok || got != c || len(l.Export()) != 1 {
+			t.Fatal("live evidence does not meet quorum")
+		}
+		return l
 	}
-	// Past the window every record has aged out: the candidate disappears
-	// instead of lingering as an empty entry.
+	// Each method must handle expired quorum before any other method prunes it.
+	summary, export, readiness, l := ready(), ready(), ready(), ready()
 	now = now.Add(25 * time.Hour)
-	if got := l.Summarize(fingerprint.ProviderClaude); len(got) != 0 {
+	if got := summary.Summarize(c.Provider); len(got) != 0 {
 		t.Errorf("Summarize kept an empty candidate: %+v", got)
 	}
-	exported := l.Export()
+	exported := export.Export()
 	if len(exported) != 0 {
 		t.Fatalf("Export returned empty candidates: %+v", exported)
 	}
-	if _, ok := l.Ready(fingerprint.ProviderClaude); ok {
+	if _, ok := readiness.Ready(c.Provider); ok {
 		t.Error("Ready reported an expired candidate")
 	}
 	// A round trip of the (empty) export drops nothing, so a restart does
@@ -526,5 +531,87 @@ func TestImportPrunesRecordsPartially(t *testing.T) {
 	l2.SetBaseline(fingerprint.ProviderClaude, fingerprint.MustParseVersion("2.1.220"), "")
 	if dropped := l2.Import([]Pending{item}, now); dropped != 1 {
 		t.Errorf("sdk-ts candidate accepted under a cli-only allowlist (dropped=%d)", dropped)
+	}
+}
+
+func TestImportMergesSessionByInstant(t *testing.T) {
+	now := t0
+	l := newLearner(&now)
+	c := claude("2.1.258", "0.112.1")
+	l.Observe(c, "s1", now)
+	l.Observe(c, "s2", now)
+	saved := l.Export()
+	saved[0].Records[0].At = now.In(time.FixedZone("other", 3600))
+	l.Import(saved, now)
+	if ev := l.Summarize(c.Provider); len(ev) != 1 || ev[0].Observations != 2 || ev[0].QuorumMet {
+		t.Fatalf("merge inflated quorum: %+v", ev)
+	}
+	now = now.Add(time.Nanosecond)
+	saved[0].Records[0].At = now
+	l.Import(saved, now)
+	if ev := l.Summarize(c.Provider); len(ev) != 1 || ev[0].Observations != 3 || !ev[0].QuorumMet {
+		t.Fatalf("distinct instant lost: %+v", ev)
+	}
+}
+
+func TestImportOwnsValidatedRecords(t *testing.T) {
+	now := t0
+	source := newLearner(&now)
+	source.Observe(claude("2.1.258", "0.112.1"), "first", now)
+	source.Observe(codex("0.152.1"), "second", now)
+	items := source.Export()
+	dest := newLearner(&now)
+	if dropped := dest.Import(items, now); dropped != 0 {
+		t.Fatalf("dropped %d", dropped)
+	}
+	for i := range items {
+		items[i].Records[0].SessionID = "changed"
+	}
+	got := dest.Export()
+	if len(got) != 2 || got[0].Candidate.Provider != fingerprint.ProviderClaude || got[0].Records[0].SessionID != "first" || got[1].Candidate.Provider != fingerprint.ProviderCodex || got[1].Records[0].SessionID != "second" {
+		t.Fatalf("shared or mixed imported data: %+v", got)
+	}
+}
+
+func TestReadersPruneMixedEvidenceAtExactCutoff(t *testing.T) {
+	for _, method := range []string{"Ready", "Export", "Summarize"} {
+		t.Run(method, func(t *testing.T) {
+			now := t0
+			l := newLearner(&now)
+			stale := claude("2.1.259", "0.112.1")
+			live := claude("2.1.260", "0.112.1")
+			partial := claude("2.1.261", "0.112.1")
+			cutoff := now.Add(time.Nanosecond)
+			l.Observe(stale, "old", now)
+			l.Observe(partial, "old", now)
+			l.Observe(partial, "kept", cutoff)
+			for _, s := range []string{"a", "b", "c"} {
+				l.Observe(live, s, cutoff)
+			}
+			// Make the expired entry ineligible too. Ready must still prune it.
+			next := settings()
+			next.MinVersion[live.Provider] = live.Version
+			l.Reconfigure(next, []fingerprint.Provider{live.Provider})
+			now = cutoff.Add(next.ObservationWindow)
+			byKey := l.pending[live.Provider]
+			backing := byKey[partial.Key()].Records
+			switch method {
+			case "Ready":
+				if got, ok := l.Ready(live.Provider); !ok || got != live {
+					t.Fatalf("ready: %+v, %v", got, ok)
+				}
+			case "Export":
+				if got := l.Export(); len(got) != 2 || len(got[0].Records) != 3 || len(got[1].Records) != 1 {
+					t.Fatalf("export: %+v", got)
+				}
+			case "Summarize":
+				if got := l.Summarize(live.Provider); len(got) != 2 || got[0].QuorumMet || !got[1].QuorumMet || got[1].DistinctSessions != 3 {
+					t.Fatalf("summary: %+v", got)
+				}
+			}
+			if len(byKey) != 2 || byKey[stale.Key()] != nil || len(byKey[partial.Key()].Records) != 1 || backing[0].SessionID != "kept" || backing[1] != (Record{}) {
+				t.Fatalf("stale or split records retained: %+v", byKey)
+			}
+		})
 	}
 }

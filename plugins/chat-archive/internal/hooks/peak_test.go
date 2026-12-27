@@ -76,3 +76,25 @@ func TestPoolAndMetadataPeaks(t *testing.T) {
 		t.Fatalf("metadata used %d peak %d", m.Used(), m.Peak())
 	}
 }
+
+func TestReservationsRejectOverflow(t *testing.T) {
+	const large = int64(1<<63 - 1)
+	for name, reserve := range map[string]func(*Pool, int64) bool{
+		"pool": (*Pool).TryReserve, "request": (*Pool).TryReserveRequest, "stream": (*Pool).TryReserveStream,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := NewPool(100, 50)
+			if !p.TryReserveStream(1) || reserve(p, large) || p.Used() != 1 || p.StreamUsed() != 1 || p.Peak() != 1 {
+				t.Fatal("admitted an overflowing charge or changed the balance")
+			}
+		})
+	}
+	m := NewMetaBudget(100)
+	if !m.TryCharge(MetaBegin, 1) || m.TryCharge(MetaBegin, large) || m.Used() != 1 || m.Peak() != 1 {
+		t.Error("metadata charge wrapped")
+	}
+	e := NewEngine()
+	if !e.TryUsageCharge(1) || e.TryUsageCharge(large) || e.TryUsageExtrasCharge(large) || e.UsageBytes() != 1 {
+		t.Error("usage charge wrapped")
+	}
+}

@@ -55,7 +55,7 @@ func listRequest(t *testing.T, overrides map[string]any) []byte {
 
 func TestScanAcceptsOnlyClaudeCodeModelLists(t *testing.T) {
 	got, ok := ScanClaudeListIntercept(listRequest(t, nil), "codex-catalog-filter/")
-	if !ok || string(got.Body) != claudeList || got.UserAgent != "claude-code/2.1.327" {
+	if !ok || string(got) != claudeList {
 		t.Fatalf("list = %+v %v", got, ok)
 	}
 	if _, ok := ScanClaudeListIntercept(listRequest(t, map[string]any{"RequestHeaders": http.Header{"User-Agent": {"claude-cli/2.1.327 (external, sdk-cli)"}}}), ""); !ok {
@@ -121,5 +121,17 @@ func TestScanBoundsListBodies(t *testing.T) {
 	big := bytes.Repeat([]byte(" "), MaxListBodyBytes+1)
 	if _, ok := ScanClaudeListIntercept(listRequest(t, map[string]any{"Body": big}), ""); ok {
 		t.Fatal("oversized list accepted")
+	}
+}
+
+func TestScanRequiresOneCompleteObject(t *testing.T) {
+	request := string(listRequest(t, nil))
+	for _, raw := range []string{request[:len(request)-1], request[:len(request)-1] + "]", request + " {}", request + "x"} {
+		if _, ok := ScanClaudeListIntercept([]byte(raw), ""); ok {
+			t.Errorf("accepted malformed suffix %q", raw[len(request)-1:])
+		}
+	}
+	if _, ok := ScanClaudeListIntercept([]byte(request+" \t\n"), ""); !ok {
+		t.Fatal("trailing whitespace rejected")
 	}
 }

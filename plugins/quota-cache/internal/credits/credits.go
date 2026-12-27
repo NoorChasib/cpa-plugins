@@ -123,7 +123,7 @@ func Compute(in Input) *client.CreditState {
 	if in.Meter != nil {
 		out.Inputs.MeterFlushedAt = timePointerOf(in.Meter.FlushedAt)
 	}
-	out.ValidUntil = validUntilOf(out.APICredits)
+	out.ValidUntil = validUntilOf(out.APICredits, now)
 	return out
 }
 
@@ -149,13 +149,13 @@ func renewalsOf(v settings.Values) map[string]client.RenewalSetting {
 // with nothing else changing, or nil when there is none:
 //
 //   - the end of an account's cycle, when the next one begins;
-//   - for an account with no cycle, a used reading's time plus 31 days, when
-//     it grows too old to use, and for a stacking credit's account, cycle or
-//     not, its time plus client.MeterDays days;
-//   - a stored reading's time, while it is unused because it is dated ahead.
+//   - the first whole second after the inclusive reading age limit of
+//     31 days without a cycle or client.MeterDays days for stacking credits;
+//   - a stored reading's time, while it is unused because it is dated ahead;
+//   - the next UTC day while a future report is capped by today's settlement.
 //
 // Every other rule that reads the clock is one client.CreditsAt re-applies.
-func validUntilOf(d *client.CreditDocument) *time.Time {
+func validUntilOf(d *client.CreditDocument, now time.Time) *time.Time {
 	if d == nil {
 		return nil
 	}
@@ -163,6 +163,12 @@ func validUntilOf(d *client.CreditDocument) *time.Time {
 	consider := func(t time.Time) {
 		if soonest == nil || t.Before(*soonest) {
 			soonest = &t
+		}
+	}
+	if report := d.CostReport; report != nil && report.FetchedAtEpoch != nil {
+		midnight := client.MeterDayStart(now).Add(24 * time.Hour)
+		if *report.FetchedAtEpoch >= midnight.Unix() {
+			consider(midnight)
 		}
 	}
 	for _, a := range d.Accounts {
@@ -177,9 +183,9 @@ func validUntilOf(d *client.CreditDocument) *time.Time {
 		case "":
 			switch {
 			case d.GrantModel == client.CreditGrantModelStacking:
-				consider(time.Unix(stored.AtEpoch, 0).UTC().Add(stackingReadingMaxAge))
+				consider(time.Unix(stored.AtEpoch, 0).UTC().Add(stackingReadingMaxAge + time.Second))
 			case a.RenewsAtEpoch == nil:
-				consider(time.Unix(stored.AtEpoch, 0).UTC().Add(readingWithoutCycle))
+				consider(time.Unix(stored.AtEpoch, 0).UTC().Add(readingWithoutCycle + time.Second))
 			}
 		case client.CreditReadingFuture:
 			consider(time.Unix(stored.AtEpoch, 0).UTC())

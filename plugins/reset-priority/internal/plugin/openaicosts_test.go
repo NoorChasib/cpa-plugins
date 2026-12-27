@@ -1,7 +1,6 @@
 package plugin
 
 import (
-	"reflect"
 	"testing"
 	"time"
 
@@ -28,14 +27,5 @@ func TestOpenAICostsEntryLeavesTheTableIdentical(t *testing.T) {
 			OpenAICosts: &qc.OpenAICostReport{Organization: "user-AbCdEfGhIjKlMnOpQrStUvWx", Projects: []string{}, StartingAt: day,
 				FetchedAt: routingAt.Add(-time.Minute), Days: []qc.OpenAICostDay{{StartingAt: day, USD: "12.5"}}}},
 	}))
-	plain.clk.Advance(routerEvery)
-	with.clk.Advance(routerEvery)
-
-	want, got := plain.status(t), with.status(t)
-	if !want.Active || len(want.Orgs) != 4 {
-		t.Fatalf("the Claude files alone do not route, so there is nothing to compare: %+v", want)
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("beside an openai-costs entry the router is %+v; want %+v", got, want)
-	}
+	compareClaudeRouter(t, plain, with, "an OpenAI costs entry")
 }

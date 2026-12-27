@@ -36,7 +36,7 @@ func TestProfileRules(t *testing.T) {
 	}
 
 	exact := rnd(32)
-	text := "first ghp_" + rnd(36) + " then\\n" + "xai-" + rnd(40) + " and " + exact
+	text := "first ghp_" + rnd(36) + " then\\n" + `x\u0061i-` + rnd(40) + " and " + exact
 	plain, err := New(Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +74,15 @@ func TestProfileRules(t *testing.T) {
 		for k, d := range acc {
 			first[k] = d
 		}
-		c.m.ProfileRules(text, acc)
+		const sentinel = time.Hour
+		acc[profilePrefilter] = sentinel
+		if _, seen := acc["ca-hf"]; seen {
+			t.Fatal("second keyword already present")
+		}
+		c.m.ProfileRules(strings.Repeat("plain text ", 4096)+"hf_"+rnd(40), acc)
+		if _, ok := acc["ca-hf"]; !ok || acc[profilePrefilter] <= sentinel {
+			t.Errorf("%s: second profile did not add work to the existing map", c.name)
+		}
 		for k, d := range first {
 			if acc[k] < d {
 				t.Errorf("%s: %s did not accumulate", c.name, k)

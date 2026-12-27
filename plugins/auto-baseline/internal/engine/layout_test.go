@@ -10,6 +10,7 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/config"
 	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/configfile"
 	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/fingerprint"
+	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/learner"
 	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/statefile"
 )
 
@@ -417,6 +418,20 @@ func TestReadStartedBeforeTheWriteProvesNothing(t *testing.T) {
 	claude := h.claude()
 	if !claude.AwaitingReload || claude.Paused != nil || !claude.LastPromotion.NotEffectiveAt.IsZero() {
 		t.Fatalf("stale read judged the write: awaiting=%t paused=%+v", claude.AwaitingReload, claude.Paused)
+	}
+	want := fingerprint.MustParseVersion("2.1.318")
+	if claude.Effective.Version != want || h.eng.state.Baselines[fingerprint.ProviderClaude].Version != want {
+		t.Errorf("stale read rolled back baseline: %+v", claude.Effective)
+	}
+	h.eng.saveState(true)
+	st, err := statefile.Load(h.cfg.StateDir)
+	if err != nil || st.Baselines[fingerprint.ProviderClaude].Version != want {
+		t.Errorf("saved baseline = %+v, %v", st.Baselines, err)
+	}
+	before := h.status().Counters.Decisions[learner.DecisionNotNewer]
+	h.observeClaude("d")
+	if got := h.status().Counters.Decisions[learner.DecisionNotNewer]; got != before+1 {
+		t.Errorf("learner accepted already promoted version: %d", got)
 	}
 	h.eng.Reconfigure(h.cfg)
 	if c := h.claude(); c.AwaitingReload || c.LastPromotion.ConfirmedAt.IsZero() {

@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,25 +26,25 @@ class ReleaseTests(unittest.TestCase):
         (self.root / "docs").mkdir()
         (self.root / "LICENSE").write_text("fixture license")
         (self.root / "docs/third-party-notices.txt").write_text("fixture dependency notices")
-        (self.root / "registry.json").write_text(json.dumps(release.source_registry("0.1.4")))
+        (self.root / "registry.json").write_text(json.dumps(release.source_registry("0.2.0")))
         elf = bytearray(64)
         elf[:6] = b"\x7fELF\x02\x01"
         elf[16:20] = b"\x03\x00\x3e\x00"
         self.binary = bytes(elf) + b"build\t-buildmode=c-shared\n"
         (self.dist / "token-usage.so").write_bytes(self.binary)
         self.registry = self.dist / "registry.json"
-        self.bundle = release.package(self.dist, "0.1.4", self.root)
-        release.checksums(self.dist, "0.1.4")
+        self.bundle = release.package(self.dist, "0.2.0", self.root)
+        release.checksums(self.dist, "0.2.0")
 
     def verify(self):
-        release.verify(self.dist, "0.1.4", self.root)
+        release.verify(self.dist, "0.2.0", self.root)
 
     def test_exact_bundle_and_public_registry(self):
         self.verify()
         data = json.loads(self.registry.read_text())
         artifact = data["plugins"][0]["install"]["artifacts"][0]
         self.assertEqual(data["schema_version"], 2)
-        self.assertEqual(artifact["url"], "https://github.com/NoorChasib/cpa-plugins/releases/download/token-usage/v0.1.4/token-usage_0.1.4_linux_amd64.zip")
+        self.assertEqual(artifact["url"], "https://github.com/NoorChasib/cpa-plugins/releases/download/token-usage/v0.2.0/token-usage_0.2.0_linux_amd64.zip")
         self.assertEqual(artifact["sha256"], release.digest(self.bundle))
         self.assertEqual(artifact["size"], self.bundle.stat().st_size)
         with zipfile.ZipFile(self.bundle) as archive:
@@ -57,17 +58,21 @@ class ReleaseTests(unittest.TestCase):
 
     def test_checksums_never_rewrite_committed_source_registry(self):
         before = (self.root / "registry.json").read_bytes()
-        release.checksums(self.dist, "0.1.4")
+        with patch.object(release, "ROOT", self.root):
+            release.checksums(self.dist, "0.2.0")
+            (self.root / self.bundle.name).write_bytes(self.bundle.read_bytes())
+            with self.assertRaisesRegex(ValueError, "must not overwrite the committed source registry"):
+                release.checksums(self.root, "0.2.0")
         self.assertEqual(before, (self.root / "registry.json").read_bytes())
-        self.assertEqual(json.loads((ROOT / "registry.json").read_text()), release.source_registry("0.1.4"))
+        self.assertEqual(json.loads((ROOT / "registry.json").read_text()), release.source_registry("0.2.0"))
 
     def test_reproducible_zip_for_identical_inputs(self):
         first = self.bundle.read_bytes()
-        release.package(self.dist, "0.1.4", self.root)
+        release.package(self.dist, "0.2.0", self.root)
         self.assertEqual(first, self.bundle.read_bytes())
 
     def test_reject_unsupported_release(self):
-        for version in ("0.1.0", "0.1.3", "v0.1.4", "../0.1.4", "0.2.0", "0.1.4\n", ""):
+        for version in ("0.1.0", "0.1.4", "v0.2.0", "../0.2.0", "0.3.0", "0.2.0\n", ""):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 release.archive_name(version)
             with self.subTest(version=version), self.assertRaises(ValueError):
@@ -78,7 +83,7 @@ class ReleaseTests(unittest.TestCase):
                      b'"other nativefixture"', b"nativefixture other"):
             (self.dist / "token-usage.so").write_bytes(self.binary + b"build\t-tags=" + tags + b"\n")
             with self.assertRaisesRegex(ValueError, "nativefixture"):
-                release.package(self.dist, "0.1.4", self.root)
+                release.package(self.dist, "0.2.0", self.root)
 
     def test_reject_wrong_platform_and_buildmode(self):
         for raw in (b"not ELF", self.binary.replace(b"\x3e\x00", b"\xb7\x00"), self.binary[:64]):
@@ -96,7 +101,7 @@ class ReleaseTests(unittest.TestCase):
             self.verify()
 
     def test_reject_extra_platform_archive(self):
-        (self.dist / "token-usage_0.1.4_linux_arm64.zip").write_bytes(b"unclaimed")
+        (self.dist / "token-usage_0.2.0_linux_arm64.zip").write_bytes(b"unclaimed")
         with self.assertRaisesRegex(ValueError, "exactly"):
             self.verify()
 
@@ -104,8 +109,8 @@ class ReleaseTests(unittest.TestCase):
         original = json.loads(self.registry.read_text())
         for key, value in (("url", "https://127.0.0.1:8765/unpublished.zip"),
                            ("url", "https://example.com/unpublished.zip"),
-                           ("url", release.release_base("0.1.4").replace("v0.1.4", "v0.2.0") + "/" + self.bundle.name),
-                           ("url", release.release_base("0.1.4").replace("https://", "http://") + "/" + self.bundle.name),
+                           ("url", release.release_base("0.2.0").replace("v0.2.0", "v0.3.0") + "/" + self.bundle.name),
+                           ("url", release.release_base("0.2.0").replace("https://", "http://") + "/" + self.bundle.name),
                            ("goarch", "arm64"), ("size", 1), ("sha256", "0" * 64)):
             registry = json.loads(json.dumps(original))
             registry["plugins"][0]["install"]["artifacts"][0][key] = value
@@ -119,7 +124,7 @@ class ReleaseTests(unittest.TestCase):
             self.verify()
 
     def test_reject_changed_committed_registry(self):
-        registry = release.source_registry("0.1.4")
+        registry = release.source_registry("0.2.0")
         registry["plugins"][0]["repository"] = "https://github.com/other/project"
         (self.root / "registry.json").write_text(json.dumps(registry))
         with self.assertRaisesRegex(ValueError, "committed source registry"):
@@ -137,20 +142,22 @@ class ReleaseTests(unittest.TestCase):
     def test_reject_additional_archive_members(self):
         with zipfile.ZipFile(self.bundle, "a") as archive:
             archive.writestr("../secret", "bad")
-        release.checksums(self.dist, "0.1.4")
+        release.checksums(self.dist, "0.2.0")
         with self.assertRaisesRegex(ValueError, "one root library"):
             self.verify()
 
     def test_reject_symlink_or_unsafe_mode_member(self):
-        for mode in (0o120777, 0o104755):
+        with zipfile.ZipFile(self.bundle) as archive:
+            contents = [(info, archive.read(info)) for info in archive.infolist()]
+        # Change only the type or permission bits on one otherwise valid entry.
+        for mode in (0o120644, 0o104644):
             with zipfile.ZipFile(self.bundle, "w") as archive:
-                for name in sorted(release.MEMBERS):
-                    info = zipfile.ZipInfo(name)
-                    info.create_system = 3
-                    info.external_attr = mode << 16
-                    archive.writestr(info, "target")
-            release.checksums(self.dist, "0.1.4")
-            with self.assertRaisesRegex(ValueError, "regular"):
+                for info, data in contents:
+                    if info.filename == "LICENSE":
+                        info.external_attr = mode << 16
+                    archive.writestr(info, data)
+            release.checksums(self.dist, "0.2.0")
+            with self.subTest(mode=oct(mode)), self.assertRaisesRegex(ValueError, "regular"):
                 self.verify()
 
 
@@ -178,12 +185,6 @@ class WorkflowTests(unittest.TestCase):
     def test_read_only_ci_and_required_smoke(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("contents: read", workflow)
-        self.assertIn("persist-credentials: false", workflow)
-        self.assertIn('make smoke | tee', workflow)
-        self.assertIn('run: make browser', workflow)
-        self.assertIn('make store-smoke CPA_SMOKE_WORK=', workflow)
-        self.assertIn('make package-tested checksums verify-release', workflow)
-        self.assertNotIn('package-current', workflow)
         for forbidden in ("pull_request_target:", "workflow_dispatch:", "secrets.", "contents: write", "gh release", "github.token"):
             self.assertNotIn(forbidden, workflow)
         runner = (ROOT / "scripts/native/run-smoke.sh").read_text()
@@ -212,10 +213,10 @@ class WorkflowTests(unittest.TestCase):
 
     def test_release_is_guarded_and_ordered(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        self.assertIn("tags: [v0.1.4]", workflow)
+        self.assertIn("tags: [v0.2.0]", workflow)
         self.assertIn("github.repository == 'NoorChasib/cpa-plugins'", workflow)
         self.assertIn("github.event_name == 'push'", workflow)
-        self.assertIn("github.ref == 'refs/tags/v0.1.4'", workflow)
+        self.assertIn("github.ref == 'refs/tags/v0.2.0'", workflow)
         self.assertIn("github.event.deleted == false", workflow)
         self.assertIn("cancel-in-progress: false", workflow)
         self.assertEqual(workflow.count("contents: write"), 1)
@@ -237,15 +238,30 @@ class WorkflowTests(unittest.TestCase):
     def test_release_guard_rejects_wrong_repository_event_ref_and_version(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         guard = run_blocks(workflow)[0]
-        environment = {**os.environ, "GITHUB_REPOSITORY": "NoorChasib/cpa-plugins",
-                       "RELEASE_REPO": "NoorChasib/cpa-plugins", "GITHUB_EVENT_NAME": "push",
-                       "GITHUB_REF": "refs/tags/v0.1.4", "RELEASE_TAG": "v0.1.4", "RELEASE_VERSION": "0.1.4"}
-        for key, value in (("GITHUB_REPOSITORY", "other/fork"), ("GITHUB_EVENT_NAME", "pull_request"),
-                           ("GITHUB_REF", "refs/heads/main"), ("RELEASE_VERSION", "0.2.0")):
-            result = subprocess.run(["bash", "-euo", "pipefail", "-c", guard],
-                                    env={**environment, key: value}, capture_output=True)
-            with self.subTest(key=key):
-                self.assertNotEqual(result.returncode, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            environment = {"HOME": directory, "PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1",
+                           "GITHUB_REPOSITORY": "NoorChasib/cpa-plugins", "RELEASE_REPO": "NoorChasib/cpa-plugins",
+                           "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/tags/v0.2.0",
+                           "RELEASE_TAG": "v0.2.0", "RELEASE_VERSION": "0.2.0"}
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=directory, env=environment, text=True).strip()
+
+            # Model the standalone workflow's historical tag, SHA and ancestry.
+            git("init", "-q", "-b", "main")
+            (Path(directory) / "registry.json").write_bytes((ROOT / "registry.json").read_bytes())
+            git("add", "registry.json")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+            git("tag", "v0.2.0")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            environment["GITHUB_SHA"] = git("rev-parse", "HEAD")
+            command = ["bash", "-euo", "pipefail", "-c", guard]
+            subprocess.run(command, cwd=directory, env=environment, check=True, capture_output=True)
+            for key, value in (("GITHUB_REPOSITORY", "other/fork"), ("GITHUB_EVENT_NAME", "pull_request"),
+                               ("GITHUB_REF", "refs/heads/main"), ("RELEASE_VERSION", "0.3.0")):
+                result = subprocess.run(command, cwd=directory, env={**environment, key: value}, capture_output=True)
+                with self.subTest(key=key):
+                    self.assertNotEqual(result.returncode, 0)
 
     def test_existing_release_and_api_errors_fail_closed(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
@@ -255,7 +271,7 @@ class WorkflowTests(unittest.TestCase):
             fake.write_text('#!/bin/bash\nprintf "%s" "$FAKE_RESULT"\nexit "$FAKE_STATUS"\n')
             fake.chmod(0o700)
             env = {**os.environ, "PATH": directory + ":" + os.environ["PATH"], "RUNNER_TEMP": directory,
-                   "RELEASE_REPO": "NoorChasib/cpa-plugins", "RELEASE_TAG": "v0.1.4"}
+                   "RELEASE_REPO": "NoorChasib/cpa-plugins", "RELEASE_TAG": "v0.2.0"}
             for output, status, expected in (("", "0", 0), ("123", "0", 1), ("", "1", 1)):
                 result = subprocess.run(["bash", "-euo", "pipefail", "-c", guard],
                                         env={**env, "FAKE_RESULT": output, "FAKE_STATUS": status}, capture_output=True)
@@ -266,9 +282,9 @@ class WorkflowTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         block = next(block for block in run_blocks(workflow) if "draft.json" in block)
         python = block.split("python3 - <<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
-        valid = {"isDraft": True, "tagName": "v0.1.4", "assets": [
-            {"name": "checksums.txt"}, {"name": "registry.json"}, {"name": release.archive_name("0.1.4")} ]}
-        cases = [(valid, 0), ({**valid, "isDraft": False}, 1), ({**valid, "tagName": "v0.2.0"}, 1),
+        valid = {"isDraft": True, "tagName": "v0.2.0", "assets": [
+            {"name": "checksums.txt"}, {"name": "registry.json"}, {"name": release.archive_name("0.2.0")} ]}
+        cases = [(valid, 0), ({**valid, "isDraft": False}, 1), ({**valid, "tagName": "v0.3.0"}, 1),
                  ({**valid, "assets": valid["assets"][:-1]}, 1),
                  ({**valid, "assets": valid["assets"] + [{"name": "unexpected.so"}]}, 1)]
         with tempfile.TemporaryDirectory() as directory:

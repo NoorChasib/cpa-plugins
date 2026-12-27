@@ -51,9 +51,8 @@ plugins:
       # The JSON status route always reports RFC3339 UTC.
       display-timezone: UTC
 
-      # v0.1.0 does not perform active Codex reset-window activation. Setting
-      # this true is accepted but ignored with a warning; passive reads/retries
-      # remain enabled.
+      # Codex rollover uses passive reads and retries only. Setting this to
+      # true produces a warning and has no effect.
       codex-reset-window-activation: false
 
       # Equivalent provider-selection alias, if preferred instead of manage-*:

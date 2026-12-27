@@ -65,29 +65,13 @@ func apiCreditsOf(in Input, now time.Time) *APICredits {
 	return fallbackCreditsOf(in)
 }
 
-// openAIAPICreditsOf is the OpenAI API credit card: Quota Cache's published
-// OpenAI state judged at now with this plugin's stale-after, and marked
-// read-only, as apiCreditsOf's is. There is no fallback card. No snapshot
-// entry names an OpenAI organization, so without a usable state there is
-// nothing to list, and the state's absence is health's to report. Nil then,
-// and while Quota Cache lists no OpenAI organization.
-func openAIAPICreditsOf(in Input, now time.Time) *APICredits {
-	if in.OpenAICreditsError != "" || in.OpenAICredits == nil {
+// OpenAI and Google accounts appear only in the published credit states.
+// Unlike Claude, neither has a snapshot entry to use as a fallback.
+func optionalCredits(state *qc.CreditState, reason string, now time.Time, staleAfter time.Duration) *APICredits {
+	if state == nil || reason != "" {
 		return nil
 	}
-	return readOnly(qc.CreditsAt(in.OpenAICredits, now, in.StaleAfter))
-}
-
-// googleCloudCreditsOf is the Google Cloud credit card: Quota Cache's
-// published Google state judged at now with this plugin's stale-after, and
-// marked read-only, as openAIAPICreditsOf's is. There is no fallback card
-// either: no snapshot entry names a Cloud Billing account. Nil without a
-// usable state, and while Quota Cache lists no billing account.
-func googleCloudCreditsOf(in Input, now time.Time) *APICredits {
-	if in.GoogleCreditsError != "" || in.GoogleCredits == nil {
-		return nil
-	}
-	return readOnly(qc.CreditsAt(in.GoogleCredits, now, in.StaleAfter))
+	return readOnly(qc.CreditsAt(state, now, staleAfter))
 }
 
 // structuralReasons are the reasons an account could not be edited anywhere,
@@ -130,18 +114,23 @@ func readOnly(state *qc.CreditState) *APICredits {
 // entry says of it, none counted, each saying why, and no figure that only
 // Quota Cache could work out. Nil when the snapshot has no such entry.
 func fallbackCreditsOf(in Input) *APICredits {
-	entries := []qc.Entry{}
+	// Size the large account records exactly, without copying snapshot
+	// entries into an intermediate slice or growing the result repeatedly.
+	count := 0
 	for _, entry := range in.Snapshot.Entries {
 		if entry.Provider == qc.ProviderAnthropicAPI {
-			entries = append(entries, entry)
+			count++
 		}
 	}
-	if len(entries) == 0 {
+	if count == 0 {
 		return nil
 	}
-	accounts := make([]APICreditAccount, 0, len(entries))
-	for _, entry := range entries {
-		accounts = append(accounts, fallbackAccountOf(entry, fallbackIssues[creditsCause(in)]))
+	accounts := make([]APICreditAccount, 0, count)
+	issue := fallbackIssues[creditsCause(in)]
+	for _, entry := range in.Snapshot.Entries {
+		if entry.Provider == qc.ProviderAnthropicAPI {
+			accounts = append(accounts, fallbackAccountOf(entry, issue))
+		}
 	}
 	// Quota Cache's order: position, then label, then id. An entry without
 	// api_credit has no position and goes last.

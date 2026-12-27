@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -139,13 +140,6 @@ type ResponseInterceptResponse struct {
 	Body []byte `json:",omitempty"`
 }
 
-// ListIntercept is what the interceptor keeps from a response.intercept_after
-// request that may be a Claude-format model list.
-type ListIntercept struct {
-	UserAgent string
-	Body      []byte
-}
-
 // ScanClaudeListIntercept returns the decoded body of a response.intercept_after
 // request only when it can be CPA's Claude-format model list for a Claude Code
 // client: SourceFormat "claude", no model, no request body, not streamed,
@@ -156,11 +150,10 @@ type ListIntercept struct {
 // bodies, so an inference response is rejected without reading or decoding
 // its body. Request headers are inspected for the User-Agent only and never
 // kept: they carry the caller's raw key.
-func ScanClaudeListIntercept(raw []byte, ownUserAgentPrefix string) (ListIntercept, bool) {
-	var out ListIntercept
+func ScanClaudeListIntercept(raw []byte, ownUserAgentPrefix string) ([]byte, bool) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
-		return out, false
+		return nil, false
 	}
 	var (
 		body                           json.RawMessage
@@ -169,70 +162,77 @@ func ScanClaudeListIntercept(raw []byte, ownUserAgentPrefix string) (ListInterce
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
-			return out, false
+			return nil, false
 		}
 		key, _ := tok.(string)
 		switch key {
 		case "SourceFormat":
 			var value string
 			if dec.Decode(&value) != nil || value != "claude" {
-				return out, false
+				return nil, false
 			}
 			sawFormat = true
 		case "Model", "RequestedModel":
 			var value string
 			if dec.Decode(&value) != nil || value != "" {
-				return out, false
+				return nil, false
 			}
 		case "Stream":
 			var value bool
 			if dec.Decode(&value) != nil || value {
-				return out, false
+				return nil, false
 			}
 		case "OriginalRequest", "RequestBody":
 			var value json.RawMessage
 			if dec.Decode(&value) != nil || !emptyBytes(value) {
-				return out, false
+				return nil, false
 			}
 		case "RequestHeaders":
 			var headers http.Header
 			if dec.Decode(&headers) != nil {
-				return out, false
+				return nil, false
 			}
 			agent := headers.Get("User-Agent")
 			if ownUserAgentPrefix != "" && strings.HasPrefix(agent, ownUserAgentPrefix) {
-				return out, false
+				return nil, false
 			}
 			if !strings.HasPrefix(agent, "claude-code/") && !strings.HasPrefix(agent, "claude-cli/") {
-				return out, false
+				return nil, false
 			}
-			out.UserAgent, sawAgent = agent, true
+			sawAgent = true
 		case "Body":
 			if dec.Decode(&body) != nil || len(body) < 2 || len(body) > base64.StdEncoding.EncodedLen(MaxListBodyBytes)+2 || body[0] != '"' {
-				return out, false
+				return nil, false
 			}
 		case "StatusCode":
 			var value int
 			if dec.Decode(&value) != nil || value != http.StatusOK {
-				return out, false
+				return nil, false
 			}
 			sawStatus = true
 		default:
 			var skip json.RawMessage
 			if dec.Decode(&skip) != nil {
-				return out, false
+				return nil, false
 			}
 		}
 	}
 	if !sawFormat || !sawAgent || !sawStatus || body == nil {
-		return out, false
+		return nil, false
+	}
+	// More also stops at EOF or a mismatched closing delimiter. Only check
+	// the end for candidates so inference bodies are still skipped early.
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
 	}
 	var decoded []byte
 	if json.Unmarshal(body, &decoded) != nil || len(decoded) == 0 || len(decoded) > MaxListBodyBytes {
-		return out, false
+		return nil, false
 	}
-	out.Body = decoded
-	return out, true
+	return decoded, true
 }
 
 // emptyBytes reports whether a []byte field is absent on the wire: null or "".

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"syscall"
 	"time"
@@ -24,6 +25,17 @@ var (
 	ErrCoverage    = errors.New("interval precedes retained coverage")
 	ErrBudget      = errors.New("disk budget exceeded")
 )
+
+const writerDriver = "token-usage-writer"
+
+func init() {
+	// These settings are per connection. Apply them again if database/sql
+	// replaces the writer. Only temporary statement journals use memory.
+	sql.Register(writerDriver, &sqlite.SQLiteDriver{ConnectHook: func(c *sqlite.SQLiteConn) error {
+		_, err := c.Exec("PRAGMA wal_autocheckpoint=256; PRAGMA temp_store=MEMORY", nil)
+		return err
+	}})
+}
 
 type Store struct {
 	db, read *sql.DB
@@ -48,13 +60,18 @@ func owned(path string, directory bool, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
+	return validateOwned(info, directory, mode)
+}
+
+// Validate the same file metadata used to account for its bytes.
+func validateOwned(info os.FileInfo, directory bool, mode os.FileMode) error {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || stat.Uid != uint32(os.Geteuid()) || info.Mode().Perm() != mode || info.Mode()&os.ModeSymlink != 0 || info.IsDir() != directory || (!directory && (!info.Mode().IsRegular() || stat.Nlink != 1)) {
 		return errors.New("storage permissions or type invalid")
 	}
 	return nil
 }
-func prepare(path string) (*os.File, error) {
+func prepare(ctx context.Context, path string) (*os.File, error) {
 	dir := filepath.Dir(path)
 	// Reject symlinks in all existing ancestors, not just the final component.
 	for p := dir; ; p = filepath.Dir(p) {
@@ -83,8 +100,12 @@ func prepare(path string) (*os.File, error) {
 	case 0x6969, 0x517b, 0xff534d42, 0xfe534d42:
 		return nil, errors.New("network filesystem unsupported")
 	}
+	var hasWAL, hasJournal, hasIndex bool
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal", ".lock"} {
 		if _, err := os.Lstat(path + suffix); err == nil {
+			hasWAL = hasWAL || suffix == "-wal"
+			hasJournal = hasJournal || suffix == "-journal"
+			hasIndex = hasIndex || suffix == "-shm"
 			if err = owned(path+suffix, false, 0600); err != nil {
 				return nil, err
 			}
@@ -100,6 +121,12 @@ func prepare(path string) (*os.File, error) {
 		lock.Close()
 		return nil, errors.New("database already owned")
 	}
+	if hasWAL || hasJournal || hasIndex {
+		if err := verifyJournalOwner(ctx, path, hasWAL, hasJournal); err != nil {
+			lock.Close()
+			return nil, err
+		}
+	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		lock.Close()
@@ -108,6 +135,76 @@ func prepare(path string) (*os.File, error) {
 	file.Close()
 	return lock, nil
 }
+
+// Even a query-only writer can checkpoint on last close. Inspect a possible
+// recovery journal read-only before creating or opening a writable database.
+// SQLite must see committed WAL frames whenever a journal is present.
+func verifyJournalOwner(ctx context.Context, path string, hasWAL, hasJournal bool) error {
+	// SQLite's Unix VFS can still rebuild the shared index with mode=ro.
+	// readonly_shm uses a private in-memory index for crash recovery but
+	// requires a file to lock. Supply an empty one only when missing.
+	if hasWAL {
+		shm, err := os.OpenFile(path+"-shm", os.O_CREATE|os.O_EXCL|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+		if err == nil {
+			defer releaseEmptyIndex(shm)
+		} else if !os.IsExist(err) {
+			return err
+		}
+	}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&readonly_shm=1&_busy_timeout=100"}
+	if !hasWAL && !hasJournal {
+		// A lone shared index carries no committed changes. Only in this
+		// case can we inspect the main file without creating a new WAL.
+		u.RawQuery += "&immutable=1"
+	}
+	db, err := sql.Open("sqlite3", u.String())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	version, err := schemaVersion(ctx, db)
+	if err != nil || version == 0 && (hasWAL || !hasJournal) {
+		return ErrUnavailable
+	}
+	if version == 0 {
+		// An interrupted initial migration can leave a cold journal next
+		// to a readable, empty database. A hot journal failed the read.
+		return nil
+	}
+	_, err = (&Store{db: db}).loadInitial(ctx)
+	return err
+}
+
+// Accept only an empty starting point or a version to validate in full.
+func schemaVersion(ctx context.Context, db *sql.DB) (int, error) {
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return 0, err
+	}
+	if version == 0 {
+		// GLOB treats the underscore in SQLite's reserved prefix literally.
+		var occupied bool
+		if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name NOT GLOB 'sqlite_*')").Scan(&occupied); err != nil || occupied {
+			return 0, ErrUnavailable
+		}
+	} else if version != 1 {
+		return 0, ErrUnavailable
+	}
+	return version, nil
+}
+
+// Only clean up our own still-empty placeholder.
+func releaseEmptyIndex(f *os.File) {
+	defer f.Close()
+	created, err := f.Stat()
+	if err != nil {
+		return
+	}
+	if info, err := os.Lstat(f.Name()); err == nil && info.Size() == 0 && os.SameFile(info, created) {
+		_ = os.Remove(f.Name())
+	}
+}
+
 func dsn(path string, read bool) string {
 	u := url.URL{Scheme: "file", Path: path}
 	q := url.Values{"mode": {"rw"}, "_busy_timeout": {"100"}, "_foreign_keys": {"on"}, "_synchronous": {"FULL"}}
@@ -130,37 +227,25 @@ func Open(cfg config.Config, now time.Time) (s *Store, initial Initial, err erro
 			err = ErrUnavailable
 		}
 	}()
-	s.lock, err = prepare(cfg.DatabasePath)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	s.lock, err = prepare(ctx, cfg.DatabasePath)
 	if err != nil {
 		return
 	}
-	s.db, err = sql.Open("sqlite3", dsn(cfg.DatabasePath, false))
+	s.db, err = sql.Open(writerDriver, dsn(cfg.DatabasePath, false))
 	if err != nil {
 		return
 	}
 	s.db.SetMaxOpenConns(1)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
 	if err = s.db.PingContext(ctx); err != nil {
 		return
 	}
-	var version int
-	if err = s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return
-	}
-	if version < 0 || version > 1 {
-		err = ErrUnavailable
+	version, err := schemaVersion(ctx, s.db)
+	if err != nil {
 		return
 	}
 	if version == 0 {
-		var tables int
-		if err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").Scan(&tables); err != nil {
-			return
-		}
-		if tables != 0 {
-			err = ErrUnavailable
-			return
-		}
 		if _, err = s.db.ExecContext(ctx, "PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
 			return
 		}
@@ -174,6 +259,11 @@ func Open(cfg config.Config, now time.Time) (s *Store, initial Initial, err erro
 	}
 	if check != "ok" {
 		err = ErrUnavailable
+		return
+	}
+	// journal_mode=WAL persists in the file. Verify ownership of the schema
+	// first, even if an unrelated application also uses user_version 1.
+	if initial, err = s.loadInitial(ctx); err != nil {
 		return
 	}
 	var journal string
@@ -190,15 +280,6 @@ func Open(cfg config.Config, now time.Time) (s *Store, initial Initial, err erro
 	}
 	if sync != 2 {
 		err = ErrUnavailable
-		return
-	}
-	if _, err = s.db.ExecContext(ctx, "PRAGMA wal_autocheckpoint=256"); err != nil {
-		return
-	}
-	if err = s.validateSchema(ctx); err != nil {
-		return
-	}
-	if initial, err = s.loadInitial(ctx); err != nil {
 		return
 	}
 	if initial.RetentionFloor, err = s.resumeRetention(ctx, now); err != nil {
@@ -250,9 +331,12 @@ func (s *Store) migrate(ctx context.Context, now time.Time) error {
 	}
 	return tx.Commit()
 }
-func get(ctx context.Context, q interface {
+
+type queryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, key string) (string, error) {
+}
+
+func get(ctx context.Context, q queryer, key string) (string, error) {
 	var v string
 	err := q.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key=?", key).Scan(&v)
 	return v, err
@@ -261,9 +345,7 @@ func put(ctx context.Context, tx *sql.Tx, key, value string) error {
 	_, err := tx.ExecContext(ctx, "INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, value)
 	return err
 }
-func integer(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, key string) (int64, error) {
+func integer(ctx context.Context, q queryer, key string) (int64, error) {
 	v, err := get(ctx, q, key)
 	if err != nil {
 		return 0, err
@@ -271,21 +353,27 @@ func integer(ctx context.Context, q interface {
 	return strconv.ParseInt(v, 10, 64)
 }
 func (s *Store) validateSchema(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,requested_at,received_at,provider,executor_type,model,alias,failed,generate,status,flags,input_tokens,output_tokens,total_tokens,reasoning_tokens,cached_tokens,cache_read_tokens,cache_creation_tokens FROM usage_events LIMIT 0`)
-	if err != nil {
-		return err
-	}
-	if err = rows.Close(); err != nil {
-		return err
+	for _, query := range []string{
+		`SELECT id,requested_at,received_at,provider,executor_type,model,alias,failed,generate,status,flags,input_tokens,output_tokens,total_tokens,reasoning_tokens,cached_tokens,cache_read_tokens,cache_creation_tokens FROM usage_events LIMIT 0`,
+		`SELECT id,started_at,stopped_at,clean FROM collection_runs LIMIT 0`,
+		`SELECT provider,model FROM model_keys LIMIT 0`,
+	} {
+		rows, err := s.db.QueryContext(ctx, query)
+		if err != nil {
+			return err
+		}
+		if err = rows.Close(); err != nil {
+			return err
+		}
 	}
 	var invalid int
-	if err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM metadata WHERE length(key)>64 OR length(value)>8192").Scan(&invalid); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM metadata WHERE length(key)>64 OR length(value)>8192").Scan(&invalid); err != nil {
 		return err
 	}
 	if invalid != 0 {
 		return ErrUnavailable
 	}
-	if err = s.db.QueryRowContext(ctx, "SELECT count(*) FROM model_keys").Scan(&invalid); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM model_keys").Scan(&invalid); err != nil {
 		return err
 	}
 	if invalid > 100000 {
@@ -297,6 +385,12 @@ func (s *Store) validateSchema(ctx context.Context) error {
 func (s *Store) loadInitial(ctx context.Context) (Initial, error) {
 	var i Initial
 	var err error
+	if err = s.validateSchema(ctx); err != nil {
+		return i, err
+	}
+	if _, err = retentionDuration(ctx, s.db); err != nil {
+		return i, err
+	}
 	if i.CoverageStart, err = integer(ctx, s.db, "coverage_start"); err != nil {
 		return i, err
 	}
@@ -347,6 +441,14 @@ func (s *Store) loadInitial(ctx context.Context) (Initial, error) {
 	return i, nil
 }
 
+func retentionDuration(ctx context.Context, q queryer) (time.Duration, error) {
+	prior, err := integer(ctx, q, "retention_duration_ns")
+	if err != nil || prior < int64(time.Hour) || prior > int64(8760*time.Hour) {
+		return 0, ErrUnavailable
+	}
+	return time.Duration(prior), nil
+}
+
 // A longer policy after restart cannot restore a range expired under the
 // previously installed policy, including time spent offline.
 func (s *Store) resumeRetention(ctx context.Context, now time.Time) (int64, error) {
@@ -355,15 +457,15 @@ func (s *Store) resumeRetention(ctx context.Context, now time.Time) (int64, erro
 		return 0, err
 	}
 	defer tx.Rollback()
-	prior, err := integer(ctx, tx, "retention_duration_ns")
-	if err != nil || prior < int64(time.Hour) || prior > int64(8760*time.Hour) {
-		return 0, ErrUnavailable
+	prior, err := retentionDuration(ctx, tx)
+	if err != nil {
+		return 0, err
 	}
 	floor, err := integer(ctx, tx, "retention_floor")
 	if err != nil {
 		return 0, err
 	}
-	for _, duration := range []time.Duration{time.Duration(prior), s.cfg.RawRetention} {
+	for _, duration := range []time.Duration{prior, s.cfg.RawRetention} {
 		if cutoff := now.Add(-duration).UnixNano(); cutoff > floor {
 			floor = cutoff
 		}
@@ -405,7 +507,10 @@ func (s *Store) StartRun(ctx context.Context, id string, now time.Time) (uint64,
 	if _, err = tx.ExecContext(ctx, "INSERT INTO collection_runs VALUES(?,?,NULL,0)", id, now.UnixNano()); err != nil {
 		return 0, err
 	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM collection_runs WHERE id NOT IN (SELECT id FROM collection_runs ORDER BY started_at DESC LIMIT 128)"); err != nil {
+	// The open run may have the oldest wall time after a clock correction.
+	// Reserve its slot, then retain the 127 most recent historical runs.
+	if _, err = tx.ExecContext(ctx, `DELETE FROM collection_runs WHERE rowid IN (
+		SELECT rowid FROM collection_runs WHERE clean<>0 ORDER BY started_at DESC,rowid DESC LIMIT -1 OFFSET 127)`); err != nil {
 		return 0, err
 	}
 	return total, tx.Commit()
@@ -423,77 +528,75 @@ func (s *Store) WriteBatch(ctx context.Context, events []usage.Event, now time.T
 		return result, err
 	}
 	defer tx.Rollback()
+	ids, err := storedIDs(ctx, tx, events)
+	if err != nil {
+		return result, err
+	}
+	known, err := storedModels(ctx, tx, events, ids)
+	if err != nil {
+		return result, err
+	}
+	// Only a previously unseen pair can consume a slot. Keep the count
+	// inside the metadata query so a miss still needs no separate round trip.
+	needCount := false
+	for _, exists := range known {
+		if !exists {
+			needCount = true
+			break
+		}
+	}
 	var models int
-	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM model_keys").Scan(&models); err != nil {
-		return result, err
-	}
-	start, err := integer(ctx, tx, "coverage_start")
-	if err != nil {
-		return result, err
-	}
-	type modelKey struct{ provider, model string }
-	knownModels := make(map[modelKey]struct{}) // At most one key per event in this batch.
-	for _, e := range events {
-		var exists int
-		err = tx.QueryRowContext(ctx, "SELECT 1 FROM usage_events WHERE id=?", e.ID).Scan(&exists)
-		if err == nil {
-			continue
-		}
-		if err != sql.ErrNoRows {
-			return result, err
-		}
-		key := modelKey{e.Provider, e.Model}
-		if _, known := knownModels[key]; !known {
-			err = tx.QueryRowContext(ctx, "SELECT 1 FROM model_keys WHERE provider=? AND model=?", e.Provider, e.Model).Scan(&exists)
-			if err == sql.ErrNoRows {
-				if models >= s.cfg.MaxModels {
-					result.Rejected++
-					continue
-				}
-				if _, err = tx.ExecContext(ctx, "INSERT INTO model_keys VALUES(?,?)", e.Provider, e.Model); err != nil {
-					return result, err
-				}
-				models++
-			} else if err != nil {
-				return result, err
-			}
-			knownModels[key] = struct{}{}
-		}
-		if err = insertEvent(ctx, tx, e); err != nil {
-			return result, err
-		}
-		result.Inserted++
-		if e.RequestedAt.UnixNano() < start {
-			start = e.RequestedAt.UnixNano()
-		}
-	}
-	raw, err := get(ctx, tx, "committed_total")
-	if err != nil {
+	var start int64
+	var raw string
+	if err = tx.QueryRowContext(ctx, `SELECT CASE WHEN ? THEN (SELECT count(*) FROM model_keys) ELSE 0 END, s.value, c.value
+ FROM metadata s, metadata c WHERE s.key='coverage_start' AND c.key='committed_total'`, needCount).Scan(&models, &start, &raw); err != nil {
 		return result, err
 	}
 	total, ok := new(big.Int).SetString(raw, 10)
 	if !ok || total.Sign() < 0 {
 		return result, ErrUnavailable
 	}
+	// Admit in arrival order. A rejected ID can still be retried with a
+	// known model later in this batch. Only an accepted ID blocks a replay.
+	var newModels []modelKey
+	accepted := make([]*usage.Event, 0, len(events))
+	for i := range events {
+		e := &events[i]
+		if ids[e.ID] {
+			continue
+		}
+		key := modelKey{e.Provider, e.Model}
+		if !known[key] {
+			if models >= s.cfg.MaxModels {
+				result.Rejected++
+				continue
+			}
+			newModels = append(newModels, key)
+			known[key] = true
+			models++
+		}
+		ids[e.ID] = true
+		accepted = append(accepted, e)
+		start = min(start, e.RequestedAt.UnixNano())
+	}
+	for chunk := range slices.Chunk(newModels, 256) {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO model_keys VALUES "+repeated("(?,?)", len(chunk)), modelArgs(chunk)...); err != nil {
+			return result, err
+		}
+	}
+	if err = insertEvents(ctx, tx, accepted); err != nil {
+		return result, err
+	}
+	result.Inserted = len(accepted)
 	total.Add(total, big.NewInt(int64(result.Inserted)))
 	result.Committed = total.String()
 	result.CoverageStart = start
-	if err = put(ctx, tx, "committed_total", result.Committed); err != nil {
-		return result, err
-	}
-	if err = put(ctx, tx, "coverage_start", strconv.FormatInt(start, 10)); err != nil {
-		return result, err
-	}
-	if err = put(ctx, tx, "last_persisted", now.UTC().Format(time.RFC3339Nano)); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES
+ ('committed_total',?),('coverage_start',?),('last_persisted',?)
+ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, result.Committed, strconv.FormatInt(start, 10), now.UTC().Format(time.RFC3339Nano)); err != nil {
 		return result, err
 	}
 	return result, tx.Commit()
-}
-
-func insertEvent(ctx context.Context, tx *sql.Tx, e usage.Event) error {
-	d := e.Tokens
-	_, err := tx.ExecContext(ctx, `INSERT INTO usage_events VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, e.ID, e.RequestedAt.UnixNano(), e.ReceivedAt.UnixNano(), e.Provider, e.ExecutorType, e.Model, e.Alias, e.Failed, e.Generate, e.Status, int64(e.Flags), d.InputTokens, d.OutputTokens, d.TotalTokens, d.ReasoningTokens, d.CachedTokens, d.CacheReadTokens, d.CacheCreationTokens)
-	return err
 }
 
 // ProbeWrite checks the event insert and a write commit without using real
@@ -529,7 +632,7 @@ func (s *Store) ProbeWrite(ctx context.Context, run string, now time.Time) error
 	if _, err = tx.ExecContext(ctx, "INSERT INTO model_keys VALUES(?,?) ON CONFLICT DO NOTHING", e.Provider, e.Model); err != nil {
 		return err
 	}
-	if err = insertEvent(ctx, tx, e); err != nil {
+	if err = insertEvents(ctx, tx, []*usage.Event{&e}); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, "ROLLBACK TO write_probe; RELEASE write_probe"); err != nil {
@@ -551,21 +654,27 @@ func (s *Store) SaveDiagnostics(ctx context.Context, values map[string]string, r
 	if err != nil {
 		return err
 	}
-	if err = put(ctx, tx, "diagnostics", string(raw)); err != nil {
-		return err
-	}
 	floor, err := integer(ctx, tx, "retention_floor")
 	if err != nil {
 		return err
 	}
 	if cutoff := now.Add(-s.cfg.RawRetention).UnixNano(); cutoff > floor {
-		if err = put(ctx, tx, "retention_floor", strconv.FormatInt(cutoff, 10)); err != nil {
-			return err
-		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES
+			('diagnostics',?),('retention_floor',?)
+			ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(raw), strconv.FormatInt(cutoff, 10))
+	} else {
+		err = put(ctx, tx, "diagnostics", string(raw))
+	}
+	if err != nil {
+		return err
 	}
 	if finish {
-		if _, err = tx.ExecContext(ctx, "UPDATE collection_runs SET stopped_at=?,clean=1 WHERE id=?", now.UnixNano(), run); err != nil {
+		result, err := tx.ExecContext(ctx, "UPDATE collection_runs SET stopped_at=?,clean=1 WHERE id=? AND clean=0", now.UnixNano(), run)
+		if err != nil {
 			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return ErrUnavailable
 		}
 	}
 	return tx.Commit()
@@ -608,7 +717,19 @@ func (s *Store) Maintain(ctx context.Context, now time.Time) (bool, error) {
 	if err = tx.Commit(); err != nil {
 		return more, err
 	}
-	if _, err = s.db.ExecContext(ctx, "PRAGMA incremental_vacuum(128)"); err != nil {
+	// SQLite yields a zero-column row per reclaimed page. Exec would stop
+	// after the first one. Exhausting Next also releases our single writer
+	// before the checkpoint.
+	rows, err := s.db.QueryContext(ctx, "PRAGMA incremental_vacuum(128)")
+	if err != nil {
+		return more, err
+	}
+	for rows.Next() {
+	}
+	if err = rows.Close(); err != nil {
+		return more, err
+	}
+	if err = rows.Err(); err != nil {
 		return more, err
 	}
 	// TRUNCATE can report busy while readers pin WAL pages; defer shrinking in
@@ -627,7 +748,7 @@ func (s *Store) DiskBytes() (int64, error) {
 		if err != nil {
 			return 0, ErrUnavailable
 		}
-		if err = owned(p, false, 0600); err != nil {
+		if err = validateOwned(info, false, 0600); err != nil {
 			return 0, ErrUnavailable
 		}
 		if info.Size() > int64(^uint64(0)>>1)-size {

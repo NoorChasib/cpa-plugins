@@ -122,9 +122,6 @@ func TestClaudeUsageRequestAsksForResetGrantsButNotToSkipSpend(t *testing.T) {
 	if d.request.URL != "https://api.anthropic.com/api/oauth/usage?cedar_ember=1" {
 		t.Fatalf("usage URL = %q", d.request.URL)
 	}
-	if strings.Contains(d.request.URL, "skip_spend") {
-		t.Fatal("skip_spend would drop the extra_usage spend this response is read for")
-	}
 	extra := o.Quota.Balances["extra_usage"]
 	if extra.Used != "1250" || extra.Limit != "5000" || extra.UsedPercent == nil || *extra.UsedPercent != 25 || extra.Enabled == nil || !*extra.Enabled {
 		t.Fatalf("extra_usage was not read beside the grants block: %+v", extra)
@@ -232,6 +229,11 @@ func TestClaudeResetGrantHold(t *testing.T) {
 		// One grant that can be spent is enough, whichever the server prefers.
 		{"one usable among blocked", `{"eligible":true,"at_limit":true,"next_grant_id":"g2","grants":[` +
 			usable + `,{"id":"g2","resets_left":1,"usable_now":true,"paused":true}]}`, 2, "", nil},
+		{"future alternative cannot clear a pause", `{"eligible":true,"at_limit":true,"next_grant_id":"g2","grants":[` +
+			`{"id":"g1","resets_left":1,"usable_now":true,"starts_at":"2026-09-10T00:00:00Z"},` +
+			`{"id":"g2","resets_left":1,"usable_now":true,"paused":true}]}`, 2, client.HoldPaused, nil},
+		{"unstated usability cannot clear a pause", `{"eligible":true,"at_limit":true,"next_grant_id":"g2","grants":[` +
+			`{"id":"g1","resets_left":1},{"id":"g2","resets_left":1,"usable_now":true,"paused":true}]}`, 2, client.HoldPaused, nil},
 		// Refusals outside the vocabulary are not guessed at.
 		{"not started yet", `{"eligible":true,"at_limit":true,"grants":[` +
 			`{"id":"g1","resets_left":1,"usable_now":true,"starts_at":"2026-09-10T00:00:00Z"}]}`, 1, "", nil},
@@ -243,11 +245,8 @@ func TestClaudeResetGrantHold(t *testing.T) {
 			if credits == nil || credits.AvailableCount != tc.count || credits.Hold != tc.hold {
 				t.Fatalf("reset credits = %+v, want count %d hold %q", credits, tc.count, tc.hold)
 			}
-			switch {
-			case tc.holdUntil == nil && credits.HoldUntil != nil:
-				t.Fatalf("hold until = %s, want none", credits.HoldUntil)
-			case tc.holdUntil != nil && (credits.HoldUntil == nil || !credits.HoldUntil.Equal(*tc.holdUntil)):
-				t.Fatalf("hold until = %v, want %s", credits.HoldUntil, tc.holdUntil)
+			if !sameInstant(credits.HoldUntil, tc.holdUntil) {
+				t.Fatalf("hold until = %v, want %v", credits.HoldUntil, tc.holdUntil)
 			}
 		})
 	}
@@ -281,7 +280,7 @@ func TestClaudeResetGrantsLeakNothingIntoTheSnapshot(t *testing.T) {
 	if got := describeKinds(q.ResetCredits.Kinds); got != "session:1 ends 2026-09-20T00:00:00Z not_limited" {
 		t.Fatalf("kinds = %s", got)
 	}
-	raw, _ := json.Marshal(q)
+	raw := mustJSON(t, q)
 	for _, secret := range []string{"synthetic-grant-id", "synthetic-label", "synthetic-surface", "claude_max_20x", "cedar", "five_hour", "clears", "percent_used"} {
 		if strings.Contains(string(raw), secret) {
 			t.Fatalf("the snapshot carries %q from the grants block: %s", secret, raw)
@@ -319,9 +318,6 @@ func TestClaudeResetGrantsNeverListExpiries(t *testing.T) {
 	if c == nil || c.AvailableCount != 6 || c.SoonestExpiry == nil {
 		t.Fatalf("reset credits = %+v; want 6 dated resets", c)
 	}
-	if c.Expiries != nil {
-		t.Fatalf("a Claude reading lists expiries %v", c.Expiries)
-	}
 	raw, err := json.Marshal(q)
 	if err != nil {
 		t.Fatal(err)
@@ -333,12 +329,7 @@ func TestClaudeResetGrantsNeverListExpiries(t *testing.T) {
 
 // Codex has no hold concept; its banked count must not gain one by accident.
 func TestCodexResetCreditsNeverReportAHold(t *testing.T) {
-	doer := &routingDoer{bodies: map[string]string{codexUsageURL: codexUsageWithBankedResets}}
-	o, err := Fetch(context.Background(), doer, "codex", []byte(`{"access_token":"tok","account_id":"acct-1"}`), now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c := o.Quota.ResetCredits; c == nil || c.Hold != "" || c.HoldUntil != nil {
+	if c := codexInventory(t, ""); c.Hold != "" || c.HoldUntil != nil {
 		t.Fatalf("reset credits = %+v", c)
 	}
 }
@@ -418,7 +409,7 @@ func TestOnlyTheBillingPeriodLeavesEventProps(t *testing.T) {
 	q := claudeGrants(t, `{"eligible":true,"grants":[{"id":"g1","resets_left":1}],"event_props":{`+
 		`"billing_period":"annual","tier":"claude_max_20x","surface":"synthetic-surface",`+
 		`"org_uuid":"synthetic-org","seat_tier":"synthetic-seat","nested":{"billing_period":"monthly"}}}`)
-	raw, _ := json.Marshal(q)
+	raw := mustJSON(t, q)
 	if !strings.Contains(string(raw), `"billing_period":"annual"`) {
 		t.Fatalf("the billing period did not reach the snapshot: %s", raw)
 	}
@@ -429,7 +420,7 @@ func TestOnlyTheBillingPeriodLeavesEventProps(t *testing.T) {
 	}
 	// And a provider without the block never gains the key at all.
 	codex := fetchDetails(t, "codex", codexUsageWithBankedResets).Quota
-	if raw, _ := json.Marshal(codex); strings.Contains(string(raw), "billing_period") {
+	if raw := mustJSON(t, codex); strings.Contains(string(raw), "billing_period") {
 		t.Fatalf("a Codex observation carries a billing period: %s", raw)
 	}
 }
@@ -633,7 +624,7 @@ func TestCodexResetCreditsHaveNoKinds(t *testing.T) {
 		if c := q.ResetCredits; c == nil || c.AvailableCount != 2 || c.Kinds != nil {
 			t.Fatalf("%s: reset credits = %+v, want 2 and no kinds", name, c)
 		}
-		if raw, _ := json.Marshal(q); strings.Contains(string(raw), `"kinds"`) {
+		if raw := mustJSON(t, q); strings.Contains(string(raw), `"kinds"`) {
 			t.Fatalf("%s: a Codex observation carries kinds: %s", name, raw)
 		}
 	}

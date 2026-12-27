@@ -162,6 +162,13 @@ def run(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
+def container_user():
+    # With rootless Docker, container uid 0 maps to this unprivileged host
+    # user, the owner of the private temporary directory mounted at /work.
+    security = json.loads(run('docker', 'info', '--format', '{{json .SecurityOptions}}'))
+    return '0:0' if 'name=rootless' in (security or []) else f'{os.getuid()}:{os.getgid()}'
+
+
 def split_entries(body):
     """Return the exact bytes of each models[] entry in a compact Codex catalog."""
     prefix, suffix = b'{"models":[', b']}'
@@ -218,7 +225,7 @@ def token_fields(model_id, entry):
     return fields, kind
 
 
-def agy_order(cpa_ids, selected, default='', title=''):
+def agy_order(cpa_ids, selected, default, title):
     """Selected ids by id (CPA's own order changes on every reload), default
     first, title ahead of other flash-lite ids. Python compares str by code
     point, as Go compares strings."""
@@ -267,7 +274,101 @@ def claude_expected(baseline, allows):
     return dict(baseline, data=data, first_id=data[0]['id'], last_id=data[-1]['id'])
 
 
+def settle(fetch, check, what, timeout=45):
+    """Retry fetch until check(result) returns None (no mismatch), then return result.
+
+    CPA reloads configuration asynchronously and can refresh model
+    metadata in the background, so each attempt compares results read
+    in the same attempt. The last mismatch is reported on timeout.
+    """
+    deadline, problem = time.monotonic() + timeout, 'no attempt'
+    while True:
+        try:
+            result = fetch()
+            problem = check(result)
+            if problem is None:
+                return result
+        except (urllib.error.URLError, ConnectionError) as err:
+            problem = repr(err)
+        if time.monotonic() > deadline:
+            raise AssertionError(f'{what}: {problem}')
+        time.sleep(0.25)
+
+
+def wait_until(fetch, ready, what, timeout=45):
+    return settle(fetch, lambda result: None if ready(result) else 'not ready before timeout', what, timeout)
+
+
+def request_for(origin):
+    """Bind to this container's published port, which can change on restart."""
+    def request(path, key=CLIENT_KEY, method='GET', data=None, headers=None, *, restarting=False):
+        """Keep resource errors as results and check management status on every call."""
+        req = urllib.request.Request(origin + path, method=method, data=data)
+        if key is not None:
+            req.add_header('Authorization', 'Bearer ' + key)
+        for header, value in (headers or {}).items():
+            req.add_header(header, value)
+        try:
+            response = urllib.request.urlopen(req, timeout=10)
+        except urllib.error.HTTPError as err:
+            response = err
+        with response:
+            # A broken error body must not turn a refusal into a retryable connection error.
+            if path.startswith('/v0/management/'):
+                check_management_status(path, response.status, restarting=restarting)
+            return response.status, response.headers, response.read()
+
+    return request
+
+
+def check_management_status(path, status, *, restarting=False):
+    # Never retry a rejected management key, even during restart polling.
+    if status in (401, 403) or (not restarting and status != 200):
+        raise AssertionError(f'management {path}: HTTP {status}')
+
+
+def open_check(attempt):
+    """Verify the all-text response and its preview against this attempt's CPA list."""
+    (_, _, cpa_body), (status, headers, body), preview = attempt
+    cpa_models = gemini_models(cpa_body)
+    doc = check_agy_shape(status, headers, body)
+    got = [e['modelId'] for e in doc['list']]
+    if not preview or got != [e['id'] for e in preview['entries']]:
+        return 'served ids differ from the preview'
+    if doc['defaultModelId'] != got[0] or preview['default_model_id'] != got[0]:
+        return 'the first text model is not the default'
+    skipped = preview['skipped']
+    if (preview['slots_used'], preview['slot_limit']) != (32, 32) or not skipped:
+        return 'the slot cap did not apply'
+    if got != sorted(got) or skipped != sorted(skipped):
+        return 'served or skipped ids are not in id order'
+    eligible = sorted(i for i, entry in cpa_models.items() if not non_text(i, entry))
+    if sorted(got + skipped) != eligible or AGY_BUILTIN.intersection(skipped):
+        return f'served {got} and skipped {skipped}, expected all text ids {eligible}'
+    return None
+
+
+def check_token_cases(cpa_models, default, kinds, models):
+    """Check coverage, state and reported limits against the matched wire attempt."""
+    cases = {'none'} | ({'builtin'} if default != 'mp-slot-01' else set())
+    fixtures = {'gemini-3.5-flash-lite': 'passed', 'gemini-omni-1.2-flash': 'clamped'}
+    for fixture, case in fixtures.items():
+        if fixture in cpa_models and token_fields(fixture, cpa_models[fixture])[1] == case:
+            cases.add(case)
+    assert cases <= set(kinds), f'token cases not all exercised: {kinds}'
+    for fixture in fixtures:
+        if fixture in cpa_models:
+            want_kind = token_fields(fixture, cpa_models[fixture])[1]
+            assert models[fixture]['tokens'] == want_kind, (models[fixture], want_kind)
+    if default != 'mp-slot-01':
+        assert models[default]['tokens'] == 'builtin', models[default]
+        limits = cpa_models[default]
+        return limits.get('inputTokenLimit'), limits.get('outputTokenLimit')
+
+
 def main():
+    if not __debug__:
+        raise SystemExit('Smoke checks require Python assertions. Remove -O and PYTHONOPTIMIZE.')
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--library', type=Path, required=True)
     parser.add_argument('--version', required=True)
@@ -290,71 +391,22 @@ def main():
                                         other_client_key=OTHER_CLIENT_KEY, slots=slots, plugin=PLUGIN))
         name = args.container_prefix + os.urandom(4).hex()
         container = run('docker', 'create', '--pull=never', '--name', name, '-p', '127.0.0.1::8317',
-                        '--user', f'{os.getuid()}:{os.getgid()}',
+                        '--user', container_user(),
                         '-v', f'{work}:/work', '-v', f'{work / "plugins"}:/CLIProxyAPI/plugins',
                         '-v', f'{config}:/CLIProxyAPI/config.yaml',
                         args.image, './CLIProxyAPI', '--config', '/CLIProxyAPI/config.yaml')
-        origin = ''
         try:
             run('docker', 'start', container)
-            origin = 'http://' + run('docker', 'port', container, '8317/tcp').splitlines()[0]
-
-            def request(path, key=CLIENT_KEY, method='GET', data=None, headers=None):
-                """Return (status, headers, body); HTTP errors are results, not exceptions."""
-                req = urllib.request.Request(origin + path, method=method, data=data)
-                if key is not None:
-                    req.add_header('Authorization', 'Bearer ' + key)
-                for header, value in (headers or {}).items():
-                    req.add_header(header, value)
-                try:
-                    with urllib.request.urlopen(req, timeout=10) as response:
-                        return response.status, response.headers, response.read()
-                except urllib.error.HTTPError as err:
-                    return err.code, err.headers, err.read()
+            request = request_for('http://' + run('docker', 'port', container, '8317/tcp').splitlines()[0])
 
             def management(path, method='GET', body=None):
                 data = json.dumps(body).encode() if body is not None else None
-                status, _, raw = request('/v0/management' + path, MANAGEMENT_KEY, method, data,
-                                         {'Content-Type': 'application/json'} if data else None)
-                # Never retry a rejected management key: CPA bans the IP after five.
-                assert status == 200, f'management {path}: HTTP {status}'
+                _, _, raw = request('/v0/management' + path, MANAGEMENT_KEY, method, data,
+                                    {'Content-Type': 'application/json'} if data else None)
                 return json.loads(raw)
 
             def patch(changes):
                 management(f'/plugins/{PLUGIN}/config', 'PATCH', changes)
-
-            def wait_until(fetch, ready, what, timeout=45):
-                deadline = time.monotonic() + timeout
-                while True:
-                    try:
-                        result = fetch()
-                        if ready(result):
-                            return result
-                    except (urllib.error.URLError, ConnectionError):
-                        pass
-                    if time.monotonic() > deadline:
-                        raise AssertionError('timed out waiting for ' + what)
-                    time.sleep(0.25)
-
-            def settle(fetch, check, what):
-                """Retry fetch until check(result) returns None (no mismatch), then return result.
-
-                CPA reloads configuration asynchronously and can refresh model
-                metadata in the background, so each attempt compares results read
-                in the same attempt. The last mismatch is reported on timeout.
-                """
-                deadline, problem = time.monotonic() + 45, 'no attempt'
-                while True:
-                    try:
-                        result = fetch()
-                        problem = check(result)
-                        if problem is None:
-                            return result
-                    except (urllib.error.URLError, ConnectionError) as err:
-                        problem = repr(err)
-                    if time.monotonic() > deadline:
-                        raise AssertionError(f'{what}: {problem}')
-                    time.sleep(0.25)
 
             def catalog():
                 return request(CATALOG)
@@ -463,8 +515,8 @@ def main():
                 assert status in (404, 405), f'{method} {path}: HTTP {status}'
 
             # ---- Antigravity: the agy catalog URL ----
-            def agy_attempt(key=CLIENT_KEY):
-                return request(GEMINI_LIST), request(AGY, key)
+            def agy_attempt():
+                return request(GEMINI_LIST), request(AGY)
 
             def agy_settings(sent):
                 """Wait until /state reports the antigravity subtree just PATCHed."""
@@ -530,36 +582,20 @@ def main():
                     if thinking != want_thinking:
                         return f'{e["modelId"]}: thinking {thinking}, want {want_thinking}'
                 return None
-            _, (_, _, body) = settle(agy_attempt, chosen_check, 'agy switches')
+            (_, _, direct_body), (_, _, body) = settle(agy_attempt, chosen_check, 'agy switches')
             doc = json.loads(body)
             labels = {e['modelId']: e['displayName'] for e in doc['list']}
             # CPA names an alias without a display name after the alias itself;
             # the plugin puts it into words and keeps the effort.
             assert labels['gemini-4-neon-xhigh'].endswith('(XHigh)'), labels['gemini-4-neon-xhigh']
-            # Each token case must occur whenever this image's catalog gives its
-            # fixture the limits for it. Catalogs differ: pinned v8.0.4 lists
-            # gemini-3.5-flash-lite and gemini-omni-1.2-flash without limits, so
-            # only their 'none' case can occur there. Every served entry was
-            # already checked against the token rule above. If CPA's catalog
-            # drops a fixture's limits, pick another Vertex model with the case.
-            cpa_now = gemini_models(request(GEMINI_LIST)[2])
-            cases = {'none'} | ({'builtin'} if default != 'mp-slot-01' else set())
-            for fixture, case in [('gemini-3.5-flash-lite', 'passed'), ('gemini-omni-1.2-flash', 'clamped')]:
-                if fixture in cpa_now and token_fields(fixture, cpa_now[fixture])[1] == case:
-                    cases.add(case)
-            assert cases <= set(kinds), f'token cases not all exercised: {kinds}'
-            if missing := {'builtin', 'passed', 'clamped'} - set(kinds):
-                print(f'SKIP agy token cases {sorted(missing)}: this image\'s model catalog has no fixture with the limits for them')
+            # The embedded and refreshed catalogs can differ even on the
+            # same CPA version. Require the cases available in the exact
+            # response whose wire fields passed chosen_check.
             models = {m['id']: m for m in management(STATE)['antigravity']['models']}
             assert models['grok-imagine-video']['non_text'] and models['grok-imagine-video']['in_list'], 'a switched-on non-text model stays listed and flagged'
-            for fixture in ['gemini-3.5-flash-lite', 'gemini-omni-1.2-flash']:
-                if fixture in cpa_now:
-                    want_kind = token_fields(fixture, cpa_now[fixture])[1]
-                    assert models[fixture]['tokens'] == want_kind, (models[fixture], want_kind)
-            if default != 'mp-slot-01':
-                assert models[default]['tokens'] == 'builtin', models[default]
-                limits = gemini_models(request(GEMINI_LIST)[2])[default]
-                limits = (limits.get('inputTokenLimit'), limits.get('outputTokenLimit'))
+            limits = check_token_cases(gemini_models(direct_body), default, kinds, models)
+            if missing := {'builtin', 'passed', 'clamped'} - set(kinds):
+                print(f"SKIP agy token cases {sorted(missing)}: this image's model catalog has no fixture with the limits for them")
             print(f'agy switches: default first, title model ahead of other flash-lite ids, by id otherwise: {list(labels)}')
             print('agy tokens: ' + '; '.join(f'{kind} {ids}' for kind, ids in sorted(kinds.items()))
                   + (f' (CPA advertises {limits} for {default}; none are sent)' if default != 'mp-slot-01' else ''))
@@ -593,22 +629,12 @@ def main():
             patch({'antigravity': sent})
             agy_settings(sent)
 
-            def open_check(pair):
-                (_, _, cpa_body), (status, headers, body) = pair
-                cpa_models = gemini_models(cpa_body)
-                doc = check_agy_shape(status, headers, body)
-                got = [e['modelId'] for e in doc['list']]
-                leaked = [i for i in got if non_text(i, cpa_models[i])]
-                if leaked:
-                    return f'non-text models served: {leaked}'
-                text = [i for i in cpa_models if not non_text(i, cpa_models[i])]
-                if sorted(i for i in text if i in got) != got:
-                    return 'served ids are not in id order'
-                return None
-            _, (_, _, body) = settle(agy_attempt, open_check, 'agy new models enabled')
+            def open_attempt():
+                direct, served = agy_attempt()
+                return direct, served, management(STATE)['antigravity']['preview']
+
+            _, (_, _, body), preview = settle(open_attempt, open_check, 'agy new models enabled')
             last_agy = json.loads(body)
-            preview = management(STATE)['antigravity']['preview']
-            assert preview['slots_used'] == 32 and preview['skipped'], preview
             print(f'agy new models enabled: {len(last_agy["list"])} text models served, no image, video, or speech models; {len(preview["skipped"])} beyond the slots')
 
             # A bad antigravity subtree disables only that client's new settings.
@@ -620,9 +646,8 @@ def main():
             assert record['registered'] and record['effective_enabled'], 'a bad client subtree must not deactivate the plugin'
             status = catalog()[0]
             assert status == 200, f'the Codex URL must keep serving: HTTP {status}'
-            settle(agy_attempt, open_check, 'the agy URL must keep serving the last good settings')
+            settle(open_attempt, open_check, 'the agy URL must keep serving the last good settings')
             print(f'agy bad subtree: reported ({section["error"]!r}); the last good settings still apply and both catalog URLs keep serving')
-            sent = {'new-models': 'enabled'}
             patch({'antigravity': sent})
             agy_settings(sent)
 
@@ -630,7 +655,7 @@ def main():
             if cpa_version < MODEL_LIST_INTERCEPTORS:
                 print(f'SKIP Claude Code: CPA {cpa} runs no response interceptors on model lists; they arrived in v7.2.158 (WriteModelListResponse)')
             else:
-                def claude_lists(agent=CLAUDE_CODE_UA, headers=ANTHROPIC):
+                def claude_lists(agent, headers):
                     baseline = request('/v1/models', headers=dict(ANTHROPIC, **{'User-Agent': 'smoke-client/1.0'}))
                     served = request('/v1/models', headers=dict(headers, **{'User-Agent': agent}))
                     return baseline, served
@@ -711,7 +736,7 @@ def main():
 
             # ---- agy fail-safe: CPA unavailable ----
             # Only a key CPA accepted on the agy route gets the last good list.
-            _, (_, _, body) = settle(agy_attempt, open_check, 'agy before CPA goes away')
+            _, (_, _, body), _ = settle(open_attempt, open_check, 'agy before CPA goes away')
             last_agy = json.loads(body)
             patch({'cpa-url': 'http://127.0.0.1:9'})
             wait_until(catalog, lambda r: r[0] == 502, 'cpa-url change')
@@ -730,13 +755,10 @@ def main():
             print('Saved: clients.json is mode 0600 and holds key hashes only')
 
             run('docker', 'restart', container)
-            origin = 'http://' + run('docker', 'port', container, '8317/tcp').splitlines()[0]
+            request = request_for('http://' + run('docker', 'port', container, '8317/tcp').splitlines()[0])
             # The page's lists survive the restart before any client fetches again.
             def state_after_restart():
-                result = request('/v0/management' + STATE, MANAGEMENT_KEY)
-                # Never retry a rejected management key.
-                assert result[0] not in (401, 403), f'management key rejected: HTTP {result[0]}'
-                return result
+                return request('/v0/management' + STATE, MANAGEMENT_KEY, restarting=True)
             state = json.loads(wait_until(state_after_restart, lambda r: r[0] == 200, 'state after restart')[2])
             assert [m['slug'] for m in state['models']] == [s for s, _, _ in split_entries(codex)], 'saved Codex list lost'
             assert state['antigravity']['fetched_at'] and state['antigravity']['preview'], 'saved agy list lost'
@@ -746,7 +768,7 @@ def main():
             print('Restart with CPA still away: the accepted key gets the saved list from disk; no key gets 502')
             patch({'cpa-url': None})
             await_served(lambda d: expected(d, OFF), 'restart')
-            settle(agy_attempt, open_check, 'agy after restart')
+            settle(open_attempt, open_check, 'agy after restart')
             print('Restart: the saved lists and the switches apply from startup')
             print(f'PASS: CPA {cpa} serves the switched Codex and agy catalogs at the plugin URLs, '
                   + ('rewrites Claude Code\'s list, ' if cpa_version >= MODEL_LIST_INTERCEPTORS else '')

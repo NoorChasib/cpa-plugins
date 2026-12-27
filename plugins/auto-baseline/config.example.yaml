@@ -1,21 +1,33 @@
 # Merge this example into your existing CLIProxyAPI config.yaml.
 # Do not replace unrelated routing, auth, logging, model, or management settings.
 #
-# The plugin edits ONLY these keys of this same file when it promotes a baseline:
-#   CPA v8 layout (config-version: 8)                      legacy name
-#   oauth.providers.claude.header-defaults.user-agent      claude-header-defaults.user-agent
-#     ... .package-version / .runtime-version                ... .package-version / .runtime-version
-#   oauth.providers.codex.header-defaults.user-agent       codex-header-defaults.user-agent
-# It writes the block CPA reads: an existing v8 block, else an existing legacy block,
-# else the v8 path when the file declares config-version: 8, else the legacy path.
-# A present v8 key wins over its legacy name, even when blank. Any save from CPA's
-# Management Center panel rewrites this whole file in the v8 layout.
-# Everything else (comments, order, os/arch/timeout, beta-features, ...) is preserved.
+# A Claude promotion writes user-agent, package-version and runtime-version.
+# With an upstream section (CPA v8.0.11+) it targets upstream.claude.header-defaults.
+# Otherwise it uses oauth.providers.claude.header-defaults or claude-header-defaults.
+# Codex promotions write only user-agent in oauth.providers.codex.header-defaults
+# or codex-header-defaults. For those two-path choices an existing OAuth block
+# wins, then an existing legacy block. New blocks follow config-version: 8
+# (OAuth) or the legacy layout. A present higher-priority leaf wins even if blank.
+# The writer removes superseded plain lower-priority leaves and emptied parents
+# when safe. It preserves unrelated settings and refuses edits to shared values.
 # A copy of the previous file is kept at config.yaml.auto-baseline.bak before each write.
 
 # Optional. When absent CPA uses its compiled defaults (2.1.280 / 0.112.1 / v26.3.0 in
 # v8.0.4); the plugin treats those as the effective baseline and only ever raises it.
 # In the v8 layout these values apply to OAuth credentials only, not to API keys.
+# On CPA v8.0.11+ the canonical Claude and Codex cloaking settings are:
+# upstream:
+#   claude:
+#     header-defaults:
+#       user-agent: "claude-cli/2.1.280 (external, cli)"
+#       package-version: "0.112.1"
+#       runtime-version: "v26.3.0"
+#   codex:
+#     disable-codex-cloaking: true
+# An explicit upstream.codex.disable-codex-cloaking wins even when false.
+# Codex needs true for a learned UA to take effect. Promotion never sets it.
+#
+# Historical OAuth paths (CPA v8.0.4–v8.0.10):
 # oauth:
 #   providers:
 #     claude:
@@ -94,14 +106,14 @@ plugins:
       min-distinct-sessions: 1
       observation-window: 24h
 
-      # Minimum spacing between config.yaml writes.
+      # Wait after each live promotion before another automatic promotion for
+      # that provider. Forces and dry-run switches bypass this wait.
       promotion-cooldown: 60s
 
       # Floors against spoofed ancient versions: never write a baseline below these,
       # even if config.yaml carries an older explicit value. Defaults are the compiled
-      # defaults of the audited CPA build (v8.0.4). They do not need adjusting after
-      # CPA upgrades; once a baseline block exists in this file CPA uses it instead of
-      # its compiled constant, so an upgrade never resets or lowers the baseline.
+      # defaults of the audited CPA build (v8.0.4). Review the floors after a
+      # CPA upgrade if a baseline is still implicit.
       claude-min-version: 2.1.280
       codex-min-version: 0.154.0
 

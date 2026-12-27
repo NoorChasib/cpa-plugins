@@ -197,6 +197,31 @@ func (h *fakeHost) docPriority(t *testing.T, authIndex string) (int, bool) {
 	return parsePriorityRaw(decoded["priority"])
 }
 
+// replacePriority simulates an external edit observed in both the list and
+// the physical document, without recording a plugin save.
+func (h *fakeHost) replacePriority(t *testing.T, authIndex string, priority int) {
+	t.Helper()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(h.docs[authIndex], &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc["priority"] = json.RawMessage(fmt.Sprint(priority))
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range h.entries {
+		if h.entries[i].AuthIndex == authIndex {
+			h.entries[i].Priority = priority
+			h.docs[authIndex] = raw
+			return
+		}
+	}
+	t.Fatalf("missing auth entry %s", authIndex)
+}
+
 func (h *fakeHost) setEntry(entry hostapi.AuthEntry, doc map[string]any) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -476,4 +501,10 @@ func (env *testEnv) assertPhysical(want map[string]int) {
 			env.t.Errorf("physical priority of %s = %d, want %d", name, got, priority)
 		}
 	}
+}
+
+// fetchOne starts an unreserved test fetch. Tests use it to control overlapping
+// completions without a full-pass reservation or a timer generation.
+func (e *Engine) fetchOne(ctx context.Context, authIndex string) {
+	e.fetchOneInternal(ctx, authIndex, false, noRetrySequence)
 }

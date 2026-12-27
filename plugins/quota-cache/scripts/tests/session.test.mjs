@@ -41,10 +41,12 @@ const V2_REMEMBER_OFF = 'enc::v2::GE4aWREGClpDVkMRGUQ1BBEQSwAYGxEXBUhKAkJGWFxRSV
 const V1 = 'enc::v1::GE4aWREGClpDVkMRGUQ1BBEQSwAYGxEXBUhKAkJGWFxRSVVSAAgPHQEZEgITV1ldUFAZIAoUHScJGA0PDERFWywcXFpOLQ4LGB1ODBVdOk8ZGRFmVkdBY3YXCEFAS18VHwoVG0gTIAheBBINBw0YAAcXFhBeR14WBhkXEzEADkJbWEASFBIWHwoWBgIVUG8cHxsaCRNtQEdcRGw5RVQZGiIcAhkFDFpOUy1FXUZOdl9DCQ=='
 
 // Opens the page with these local storage entries and reports what it did.
-function open(entries, {host = HOST, userAgent = USER_AGENT} = {}) {
+function open(entries, {host = HOST, userAgent = USER_AGENT, appOnly = false} = {}) {
   const element = () => new Proxy({}, {get: (target, key) => (key in target ? target[key] : () => {}), set: (target, key, value) => { target[key] = value; return true }})
   const elements = new Map()
   const fetches = []
+  const replies = []
+  const scheduled = []
   const local = new Map(Object.entries(entries))
   const tab = new Map()
   const store = map => ({getItem: name => (map.has(name) ? map.get(name) : null), setItem: (name, value) => { map.set(name, String(value)) }, removeItem: name => { map.delete(name) }})
@@ -52,14 +54,14 @@ function open(entries, {host = HOST, userAgent = USER_AGENT} = {}) {
     addEventListener() {}, location: {pathname: '/v0/resource/plugins/quota-cache/status', protocol: 'http:', origin: 'http://' + host, host, hash: ''},
     document: {getElementById: id => elements.get(id) || elements.set(id, element()).get(id), createElement: element, createTextNode: value => value, addEventListener() {}, hidden: false},
     localStorage: store(local), sessionStorage: store(tab), navigator: {userAgent},
-    setInterval: () => 0, setTimeout: () => 0, clearTimeout() {}, fetch: (...args) => { fetches.push(args); return new Promise(() => {}) },
+    setInterval: () => 0, setTimeout: callback => scheduled.push(callback), clearTimeout() {}, fetch: (...args) => { fetches.push(args); return new Promise(resolve => replies.push(resolve)) },
     TextEncoder, TextDecoder, atob, URL, Headers, AbortSignal, Intl, console,
   })
   context.window = context
-  vm.runInContext(script, context)
+  vm.runInContext(appOnly ? readFileSync(new URL('app.js', assets), 'utf8') : script, context)
   const page = context.QuotaCachePage
   assert.ok(page, 'app.js defines its namespace')
-  return {page, fetches}
+  return {page, fetches, elements, replies, runTimers: () => scheduled.splice(0).forEach(callback => callback())}
 }
 
 function recovered({page, fetches}) {
@@ -136,4 +138,28 @@ test('an unreadable enc::v2:: entry is authoritative: legacy entries are not rev
   recovered(open(legacy))
   noSession(open({...legacy, 'cli-proxy-auth': V2_OTHER_HOST}))
   noSession(open({...legacy, 'cli-proxy-auth': V2_REMEMBER_OFF}))
+})
+
+test('reloads requested or answered during editing wait until the visible draft closes', async () => {
+  const {page, elements, fetches, replies, runTimers} = open({'cli-proxy-auth': V2}, {appOnly: true})
+  let editing = true
+  let renders = 0
+  page.attach({editing: () => editing, render: () => renders++})
+  const content = elements.get('content') || {}
+  content.hidden = false
+  elements.set('content', content)
+  assert.equal(fetches.length, 1)
+  page.reload()
+  replies.shift()({status: 200, ok: true, json: async () => ({schema: 1, entries: {}, running: true})})
+  await new Promise(resolve => setImmediate(resolve))
+  runTimers()
+  assert.equal(content.hidden, false)
+  assert.equal(renders, 0)
+  assert.equal(fetches.length, 1)
+  page.reload()
+  assert.equal(fetches.length, 1)
+  editing = false
+  page.editingChanged()
+  runTimers()
+  assert.equal(fetches.length, 2, 'the coalesced refresh runs once after editing')
 })

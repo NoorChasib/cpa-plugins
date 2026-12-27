@@ -253,3 +253,29 @@ func TestJoinedPointerReconstruction(t *testing.T) {
 		}
 	})
 }
+
+func TestJournalKeyWireBoundary(t *testing.T) {
+	b := testBuilder(t)
+	runID := "wf_" + strings.Repeat("x", 61)
+	f := mustClassify(t, RootClaudeProjects, gProject+"/"+gSession+"/subagents/workflows/"+runID+"/journal.jsonl")
+	r := runner{b: b, meta: Meta{OutboxID: strings.Repeat("1", 32), EpochSeen: 1}, cfg: Config{MachineID: testMachineID}}
+	for _, length := range []int{200, 201, 206} {
+		agent := strings.Repeat("y", length-142)
+		bl := buildFor(t, b, f, jsonLine(t, M{"type": "result", "agentId": agent, "result": M{"ok": true}}))
+		sha := bl.key[strings.LastIndex(bl.key, "/")+1:]
+		old := wire.JournalKey(runID, agent, "result", sha)
+		if len(old) != length || (length == 200 && bl.key != old) || (length > 200 && bl.key == old) || !bl.keyedAs(old) || !wire.ValidKey(bl.key) || bl.prior != "" {
+			t.Errorf("old length=%d, emitted=%d, alias=%v, prior length=%d", len(old), len(bl.key), bl.keyedAs(old), len(bl.prior))
+		}
+		raw, err := r.envelope(&unitRec{fs: &fileState{ref: f}, b: bl, seq: 1, ordinal: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if env, err := wire.DecodeEnvelope(raw); err != nil || env.Key != bl.key || len(env.PriorKeySHA256) != 0 {
+			t.Errorf("decode journal for %d-byte key: %v", length, err)
+		}
+		if !wire.ValidKey(b.cleanKey(old)) {
+			t.Errorf("unusable pending tombstone at length %d", length)
+		}
+	}
+}

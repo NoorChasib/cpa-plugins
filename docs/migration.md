@@ -1,6 +1,6 @@
 # Preserve settings and data during updates
 
-All six plugins are developed, packaged, and published from [NoorChasib/cpa-plugins](https://github.com/NoorChasib/cpa-plugins). Install and update each plugin independently through CPA's Plugin Store.
+All plugins are developed, packaged, and published from [NoorChasib/cpa-plugins](https://github.com/NoorChasib/cpa-plugins). Install and update each plugin independently through CPA's Plugin Store.
 
 ## Store source
 
@@ -10,11 +10,23 @@ https://raw.githubusercontent.com/NoorChasib/cpa-plugins/main/registry.json
 
 `preview/registry.json` is an identical compatibility alias. If you installed from that URL, keep it: CPA v7.2.155 derives source identity from the exact URL, so swapping aliases is a source change.
 
+## Before updating or changing source
+
+Stop CPA for a consistent private backup of `config.yaml` and the [data paths below](#data-paths-to-preserve). When CPA is running again, complete the applicable steps **before** selecting **Update**, disabling a plugin or uninstalling it to change source. Keep the prepared settings for any reinstall.
+
+- **Auto Baseline 0.1.4 on CPA v8** needs [dry-run before any panel save](../plugins/auto-baseline/docs/install-docker-compose.md#upgrading-from-014-to-015-cpa-v8). Use its **Switch to dry-run** control or edit `config.yaml` by hand. Wait for `dry_run: true` and `dry_run_awaiting_reload: false`. A panel save can change the file layout while 0.1.4 still writes the old keys. Check the new version's write targets before resuming writes.
+- **Account Health Pushover 0.6.0** [rejects `antigravity`](../plugins/account-health-pushover/README.md#optional-shared-quota-cache). Remove it from an explicit `providers` list carried over from 0.5.0. If it was the only entry, choose which supported providers to monitor. If the list was omitted, leave it omitted.
+- **Reset Priority with API credit routing** needs to [withdraw its scheduler](../plugins/reset-priority/REFERENCE.md#updating-or-removing-reset-priority). Set `route-api-credits: false` and wait for two consecutive requests to leave `router.counters.picks` unchanged. Restore routing after the replacement is registered.
+- **Quota Glance 0.7** users should [record their settings and follow the update sequence](#updating-from-quota-glance-07) below.
+- **Model Picker** still accepts a local `cpa-url` such as `http://:8317`. It resolves to `http://127.0.0.1:8317` without rewriting your settings. For an IPv6-only listener, [specify the address](../plugins/codex-catalog-filter/REFERENCE.md#configuration) explicitly, for example `http://[::1]:8317`.
+
 ## Update an installed plugin
 
-1. Keep a private backup of `config.yaml` and persistent plugin data.
+1. Complete the [preparation checklist](#before-updating-or-changing-source) for your installed version and options.
 2. Refresh the Plugin Store and update the selected plugin. CPA saves the new version and artifact metadata while preserving its configured options.
 3. Follow any restart prompt, then confirm the plugin is registered and its sidebar shows the expected settings and data.
+
+If Account Health or Reset Priority opens in its public view, sign in to the same-origin management console with **Remember password** enabled and reload. If your reverse proxy supplies management authentication, select **Use reverse proxy sign-in**. With no remembered key these pages wait for that action before requesting full status.
 
 Do not uninstall merely to update. In CPA v7.2.155, uninstalling removes the plugin's configuration subtree. A reinstall needs those options restored. A source conflict also requires CPA's supported uninstall/reinstall procedure; save the plugin settings first and restore options without the generated `store` block before installing from the source above.
 
@@ -39,6 +51,8 @@ Until Quota Glance is updated, save nothing in its editor: Quota Cache doesn't r
 | --- | --- |
 | Account Health Pushover | `state-file`; default `<auth-dir>/.plugin-state/account-health-pushover/state.ahp` |
 | Auto Baseline | `state-dir`, `backup-dir`, `config-path`, and learned header defaults in CPA config |
+| Chat Archive | The whole configured `data-dir` (default `<CPA cwd>/plugins/data/chat-archive`), including `outbox.sqlite`, any SQLite companions such as `-wal` and `-shm`, and `blobs/`. These preserve the outbox identity and uploads awaiting acknowledgment. |
+| Model Picker | The whole configured `data-dir` (default `<CPA cwd>/plugins/data/codex-catalog-filter`), including the saved lists in `catalog.json` and `clients.json` used at startup and for fallback. |
 | Reset Priority | Auth files containing priority/quarantine values and all policy settings |
 | Quota Cache | `cache-path`; default `<CPA cwd>/plugins/data/quota-cache/snapshot.json` and its whole directory, which also holds the API meter and operator data (below) |
 | Quota Glance | `data-dir`; default `<CPA cwd>/plugins/data/quota-glance` and its whole directory: `history.json`, the generated web token in `web-token`, and `settings.json` from Quota Glance 0.7 (below) |

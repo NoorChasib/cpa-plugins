@@ -34,7 +34,7 @@ func TestEveryGooglePriceParses(t *testing.T) {
 		{{model: "x", input: "1", output: "1"}},
 		{{model: "x", input: "1", cached: "1", write: "-", output: "1"}},
 		{{model: "x", input: "1", cached: "1", output: "1"}, {model: "x", input: "2", cached: "2", output: "2"}},
-		{{model: "x", from: "2027-1-1", input: "1", cached: "1", output: "1"}},
+		{{model: "x", input: "1", cached: "1", output: "1"}, {model: "x", from: "2027-1-1", input: "1", cached: "1", output: "1"}},
 		{{model: "x", from: "2027-01-01", input: "1", cached: "1", output: "1"}},
 		{{model: "x", input: "1", cached: "1", output: "1"}, {model: "x", from: "2027-01-01", input: "1", cached: "1", output: "1"},
 			{model: "x", from: "2027-01-01", input: "2", cached: "2", output: "2"}},
@@ -172,30 +172,29 @@ func TestGoogleLookup(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name     string
-		day      time.Time
 		usage    client.MeterUsage
 		want     string
 		unpriced string
 	}{
 		// $0.75 + $3.75 + $0.075 + a write at the input rate, $0.75.
-		{"3.6 Flash Standard", googleTableDay, every("gemini-3.6-flash", "", ""), "$5.33", ""},
-		{"3.6 Flash, a long prompt at its one rate", googleTableDay, every("gemini-3.6-flash", "", over200K), "$5.33", ""},
-		{"3.1 Pro, a short prompt", googleTableDay, every("gemini-3.1-pro-preview", "", ""), "$16.20", ""},
-		{"3.1 Pro, a long prompt", googleTableDay, every("gemini-3.1-pro-preview", "", over200K), "$26.40", ""},
-		{"3.1 Pro Priority, a long prompt", googleTableDay, every("gemini-3.1-pro-preview", client.MeterTierPriority, over200K), "$47.52", ""},
-		{"Custom Tools, as 3.1 Pro", googleTableDay, every("gemini-3.1-pro-preview-customtools", client.MeterTierFlex, ""), "$8.20", ""},
-		{"a models/ prefix", googleTableDay, every("models/gemini-3.6-flash", "", ""), "$5.33", ""},
+		{"3.6 Flash Standard", every("gemini-3.6-flash", "", ""), "$5.33", ""},
+		{"3.6 Flash, a long prompt at its one rate", every("gemini-3.6-flash", "", over200K), "$5.33", ""},
+		{"3.1 Pro, a short prompt", every("gemini-3.1-pro-preview", "", ""), "$16.20", ""},
+		{"3.1 Pro, a long prompt", every("gemini-3.1-pro-preview", "", over200K), "$26.40", ""},
+		{"3.1 Pro Priority, a long prompt", every("gemini-3.1-pro-preview", client.MeterTierPriority, over200K), "$47.52", ""},
+		{"Custom Tools, as 3.1 Pro", every("gemini-3.1-pro-preview-customtools", client.MeterTierFlex, ""), "$8.20", ""},
+		{"a models/ prefix", every("models/gemini-3.6-flash", "", ""), "$5.33", ""},
 		// $4.00 + $20.00 + $0.20 + a write at the input rate before Jan 12.
-		{"Carbon before the write surcharge", googleTableDay, every("gemini-4-carbon", "", ""), "$28.20", ""},
-		{"Robotics-ER Standard", googleTableDay, every("gemini-robotics-er-2-preview", "", ""), "$7.10", ""},
-		{"Robotics-ER Flex", googleTableDay, every("gemini-robotics-er-2-preview", client.MeterTierFlex, ""), "$0.00", "gemini-robotics-er-2-preview flex"},
-		{"an unknown tier", googleTableDay, every("gemini-3.6-flash", client.MeterTierUnknown, ""), "$0.00", "gemini-3.6-flash unknown tier"},
-		{"OpenAI's Fast tier", googleTableDay, every("gemini-3.6-flash", client.MeterTierFast, ""), "$0.00", "gemini-3.6-flash fast"},
-		{"Vertex", googleTableDay, every("vertex/gemini-3.6-flash", "", ""), "$0.00", "vertex/gemini-3.6-flash"},
-		{"a model off the page", googleTableDay, every("gemini-2.5-pro", "", ""), "$0.00", "gemini-2.5-pro"},
-		{"a dated snapshot is not the model", googleTableDay, every("gemini-3.6-flash-001", "", ""), "$0.00", "gemini-3.6-flash-001"},
+		{"Carbon before the write surcharge", every("gemini-4-carbon", "", ""), "$28.20", ""},
+		{"Robotics-ER Standard", every("gemini-robotics-er-2-preview", "", ""), "$7.10", ""},
+		{"Robotics-ER Flex", every("gemini-robotics-er-2-preview", client.MeterTierFlex, ""), "$0.00", "gemini-robotics-er-2-preview flex"},
+		{"an unknown tier", every("gemini-3.6-flash", client.MeterTierUnknown, ""), "$0.00", "gemini-3.6-flash unknown tier"},
+		{"OpenAI's Fast tier", every("gemini-3.6-flash", client.MeterTierFast, ""), "$0.00", "gemini-3.6-flash fast"},
+		{"Vertex", every("vertex/gemini-3.6-flash", "", ""), "$0.00", "vertex/gemini-3.6-flash"},
+		{"a model off the page", every("gemini-2.5-pro", "", ""), "$0.00", "gemini-2.5-pro"},
+		{"a dated snapshot is not the model", every("gemini-3.6-flash-001", "", ""), "$0.00", "gemini-3.6-flash-001"},
 	} {
-		c := googlePriceDay(tc.day, []client.MeterUsage{tc.usage})
+		c := googlePriceDay(googleTableDay, []client.MeterUsage{tc.usage})
 		if moneyOf(c.at5m) != tc.want || c.at1h.Cmp(c.at5m) != 0 {
 			t.Errorf("%s: %s, at1h %s, want %s", tc.name, moneyOf(c.at5m), moneyOf(c.at1h), tc.want)
 		}
@@ -291,16 +290,8 @@ func TestGooglePriceDaysAcrossTheDatedChanges(t *testing.T) {
 // usage, exactly: every credential of the Google fixture from each of its
 // days.
 func TestGooglePriceDaysIsTheMergedPriceWithoutADatedRow(t *testing.T) {
-	checked := 0
-	for id, org := range googleInputOf(t).Meter.Organizations {
-		for _, day := range org.Days {
-			got, want := Google.priceDays(org, day.Start, time.Time{}), googlePriceDay(googleTableDay, org.UsageFromDay(day.Start))
-			if got.at5m.Cmp(want.at5m) != 0 || got.at1h.Cmp(want.at1h) != 0 || !maps.Equal(got.unpriced, want.unpriced) {
-				t.Errorf("%s from %s: %s %v, merged %s %v", id, day.Start.Format(time.DateOnly), got.at5m.RatString(), got.unpriced, want.at5m.RatString(), want.unpriced)
-			}
-			checked++
-		}
-	}
+	atTableDay := func(usage []client.MeterUsage) costs { return googlePriceDay(googleTableDay, usage) }
+	checked := checkMergedPrices(t, Google, googleInputOf(t).Meter.Organizations, atTableDay)
 	if checked == 0 {
 		t.Fatal("no day was checked")
 	}

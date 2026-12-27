@@ -212,10 +212,12 @@ func ClaudeResetKind(grant map[string]any) string {
 	session, other := false, false
 	for _, item := range clears {
 		window, _ := item.(string)
-		switch {
-		case window == "five_hour":
+		// Ignore window names the CLI does not recognize.
+		switch window {
+		case "five_hour":
 			session = true
-		case claudeGrantWindows[window]:
+		case "seven_day", "seven_day_overage_included", "seven_day_opus", "seven_day_sonnet",
+			"seven_day_cowork", "seven_day_omelette", "seven_day_oauth_apps":
 			other = true
 		}
 	}
@@ -226,20 +228,6 @@ func ClaudeResetKind(grant map[string]any) string {
 		return ResetKindWeekly
 	}
 	return ResetKindFull
-}
-
-// claudeGrantWindows are the usage windows Claude Code 2.1.322 keeps from a
-// grant's clears; it drops any other name before classifying, and so does
-// ClaudeResetKind.
-var claudeGrantWindows = map[string]bool{
-	"five_hour":                  true,
-	"seven_day":                  true,
-	"seven_day_overage_included": true,
-	"seven_day_opus":             true,
-	"seven_day_sonnet":           true,
-	"seven_day_cowork":           true,
-	"seven_day_omelette":         true,
-	"seven_day_oauth_apps":       true,
 }
 
 type Window struct {

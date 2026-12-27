@@ -11,6 +11,10 @@ import (
 	qc "github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
 )
 
+// DefaultBalanceWarnBelow is the OpenRouter low balance threshold in
+// dollars. A configured zero still means warn only at exhaustion.
+const DefaultBalanceWarnBelow = 5.0
+
 // providerOpenRouter is quota-cache's provider name for the OpenRouter account.
 // It is not a CPA credential: quota-cache polls it with a management key from
 // its own configuration and drops the entry when that key is removed, so the
@@ -166,14 +170,7 @@ func moneyOf(amount *big.Rat) string {
 	negative := strings.HasPrefix(text, "-")
 	text = strings.TrimPrefix(text, "-")
 	whole, cents, _ := strings.Cut(text, ".")
-	grouped := make([]byte, 0, len(whole)+len(whole)/3)
-	for i := range len(whole) {
-		if i > 0 && (len(whole)-i)%3 == 0 {
-			grouped = append(grouped, ',')
-		}
-		grouped = append(grouped, whole[i])
-	}
-	text = "$" + string(grouped) + "." + cents
+	text = "$" + groupThousands(whole) + "." + cents
 	if negative && text != "$0.00" {
 		return "-" + text
 	}

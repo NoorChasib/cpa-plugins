@@ -45,8 +45,9 @@ const ModelPickerLogic = (() => {
 
   function apply(config, pending) {
     const out = { ...config, switches: new Map(config.switches) };
-    for (const id of pending.forgotten) out.switches.delete(id);
     for (const [id, on] of pending.switches) out.switches.set(id, on);
+    // Forget wins over a pending override. Keep can still restore that edit.
+    for (const id of pending.forgotten) out.switches.delete(id);
     for (const [name, value] of pending.settings) out[name] = value;
     return out;
   }
@@ -73,9 +74,11 @@ const ModelPickerLogic = (() => {
   // A change is pending only while it differs from what applies without it.
   function setSwitch(client, pending, config, model, on) {
     const id = idOf(client, model);
-    const without = clonePending(pending);
-    without.switches.delete(id);
-    if (isEnabled(client, model, apply(config, without)) === on) pending.switches.delete(id);
+    pending.forgotten.delete(id);
+    // Other IDs' switches cannot change this model's default. Keep the saved
+    // switch for this ID and apply only the pending client settings.
+    const without = { ...config, ...Object.fromEntries(pending.settings) };
+    if (isEnabled(client, model, without) === on) pending.switches.delete(id);
     else pending.switches.set(id, on);
   }
 
@@ -88,9 +91,15 @@ const ModelPickerLogic = (() => {
   // already holds.
   function normalize(client, pending, config, models) {
     for (const [name, value] of [...pending.settings]) if (config[name] === value) pending.settings.delete(name);
-    for (const id of [...pending.forgotten]) if (!config.switches.has(id)) pending.forgotten.delete(id);
     const byId = new Map(models.map((m) => [idOf(client, m), m]));
+    for (const id of pending.forgotten) {
+      if (config.switches.has(id)) continue;
+      // Keep can restore a vanished draft only while it is in the stale list.
+      if (byId.has(id)) pending.switches.delete(id);
+      if (!pending.switches.has(id)) pending.forgotten.delete(id);
+    }
     for (const [id, on] of [...pending.switches]) {
+      if (pending.forgotten.has(id)) continue;
       const model = byId.get(id);
       if (model) setSwitch(client, pending, config, model, on);
       else if (config.switches.get(id) === on) pending.switches.delete(id);
@@ -121,13 +130,8 @@ const ModelPickerLogic = (() => {
 
   // Whether a /state response shows config applied for client without error.
   function applied(client, state, config) {
-    const s = section(client, state);
-    const switches = Object.entries(s.switches);
-    if (switches.length !== config.switches.size || !switches.every(([id, on]) => config.switches.get(id) === on) || s.new_models !== config.newModels) return false;
-    if (client === 'codex') return s.action === config.action;
-    if (s.error !== '') return false;
-    if (client === 'antigravity') return s.default_model === (config.defaultModel || '') && s.title_model === (config.titleModel || '');
-    return s.filter === config.filter;
+    if (client !== 'codex' && section(client, state).error !== '') return false;
+    return sameConfig(base(client, state), config);
   }
 
   // The list agy would receive under config, from the /state antigravity
@@ -143,13 +147,14 @@ const ModelPickerLogic = (() => {
       fallback = true;
       const text = (m) => !m.non_text && !m.hidden_by_agy;
       list = models.filter((m) => text(m) && m.id.startsWith('gemini-'));
+      const kind = list.length ? 'Gemini text models' : 'text models';
       if (list.length === 0) list = models.filter(text);
-      if (list.length > 0) warnings.push(reason + ", so CPA's Gemini text models are served instead.");
+      if (list.length > 0) warnings.push(reason + ", so CPA's " + kind + " are served instead.");
     }
     const preview = { entries: [], positions: new Map(), skipped: [], slotsUsed: 0, slotLimit: SLOT_LIMIT, defaultId: '', titleId: '', fallback, warnings };
     if (list.length === 0) return preview;
 
-    const out = list.slice().sort((a, b) => compareIds(a.id, b.id));
+    const out = list.sort((a, b) => compareIds(a.id, b.id));
     const index = (id) => out.findIndex((m) => m.id === id);
     if (config.defaultModel) {
       const i = index(config.defaultModel);
@@ -164,17 +169,25 @@ const ModelPickerLogic = (() => {
     }
 
     const used = new Set();
+    const labels = new Set();
     for (const m of out) {
       let slot;
       if (m.hidden_by_agy) slot = 'image';
       else if (m.builtin && !used.has(m.builtin_enum)) { used.add(m.builtin_enum); slot = 'builtin'; }
       else if (preview.slotsUsed >= SLOT_LIMIT) { preview.skipped.push(m.id); continue; }
       else { preview.slotsUsed++; slot = 'placeholder'; }
-      preview.entries.push({ id: m.id, model: m, slot });
+      let label = m.base_label || m.label || m.id;
+      if (labels.has(label)) {
+        const base = label + ' (' + m.id + ')';
+        label = base;
+        for (let n = 2; labels.has(label); n++) label = base + ' (' + n + ')';
+      }
+      labels.add(label);
+      preview.entries.push({ id: m.id, label, slot });
       preview.positions.set(m.id, preview.entries.length);
     }
     // agy drops image models, so one cannot be its default.
-    preview.defaultId = (preview.entries.find((e) => e.slot !== 'image') || preview.entries[0]).id;
+    preview.defaultId = preview.entries.find((e) => e.slot !== 'image').id;
     if (config.defaultModel && config.defaultModel !== preview.defaultId) {
       const why = preview.positions.has(config.defaultModel) ? ' is an image model agy hides' : ' is not in the list';
       warnings.push('The default model ' + config.defaultModel + why + ', so ' + preview.defaultId + ' is the default.');
@@ -207,7 +220,10 @@ const ModelPickerLogic = (() => {
   const STORAGE_NAMES = new Set([AUTH_NAME, 'isLoggedIn', 'apiBase', 'apiUrl', 'managementKey']);
   // The page's own entry: which client sections are open. Never a credential.
   const SECTIONS_KEY = 'codex-catalog-filter:open-sections';
-  const MAX_BODY = 4 * 1024 * 1024;
+  // /state can expand the 4 MiB snapshots into three sections with names,
+  // labels and a preview. Keep a separate, smaller bound for PATCH replies.
+  const MAX_STATE_BYTES = 32 * 1024 * 1024;
+  const MAX_PATCH_BYTES = 4 * 1024 * 1024;
 
   const $ = (id) => document.getElementById(id);
   const text = (value, max) => typeof value === 'string' && value.length <= max;
@@ -289,8 +305,8 @@ const ModelPickerLogic = (() => {
   const L = ModelPickerLogic;
   // Each client's element id prefix and wording.
   const CLIENT = {
-    codex: { prefix: 'codex', name: 'Codex', key: 'models' },
-    antigravity: { prefix: 'agy', name: 'Antigravity', short: 'agy', key: 'antigravity' },
+    codex: { prefix: 'codex', name: 'Codex' },
+    antigravity: { prefix: 'agy', name: 'Antigravity', key: 'antigravity' },
     claude: { prefix: 'claude', name: 'Claude Code', key: 'claude-code' },
   };
   const part = (client, name) => $(CLIENT[client].prefix + '-' + name);
@@ -299,8 +315,8 @@ const ModelPickerLogic = (() => {
   let usable = { codex: false, antigravity: false, claude: false }; // section data understood
   let pending = { codex: L.emptyPending(), antigravity: L.emptyPending(), claude: L.emptyPending() };
   const toggles = { codex: new Map(), antigravity: new Map(), claude: new Map() }; // id -> switch, for focus
-  let busy = false;
-  let stopped = false; // set after an auth failure; only a manual refresh resumes
+  // Only the current load or save may issue requests or update the page.
+  let active = null;
 
   function announce(message) { $('announcement').textContent = message; }
   function notice(message, tone = 'info') {
@@ -310,6 +326,8 @@ const ModelPickerLogic = (() => {
     if (message) announce(message);
   }
   function clearPrivate() {
+    active?.controller?.abort();
+    active = null;
     state = null;
     usable = { codex: false, antigravity: false, claude: false };
     pending = { codex: L.emptyPending(), antigravity: L.emptyPending(), claude: L.emptyPending() };
@@ -323,6 +341,7 @@ const ModelPickerLogic = (() => {
     }
     for (const id of ['codex-warning', 'agy-error', 'agy-source', 'agy-warnings', 'agy-slots', 'agy-roles', 'agy-default', 'agy-title', 'agy-order-list', 'claude-error', 'claude-source', 'claude-warning']) $(id).replaceChildren();
     for (const id of ['codex-warning', 'agy-error', 'agy-source', 'agy-warnings', 'claude-error', 'claude-source', 'claude-warning']) $(id).hidden = true;
+    renderAll();
   }
   function sessionHelp(message) {
     clearPrivate();
@@ -331,39 +350,66 @@ const ModelPickerLogic = (() => {
     notice(message || 'No compatible remembered console session is available. Sign in to the console using this page’s exact origin and API base' + (root ? ' (' + root + ')' : '') + ', enable “Remember password”, then refresh. Browser storage must be allowed.', 'warn');
   }
 
-  async function readJSON(response) {
+  async function readJSON(response, limit) {
     if (response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') throw new PageError('incompatible', 'The server returned an unexpected response.');
-    const raw = await response.text();
-    if (raw.length > MAX_BODY) throw new PageError('incompatible', 'The server returned an unexpectedly large response.');
+    const tooLarge = () => new PageError('incompatible', 'The server returned an unexpectedly large response.');
+    if (Number(response.headers.get('content-length')) > limit) throw tooLarge();
+    const reader = response.body?.getReader();
+    const decoder = new TextDecoder();
+    let raw = '';
+    let size = 0;
+    while (reader) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        reader.cancel().catch(() => {});
+        throw tooLarge();
+      }
+      raw += decoder.decode(value, { stream: true });
+    }
+    raw += decoder.decode();
     try { return JSON.parse(raw); } catch { throw new PageError('incompatible', 'The server returned malformed data.'); }
   }
 
-  // One request per user action; a rejected key is never retried, because CPA
-  // bans an IP after repeated management-key failures.
-  async function call(path, init = {}) {
-    if (stopped) throw new PageError('auth', '');
+  function begin() {
     const session = readSession();
-    if (!session) throw new PageError('session', '');
+    if (!session) { sessionHelp(); return null; }
+    active = { session };
+    renderAll();
+    return active;
+  }
+
+  function checkSession(operation) {
+    if (active !== operation || !sameSession(operation.session, readSession())) throw new PageError('session', '');
+  }
+
+  // Never retry a rejected management key. Repeated failures trigger CPA's IP ban.
+  async function call(operation, path, init = {}) {
+    checkSession(operation);
     const controller = new AbortController();
+    operation.controller = controller;
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
-      const headers = { Authorization: 'Bearer ' + session.key, Accept: 'application/json' };
+      const headers = { Authorization: 'Bearer ' + operation.session.key, Accept: 'application/json' };
       if (init.body) headers['Content-Type'] = 'application/json';
       const response = await fetch(root + path, { method: init.method || 'GET', body: init.body, headers, mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: controller.signal });
-      if (!sameSession(session, readSession())) throw new PageError('session', '');
+      checkSession(operation);
       if (response.status === 401 || response.status === 403) {
-        stopped = true;
         throw new PageError('auth', 'The console session was rejected or is no longer authorized. Requests have stopped. Sign in again with “Remember password”, then refresh.');
       }
-      const value = await readJSON(response);
+      const value = await readJSON(response, path === STATE_PATH ? MAX_STATE_BYTES : MAX_PATCH_BYTES);
+      checkSession(operation);
       if (response.status === 503 && value.error === 'not_configured') throw new PageError('unavailable', 'Model Picker is not configured yet. Check its codex-catalog-filter entry under plugins.configs in CPA’s configuration.');
       if (!response.ok) throw new PageError('failed', 'The request failed with HTTP ' + response.status + '. Nothing was retried.');
       return value;
     } catch (error) {
+      checkSession(operation);
       if (error instanceof PageError) throw error;
       throw new PageError('network', 'The request failed or timed out. Nothing was retried; refresh to try again.');
     } finally {
       clearTimeout(timeout);
+      operation.controller = null;
     }
   }
 
@@ -384,7 +430,7 @@ const ModelPickerLogic = (() => {
   }
   function validAntigravity(s) {
     return validClient(s, 'antigravity') && text(s.default_model, 256) && text(s.title_model, 256) &&
-      s.models.every((m) => object(m) && text(m.id, 256) && m.id && text(m.label, 4096) && text(m.tokens, 16) &&
+      s.models.every((m) => object(m) && text(m.id, 256) && m.id && text(m.label, 4096) && optionalText(m.base_label, 4096) && text(m.tokens, 16) &&
         ['enabled', 'switched', 'non_text', 'hidden_by_agy', 'builtin', 'skipped'].every((name) => typeof m[name] === 'boolean') &&
         (m.builtin_enum === undefined || Number.isInteger(m.builtin_enum)));
   }
@@ -417,8 +463,8 @@ const ModelPickerLogic = (() => {
   function chip(content, tone) { return node('span', content, 'chip' + (tone ? ' ' + tone : '')); }
   function statusNote(client, model, config) {
     const id = L.idOf(client, model);
-    if (pending[client].switches.has(id)) return chip('Changed, not saved', 'info');
-    if (saved(client).switches.has(id)) return chip('Set by you');
+    if (pending[client].switches.has(id) || pending[client].forgotten.has(id)) return chip('Changed, not saved', 'info');
+    if (own(L.section(client, state).switches, id)) return chip('Set by you');
     if (client === 'antigravity' && (id === config.defaultModel || id === config.titleModel)) return chip('On: chosen as ' + (id === config.defaultModel ? 'default' : 'title') + ' model');
     // No switch: the model follows "Models without a switch", except that agy
     // leaves models that do not answer in text out.
@@ -453,7 +499,7 @@ const ModelPickerLogic = (() => {
     toggle.type = 'checkbox';
     toggle.setAttribute('role', 'switch');
     toggle.checked = on;
-    toggle.disabled = busy;
+    toggle.disabled = active !== null;
     toggle.setAttribute('aria-label', 'Show ' + id + ' in ' + CLIENT[client].name);
     toggle.addEventListener('change', () => { setModel(client, model, toggle.checked); render(client); focusToggle(client, id); });
     toggles[client].set(id, toggle);
@@ -480,7 +526,7 @@ const ModelPickerLogic = (() => {
       row.append(switchCell(client, model, L.isEnabled(client, model, config)));
       if (client === 'antigravity') {
         const position = preview.positions.get(id);
-        row.append(node('td', position ? String(position) : '—', 'pos'), node('td', id, 'slug'), node('td', text(model.label, 4096) && model.label ? model.label : id, 'name'));
+        row.append(node('td', position ? String(position) : '—', 'pos'), node('td', id, 'slug'), node('td', position ? preview.entries[position - 1].label : model.base_label || model.label || id, 'name'));
       } else {
         row.append(node('td', id, 'slug'), node('td', text(model.display_name, 4096) && model.display_name ? model.display_name : '—', 'name'));
       }
@@ -494,16 +540,18 @@ const ModelPickerLogic = (() => {
   function renderStale(client) {
     const ids = new Set(models(client).map((m) => L.idOf(client, m)));
     const config = saved(client);
-    const stale = [...config.switches.keys()].filter((id) => !ids.has(id)).sort();
+    const edits = pending[client].switches;
+    const stale = [...new Set([...config.switches.keys(), ...edits.keys()])].filter((id) => !ids.has(id)).sort();
     part(client, 'stale').hidden = stale.length === 0;
     part(client, 'stale-list').replaceChildren(...stale.map((id) => {
       const forgotten = pending[client].forgotten.has(id);
       const item = node('li');
-      const label = node('code', id + ': ' + (config.switches.get(id) ? 'on' : 'off'));
+      const on = edits.get(id) ?? config.switches.get(id);
+      const label = node('code', id + ': ' + (on ? 'on' : 'off') + (edits.has(id) ? ' (unsaved)' : ''));
       if (forgotten) label.className = 'gone';
       const button = node('button', forgotten ? 'Keep' : 'Forget', 'link');
       button.type = 'button';
-      button.disabled = busy;
+      button.disabled = active !== null;
       button.addEventListener('click', () => { if (forgotten) pending[client].forgotten.delete(id); else pending[client].forgotten.add(id); edited(); render(client); });
       item.append(label, button);
       return item;
@@ -537,9 +585,9 @@ const ModelPickerLogic = (() => {
   const AGY_ERRORS = { cpa_unavailable: 'CPA could not answer', cpa_invalid_list: 'CPA did not return a model list', no_text_models: 'CPA listed no text model' };
   function seenText(client) {
     const s = L.section(client, state);
-    const unsaved = s.saved === false ? ' The lists could not be saved to disk, so this one is lost after a restart until the client fetches again.' : '';
+    const unsaved = s.saved === false ? ' The latest lists are not fully saved. After a restart you may see an older list or no list until the next fetch.' : '';
     if (client === 'codex') {
-      return when(s.seen_at) ? 'List last offered to Codex ' + when(s.seen_at) + '.' + (s.saved ? '' : ' It could not be saved to disk and will be empty after a restart until Codex fetches again.') : '';
+      return when(s.seen_at) ? 'List last offered to Codex ' + when(s.seen_at) + '.' + unsaved : '';
     }
     if (client === 'antigravity') {
       let out = when(s.fetched_at) ? 'agy last fetched its list ' + when(s.fetched_at) + '.' : '';
@@ -575,8 +623,10 @@ const ModelPickerLogic = (() => {
     if (!state) return;
     const unusable = !usable[client];
     part(client, 'content').hidden = unusable;
-    setText(CLIENT[client].prefix + '-unusable', unusable ? 'The plugin returned data for ' + CLIENT[client].name + ' that this page does not understand. Update the plugin and refresh.' : '');
-    part(client, 'dirty').hidden = unusable || !L.dirty(pending[client]);
+    const dirty = L.dirty(pending[client]);
+    const help = dirty ? 'Your unsaved changes are kept until this section is available again or you discard them.' : 'Update the plugin and refresh.';
+    setText(CLIENT[client].prefix + '-unusable', unusable ? 'The plugin returned data for ' + CLIENT[client].name + ' that this page does not understand. ' + help : '');
+    part(client, 'dirty').hidden = !dirty;
     if (unusable) { part(client, 'summary').textContent = ''; return; }
 
     const config = current(client);
@@ -594,13 +644,12 @@ const ModelPickerLogic = (() => {
     renderStale(client);
 
     if (client === 'codex') {
-      const inPicker = list.filter((m) => L.isEnabled(client, m, config) && m.visibility !== 'hide').length;
+      const inPicker = list.filter((m) => L.isEnabled(client, m, config) && m.visibility === 'list').length;
       part(client, 'counts').textContent = on + ' of ' + list.length + ' on · ' + inPicker + ' in the picker';
       part(client, 'summary').textContent = list.length ? on + ' of ' + list.length + ' on' : 'No list yet';
       setText('codex-warning', list.length > 0 && inPicker === 0
         ? 'No model would appear in Codex’s picker. The plugin never sends Codex an empty list, so it would serve CPA’s full list instead. Turn at least one model on.'
         : '');
-      part(client, 'new-models').value = config.newModels;
       part(client, 'action').value = config.action;
     } else if (client === 'antigravity') {
       renderAgy(config, preview, on, list);
@@ -608,23 +657,22 @@ const ModelPickerLogic = (() => {
       part(client, 'counts').textContent = on + ' of ' + list.length + ' on';
       part(client, 'summary').textContent = !config.filter ? 'Filter off' : list.length ? on + ' of ' + list.length + ' on' : 'No list yet';
       part(client, 'filter').checked = config.filter;
-      part(client, 'new-models').value = config.newModels;
       setText('claude-warning', !config.filter
         ? 'The filter is off: Claude Code gets CPA’s full list, and the plugin no longer sees CPA’s responses. The switches below are kept but not applied.'
         : list.length > 0 && on === 0 ? 'No model is on. The plugin never sends Claude Code an empty list, so it would get CPA’s full list instead. Turn at least one model on.' : '');
       setText('claude-error', clientError(client));
       setText('claude-source', sourceNote(client));
-      part(client, 'seen').textContent = seenText(client);
     }
-    if (client === 'codex') part(client, 'seen').textContent = seenText(client);
+    part(client, 'new-models').value = config.newModels;
+    part(client, 'seen').textContent = seenText(client);
 
     for (const name of ['new-models', 'action', 'default', 'title', 'filter']) {
       const control = $(CLIENT[client].prefix + '-' + name);
-      if (control) control.disabled = busy;
+      if (control) control.disabled = active !== null;
     }
-    for (const name of ['enable-shown', 'disable-shown']) part(client, name).disabled = busy || shown === 0;
-    part(client, 'save').disabled = busy || !saveable(client);
-    part(client, 'discard').disabled = busy || !L.dirty(pending[client]);
+    for (const name of ['enable-shown', 'disable-shown']) part(client, name).disabled = active !== null || shown === 0;
+    part(client, 'save').disabled = active !== null || !saveable(client);
+    part(client, 'discard').disabled = active !== null || !L.dirty(pending[client]);
   }
 
   function renderAgy(config, preview, on, list) {
@@ -635,17 +683,21 @@ const ModelPickerLogic = (() => {
     const slots = part(client, 'slots');
     slots.textContent = preview.slotsUsed + ' of ' + preview.slotLimit + ' slots';
     slots.className = 'pill ' + (preview.skipped.length > 0 ? 'warn' : preview.slotsUsed > 0 ? 'ok' : '');
-    const label = (id) => { const m = byId(client, id); return m && text(m.label, 4096) && m.label && m.label !== id ? m.label + ' (' + id + ')' : id; };
+    const label = (id) => {
+      const name = preview.entries[preview.positions.get(id) - 1].label;
+      const suffix = ' (' + id + ')';
+      return name === id || name.endsWith(suffix) ? name : name + suffix;
+    };
     part(client, 'roles').textContent = listed
       ? 'Default: ' + label(preview.defaultId) + ' · Titles: ' + (preview.titleId ? label(preview.titleId) : 'no flash-lite model in the list')
       : '';
     const warnings = part(client, 'warnings');
     warnings.replaceChildren(...preview.warnings.map((warning) => node('li', warning)));
-    warnings.hidden = preview.warnings.length === 0 || list.length === 0;
+    warnings.hidden = preview.warnings.length === 0;
     part(client, 'order-summary').textContent = 'Order agy receives (' + listed + (preview.skipped.length ? ', ' + preview.skipped.length + ' left out' : '') + ')';
     part(client, 'order-list').replaceChildren(...preview.entries.map((entry) => {
       const item = node('li');
-      item.append(node('code', entry.id), node('span', ' ' + (text(entry.model.label, 4096) && entry.model.label ? entry.model.label : '')));
+      item.append(node('code', entry.id), node('span', ' ' + entry.label));
       if (entry.slot === 'builtin') item.append(chip('built in'));
       if (entry.slot === 'image') item.append(chip('hidden by agy', 'warn'));
       if (entry.id === preview.defaultId) item.append(chip('default', 'ok'));
@@ -653,16 +705,14 @@ const ModelPickerLogic = (() => {
       return item;
     }));
     agySelects(config);
-    part(client, 'new-models').value = config.newModels;
     setText('agy-error', clientError(client));
     setText('agy-source', sourceNote(client));
-    part(client, 'seen').textContent = seenText(client);
   }
 
   function renderAll() {
     for (const client of L.CLIENTS) render(client);
-    $('refresh').disabled = busy;
-    $('workspace').setAttribute('aria-busy', String(busy));
+    $('refresh').disabled = active !== null;
+    $('workspace').setAttribute('aria-busy', String(active !== null));
   }
 
   // A success notice describes the last save; it goes once anything changes.
@@ -698,7 +748,7 @@ const ModelPickerLogic = (() => {
     usable = { codex: true, antigravity: validAntigravity(value.antigravity), claude: validClaude(value.claude_code) };
     pending = {};
     for (const client of L.CLIENTS) {
-      pending[client] = usable[client] && keep.includes(client) ? L.clonePending(previous[client]) : L.emptyPending();
+      pending[client] = keep.includes(client) ? L.clonePending(previous[client]) : L.emptyPending();
       if (usable[client]) L.normalize(client, pending[client], saved(client), models(client));
     }
     $('codex-setup').textContent = 'model_catalog_url = "' + root + CATALOG_PATH + '"';
@@ -713,24 +763,24 @@ const ModelPickerLogic = (() => {
   }
 
   async function load() {
-    if (busy) return;
+    if (active) return;
     if (!root) { notice('Open this page through CPA’s plugin menu.', 'error'); return; }
-    if (!readSession()) { sessionHelp(); return; }
-    busy = true;
-    renderAll();
+    const operation = begin();
+    if (!operation) return;
     try {
-      const value = await call(STATE_PATH);
+      const value = await call(operation, STATE_PATH);
       if (!validState(value)) throw new PageError('incompatible', 'The plugin returned data this page does not understand. Update the plugin and refresh.');
-      busy = false;
+      active = null;
       showState(value);
       notice('');
     } catch (error) {
-      busy = false;
-      failure(error);
+      failure(operation, error);
     }
   }
 
-  function failure(error) {
+  function failure(operation, error) {
+    if (active !== operation) return;
+    active = null;
     if (error.kind === 'session') { sessionHelp(); return; }
     if (error.kind === 'auth') { clearPrivate(); $('list-state').className = 'pill warn'; $('list-state').textContent = 'Session rejected'; notice(error.message || 'Requests have stopped. Refresh after signing in again.', 'error'); return; }
     renderAll();
@@ -743,31 +793,73 @@ const ModelPickerLogic = (() => {
     claude: 'Claude Code shows the new list the next time it starts.',
   };
 
+  // CPA converts the PATCH to YAML mappings with true/false scalars. Count
+  // each "key: value\n" with only one byte of separation for nested entries
+  // (indentation or a flow separator). Omit quoting and host metadata.
+  function minimumMappingBytes(mapping, encoder, nested = false) {
+    let bytes = 0;
+    for (const [key, value] of Object.entries(mapping)) {
+      bytes += encoder.encode(key).length + ':\n'.length + (nested ? 1 : 0);
+      bytes += object(value) ? minimumMappingBytes(value, encoder, true) : 1 + encoder.encode(String(value)).length;
+    }
+    return bytes;
+  }
+
+  // Match config.checkSwitches and validModelID on the final merged values.
+  function checkedPatch(client, config, changes, fresh) {
+    const name = CLIENT[client].name;
+    if (config.switches.size > 4096) throw new PageError('invalid', name + ' allows at most 4096 switches. Nothing was saved. Forget unused switches or discard some changes.');
+    const encoder = new TextEncoder();
+    // Unicode White_Space matches Go's strings.TrimSpace (unlike JS trim).
+    for (const id of [...config.switches.keys(), ...[config.defaultModel, config.titleModel].filter(Boolean)]) {
+      const size = encoder.encode(id).length;
+      if (!id || /^\p{White_Space}|\p{White_Space}$/u.test(id) || size > 256) {
+        throw new PageError('invalid', name + ' model ids must be non-empty, without surrounding whitespace, and at most 256 UTF-8 bytes. Nothing was saved. Check your changes.');
+      }
+    }
+    const patch = L.patchBody(client, config, changes);
+    let bytes = minimumMappingBytes(patch, encoder);
+    // Include known sibling IDs. Existing YAML can use shorter Boolean
+    // spellings. Never charge last-good or default values as saved ones.
+    for (const other of L.CLIENTS) {
+      if (other === client) continue;
+      const section = L.section(other, fresh);
+      if (other !== 'codex' && (!section || !section.configured || section.error || section.using !== 'config')) continue;
+      if (!validSwitches(section.switches)) continue;
+      for (const id of Object.keys(section.switches)) bytes += encoder.encode(id).length;
+    }
+    if (bytes > 256 * 1024) {
+      throw new PageError('invalid', name + ' settings and saved switches exceed the shared 256 KiB configuration limit. Nothing was saved. Remove some switches.');
+    }
+    return patch;
+  }
+
   // Saves one client. CPA's PATCH replaces whole top-level keys, so the state
   // is read again first and this tab's changes are merged onto that client's
-  // newest saved settings: a stale tab never clobbers newer switches.
+  // newest saved settings. A concurrent write can still race with the PATCH.
   async function save(client) {
-    if (busy || !state || !usable[client] || !saveable(client)) return;
+    if (active || !state || !usable[client] || !saveable(client)) return;
     const name = CLIENT[client].name;
     const loaded = saved(client);
-    busy = true;
-    renderAll();
+    const operation = begin();
+    if (!operation) return;
     notice('Saving ' + name + '…');
     try {
-      const fresh = await call(STATE_PATH);
+      const fresh = await call(operation, STATE_PATH);
       if (!validFor(client, fresh)) throw new PageError('incompatible', 'The plugin returned data this page does not understand. Nothing was saved. Update the plugin and refresh.');
       const newest = L.base(client, fresh);
       const wanted = L.apply(newest, pending[client]);
-      await call(CONFIG_PATH, { method: 'PATCH', body: JSON.stringify(L.patchBody(client, wanted, pending[client])) });
+      const patch = checkedPatch(client, wanted, pending[client], fresh);
+      await call(operation, CONFIG_PATH, { method: 'PATCH', body: JSON.stringify(patch) });
       // CPA applies the change on its configuration reload; confirm it landed.
       let latest = null;
       let last = null;
       for (let attempt = 0; attempt < 10; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 500));
-        last = await call(STATE_PATH);
+        last = await call(operation, STATE_PATH);
         if (validFor(client, last) && L.applied(client, last, wanted)) { latest = last; break; }
       }
-      busy = false;
+      active = null;
       if (!latest) {
         const rejected = last && validFor(client, last) && client !== 'codex' ? L.section(client, last).error : '';
         notice(rejected
@@ -779,8 +871,7 @@ const ModelPickerLogic = (() => {
       showState(latest, L.CLIENTS.filter((other) => other !== client));
       notice('Saved ' + name + '. ' + PICKUP[client] + (L.sameConfig(loaded, newest) ? '' : ' Changes saved elsewhere since this page loaded were kept.'), 'ok');
     } catch (error) {
-      busy = false;
-      failure(error);
+      failure(operation, error);
     }
   }
 
@@ -788,11 +879,13 @@ const ModelPickerLogic = (() => {
   // them: an explicit switch would offer them to agy as chat models.
   function bulk(client, enabled) {
     const filtered = part(client, 'search').value.trim() !== '';
+    const config = saved(client);
     let skipped = 0;
     for (const model of shownModels(client)) {
       if (enabled && client === 'antigravity' && !filtered && (model.non_text || model.hidden_by_agy)) { skipped++; continue; }
-      setModel(client, model, enabled);
+      L.setSwitch(client, pending[client], config, model, enabled);
     }
+    edited();
     render(client);
     if (skipped > 0) notice('Enable shown left ' + skipped + ' Antigravity models that do not answer in text as they were. Filter for one to switch it on.');
   }
@@ -834,7 +927,6 @@ const ModelPickerLogic = (() => {
   const anyDirty = () => L.CLIENTS.some((client) => L.dirty(pending[client]));
   $('refresh').addEventListener('click', () => {
     if (anyDirty() && !confirm('Discard unsaved changes and reload?')) return;
-    stopped = false;
     load();
   });
   // Any console session change clears private values and stops requests; only

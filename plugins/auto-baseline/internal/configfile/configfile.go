@@ -18,6 +18,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -306,29 +307,28 @@ func cmdlineArgs(raw []byte) []string {
 
 // flagValue extracts the value of -name / --name from argv. It understands
 // "-name value" and "-name=value".
-func flagValue(args []string, name string) (string, bool) {
+func flagValue(args []string, name string) string {
 	for i, arg := range args {
 		trimmed := strings.TrimLeft(arg, "-")
 		if len(arg)-len(trimmed) == 0 || len(arg)-len(trimmed) > 2 {
 			continue
 		}
 		if trimmed == name {
-			if i+1 < len(args) && strings.TrimSpace(args[i+1]) != "" {
-				return strings.TrimSpace(args[i+1]), true
+			if i+1 < len(args) {
+				return strings.TrimSpace(args[i+1])
 			}
-			return "", true
+			return ""
 		}
 		if value, ok := strings.CutPrefix(trimmed, name+"="); ok {
-			return strings.TrimSpace(value), true
+			return strings.TrimSpace(value)
 		}
 	}
-	return "", false
+	return ""
 }
 
 // configFlagFromCmdline extracts the value of -config / --config.
 func configFlagFromCmdline(raw []byte) string {
-	value, _ := flagValue(cmdlineArgs(raw), "config")
-	return value
+	return flagValue(cmdlineArgs(raw), "config")
 }
 
 // DeploymentMode describes a CPA configuration source other than a plain
@@ -361,7 +361,7 @@ func detectDeploymentMode(args []string, lookup func(string) (string, bool)) Dep
 		}
 		return "", false
 	}
-	if v, ok := flagValue(args, "home-jwt"); ok && v != "" {
+	if flagValue(args, "home-jwt") != "" {
 		return DeploymentMode{Name: "home", Reason: "-home-jwt flag"}
 	}
 	if name, ok := envSet("HOME_JWT", "home_jwt"); ok {
@@ -381,12 +381,22 @@ func detectDeploymentMode(args []string, lookup func(string) (string, bool)) Dep
 
 // Read loads and parses the config file.
 func Read(path string) (Snapshot, error) {
+	snap, _, _, err := readDocument(path, nil)
+	return snap, err
+}
+
+// Each attempt reads a fresh document. If a policy check refuses the edit,
+// the caller still needs the pre-edit snapshot to update its baseline.
+func readDocument(path string, check func(Snapshot) error) (Snapshot, *yaml.Node, []byte, error) {
 	raw, err := readBounded(path)
 	if err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, nil, nil, err
 	}
-	snap, _, err := parse(path, raw)
-	return snap, err
+	snap, doc, err := parse(path, raw)
+	if err == nil && check != nil {
+		err = check(snap)
+	}
+	return snap, doc, raw, err
 }
 
 func readBounded(path string) ([]byte, error) {
@@ -434,9 +444,6 @@ func parse(path string, raw []byte) (Snapshot, *yaml.Node, error) {
 	if root != nil && root.Kind != yaml.MappingNode {
 		return Snapshot{}, nil, fmt.Errorf("%s: top-level YAML is not a mapping", filepath.Base(path))
 	}
-	if err := checkDuplicateKeys(root); err != nil {
-		return Snapshot{}, nil, err
-	}
 	snap := Snapshot{Path: path, SHA256: hash(raw)}
 	if snap.Layout, err = documentLayout(root); err != nil {
 		return Snapshot{}, nil, err
@@ -444,7 +451,7 @@ func parse(path string, raw []byte) (Snapshot, *yaml.Node, error) {
 	// Root-level lookup failures (a cycle or duplicate reached from the
 	// root) make the whole file unreadable; anything deeper is confined to
 	// the provider that owns it.
-	for _, key := range []string{keyClaudeHeaderDefaults, keyCodexHeaderDefaults, keyCodex, keyOAuth, keyUpstream} {
+	for _, key := range []string{keyClaudeHeaderDefaults, keyCodexHeaderDefaults, keyCodex, keyOAuth} {
 		if _, err := resolvedLookup(root, key); err != nil {
 			return Snapshot{}, nil, err
 		}
@@ -460,9 +467,7 @@ func parse(path string, raw []byte) (Snapshot, *yaml.Node, error) {
 	if err != nil {
 		return Snapshot{}, nil, err
 	}
-	if b, ok := boolAt(pluginsNode, "enabled"); ok {
-		snap.PluginsEnabled = b
-	}
+	snap.PluginsEnabled, _ = boolAt(pluginsNode, "enabled")
 	configsNode, err := resolvedLookup(pluginsNode, keyConfigs)
 	if err != nil {
 		return Snapshot{}, nil, err
@@ -472,13 +477,8 @@ func parse(path string, raw []byte) (Snapshot, *yaml.Node, error) {
 		return Snapshot{}, nil, err
 	}
 	snap.InstancePresent = instanceNode != nil && instanceNode.Kind == yaml.MappingNode
-	if b, ok := boolAt(instanceNode, "enabled"); ok {
-		snap.InstanceEnabled = b
-	}
-	if b, ok := boolAt(instanceNode, keyDryRun); ok {
-		snap.DryRun = b
-		snap.DryRunPresent = true
-	}
+	snap.InstanceEnabled, _ = boolAt(instanceNode, "enabled")
+	snap.DryRun, snap.DryRunPresent = boolAt(instanceNode, keyDryRun)
 	return snap, &doc, nil
 }
 
@@ -498,19 +498,10 @@ func boolAt(mapping *yaml.Node, key string) (bool, bool) {
 
 // documentRootRaw returns the top-level node without following aliases.
 func documentRootRaw(doc *yaml.Node) *yaml.Node {
-	if doc == nil {
+	if doc == nil || len(doc.Content) == 0 {
 		return nil
 	}
-	if doc.Kind == yaml.DocumentNode {
-		if len(doc.Content) == 0 {
-			return nil
-		}
-		return doc.Content[0]
-	}
-	if doc.Kind == 0 {
-		return nil
-	}
-	return doc
+	return doc.Content[0]
 }
 
 // derefNode follows alias nodes to their anchored target with a depth bound
@@ -537,10 +528,8 @@ func isMergeKey(key *yaml.Node) bool {
 	return key != nil && key.Kind == yaml.ScalarNode && key.Tag == "!!merge"
 }
 
-// checkDuplicateKeys refuses a mapping that defines a scalar key twice
-// (merge keys excluded: yaml.v3 allows repeated `<<`). CPA's decoder would
-// reject the whole file, so it can never be hot-reloaded; refusing is the
-// only safe answer.
+// checkDuplicateKeys mirrors yaml.v3's typed decoder for scalar keys. To
+// merge several sources use one << key with a sequence of mappings.
 func checkDuplicateKeys(mapping *yaml.Node) error {
 	if mapping == nil || mapping.Kind != yaml.MappingNode {
 		return nil
@@ -548,7 +537,7 @@ func checkDuplicateKeys(mapping *yaml.Node) error {
 	seen := make(map[string]struct{}, len(mapping.Content)/2)
 	for i := 0; i+1 < len(mapping.Content); i += 2 {
 		k := mapping.Content[i]
-		if k.Kind != yaml.ScalarNode || isMergeKey(k) {
+		if k.Kind != yaml.ScalarNode {
 			continue
 		}
 		if _, dup := seen[k.Value]; dup {
@@ -562,19 +551,26 @@ func checkDuplicateKeys(mapping *yaml.Node) error {
 // lookupExplicit returns the value node of key in a mapping. Aliases are not
 // followed and merge keys are not consulted. A duplicate key is an error.
 func lookupExplicit(mapping *yaml.Node, key string) (*yaml.Node, error) {
+	_, v, err := lookupExplicitPair(mapping, key)
+	return v, err
+}
+
+// Pruning needs both nodes because removing an empty ancestor also removes
+// the anchor that can be attached to its key.
+func lookupExplicitPair(mapping *yaml.Node, key string) (*yaml.Node, *yaml.Node, error) {
 	if mapping == nil || mapping.Kind != yaml.MappingNode {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err := checkDuplicateKeys(mapping); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for i := 0; i+1 < len(mapping.Content); i += 2 {
 		k := mapping.Content[i]
 		if k.Kind == yaml.ScalarNode && !isMergeKey(k) && k.Value == key {
-			return mapping.Content[i+1], nil
+			return k, mapping.Content[i+1], nil
 		}
 	}
-	return nil, nil
+	return nil, nil, nil
 }
 
 // resolvedLookup is the read-side lookup: it follows aliases and honours
@@ -690,20 +686,17 @@ func resolvePath(root *yaml.Node, path keyPath) (*yaml.Node, error) {
 
 // checkV8Parents mirrors CPA's shape check on v8 paths
 // (config_v8.go:191-206): every existing ancestor of a v8 leaf must be a
-// mapping, or CPA refuses to load the whole file. prefixes is the number of
-// leading keys of path that are ancestors of the leaves the plugin touches.
-func checkV8Parents(root *yaml.Node, path keyPath, prefixes int) error {
-	for i := 1; i <= prefixes && i <= len(path); i++ {
-		node, err := resolvePath(root, path[:i])
-		if err != nil {
+// mapping, or CPA refuses to load the whole file.
+func checkV8Parents(node *yaml.Node, path keyPath) error {
+	for i, key := range path {
+		next, err := resolvedLookup(node, key)
+		if err != nil || next == nil {
 			return err
 		}
-		if node == nil {
-			return nil
+		if next.Kind != yaml.MappingNode {
+			return fmt.Errorf("%w: %s must be a mapping", ErrUnsupportedShape, path[:i+1])
 		}
-		if node.Kind != yaml.MappingNode {
-			return fmt.Errorf("%w: %s must be a mapping", ErrUnsupportedShape, path[:i])
-		}
+		node = next
 	}
 	return nil
 }
@@ -833,7 +826,7 @@ func readProvider(root *yaml.Node, provider fingerprint.Provider, layout Layout,
 func providerBlocks(root *yaml.Node, paths providerPaths) (providerBlockNodes, error) {
 	var blocks providerBlockNodes
 	for _, path := range []keyPath{paths.v8, paths.upstream, paths.mappings} {
-		if err := checkV8Parents(root, path, len(path)); err != nil {
+		if err := checkV8Parents(root, path); err != nil {
 			return blocks, err
 		}
 	}
@@ -895,7 +888,7 @@ func (p providerPaths) targetPath(target Layout) keyPath {
 // not a boolean reads as false.
 func readCodexCloaking(root *yaml.Node) (bool, Source) {
 	for _, path := range []keyPath{v8CodexCloaking, upstreamCodexCloaking} {
-		if checkV8Parents(root, path, len(path)-1) != nil {
+		if checkV8Parents(root, path[:len(path)-1]) != nil {
 			return false, SourceDefault
 		}
 	}
@@ -960,18 +953,9 @@ func ApplyDryRun(path, backupDir string, enabled bool, check func(Snapshot) erro
 // ApplyDryRun; edit produces the new bytes from the parsed document. changed
 // is false when the rendered bytes equal the file and nothing was written.
 func applyEdit(path, backupDir string, check func(Snapshot) error, edit func(before Snapshot, doc *yaml.Node, raw []byte) ([]byte, error)) (Snapshot, bool, error) {
-	raw, err := readBounded(path)
-	if err != nil {
-		return Snapshot{}, false, err
-	}
-	snap, doc, err := parse(path, raw)
+	snap, doc, raw, err := readDocument(path, check)
 	if err != nil {
 		return snap, false, err
-	}
-	if check != nil {
-		if err := check(snap); err != nil {
-			return snap, false, err
-		}
 	}
 	updated, err := edit(snap, doc, raw)
 	if err != nil {
@@ -1005,18 +989,9 @@ func applyEdit(path, backupDir string, check func(Snapshot) error, edit func(bef
 // and runs the same loop guard as Apply. Dry-run uses it so an operator sees
 // the exact target and any refusal before live writes are enabled.
 func Preview(path string, candidate fingerprint.Candidate, check func(Snapshot) error) (Snapshot, error) {
-	raw, err := readBounded(path)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	snap, doc, err := parse(path, raw)
+	snap, doc, raw, err := readDocument(path, check)
 	if err != nil {
 		return snap, err
-	}
-	if check != nil {
-		if err := check(snap); err != nil {
-			return snap, err
-		}
 	}
 	_, err = renderPromotion(snap, doc, raw, candidate)
 	return snap, err
@@ -1082,14 +1057,8 @@ func effectiveOf(snap Snapshot, provider fingerprint.Provider) Effective {
 // render applies the edit to the parsed document and encodes it. raw is the
 // original file bytes, used to preserve a trailing newline convention.
 func render(doc *yaml.Node, raw []byte, candidate fingerprint.Candidate) ([]byte, error) {
-	if doc == nil {
-		doc = &yaml.Node{}
-	}
 	root, err := ensureRoot(doc)
 	if err != nil {
-		return nil, err
-	}
-	if err := checkDuplicateKeys(root); err != nil {
 		return nil, err
 	}
 	paths, err := blockPaths(candidate.Provider)
@@ -1119,13 +1088,11 @@ func render(doc *yaml.Node, raw []byte, candidate fingerprint.Candidate) ([]byte
 			[2]string{keyPackageVersion, candidate.PackageVersion},
 			[2]string{keyRuntimeVersion, candidate.RuntimeVersion})
 	}
-	for _, kv := range values {
-		if err := setScalar(block, kv[0], kv[1]); err != nil {
-			return nil, err
-		}
-	}
 	keys := make([]string, len(values))
 	for i, kv := range values {
+		if err := setScalar(root, block, kv[0], kv[1]); err != nil {
+			return nil, err
+		}
 		keys[i] = kv[0]
 	}
 	// Every lower-precedence copy of a written leaf is now shadowed.
@@ -1139,13 +1106,37 @@ func render(doc *yaml.Node, raw []byte, candidate fingerprint.Candidate) ([]byte
 	return encodeDocument(doc, raw)
 }
 
+// lookupForEdit refuses to mutate a value also read through an alias.
+// Check each parent as well as the leaf, including empty placeholders that
+// will become mappings. Anchor names can be rebound, so compare nodes.
+func lookupForEdit(root, mapping *yaml.Node, key string) (*yaml.Node, error) {
+	v, err := lookupExplicit(mapping, key)
+	if v != nil && v.Anchor != "" && references(root, v) {
+		return nil, fmt.Errorf("%w: %s is shared through a YAML alias", ErrNotEffective, key)
+	}
+	return v, err
+}
+
+// Walk only the document tree. Following alias edges could revisit a cycle.
+func references(n, target *yaml.Node) bool {
+	if n.Alias == target {
+		return true
+	}
+	for _, child := range n.Content {
+		if references(child, target) {
+			return true
+		}
+	}
+	return false
+}
+
 // ensurePath walks path from root with ensureMapping, creating missing
 // mappings and refusing aliases, merge keys, and non-mapping values at every
 // level.
 func ensurePath(root *yaml.Node, path keyPath) (*yaml.Node, error) {
 	node := root
 	for _, key := range path {
-		next, err := ensureMapping(node, key)
+		next, err := ensureMapping(root, node, key)
 		if err != nil {
 			return nil, err
 		}
@@ -1174,11 +1165,11 @@ func dropShadowed(root *yaml.Node, path keyPath, keys []string) {
 	parents := make([]*yaml.Node, 0, len(path))
 	node := root
 	for _, key := range path {
-		if node.Kind != yaml.MappingNode || hasMergeKey(node) || checkDuplicateKeys(node) != nil {
+		if node.Kind != yaml.MappingNode || hasMergeKey(node) {
 			return
 		}
-		next, err := lookupExplicit(node, key)
-		if err != nil || next == nil || next.Anchor != "" {
+		k, next, err := lookupExplicitPair(node, key)
+		if err != nil || next == nil || k.Anchor != "" || next.Anchor != "" {
 			return
 		}
 		parents = append(parents, node)
@@ -1207,15 +1198,27 @@ func dropShadowed(root *yaml.Node, path keyPath, keys []string) {
 	}
 }
 
-// hasAnchoredKey reports whether any of keys in mapping carries an anchor on
-// its key or value node; removing it would leave an alias dangling.
+// An anchor can also occur inside a shadowed value that CPA never reads.
+// Removing it can leave an alias dangling or expose an earlier binding.
 func hasAnchoredKey(mapping *yaml.Node, keys []string) bool {
 	for _, key := range keys {
 		for i := 0; i+1 < len(mapping.Content); i += 2 {
 			if k := mapping.Content[i]; k.Kind == yaml.ScalarNode && !isMergeKey(k) && k.Value == key &&
-				(k.Anchor != "" || mapping.Content[i+1].Anchor != "") {
+				(k.Anchor != "" || containsAnchor(mapping.Content[i+1])) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func containsAnchor(n *yaml.Node) bool {
+	if n.Anchor != "" {
+		return true
+	}
+	for _, child := range n.Content {
+		if containsAnchor(child) {
+			return true
 		}
 	}
 	return false
@@ -1235,19 +1238,13 @@ func removeKey(mapping *yaml.Node, key string) {
 // the path must already exist as a plain mapping (no alias, merge, sequence,
 // scalar); a missing subtree is refused rather than created.
 func renderDryRun(doc *yaml.Node, raw []byte, enabled bool) ([]byte, error) {
-	if doc == nil {
-		doc = &yaml.Node{}
-	}
 	root, err := ensureRoot(doc)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkDuplicateKeys(root); err != nil {
-		return nil, err
-	}
 	node := root
 	for _, key := range []string{keyPlugins, keyConfigs, pluginID} {
-		next, err := lookupExplicit(node, key)
+		next, err := lookupForEdit(root, node, key)
 		if err != nil {
 			return nil, err
 		}
@@ -1257,46 +1254,46 @@ func renderDryRun(doc *yaml.Node, raw []byte, enabled bool) ([]byte, error) {
 		if next.Kind != yaml.MappingNode || hasMergeKey(next) {
 			return nil, ErrUnsupportedShape
 		}
-		if err := checkDuplicateKeys(next); err != nil {
-			return nil, err
-		}
 		node = next
 	}
-	value := "false"
-	if enabled {
-		value = "true"
-	}
-	if err := setBoolScalar(node, keyDryRun, value); err != nil {
+	changed, err := setBoolScalar(root, node, keyDryRun, enabled)
+	if err != nil {
 		return nil, err
+	}
+	if !changed {
+		// Encoding an equivalent value could normalize case or indentation
+		// and unnecessarily overwrite the operator's previous backup.
+		return raw, nil
 	}
 	return encodeDocument(doc, raw)
 }
 
-// setBoolScalar is setScalar for a plain (unquoted) !!bool value.
-func setBoolScalar(mapping *yaml.Node, key, value string) error {
-	v, err := lookupExplicit(mapping, key)
+// setBoolScalar checks an explicit leaf before comparing its decoded value.
+// Missing or null leaves still need an explicit boolean, even for false.
+func setBoolScalar(root, mapping *yaml.Node, key string, enabled bool) (bool, error) {
+	v, err := lookupForEdit(root, mapping, key)
 	if err != nil {
-		return err
+		return false, err
 	}
+	value := strconv.FormatBool(enabled)
 	if v != nil {
-		if v.Kind == yaml.AliasNode {
-			return ErrUnsupportedShape
+		if v.Kind != yaml.ScalarNode {
+			return false, ErrUnsupportedShape
 		}
-		if v.Kind != yaml.ScalarNode && !isEmptyScalar(v) {
-			return ErrUnsupportedShape
+		var current bool
+		if !isEmptyScalar(v) && v.Decode(&current) == nil && current == enabled {
+			return false, nil
 		}
-		v.Kind = yaml.ScalarNode
 		v.Tag = "!!bool"
 		v.Value = value
 		v.Style = 0
-		v.Content = nil
-		return nil
+		return true, nil
 	}
 	mapping.Content = append(mapping.Content,
 		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key},
 		&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!bool", Value: value},
 	)
-	return nil
+	return true, nil
 }
 
 // encodeDocument serializes doc with CPA's indentation, preserving the
@@ -1315,6 +1312,9 @@ func encodeDocument(doc *yaml.Node, raw []byte) ([]byte, error) {
 	if len(raw) > 0 && !bytes.HasSuffix(raw, []byte("\n")) {
 		out = bytes.TrimRight(out, "\n")
 	}
+	if len(out) > maxConfigBytes {
+		return nil, fmt.Errorf("rendered config is larger than %d bytes", maxConfigBytes)
+	}
 	return out, nil
 }
 
@@ -1329,16 +1329,11 @@ func ensureRoot(doc *yaml.Node) (*yaml.Node, error) {
 		doc.Content = []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map"}}
 	}
 	root := doc.Content[0]
-	if root.Kind == yaml.AliasNode {
-		return nil, ErrUnsupportedShape
+	if root.Anchor != "" && references(root, root) {
+		return nil, ErrNotEffective
 	}
 	if root.Kind != yaml.MappingNode {
-		if !isEmptyScalar(root) {
-			// parse() already rejects non-mapping roots; this only guards a
-			// null scalar document such as "~" or "---".
-			return nil, ErrUnsupportedShape
-		}
-		toMapping(root)
+		return nil, ErrUnsupportedShape
 	}
 	return root, nil
 }
@@ -1373,21 +1368,16 @@ func hasMergeKey(mapping *yaml.Node) bool {
 // or converting an empty placeholder in place (so the key keeps its position
 // and comments). Any other shape (non-empty scalar, sequence, alias, or a
 // block that CPA would read through a merge key) is refused.
-func ensureMapping(parent *yaml.Node, key string) (*yaml.Node, error) {
-	v, err := lookupExplicit(parent, key)
+func ensureMapping(root, parent *yaml.Node, key string) (*yaml.Node, error) {
+	v, err := lookupForEdit(root, parent, key)
 	if err != nil {
 		return nil, err
 	}
 	if v != nil {
 		switch {
-		case v.Kind == yaml.AliasNode:
-			return nil, ErrUnsupportedShape
 		case v.Kind == yaml.MappingNode:
 			if hasMergeKey(v) {
 				return nil, ErrUnsupportedShape
-			}
-			if err := checkDuplicateKeys(v); err != nil {
-				return nil, err
 			}
 			return v, nil
 		case isEmptyScalar(v):
@@ -1415,8 +1405,8 @@ func ensureMapping(parent *yaml.Node, key string) (*yaml.Node, error) {
 // setScalar sets key to a plain string value, preserving an existing node's
 // comments. Quoting is forced so version-like values such as 0.94.0 can never
 // be re-read as floats. An alias value or a duplicate key is refused.
-func setScalar(mapping *yaml.Node, key, value string) error {
-	v, err := lookupExplicit(mapping, key)
+func setScalar(root, mapping *yaml.Node, key, value string) error {
+	v, err := lookupForEdit(root, mapping, key)
 	if err != nil {
 		return err
 	}

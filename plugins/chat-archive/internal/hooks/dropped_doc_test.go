@@ -23,10 +23,42 @@ func TestReferenceGivesEveryDroppedNameAUnit(t *testing.T) {
 	if start < 0 {
 		t.Fatal("REFERENCE.md has no table of dropped.* units")
 	}
-	end := strings.Index(doc[start:], "\n\n")
-	table := doc[start : start+end]
+	table, _, _ := strings.Cut(doc[start:], "\n\n")
+	named := map[string]bool{}
+	lines := strings.Split(table, "\n")
+	if len(lines) < 3 {
+		t.Fatal("empty table of dropped-counter units")
+	}
+	for _, line := range lines[2:] {
+		unit, counters, ok := strings.Cut(strings.Trim(line, "|"), "|")
+		if !ok || strings.TrimSpace(unit) == "" {
+			t.Fatalf("missing dropped-counter unit: %s", line)
+		}
+		// A label begins a comma-separated entry outside parentheses.
+		// Names mentioned in a counter's explanation do not count.
+		depth, at := 0, 0
+		for i, ch := range counters + "," {
+			switch ch {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			case ',':
+				if depth != 0 {
+					continue
+				}
+				part := strings.TrimSpace(counters[at:i])
+				if label, ok := strings.CutPrefix(part, "`"); ok {
+					if name, _, ok := strings.Cut(label, "`"); ok {
+						named[name] = true
+					}
+				}
+				at = i + 1
+			}
+		}
+	}
 	for _, n := range DroppedNames {
-		if !strings.Contains(table, "`"+n+"`") {
+		if !named[n] {
 			t.Errorf("dropped.%s has no unit in REFERENCE.md", n)
 		}
 	}

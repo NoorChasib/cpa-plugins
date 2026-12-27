@@ -246,7 +246,7 @@ func TestBackfillOrdersCompressedRollouts(t *testing.T) {
 	}
 	meta := func(ts string) string { return `{"timestamp":"` + ts + `","type":"session_meta","payload":{"id":"x"}}` }
 	write("2026/11/01/rollout-b.jsonl", []byte(meta("2026-11-01T00:00:00Z")+"\n"))
-	write("2026/05/18/rollout-c.jsonl.zst", zstBytes(t, meta("2026-05-18T00:00:00Z")))
+	write("2026/05/18/rollout-c.jsonl.zst", zstBytes(t, meta("2026-12-18T00:00:00Z")))
 	write("2026/10/01/rollout-a.jsonl.zst", zstBytes(t, meta("2026-10-01T00:00:00Z")))
 	files, err := discover(map[string]string{RootCodexSessions: dir})
 	if err != nil {
@@ -257,7 +257,7 @@ func TestBackfillOrdersCompressedRollouts(t *testing.T) {
 	for _, f := range files {
 		got = append(got, f.Rel)
 	}
-	want := "2026/05/18/rollout-c.jsonl 2026/10/01/rollout-a.jsonl 2026/11/01/rollout-b.jsonl"
+	want := "2026/10/01/rollout-a.jsonl 2026/11/01/rollout-b.jsonl 2026/05/18/rollout-c.jsonl"
 	if strings.Join(got, " ") != want {
 		t.Fatalf("order %q, want %q", strings.Join(got, " "), want)
 	}
@@ -286,8 +286,19 @@ func TestRequeueFromCompressedRollout(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	x.writeRaw(path+zstSuffix, zstBytes(t, ls...))
+	compressed := zstBytes(t, ls...)
 	x.srv.AcceptKey(bad)
+	// An interrupted compression is unreadable, not evidence that line 3 vanished.
+	x.writeRaw(path+zstSuffix, compressed[:len(compressed)/2])
+	x.out.Reset()
+	if rc := Main([]string{"requeue", "--reason", "schema"}, x.env); rc == 0 || !strings.Contains(x.out.String(), "cannot read requeue input") || strings.Contains(x.out.String(), path) {
+		t.Errorf("damaged stream: rc=%d output=%q", rc, x.out.String())
+	}
+	stillDead, err := x.state().deadRows("schema", "dead", 0)
+	if err != nil || len(stillDead) != 1 || stillDead[0].Key != bad {
+		t.Errorf("temporary failure changed eligibility: %+v (%v)", stillDead, err)
+	}
+	x.writeRaw(path+zstSuffix, compressed)
 	x.out.Reset()
 	if rc := Main([]string{"requeue", "--reason", "schema"}, x.env); rc != 0 {
 		t.Fatalf("requeue rc=%d: %s %s", rc, x.out.String(), x.errb.String())
@@ -422,5 +433,82 @@ func TestCompressedContentHelpers(t *testing.T) {
 		if p := contentPrefix(f, 4); string(p) != "line" {
 			t.Errorf("%s: contentPrefix %q", f.Path, p)
 		}
+	}
+}
+
+// The rejected line can be readable even when damage prevents us from
+// finding the token_usage_record that determines its coverage and key.
+func TestRequeueDamagedCoveragePass(t *testing.T) {
+	probe := newH(t)
+	probe.enroll()
+	probe.coveredRollout()
+	probe.mustRun()
+	target := probe.requireRollout(14)[4].Envelope
+	if decodeRecord(t, target).Mode != ModeMetadata {
+		t.Fatal("expected a covered input")
+	}
+	for _, name := range []string{"empty", "missing usage frame"} {
+		t.Run(name, func(t *testing.T) {
+			x := newH(t)
+			x.enroll()
+			x.coveredRollout()
+			x.srv.RejectKey(target.Key, wire.ReasonSchema)
+			x.mustRun()
+			x.srv.AcceptKey(target.Key)
+			path := filepath.Join(x.codex(), zstRel)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+			prefix := zstBytes(t, lines[:6]...)
+			tail := zstBytes(t, lines[6:]...)
+			var damaged []byte
+			if name != "empty" {
+				damaged = append(prefix, tail[:len(tail)/2]...)
+			}
+			x.writeRaw(path+zstSuffix, damaged)
+			args := []string{"requeue", "--reason", "schema"}
+			x.out.Reset()
+			if rc := Main(args, x.env); rc != 1 || !strings.Contains(x.out.String(), "cannot read requeue input") || strings.Contains(x.out.String(), path) {
+				t.Errorf("damaged coverage: rc=%d output=%q", rc, x.out.String())
+			}
+			rows, err := x.state().deadRows("schema", "dead", 0)
+			if err != nil || len(rows) != 1 || rows[0].Key != target.Key || len(x.envelopes()) != 14 {
+				t.Errorf("requeue lost the pending row: %d dead, %d deliveries, err=%v", len(rows), len(x.envelopes()), err)
+			}
+			x.writeRaw(path+zstSuffix, append(prefix, tail...))
+			x.out.Reset()
+			if rc := Main(args, x.env); rc != 0 {
+				t.Fatalf("repaired requeue rc=%d output=%q", rc, x.out.String())
+			}
+			got := x.envelopes()
+			if len(got) != 15 || got[14].Envelope.Key != target.Key || got[14].Status != wire.StatusOK || decodeRecord(t, got[14].Envelope).Mode != ModeMetadata {
+				t.Fatalf("repaired rollout failed to deliver the original covered record: %d deliveries", len(got))
+			}
+			x.checkHW()
+		})
+	}
+}
+
+func TestCodexHeaderReadBoundary(t *testing.T) {
+	x := newH(t)
+	f := fileRef{Path: filepath.Join(x.codex(), zstRel)}
+	line := (&synth.Codex{G: x.g, ThreadID: gThread, Session: gThread}).SessionMeta("cliproxyapi", "", 0)
+	for _, text := range []string{"", line, line + "\n"} {
+		x.writeRaw(f.Path, []byte(text))
+		cf, err := readCodexHeader(f)
+		if err != nil || (cf.threadID == gThread) != strings.HasSuffix(text, "\n") {
+			t.Fatalf("header bytes=%d: err=%v", len(text), err)
+		}
+	}
+	f.Zstd = true
+	data := zstBytes(t, line)
+	x.writeRaw(f.Path, data[:len(data)/2])
+	if _, err := readCodexHeader(f); err == nil {
+		t.Fatal("damaged header treated as an unfinished line")
 	}
 }

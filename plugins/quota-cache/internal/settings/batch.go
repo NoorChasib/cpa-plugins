@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"regexp"
 	"time"
+	"unicode/utf8"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
 )
@@ -38,9 +40,6 @@ const (
 func RequestKind(raw []byte) string {
 	var envelope struct {
 		Kind *string `json:"kind"`
-	}
-	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' {
-		return ""
 	}
 	if json.Unmarshal(raw, &envelope) != nil || envelope.Kind == nil {
 		return ""
@@ -97,18 +96,6 @@ type RenewalItem struct {
 	Date         *string
 }
 
-// IDs lists the batch's ids in request order.
-func (b Batch) IDs() []string {
-	ids := make([]string, 0, len(b.APICredits)+len(b.Renewals))
-	for _, item := range b.APICredits {
-		ids = append(ids, item.ID)
-	}
-	for _, item := range b.Renewals {
-		ids = append(ids, item.ID)
-	}
-	return ids
-}
-
 // ErrInvalidRequest is every request that is not a well-formed batch.
 var ErrInvalidRequest = errors.New("invalid_request")
 
@@ -119,6 +106,9 @@ type nullable struct {
 }
 
 func (n *nullable) UnmarshalJSON(raw []byte) error {
+	if n.set {
+		return ErrInvalidRequest
+	}
 	n.set = true
 	if string(raw) == "null" {
 		return nil
@@ -131,15 +121,18 @@ func (n *nullable) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
-// required is a JSON string that must be present and not null.
-type required struct {
+// Request members occur at most once. encoding/json otherwise merges
+// repeated fields, including two spellings that decode to the same field.
+type requiredField[T any] struct {
 	set   bool
-	value string
+	value T
 }
 
-func (r *required) UnmarshalJSON(raw []byte) error {
-	if string(raw) == "null" {
-		return errors.New("null")
+type required = requiredField[string]
+
+func (r *requiredField[T]) UnmarshalJSON(raw []byte) error {
+	if r.set || string(raw) == "null" {
+		return ErrInvalidRequest
 	}
 	r.set = true
 	return json.Unmarshal(raw, &r.value)
@@ -157,6 +150,9 @@ type readingField struct {
 }
 
 func (r *readingField) UnmarshalJSON(raw []byte) error {
+	if r.set {
+		return ErrInvalidRequest
+	}
 	r.set = true
 	if string(raw) == "null" {
 		return nil
@@ -181,14 +177,11 @@ var revisionShape = regexp.MustCompile(`^(|[1-9][0-9]{0,19})$`)
 // Anything else is ErrInvalidRequest. The values themselves are judged by
 // Check.
 func ParseBatch(raw []byte) (Batch, error) {
-	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' {
-		return Batch{}, ErrInvalidRequest
-	}
 	var envelope struct {
-		Kind  required        `json:"kind"`
-		Items json.RawMessage `json:"items"`
+		Kind  required                       `json:"kind"`
+		Items requiredField[json.RawMessage] `json:"items"`
 	}
-	if strictDecode(raw, &envelope) != nil || !envelope.Kind.set || len(envelope.Items) == 0 {
+	if strictDecode(raw, &envelope) != nil || !envelope.Kind.set || !envelope.Items.set {
 		return Batch{}, ErrInvalidRequest
 	}
 	b := Batch{Kind: envelope.Kind.value}
@@ -209,11 +202,11 @@ func ParseBatch(raw []byte) (Batch, error) {
 			Renews       nullable     `json:"renews"`
 			Reading      readingField `json:"reading"`
 		}
-		if strictDecode(envelope.Items, &items) != nil || len(items) == 0 || len(items) > MaxAPICreditItems {
+		if strictDecode(envelope.Items.value, &items) != nil || len(items) == 0 || len(items) > MaxAPICreditItems {
 			return Batch{}, ErrInvalidRequest
 		}
 		for _, item := range items {
-			if !item.ID.set || !fresh(item.ID.value, item.BaseRevision) ||
+			if !fresh(item.ID.value, item.BaseRevision) ||
 				!item.MonthlyUSD.set || !item.Renews.set || !item.Reading.set {
 				return Batch{}, ErrInvalidRequest
 			}
@@ -232,11 +225,11 @@ func ParseBatch(raw []byte) (Batch, error) {
 			BaseRevision required `json:"baseRevision"`
 			Date         nullable `json:"date"`
 		}
-		if strictDecode(envelope.Items, &items) != nil || len(items) == 0 || len(items) > MaxRenewalItems {
+		if strictDecode(envelope.Items.value, &items) != nil || len(items) == 0 || len(items) > MaxRenewalItems {
 			return Batch{}, ErrInvalidRequest
 		}
 		for _, item := range items {
-			if !item.ID.set || !fresh(item.ID.value, item.BaseRevision) || !item.Date.set {
+			if !fresh(item.ID.value, item.BaseRevision) || !item.Date.set {
 				return Batch{}, ErrInvalidRequest
 			}
 			b.Renewals = append(b.Renewals, RenewalItem{ID: item.ID.value, BaseRevision: item.BaseRevision.value, Date: item.Date.value})
@@ -248,12 +241,15 @@ func ParseBatch(raw []byte) (Batch, error) {
 }
 
 func strictDecode(raw []byte, into any) error {
+	if !utf8.Valid(raw) {
+		return errors.New("invalid UTF-8")
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(into); err != nil {
 		return err
 	}
-	if decoder.More() {
+	if decoder.Decode(new(json.RawMessage)) != io.EOF {
 		return errors.New("trailing data")
 	}
 	return nil

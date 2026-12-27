@@ -23,6 +23,8 @@ package plugin
 //
 // The recovered key is only ever sent to same-origin CPA management routes;
 // nothing is persisted or exported anywhere else.
+// A current console record supersedes a legacy entry, including on logout,
+// opt-out or an unreadable record.
 const browserAuthScript = `
 (function (global) {
 	"use strict";
@@ -77,10 +79,17 @@ const browserAuthScript = `
 
 	function managementKey() {
 		try {
-			var persisted = parseLoose(deobfuscate(global.localStorage.getItem("cli-proxy-auth")));
-			if (persisted && typeof persisted === "object" && persisted.state &&
-				typeof persisted.state.managementKey === "string" && persisted.state.managementKey !== "") {
-				return persisted.state.managementKey;
+			if (global.localStorage.getItem("isLoggedIn") === "false") {
+				return null;
+			}
+			var current = global.localStorage.getItem("cli-proxy-auth");
+			if (current !== null) {
+				var persisted = parseLoose(deobfuscate(current));
+				var state = persisted && persisted.state;
+				if (!state || state.rememberPassword !== true || state.isAuthenticated === false) {
+					return null;
+				}
+				return typeof state.managementKey === "string" && state.managementKey !== "" ? state.managementKey : null;
 			}
 			var legacy = parseLoose(deobfuscate(global.localStorage.getItem("managementKey")));
 			if (typeof legacy === "string" && legacy !== "") {
@@ -127,12 +136,10 @@ const browserAuthScript = `
 })(window);
 `
 
-// resourceBootstrapScript runs on the unauthenticated resource shell. It tries
-// to fetch the authenticated management HTML view over the same origin using
-// only credentials the browser already holds, swaps it in on success, and
-// otherwise leaves the public shell up with a short explanatory note.
+// Load the private view automatically only with a remembered console key.
+// A proxy can supply management authentication after an explicit click.
 const resourceBootstrapScript = `
-(function () {
+(function loadStatus(useProxy) {
 	"use strict";
 	var note = document.getElementById("session-note");
 	function showNote(text) {
@@ -144,10 +151,23 @@ const resourceBootstrapScript = `
 	if (!auth || typeof window.fetch !== "function") {
 		return;
 	}
+	var headers = auth.authHeaders({});
+	if (!headers.Authorization && !useProxy) {
+		// A keyless request counts as a failed login on a direct CPA host.
+		if (note) {
+			showNote("To see full status, sign in to the management console with Remember password enabled and reload. ");
+			var button = document.createElement("button");
+			button.type = "button";
+			button.textContent = "Use reverse proxy sign-in";
+			button.addEventListener("click", function () { loadStatus(true); }, { once: true });
+			note.appendChild(button);
+		}
+		return;
+	}
 	showNote("Checking for a same-origin management session…");
 	fetch(auth.managementPath("/status/html") + location.search, {
 		credentials: "same-origin",
-		headers: auth.authHeaders({})
+		headers: headers
 	})
 		.then(function (resp) {
 			if (resp.status === 401 || resp.status === 403) {

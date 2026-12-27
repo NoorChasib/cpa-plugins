@@ -88,4 +88,7 @@ func TestFixtureRecordsOnlyAdmittedUsage(t *testing.T) {
 	if response.StatusCode != 200 || len(status.Records) != 1 || status.Observed != "2" || status.Rejected != "1" {
 		t.Fatalf("fixture admission/status changed: %d %s", response.StatusCode, response.Body)
 	}
+	if got := status.Records[0]; got.Provider != "test" || got.Model != "model" || got.Detail.InputTokens != 9007199254740993 {
+		t.Fatalf("fixture failed to retain the admitted record: %+v", got)
+	}
 }

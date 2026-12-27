@@ -2,7 +2,6 @@ package safego
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,7 +11,7 @@ import (
 func TestRunRecordsTypeOnly(t *testing.T) {
 	var name, typ string
 	ok := Run("worker", func(n, ty string) { name, typ = n, ty }, func() { panic("secret-value") })
-	if ok || name != "worker" || typ != "string" || strings.Contains(typ, "secret") {
+	if ok || name != "worker" || typ != "string" {
 		t.Fatalf("ok=%v name=%q typ=%q", ok, name, typ)
 	}
 	if !Run("x", nil, func() {}) {

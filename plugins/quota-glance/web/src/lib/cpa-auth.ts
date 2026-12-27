@@ -16,13 +16,7 @@
 // The recovered key goes to same-origin CPA management routes and nowhere else.
 // It is never stored, copied, or logged by this page.
 
-import { bearer, pagePrefix, PLUGIN_ID, usableConsoleKey } from "./access"
-import { browserEnv } from "./session"
-
-/** The console's management key, when this page may present it; else null. */
-export function managementKey(): string | null {
-  return usableConsoleKey(browserEnv())
-}
+import { pagePrefix, PLUGIN_ID } from "./access"
 
 /**
  * An absolute management path, built from where this page is.
@@ -38,15 +32,4 @@ export function managementPath(suffix: string): string {
 /** The same, on the resource tree, which the dashboard password opens. */
 export function resourcePath(suffix: string): string {
   return `${pagePrefix(window.location.pathname)}/v0/resource/plugins/${PLUGIN_ID}${suffix}`
-}
-
-/**
- * `extra`, plus the Authorization header for `key`.
- *
- * The header value is assembled from parts so the built page never contains a
- * literal bearer-credential string — the same precaution the other plugin pages
- * take, and what lets the build assert it carries no token.
- */
-export function authHeaders(key: string, extra?: Record<string, string>): Record<string, string> {
-  return { ...extra, Authorization: bearer(key) }
 }

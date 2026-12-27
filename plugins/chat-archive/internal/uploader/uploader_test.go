@@ -4,21 +4,26 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"io"
 	"math/rand/v2"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/capture"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/canon"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/client"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/client/clienttest"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/fingerprint"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/mask"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
 	"github.com/klauspost/compress/zstd"
 )
@@ -93,15 +98,43 @@ func pending(t *testing.T, ob *outbox.Outbox) int {
 	return len(items)
 }
 
+// committedPieces examines the actual decoded CAB1 body, independent of
+// the fake archive's piece store (which merges inline pieces and PUTs).
+func committedPieces(t *testing.T, bodies [][]byte) []wire.BatchPiece {
+	t.Helper()
+	var pieces []wire.BatchPiece
+	commits := 0
+	for _, body := range bodies {
+		if !bytes.HasPrefix(body, []byte(wire.CAB1Magic)) {
+			continue
+		}
+		batch, err := wire.ReadCAB1(bytes.NewReader(body), wire.DefaultLimits.CommitRaw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pieces = batch.Pieces
+		commits++
+	}
+	if commits != 1 {
+		t.Fatalf("recorded %d commits, want one", commits)
+	}
+	return pieces
+}
+
 func TestHaveNeedCommitAndPut(t *testing.T) {
 	lim := wire.DefaultLimits
 	lim.PieceInline = 64 // force PUT for the larger piece
 	f := setup(t, lim)
 	small := canon.NewPiece(wire.PieceText, "", []byte("tiny"))
 	large := canon.NewPiece(wire.PieceText, "", []byte(strings.Repeat("synthetic large piece ", 20)))
-	f.ob.Write(context.Background(), []outbox.NewEnvelope{beginEnv(t, "r1", small, large)})
+	if _, err := f.ob.Write(context.Background(), []outbox.NewEnvelope{beginEnv(t, "r1", small, large)}); err != nil {
+		t.Fatal(err)
+	}
 	f.start(t)
 	waitFor(t, "ack", func() bool { return pending(t, f.ob) == 0 && len(f.srv.Envelopes(f.src)) == 1 })
+	if inline := committedPieces(t, f.srv.RequestBodies()); len(inline) != 1 || inline[0].Hash != small.Hash {
+		t.Fatalf("inline pieces=%d, want only the small piece", len(inline))
+	}
 	if _, raw, ok := f.srv.Piece(large.Hash); !ok || string(raw) != string(large.Bytes) {
 		t.Fatal("large piece not PUT")
 	}
@@ -113,13 +146,15 @@ func TestHaveNeedCommitAndPut(t *testing.T) {
 	}
 	// A second envelope with the same pieces: have-cache hits, nothing re-sent.
 	before := len(f.srv.RequestBodies())
-	f.ob.Write(context.Background(), []outbox.NewEnvelope{beginEnv(t, "r2", small, large)})
+	if _, err := f.ob.Write(context.Background(), []outbox.NewEnvelope{beginEnv(t, "r2", small, large)}); err != nil {
+		t.Fatal(err)
+	}
 	f.up.Notify()
 	waitFor(t, "second ack", func() bool { return len(f.srv.Envelopes(f.src)) == 2 && pending(t, f.ob) == 0 })
 	if f.up.have.size() < 2 {
 		t.Fatal("have-cache empty")
 	}
-	if got := len(f.srv.RequestBodies()) - before; got > 2 {
+	if got := len(f.srv.RequestBodies()) - before; got != 1 {
 		t.Fatalf("second upload made %d requests (need skipped expected)", got)
 	}
 	if hw := f.srv.HW(f.src, f.ob.Meta().OutboxID); hw != 2 {
@@ -215,18 +250,35 @@ func TestRejectedPieceDeadLettersItsEnvelopes(t *testing.T) {
 	f := setup(t, lim)
 	large := canon.NewPiece(wire.PieceText, "", []byte(strings.Repeat("synthetic rejected piece ", 20)))
 	other := canon.NewPiece(wire.PieceText, "", []byte("unrelated"))
+	orphan := canon.NewPiece(wire.PieceText, "", []byte("only in rejected envelope"))
+	shared := canon.NewPiece(wire.PieceText, "", []byte("shared by both"))
 	ctx := context.Background()
-	f.ob.Write(ctx, []outbox.NewEnvelope{beginEnv(t, "r1", large), beginEnv(t, "r2", other)})
+	if _, err := f.ob.Write(ctx, []outbox.NewEnvelope{beginEnv(t, "r1", large, orphan, shared), beginEnv(t, "r2", other, shared)}); err != nil {
+		t.Fatal(err)
+	}
 	f.srv.FailNext("PUT "+wire.PathPiecePrefix, http.StatusUnprocessableEntity, 0)
 	f.start(t)
 	waitFor(t, "r2 acked, r1 dead", func() bool {
-		d, _ := f.ob.DeadLetters(ctx, string(wire.ReasonMaskViolation), 0, 10)
+		d, _ := f.ob.DeadLetters(ctx, string(wire.ReasonMaskViolation), 0, f.ob.Meta().NextSeq, 10)
 		return pending(t, f.ob) == 0 && len(d) == 1 && len(f.srv.Envelopes(f.src)) == 1
 	})
 	if got := f.srv.Envelopes(f.src)[0].Envelope.Key; got != wire.ExchangeBeginKey("r2", 0) {
 		t.Fatalf("committed %s", got)
 	}
 	f.up.Stop()
+	if _, _, ok := f.srv.Piece(orphan.Hash); ok {
+		t.Error("sent an inline piece referenced only by the rejected envelope")
+	}
+	if _, raw, ok := f.srv.Piece(shared.Hash); !ok || !bytes.Equal(raw, shared.Bytes) {
+		t.Error("lost an inline piece referenced by the surviving envelope")
+	}
+	tombs := f.srv.Tombstones(f.src)
+	if len(tombs) != 1 || tombs[0].Seq != 1 || tombs[0].Key != wire.ExchangeBeginKey("r1", 0) || tombs[0].Reason != wire.TombRejectedLocal {
+		t.Errorf("piece rejection tombstones = %+v", tombs)
+	}
+	if got := f.srv.HW(f.src, f.ob.Meta().OutboxID); got != 2 || f.ob.Meta().HW != 2 {
+		t.Errorf("high-water marks after rejection: archive %d, outbox %d, want 2", got, f.ob.Meta().HW)
+	}
 	if len(f.deads) != 1 || f.deads[0] != wire.ExchangeBeginKey("r1", 0) {
 		t.Fatalf("OnDead = %v", f.deads)
 	}
@@ -247,7 +299,9 @@ func TestInlinePiecesStayNearCommitTarget(t *testing.T) {
 		}
 		pieces = append(pieces, canon.NewPiece(wire.PieceText, "", b))
 	}
-	f.ob.Write(context.Background(), []outbox.NewEnvelope{beginEnv(t, "r1", pieces...)})
+	if _, err := f.ob.Write(context.Background(), []outbox.NewEnvelope{beginEnv(t, "r1", pieces...)}); err != nil {
+		t.Fatal(err)
+	}
 	f.start(t)
 	waitFor(t, "ack", func() bool { return pending(t, f.ob) == 0 })
 	for _, p := range pieces {
@@ -255,10 +309,21 @@ func TestInlinePiecesStayNearCommitTarget(t *testing.T) {
 			t.Fatal("piece missing at the archive")
 		}
 	}
-	for _, b := range f.srv.RequestBodies() {
-		if len(b) > wire.TargetCommitBytes+(64<<10) && len(b) != 3<<20 {
+	bodies := f.srv.RequestBodies()
+	if inline := committedPieces(t, bodies); len(inline) != 2 {
+		t.Fatalf("inline pieces=%d, want two of four", len(inline))
+	}
+	puts := 0
+	for _, b := range bodies {
+		if len(b) == 3<<20 {
+			puts++
+		}
+		if len(b) > wire.TargetCommitBytes+(64<<10) {
 			t.Fatalf("request body of %d bytes (commit above the 8 MiB target)", len(b))
 		}
+	}
+	if puts != 2 {
+		t.Fatalf("piece PUTs=%d, want two of four", puts)
 	}
 }
 
@@ -279,15 +344,26 @@ func TestLocalDeadLetterTombstoneReachesArchive(t *testing.T) {
 }
 
 func TestMissingRefThreeTimesBecomesTombstone(t *testing.T) {
-	MaxBackoff = 50 * time.Millisecond
 	f := setup(t, wire.Limits{})
 	e := beginEnv(t, "r1")
 	f.srv.RejectKey(e.Key, wire.ReasonMissingRef)
-	f.ob.Write(context.Background(), []outbox.NewEnvelope{e})
+	if _, err := f.ob.Write(context.Background(), []outbox.NewEnvelope{e}); err != nil {
+		t.Fatal(err)
+	}
 	f.start(t)
 	waitFor(t, "missing_ref tombstone", func() bool { return len(f.srv.Tombstones(f.src)) == 1 })
-	if r := f.srv.Tombstones(f.src)[0].Reason; r != wire.TombMissingRef {
-		t.Fatalf("reason = %s", r)
+	waitFor(t, "missing_ref receipt", func() bool { return pending(t, f.ob) == 0 })
+	attempts := f.srv.Envelopes(f.src)
+	if len(attempts) != 3 {
+		t.Fatalf("missing_ref attempts=%d, want 3", len(attempts))
+	}
+	for _, r := range attempts {
+		if r.Envelope.Seq != 1 || r.Envelope.Key != e.Key || r.Status != wire.StatusRetry || r.Reason != wire.ReasonMissingRef {
+			t.Fatalf("unexpected retry response: %d %s/%s", r.Envelope.Seq, r.Status, r.Reason)
+		}
+	}
+	if tombs := f.srv.Tombstones(f.src); len(tombs) != 1 || tombs[0].Seq != 1 || tombs[0].Reason != wire.TombMissingRef || f.ob.Meta().HW != 1 {
+		t.Fatalf("missing_ref tombstones=%+v hw=%d", tombs, f.ob.Meta().HW)
 	}
 }
 
@@ -342,9 +418,15 @@ func TestStagedHashesNeverHaveCached(t *testing.T) {
 	f := setup(t, wire.Limits{})
 	p := canon.NewPiece(wire.PieceText, "", []byte("staged synthetic"))
 	f.srv.MarkStaged(p.Hash)
-	f.ob.Write(context.Background(), []outbox.NewEnvelope{beginEnv(t, "r1", p)})
+	e := beginEnv(t, "r1", p)
+	if res, err := f.ob.Write(t.Context(), []outbox.NewEnvelope{e}); err != nil || len(res.Inserted) != 1 {
+		t.Fatalf("staged setup: %+v err=%v", res, err)
+	}
 	f.start(t)
-	waitFor(t, "ack", func() bool { return pending(t, f.ob) == 0 })
+	waitFor(t, "staged receipt", func() bool { return pending(t, f.ob) == 0 })
+	if got := f.srv.Envelopes(f.src); len(got) != 1 || got[0].Envelope.Key != e.Key || got[0].Status != wire.StatusOK {
+		t.Fatal("missing successful staged receipt")
+	}
 	if f.up.have.has(p.Hash) {
 		t.Fatal("staged hash entered the have-cache")
 	}
@@ -358,11 +440,98 @@ func TestMediaFetchSentAndDroppedOnStop(t *testing.T) {
 		t.Fatal("enqueue refused")
 	}
 	waitFor(t, "media fetch", func() bool { return len(f.srv.MediaFetches(f.src)) == 1 })
-	f.srv.Hold("POST " + wire.PathMediaFetch)
-	f.up.Media().Enqueue(wire.MediaFetch{RequestID: "r2", URL: "https://media.invalid/b", MaskedURL: "https://media.invalid/b", ExpiresAt: &exp})
+	release := f.srv.Hold("POST " + wire.PathMediaFetch)
+	defer release()
+	before := f.stats.Dropped()["media_fetch"]
+	if !f.up.Media().Enqueue(wire.MediaFetch{RequestID: "r2", URL: "https://media.invalid/b", MaskedURL: "https://media.invalid/b", ExpiresAt: &exp}) {
+		t.Fatal("second enqueue refused")
+	}
 	start := time.Now()
 	f.up.Stop()
 	if d := time.Since(start); d > StopDeadline+FinalHeartbeat+2*time.Second {
 		t.Fatalf("stop took %v", d)
+	}
+	if got, n, dropped := len(f.srv.MediaFetches(f.src)), f.up.Media().Len(), f.stats.Dropped()["media_fetch"]-before; got != 1 || n != 0 || dropped != 1 {
+		t.Fatalf("delivered=%d queued=%d dropped=%d", got, n, dropped)
+	}
+}
+
+func TestRemaskedResponseAckCannotReviveRejectedIDs(t *testing.T) {
+	f := setup(t, wire.Limits{})
+	ctx := t.Context()
+	p := capture.NewPrefixMap()
+	f.up.opts.OnAck = p.Acked
+	f.up.opts.OnDead = p.Dead
+	if err := f.up.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	begin := beginEnv(t, "first", canon.NewPiece(wire.PieceText, "", []byte("first question")))
+	var b wire.ExchangeBegin
+	if err := json.Unmarshal(begin.Body, &b); err != nil {
+		t.Fatal(err)
+	}
+	secret := "registered-exact-value-0123456789"
+	piece := canon.NewPiece(wire.PieceText, "", []byte("reply "+secret))
+	items := []wire.Item{{F: []byte(`{"type":"output_text"}`), P: &piece.Hash}}
+	ids := canon.ItemIDs(items)
+	response := wire.ExchangeResponse{RequestID: "first", ResponseID: "resp_1", ObservedAt: begin.CreatedAt.UTC(), Headers: []wire.Header{}, StatusCode: 200,
+		Body: wire.Body{Format: canon.FormatOpenAIResponses, Items: items, N: 1, ListSHA: canon.ListSHA(ids)}}
+	body, err := canon.Marshal(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := wire.ExchangeResponseKey("first", 0)
+	env := outbox.NewEnvelope{Kind: wire.KindExchangeResponse, Key: key, CreatedAt: begin.CreatedAt, Body: body, Pieces: []canon.Piece{piece}, Refs: []wire.Hash{piece.Hash}}
+	if _, err := f.ob.Write(ctx, []outbox.NewEnvelope{begin, env}); err != nil {
+		t.Fatal(err)
+	}
+	conv := capture.ConvKey("caller", "openai-response", "socket", nil, nil)
+	p.Committed(conv, begin.Key, canon.ItemIDs(b.Body.Items), 0)
+	p.ResponseCommitted(begin.Key, key, 0, ids, "socket", "resp_1")
+	upload := func(n int) {
+		t.Helper()
+		batch, err := f.ob.Pending(ctx, time.Now(), 10, 1<<20)
+		if err != nil || len(batch) != n {
+			t.Fatalf("pending=%d err=%v", len(batch), err)
+		}
+		if err := f.up.upload(ctx, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.srv.RejectKey(key, wire.ReasonMaskViolation)
+	upload(2)
+	dead, err := f.ob.DeadLetters(ctx, string(wire.ReasonMaskViolation), 0, f.ob.Meta().NextSeq, 2)
+	if err != nil || len(dead) != 1 || dead[0].Seq != 2 {
+		t.Fatalf("response rejection=%d rows, %v", len(dead), err)
+	}
+	m, err := mask.New(mask.Config{ExactFPs: [][32]byte{fingerprint.ExactFP(secret)}, ExactRev: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := hooks.NewPool(1<<20, 1<<10)
+	replacement, held, err := capture.Requeued(ctx, dead[0].Envelope, true, func(h wire.Hash) (wire.PieceKind, string, []byte, error) { return f.ob.Piece(ctx, h) }, capture.NewMaskerHolder(m, 2, 1<<20), pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Release(held)
+	var rr wire.ExchangeResponse
+	if err := json.Unmarshal(replacement.Body, &rr); err != nil || rr.Body.ListSHA == response.Body.ListSHA || replacement.Key != key {
+		t.Fatalf("did not produce changed IDs under the same key: %v", err)
+	}
+	if _, err = f.ob.Requeue(ctx, 2, replacement); err != nil {
+		t.Fatal(err)
+	}
+	f.srv.AcceptKey(key)
+	upload(1)
+	got := f.srv.Envelopes(f.src)
+	if len(got) != 3 || got[2].Status != wire.StatusOK || pending(t, f.ob) != 0 || f.stats.DroppedTotal() != 0 {
+		t.Fatal("replacement not accepted cleanly")
+	}
+	newTurn := []wire.Hash{canon.NewPiece(wire.PieceText, "", []byte("new request")).Hash}
+	if d := p.Choose(conv, newTurn, "socket", "resp_1", 0); d.Base != nil || !slices.Equal(d.Expanded, newTurn) {
+		t.Fatalf("next native turn selected rejected IDs: %+v", d.Base)
+	}
+	if d := p.Choose(conv, canon.ItemIDs(b.Body.Items), "", "", 0); d.Base == nil || d.Base.Resp != -1 {
+		t.Fatal("lost the independently acknowledged input base")
 	}
 }

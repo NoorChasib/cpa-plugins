@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/canon"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/fingerprint"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
 )
 
@@ -274,8 +275,8 @@ func TestRecheckNamesRulesAndParts(t *testing.T) {
 	if err := r.printCheck(&unitRec{fs: fs, b: bl, requeue: &Dead{Key: "f/k"}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := out.String(); got != "check f/k rules=ca-github,ca-xai in=body,pieces\n" || strings.Contains(got, sec) {
-		t.Fatalf("check line %q", got)
+	if out.String() != "check f/k rules=ca-github,ca-xai in=body,pieces\n" {
+		t.Fatal("expected only the key, sorted rules and part names")
 	}
 	clean := &built{kind: wire.KindImportFile, key: "f/k", body: []byte(`{"client":"claude-code"}`)}
 	if rules, parts, err := recheck(b.m, clean, &wire.Locator{MachineID: "m-1", FileKey: "claude-projects/p/s.jsonl"}); err != nil || rules != nil || parts != nil {
@@ -313,7 +314,8 @@ func TestRequeueDryRunChecksRules(t *testing.T) {
 	x := newH(t)
 	x.enroll()
 	project := "-home-synth-" + recheckSecrets["xai"] + "-tools"
-	data := []byte("saved output " + x.g.Words(8) + "\n")
+	const exact = "synthetic-value-for-remasking-12345"
+	data := []byte("saved output " + exact + "\n")
 	fileKey := "claude-projects/" + project + "/" + gSession + "/tool-results/out.txt"
 	x.writeRaw(filepath.Join(x.projects(), project, gSession, "tool-results", "out.txt"), data)
 	x.mustRun()
@@ -323,7 +325,6 @@ func TestRequeueDryRunChecksRules(t *testing.T) {
 	}
 	key := all[0].Envelope.Key
 	// Dead-letter it as an archive without rules in its results would.
-	x.srv.RejectKey(key, wire.ReasonMaskViolation)
 	st := x.state()
 	curs, err := st.cursors()
 	if err != nil {
@@ -334,6 +335,11 @@ func TestRequeueDryRunChecksRules(t *testing.T) {
 			ByteLen: int64(len(data)), Reason: "mask_violation", Seq: all[0].Envelope.Seq, DeadAt: x.now.Unix(), State: "dead"})
 	}); err != nil {
 		t.Fatal(err)
+	}
+	x.srv.SetExact(2, []wire.Hash{fingerprint.ExactFP(exact)}, nil)
+	x.out.Reset()
+	if rc := Main([]string{"requeue", "--reason", "mask_violation", "--dry-run"}, x.env); rc != 0 || !strings.Contains(x.out.String(), "found=0 gone=1") {
+		t.Fatalf("unchanged key was expected to fail plain requeue, rc=%d", rc)
 	}
 	x.out.Reset()
 	if rc := Main([]string{"requeue", "--reason", "mask_violation", "--remask", "--dry-run"}, x.env); rc != 0 {
@@ -346,7 +352,7 @@ func TestRequeueDryRunChecksRules(t *testing.T) {
 	if n := len(x.envelopes()); n != 1 {
 		t.Fatalf("the dry run uploaded: %d envelopes", n)
 	}
-	if dead, _ := st.deadRows("mask_violation", "dead", 0); len(dead) != 1 {
+	if dead, err := st.deadRows("mask_violation", "dead", 0); err != nil || len(dead) != 1 || dead[0].Key != key {
 		t.Fatalf("the dry run changed the dead row: %+v", dead)
 	}
 }

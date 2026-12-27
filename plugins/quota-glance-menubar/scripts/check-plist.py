@@ -7,17 +7,25 @@ import plistlib
 root = pathlib.Path(__file__).resolve().parent.parent
 with (root / "Resources/Info.plist").open("rb") as source:
     info = plistlib.load(source)
-assert info["CFBundleExecutable"] == "QuotaGlance"
-assert info["CFBundleIdentifier"] == "com.noorchasib.quota-glance-menubar"
-assert info["LSUIElement"] is True
-assert info["LSMinimumSystemVersion"] == "13.0"
-assert info["NSAppTransportSecurity"]["NSAllowsArbitraryLoadsInWebContent"] is True
-assert "NSAllowsArbitraryLoads" not in info["NSAppTransportSecurity"]
-print("Bundle metadata is valid.")
 
-assert info["SUFeedURL"] == "https://raw.githubusercontent.com/NoorChasib/cpa-plugins/quota-glance-updates/appcast.xml"
-assert len(base64.b64decode(info["SUPublicEDKey"], validate=True)) == 32
-assert info["SUVerifyUpdateBeforeExtraction"] is True
-assert info["SURequireSignedFeed"] is True
-assert info["SUEnableAutomaticChecks"] is True
-assert info["SUAutomaticallyUpdate"] is False
+expected = {
+    "CFBundleExecutable": "QuotaGlance",
+    "CFBundleIdentifier": "com.noorchasib.quota-glance-menubar",
+    "LSUIElement": True,
+    "LSMinimumSystemVersion": "13.0",
+    "SUFeedURL": "https://raw.githubusercontent.com/NoorChasib/cpa-plugins/quota-glance-updates/appcast.xml",
+    "SUVerifyUpdateBeforeExtraction": True,
+    "SURequireSignedFeed": True,
+    "SUEnableAutomaticChecks": True,
+    "SUAutomaticallyUpdate": False,
+}
+for key, value in expected.items():
+    if type(info.get(key)) is not type(value) or info[key] != value:
+        raise SystemExit(f"Invalid Info.plist value for {key}")
+
+transport = info["NSAppTransportSecurity"]
+if transport.get("NSAllowsArbitraryLoadsInWebContent") is not True or "NSAllowsArbitraryLoads" in transport:
+    raise SystemExit("Invalid Info.plist transport policy")
+if len(base64.b64decode(info["SUPublicEDKey"], validate=True)) != 32:
+    raise SystemExit("Invalid Info.plist update public key")
+print("Bundle metadata is valid.")

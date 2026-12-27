@@ -89,8 +89,7 @@ commands:
 // busy), 1 failure, 2 usage error.
 func Main(args []string, e *Env) int {
 	if len(args) == 0 {
-		fmt.Fprint(e.Stderr, usage)
-		return 2
+		return usageErr(e)
 	}
 	cmd, rest := args[0], args[1:]
 	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
@@ -103,14 +102,14 @@ func Main(args []string, e *Env) int {
 		label := fs.String("label", "", "source label (default: hostname)")
 		inter := fs.Bool("intermittent", false, "a machine that sleeps (24 h dead-man threshold)")
 		if fs.Parse(rest) != nil || *url == "" || *code == "" || fs.NArg() > 0 {
-			return usageErr(e, fs)
+			return usageErr(e)
 		}
 		err = e.enroll(*url, *code, *label, *inter)
 	case "register-caller":
 		keyFile := fs.String("key-file", "", "file holding the CPA client key")
 		name := fs.String("name", "", "machine name")
 		if fs.Parse(rest) != nil || *keyFile == "" || *name == "" || fs.NArg() > 0 {
-			return usageErr(e, fs)
+			return usageErr(e)
 		}
 		err = e.registerCaller(*keyFile, *name)
 	case "run":
@@ -118,30 +117,30 @@ func Main(args []string, e *Env) int {
 		maxBytes := fs.String("max-bytes", strconv.Itoa(defaultMaxBytes), "new bytes to read this run (0 = no limit)")
 		dry := fs.Bool("dry-run", false, "build envelopes without uploading or moving cursors")
 		if fs.Parse(rest) != nil || fs.NArg() > 0 {
-			return usageErr(e, fs)
+			return usageErr(e)
 		}
 		n, perr := strconv.ParseInt(*maxBytes, 10, 64)
 		if perr != nil || n < 0 {
-			return usageErr(e, fs)
+			return usageErr(e)
 		}
-		return e.runCmd(runOpts{session: *session, maxBytes: n, dryRun: *dry}, false)
+		return e.runCmd(runOpts{session: *session, maxBytes: n, dryRun: *dry})
 	case "backfill":
 		if fs.Parse(rest) != nil || fs.NArg() > 0 {
-			return usageErr(e, fs)
+			return usageErr(e)
 		}
-		return e.runCmd(runOpts{backfill: true}, true)
+		return e.runCmd(runOpts{backfill: true})
 	case "status":
 		if fs.Parse(rest) != nil || fs.NArg() > 0 {
-			return usageErr(e, fs)
+			return usageErr(e)
 		}
 		err = e.status()
 	case "dead":
 		if len(rest) == 0 || rest[0] != "list" {
-			return usageErr(e, fs)
+			return usageErr(e)
 		}
 		reason := fs.String("reason", "", "only this reason")
 		if fs.Parse(rest[1:]) != nil || fs.NArg() > 0 {
-			return usageErr(e, fs)
+			return usageErr(e)
 		}
 		err = e.deadList(*reason)
 	case "requeue":
@@ -151,20 +150,20 @@ func Main(args []string, e *Env) int {
 		split := fs.Bool("split", false, "rebuild with large frame strings as pieces, against current limits")
 		dry := fs.Bool("dry-run", false, "count only")
 		if fs.Parse(rest) != nil || *reason == "" || fs.NArg() > 0 {
-			return usageErr(e, fs)
+			return usageErr(e)
 		}
 		var t int64
 		if *since != "" {
 			ts, perr := parseSince(*since, e.now())
 			if perr != nil {
-				return usageErr(e, fs)
+				return usageErr(e)
 			}
 			t = ts.Unix()
 		}
 		return e.requeueCmd(requeueOpts{reason: *reason, since: t, remask: *remask, split: *split, dryRun: *dry})
 	case "exact-fp":
 		if fs.Parse(rest) != nil || fs.NArg() > 0 {
-			return usageErr(e, fs)
+			return usageErr(e)
 		}
 		err = e.exactFP()
 	case "mask-dry-run":
@@ -173,7 +172,7 @@ func Main(args []string, e *Env) int {
 		synth := fs.Int("synth-mb", 0, "also time a synthetic input of N MB of invented text")
 		seed := fs.Uint64("seed", 1, "sampling seed")
 		if fs.Parse(rest) != nil || fs.NArg() > 0 {
-			return usageErr(e, fs)
+			return usageErr(e)
 		}
 		err = e.maskDryRun(dryRunOpts{root: *root, sampleBytes: *sample, synthMB: *synth, seed: *seed})
 	case "mask-review":
@@ -181,12 +180,12 @@ func Main(args []string, e *Env) int {
 		n := fs.Int("sample", 0, "number of spans")
 		root := fs.String("root", "", "only this root or directory")
 		if fs.Parse(rest) != nil || *rule == "" || *n <= 0 || fs.NArg() > 0 {
-			return usageErr(e, fs)
+			return usageErr(e)
 		}
 		err = e.maskReview(*rule, *n, *root)
 	case "install-timer":
 		if fs.Parse(rest) != nil || fs.NArg() > 0 {
-			return usageErr(e, fs)
+			return usageErr(e)
 		}
 		err = e.installTimer()
 	case "version":
@@ -194,8 +193,7 @@ func Main(args []string, e *Env) int {
 	case "help", "-h", "--help":
 		fmt.Fprint(e.Stdout, usage)
 	default:
-		fmt.Fprint(e.Stderr, usage)
-		return 2
+		return usageErr(e)
 	}
 	if err != nil {
 		fmt.Fprintf(e.Stderr, "chat-archive-import %s: %v\n", cmd, err)
@@ -204,7 +202,7 @@ func Main(args []string, e *Env) int {
 	return 0
 }
 
-func usageErr(e *Env, fs *flag.FlagSet) int {
+func usageErr(e *Env) int {
 	fmt.Fprint(e.Stderr, usage)
 	return 2
 }
@@ -222,9 +220,9 @@ func parseSince(s string, now time.Time) (time.Time, error) {
 
 // runCmd is `run` and `backfill`: take the lock (run exits 0 at once when it is busy, backfill waits),
 // sweep, record the run and send the heartbeat.
-func (e *Env) runCmd(o runOpts, wait bool) int {
+func (e *Env) runCmd(o runOpts) int {
 	p := pathsFor(e.Home)
-	release, busy, err := acquireLock(p.LockFile, wait)
+	release, busy, err := acquireLock(p.LockFile, o.backfill)
 	if err != nil {
 		fmt.Fprintf(e.Stderr, "chat-archive-import: lock: %v\n", err)
 		return 1

@@ -125,7 +125,6 @@ func readNoEcho(f *os.File) (string, error) {
 // echoOffHook runs once echo is off (tests check the terminal state there).
 var echoOffHook func()
 
-// isTTY reports whether w is a terminal.
 func isTTY(w any) bool {
 	f, ok := w.(*os.File)
 	return ok && isTerminal(f.Fd())

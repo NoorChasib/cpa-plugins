@@ -44,13 +44,27 @@ func moneyOf(amount *big.Rat) string {
 	return text
 }
 
-func percentOf(fraction float64) int { return int(math.Round(fraction * 100)) }
+// shareOf returns the bar fraction and the whole percentage. Round the
+// exact ratio half up before converting the bar to a floating-point value:
+// for example, 29/200 is exactly 14.5% but a float can fall just below it.
+func shareOf(part, whole *big.Rat) (float64, int) {
+	if whole.Sign() <= 0 || part.Sign() <= 0 {
+		return 0, 0
+	}
+	if part.Cmp(whole) >= 0 {
+		return 1, 100
+	}
+	ratio := new(big.Rat).Quo(part, whole)
+	scaled := new(big.Rat).Mul(ratio, big.NewRat(100, 1))
+	scaled.Add(scaled, big.NewRat(1, 2))
+	return floatOf(ratio), int(new(big.Int).Quo(scaled.Num(), scaled.Denom()).Int64())
+}
 
 // levelOf judges the rounded percent rather than the raw fraction, so the
 // colour always agrees with the figure printed beside it: a pool reading
 // 40.4% is printed "40%" and is amber, never a green "40".
-func levelOf(remaining float64) string {
-	switch percent := percentOf(remaining); {
+func levelOf(percent int) string {
+	switch {
 	case percent <= client.CreditLevelCriticalAtOrBelow:
 		return client.LevelCritical
 	case percent <= client.CreditLevelLowAtOrBelow:

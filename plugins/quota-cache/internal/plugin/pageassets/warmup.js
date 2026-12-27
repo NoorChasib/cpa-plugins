@@ -17,13 +17,15 @@
     identity_unknown: 'CPA reported a different credential for this auth index.',
     runner_busy: 'An earlier warm-up request is still running in CPA.',
     runner_unavailable: 'The warm-up could not start.',
-    outcome_unknown: 'The request may have succeeded. The retry guard remains in place.',
+    outcome_unknown: 'The request may have succeeded. Automatic retries are paused. Warm all now can retry after five hours.',
     request_failed: 'Check the selected model and effort. No model fallback is used.',
     unconfirmed: 'CPA answered, but no session started. Automatic warm-ups for this account are paused; Warm all now tries again.',
     profile_missing: 'From Quota Cache 0.3.0; cleared at the next attempt.',
     profile_identity_mismatch: 'From Quota Cache 0.3.0; cleared at the next attempt.',
     cli_unavailable: 'From Quota Cache 0.3.0; cleared at the next attempt.'
   };
+  const journalWarning = 'Warm-up journal unavailable. No prompts will be sent; see the warm-up guide.';
+  const fullWarning = 'All 256 warm-up journal slots are in use. No prompts will be sent until the roster and unresolved attempts fit.';
   function render(status) {
     const state = status.warmup;
     $('warmup').hidden = !state;
@@ -31,7 +33,9 @@
     enabled = state.enabled === true && !state.last_error;
     $('warm-all').disabled = busy || !enabled || Boolean(page.refusal(page.readSession()));
     $('warmup-config').textContent = `${state.enabled ? 'Enabled' : 'Off'} · ${state.model} · ${state.effort} effort · ${state.hours} (${state.timezone})`;
-    if (state.last_error) $('warmup-result').textContent = 'Warm-up journal unavailable. No prompts will be sent; see the warm-up guide.';
+    const result = $('warmup-result');
+    if (state.last_error) result.textContent = state.last_error === 'warmup_journal_full' ? fullWarning : journalWarning;
+    else if (result.textContent === journalWarning || result.textContent === fullWarning) result.textContent = '';
     const names = new Map((status.editor?.credentials || []).map(account => [account.auth_index, account.name]));
     $('warmup-accounts').replaceChildren();
     for (const account of state.accounts || []) {

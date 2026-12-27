@@ -35,7 +35,6 @@ fi
 
 PLUGIN_INPUT="$(realpath "${PLUGIN_INPUT}")"
 TMP_DIR=""
-STAGED_PLUGIN=""
 LOG_FILE="${ARTIFACT_DIR}/container.log"
 RESPONSE_FILE="${ARTIFACT_DIR}/status.html"
 CONTAINER_ID=""

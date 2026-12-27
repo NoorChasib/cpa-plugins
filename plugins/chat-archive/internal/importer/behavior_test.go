@@ -23,7 +23,6 @@ func (x *h) claude(session string) *synth.Claude {
 	return &synth.Claude{G: x.g, SessionID: session}
 }
 
-// byLine maps the received envelopes of one file by line ordinal, last arrival winning.
 func byFile(rs []clienttest.Received, fileKeySuffix string) []clienttest.Received {
 	var out []clienttest.Received
 	for _, r := range rs {
@@ -109,6 +108,21 @@ func (x *h) coveredRollout() {
 	x.srv.SetCoverage("codex:"+gThread, wire.Coverage{CPASeen: true, Responses: []string{"resp_b"}})
 }
 
+// requireRollout checks every position before per-record assertions.
+func (x *h) requireRollout(n int) []clienttest.Received {
+	x.t.Helper()
+	got := x.envelopes()
+	if len(got) != n {
+		x.t.Fatalf("received %d rollout records, want %d", len(got), n)
+	}
+	for i, r := range got {
+		if r.Envelope.Loc == nil || r.Envelope.Loc.LineOrdinal != int64(i+1) || r.Status != wire.StatusOK {
+			x.t.Fatalf("missing accepted rollout line %d", i+1)
+		}
+	}
+	return got
+}
+
 // TestCodexPerResponseCoverage: with one of three responses covered, only that call's input and output
 // records are metadata-only; records of no call inside it stay full with their refs. Another provider
 // stays full.
@@ -118,7 +132,7 @@ func TestCodexPerResponseCoverage(t *testing.T) {
 	x.coveredRollout()
 	x.mustRun()
 	meta := map[int64]bool{}
-	for _, r := range x.envelopes() {
+	for _, r := range x.requireRollout(14) {
 		rec := decodeRecord(t, r.Envelope)
 		ln := r.Envelope.Loc.LineOrdinal
 		if rec.Mode == ModeMetadata {
@@ -150,7 +164,7 @@ func TestCodexPerResponseCoverage(t *testing.T) {
 		cy.SessionMeta("openai", "", 0), cy.UserMessage("q"), cy.AssistantMessage("a"), cy.TokenUsage("resp_b"))
 	y.srv.SetCoverage("codex:"+gThread, wire.Coverage{CPASeen: true, Responses: []string{"resp_b"}})
 	y.mustRun()
-	for _, r := range y.envelopes() {
+	for _, r := range y.requireRollout(4) {
 		if decodeRecord(t, r.Envelope).Mode != ModeFull {
 			t.Errorf("provider openai: line %d not full", r.Envelope.Loc.LineOrdinal)
 		}
@@ -229,10 +243,11 @@ func TestCodexAmbiguousGroupingGoesFull(t *testing.T) {
 			x := newH(t)
 			x.enroll()
 			cx := &synth.Codex{G: x.g, ThreadID: gThread, Session: gThread}
-			x.write(filepath.Join(x.codex(), "2026", "10", "02", "rollout-y-"+gThread+".jsonl"), lines(cx)...)
+			input := lines(cx)
+			x.write(filepath.Join(x.codex(), "2026", "10", "02", "rollout-y-"+gThread+".jsonl"), input...)
 			x.srv.SetCoverage("codex:"+gThread, wire.Coverage{CPASeen: true, Responses: []string{"resp_a", "resp_b"}})
 			x.mustRun()
-			for _, r := range x.envelopes() {
+			for _, r := range x.requireRollout(len(input)) {
 				if decodeRecord(t, r.Envelope).Mode != ModeFull {
 					t.Errorf("line %d metadata despite an ambiguous grouping", r.Envelope.Loc.LineOrdinal)
 				}
@@ -380,24 +395,33 @@ func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 // the same records into the same envelopes (duplicate, no gaps); after files grew, seqs move to other
 // keys and hw still reaches the end.
 func TestCrashBetweenCommitAndCursor(t *testing.T) {
-	x := newH(t)
-	x.enroll()
-	ca, cb := x.claude(gSession), x.claude("55555555-5555-4555-8555-555555555555")
-	pa, pb := x.mainFile(gProject, gSession), x.mainFile(gProject, "55555555-5555-4555-8555-555555555555")
-	x.write(pa, ca.UserText("a1"), ca.UserText("a2"), ca.UserText("a3"))
-	x.write(pb, cb.UserText("b1"), cb.UserText("b2"), cb.UserText("b3"))
-	crash := errors.New("simulated crash")
-	x.env.hooks = &testHooks{afterCommit: func() error { return crash }}
-	if rc := x.run(); rc == 0 {
-		t.Fatal("the crashed run exited 0")
+	crashed := func() (*h, *synth.Claude, string) {
+		t.Helper()
+		const second = "55555555-5555-4555-8555-555555555555"
+		x := newH(t)
+		x.enroll()
+		ca, cb := x.claude(gSession), x.claude(second)
+		pa := x.mainFile(gProject, gSession)
+		x.write(pa, ca.UserText("a1"), ca.UserText("a2"), ca.UserText("a3"))
+		x.write(x.mainFile(gProject, second), cb.UserText("b1"), cb.UserText("b2"), cb.UserText("b3"))
+		crash := errors.New("simulated crash")
+		x.env.hooks = &testHooks{afterCommit: func() error { return crash }}
+		if rc := x.run(); rc != 1 || !strings.Contains(x.out.String(), crash.Error()) {
+			t.Fatalf("injected crash rc=%d: %s", rc, x.out.String())
+		}
+		x.env.hooks = nil
+		if n := len(x.envelopes()); n != 6 || x.meta().NextSeq != 1 {
+			t.Fatalf("after crash: %d envelopes, next_seq %d", n, x.meta().NextSeq)
+		}
+		return x, ca, pa
 	}
+	x, _, _ := crashed()
 	first := x.envelopes()
-	if len(first) != 6 || x.meta().NextSeq != 1 {
-		t.Fatalf("after crash: %d envelopes, next_seq %d", len(first), x.meta().NextSeq)
-	}
-	x.env.hooks = nil
 	x.mustRun()
-	second := x.envelopes()[6:]
+	second := x.envelopes()[len(first):]
+	if len(second) != len(first) {
+		t.Fatalf("replayed %d envelopes, want %d", len(second), len(first))
+	}
 	for i, r := range second {
 		if r.Status != wire.StatusDuplicate || r.Envelope.Seq != first[i].Envelope.Seq || r.Envelope.Key != first[i].Envelope.Key {
 			t.Errorf("re-run %d: %s seq %d key %s", i, r.Status, r.Envelope.Seq, r.Envelope.Key)
@@ -406,15 +430,8 @@ func TestCrashBetweenCommitAndCursor(t *testing.T) {
 	x.checkHW()
 
 	// Crash again with grown files: seqs move to other keys.
-	y := newH(t)
-	y.enroll()
-	ya, yb := y.claude(gSession), y.claude("55555555-5555-4555-8555-555555555555")
-	y.write(pa2(y), ya.UserText("a1"), ya.UserText("a2"), ya.UserText("a3"))
-	y.write(pb2(y), yb.UserText("b1"), yb.UserText("b2"), yb.UserText("b3"))
-	y.env.hooks = &testHooks{afterCommit: func() error { return crash }}
-	y.run()
-	y.env.hooks = nil
-	if err := synth.Append(pa2(y), ya.UserText("a4"), ya.UserText("a5")); err != nil {
+	y, ya, path := crashed()
+	if err := synth.Append(path, ya.UserText("a4"), ya.UserText("a5")); err != nil {
 		t.Fatal(err)
 	}
 	y.mustRun()
@@ -439,9 +456,6 @@ func TestCrashBetweenCommitAndCursor(t *testing.T) {
 		t.Errorf("hw %d, want 8", hw)
 	}
 }
-
-func pa2(x *h) string { return x.mainFile(gProject, gSession) }
-func pb2(x *h) string { return x.mainFile(gProject, "55555555-5555-4555-8555-555555555555") }
 
 // TestEpochChange: an epoch change starts a new outbox and rescans only files whose last committed seq
 // is above the old outbox's hw.
@@ -554,18 +568,22 @@ func TestDeadLetterMaskViolationRequeue(t *testing.T) {
 	}
 	x.checkHW()
 
-	// A record whose bytes changed since is gone.
+	// The same offsets and a remaskable key still cannot cross scan generations.
 	y := newH(t)
 	y.enroll()
 	cy := y.claude(gSession)
 	py := y.mainFile(gProject, gSession)
-	y.write(py, cy.UserText("one"), cy.UserText("two"))
-	y.srv.RejectKey(keyOfLine(t, y, py, 2), wire.ReasonSchema)
+	first, second := cy.UserText("one"), cy.UserText("two")
+	y.write(py, first, second)
+	y.srv.RejectKey(keyOfLine(t, y, py, 2), wire.ReasonMaskViolation)
 	y.mustRun()
-	y.write(py, cy.UserText("one"), cy.UserText("TWO"))
-	y.mustRun() // rescan: scan_gen moves on
+	y.write(py, first, strings.Replace(second, `"two"`, `"TWO"`, 1), cy.UserText("three"))
+	y.mustRun()
+	if curs, err := y.state().cursors(); err != nil || curs["claude-projects/"+gProject+"/"+gSession+".jsonl"].ScanGen != 1 {
+		t.Fatalf("rescan did not advance the generation: %v", err)
+	}
 	y.out.Reset()
-	if rc := Main([]string{"requeue", "--reason", "schema"}, y.env); rc != 0 {
+	if rc := Main([]string{"requeue", "--reason", "mask_violation", "--remask"}, y.env); rc != 0 {
 		t.Fatalf("requeue rc=%d", rc)
 	}
 	if !strings.Contains(y.out.String(), "gone=1") {
@@ -577,12 +595,7 @@ func TestDeadLetterMaskViolationRequeue(t *testing.T) {
 // seq reaches the archive as a tombstone, so hw passes it.
 func TestTooLargeRecordTombstone(t *testing.T) {
 	x := newH(t)
-	lim := wire.DefaultLimits
-	lim.EnvelopeJSON = 32 << 10
-	x.srv.Close()
-	x.srv = clienttest.NewServer(clienttest.Options{Limits: lim})
-	t.Cleanup(x.srv.Close)
-	x.enroll()
+	x.enrollWithLimits(smallEnvelope())
 	c := x.claude(gSession)
 	path := x.mainFile(gProject, gSession)
 	x.write(path, c.UserText("one"), c.System("local_command", synth.Text(64<<10, 3)), c.UserText("three"))
@@ -596,28 +609,26 @@ func TestTooLargeRecordTombstone(t *testing.T) {
 		t.Fatalf("dead rows %+v", dead)
 	}
 	x.checkHW()
-	if n, _ := x.state().count(`SELECT count(*) FROM tombstones WHERE state='pending'`); n != 0 {
+	if n, err := x.state().count(`SELECT count(*) FROM tombstones WHERE state='pending'`); err != nil {
+		t.Fatal(err)
+	} else if n != 0 {
 		t.Errorf("%d tombstones still pending", n)
 	}
 
 	// requeue --split moves the large frame string into a piece, so it fits.
+	before := len(x.envelopes())
 	if rc := Main([]string{"requeue", "--reason", "rejected_too_large", "--split"}, x.env); rc != 0 {
 		t.Fatalf("requeue --split rc=%d: %s", rc, x.errb.String())
 	}
 	all := x.envelopes()
+	if len(all) != before+1 {
+		t.Fatalf("split requeue added %d envelopes", len(all)-before)
+	}
 	last := all[len(all)-1]
-	if last.Status != wire.StatusOK || len(last.Envelope.Refs) == 0 {
+	if last.Envelope.Loc == nil || last.Envelope.Loc.LineOrdinal != 2 || last.Envelope.Seq <= dead[0].Seq || last.Status != wire.StatusOK || len(last.Envelope.Refs) == 0 {
 		t.Fatalf("split requeue: %s with %d refs", last.Status, len(last.Envelope.Refs))
 	}
 	x.checkHW()
-}
-
-// tooLargeServer replaces x's fake archive with one using lim, before enrollment.
-func (x *h) tooLargeServer(lim wire.Limits) {
-	x.t.Helper()
-	x.srv.Close()
-	x.srv = clienttest.NewServer(clienttest.Options{Limits: lim})
-	x.t.Cleanup(x.srv.Close)
 }
 
 // TestStaleTombstoneAfterPartialRun: a run that stops before every seq has a receipt moves next_seq back
@@ -640,10 +651,7 @@ func TestStaleTombstoneAfterPartialRun(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			x := newH(t)
-			lim := wire.DefaultLimits
-			lim.EnvelopeJSON = 32 << 10
-			x.tooLargeServer(lim)
-			x.enroll()
+			x.enrollWithLimits(smallEnvelope())
 			ca, cb := x.claude(gSession), x.claude(sb)
 			pa, pb := x.mainFile(gProject, gSession), x.mainFile(gProject, sb)
 			var args []string
@@ -655,7 +663,7 @@ func TestStaleTombstoneAfterPartialRun(t *testing.T) {
 				x.write(pa, ca.UserText("a1"))
 				x.write(pb, cb.System("local_command", synth.Text(64<<10, 3)), cb.UserText("b2"))
 			}
-			for i := 0; i <= maxTransient; i++ {
+			for range 5 {
 				x.srv.FailNext("POST "+wire.PathCommit, http.StatusServiceUnavailable, 0)
 			}
 			if rc := x.run(); rc == 0 {
@@ -664,7 +672,9 @@ func TestStaleTombstoneAfterPartialRun(t *testing.T) {
 			if m := x.meta(); m.NextSeq != 1 {
 				t.Fatalf("next_seq %d after run 1, want 1", m.NextSeq)
 			}
-			if n, _ := x.state().count(`SELECT count(*) FROM tombstones WHERE state='pending'`); n != 0 {
+			if n, err := x.state().count(`SELECT count(*) FROM tombstones WHERE state='pending'`); err != nil {
+				t.Fatal(err)
+			} else if n != 0 {
 				t.Fatalf("%d pending tombstones at or above the rewound next_seq", n)
 			}
 			if dead, _ := x.state().deadRows("rejected_too_large", "dead", 0); len(dead) != 1 {
@@ -730,24 +740,31 @@ func TestBatchHeldBytes(t *testing.T) {
 	old := maxHeldBytes
 	maxHeldBytes = 256 << 10
 	t.Cleanup(func() { maxHeldBytes = old })
-	x := newH(t)
-	lim := wire.DefaultLimits
-	lim.PieceInline = 32 << 10
-	x.tooLargeServer(lim)
-	x.enroll()
-	for i := 0; i < 6; i++ {
-		x.writeRaw(filepath.Join(x.projects(), gProject, gSession, "tool-results", "out"+itoa(int64(i))+".txt"), []byte(synth.Text(100<<10, uint64(20+i))))
+	for _, repeated := range []bool{false, true} {
+		t.Run(map[bool]string{false: "distinct", true: "identical"}[repeated], func(t *testing.T) {
+			x := newH(t)
+			lim := wire.DefaultLimits
+			lim.PieceInline = 32 << 10
+			x.enrollWithLimits(lim)
+			for i := 0; i < 6; i++ {
+				seed := uint64(20 + i)
+				if repeated {
+					seed = 20
+				}
+				x.writeRaw(filepath.Join(x.projects(), gProject, gSession, "tool-results", "out"+itoa(int64(i))+".txt"), []byte(synth.Text(100<<10, seed)))
+			}
+			flushes := 0
+			x.env.hooks = &testHooks{afterCommit: func() error { flushes++; return nil }}
+			x.mustRun()
+			if flushes != 2 {
+				t.Errorf("%d flushes for six 100 KiB pieces with a 256 KiB bound, want 2", flushes)
+			}
+			if got := statuses(x.envelopes()); got[wire.StatusOK] != 6 {
+				t.Errorf("statuses %v, want 6 ok", got)
+			}
+			x.checkHW()
+		})
 	}
-	flushes := 0
-	x.env.hooks = &testHooks{afterCommit: func() error { flushes++; return nil }}
-	x.mustRun()
-	if flushes != 2 {
-		t.Errorf("%d flushes for six 100 KiB pieces with a 256 KiB bound, want 2", flushes)
-	}
-	if got := statuses(x.envelopes()); got[wire.StatusOK] != 6 {
-		t.Errorf("statuses %v, want 6 ok", got)
-	}
-	x.checkHW()
 }
 
 // TestOversizeWholeFileNotRead: a whole file larger than limits.text_piece and limits.attachment is a local
@@ -757,8 +774,7 @@ func TestOversizeWholeFileNotRead(t *testing.T) {
 	x := newH(t)
 	lim := wire.DefaultLimits
 	lim.TextPiece, lim.Attachment = 64<<10, 64<<10
-	x.tooLargeServer(lim)
-	x.enroll()
+	x.enrollWithLimits(lim)
 	data := []byte(synth.Text(100<<10, 5))
 	x.writeRaw(filepath.Join(x.projects(), gProject, gSession, "tool-results", "big.txt"), data)
 	x.mustRun()
@@ -805,8 +821,7 @@ const atLimitFileKey = "claude-projects/" + gProject + "/" + gSession + "/tool-r
 func TestMaskGrowthOverTextPieceRequeued(t *testing.T) {
 	x := newH(t)
 	lim := atLimitLimits()
-	x.tooLargeServer(lim)
-	x.enroll()
+	x.enrollWithLimits(lim)
 	var b strings.Builder
 	for i := range 8 {
 		b.WriteString("GET https://api.example.invalid/v1/items?page=" + strconv.Itoa(i) + "&token=" + x.g.Alnum(10) + " 200\n")
@@ -881,8 +896,7 @@ func TestMaskGrowthOverTextPieceRequeued(t *testing.T) {
 func TestWholeFileAtTextPieceSent(t *testing.T) {
 	x := newH(t)
 	lim := atLimitLimits()
-	x.tooLargeServer(lim)
-	x.enroll()
+	x.enrollWithLimits(lim)
 	data := []byte(synth.Text(int(lim.TextPiece), 9)[:lim.TextPiece])
 	p, err := testBuilder(t).textPiece(string(data))
 	if err != nil || !bytes.Equal(p.Bytes, data) {
@@ -897,7 +911,9 @@ func TestWholeFileAtTextPieceSent(t *testing.T) {
 	if _, raw, ok := x.srv.Piece(p.Hash); !ok || len(raw) != len(data) {
 		t.Fatalf("stored piece %d bytes %v, want %d", len(raw), ok, len(data))
 	}
-	if dead, _ := x.state().deadRows("", "", 0); len(dead) != 0 {
+	if dead, err := x.state().deadRows("", "", 0); err != nil {
+		t.Fatal(err)
+	} else if len(dead) != 0 {
 		t.Fatalf("dead rows %+v", dead)
 	}
 	x.checkHW()
@@ -963,8 +979,25 @@ func TestMissingRefThreeTimes(t *testing.T) {
 	c := x.claude(gSession)
 	path := x.mainFile(gProject, gSession)
 	x.write(path, c.UserText("one"), c.UserText("two"))
-	x.srv.RejectKey(keyOfLine(t, x, path, 1), wire.ReasonMissingRef)
+	key := keyOfLine(t, x, path, 1)
+	x.srv.RejectKey(key, wire.ReasonMissingRef)
 	x.mustRun()
+	attempts := 0
+	for _, r := range x.envelopes() {
+		if r.Envelope.Key == key {
+			if r.Status != wire.StatusRetry || r.Reason != wire.ReasonMissingRef || r.Envelope.Seq != 1 {
+				t.Fatalf("unexpected missing_ref result: %s/%s seq %d", r.Status, r.Reason, r.Envelope.Seq)
+			}
+			attempts++
+		}
+	}
+	if attempts != 3 {
+		t.Fatalf("missing_ref attempts=%d, want 3", attempts)
+	}
+	dead, err := x.state().deadRows(wire.TombMissingRef, "dead", 0)
+	if err != nil || len(dead) != 1 || dead[0].Key != key || dead[0].Seq != 1 {
+		t.Fatalf("missing_ref dead rows=%d, err=%v", len(dead), err)
+	}
 	tombs := x.srv.Tombstones(x.sourceID)
 	if len(tombs) != 1 || tombs[0].Reason != wire.TombMissingRef || tombs[0].Seq != 1 {
 		t.Fatalf("tombstones %+v", tombs)
@@ -986,13 +1019,17 @@ func TestAuthFailureBacksOff(t *testing.T) {
 	if n := len(x.srv.RequestBodies()) - before; n != 1 {
 		t.Fatalf("%d requests after a 401, want exactly 1", n)
 	}
-	if m := x.meta(); m.AuthBackoffUntil != x.now.Add(authBackoff).Unix() || !strings.Contains(m.Faults, "auth_failed") {
+	if m := x.meta(); m.AuthBackoffUntil != x.now.Add(15*time.Minute).Unix() || !strings.Contains(m.Faults, "auth_failed") {
 		t.Fatalf("meta %+v", m)
 	}
 	if rc := x.run(); rc != 1 || len(x.srv.RequestBodies())-before != 1 {
 		t.Fatal("a run inside the backoff contacted the archive")
 	}
-	x.now = x.now.Add(16 * time.Minute)
+	x.now = x.now.Add(15*time.Minute - time.Second)
+	if rc := x.run(); rc != 1 || len(x.srv.RequestBodies())-before != 1 {
+		t.Fatal("contacted archive before fifteen-minute pause expired")
+	}
+	x.now = x.now.Add(time.Second)
 	x.mustRun()
 	if len(x.envelopes()) != 1 {
 		t.Fatal("no upload after the backoff")
@@ -1111,7 +1148,10 @@ func TestDryRunTouchesNothing(t *testing.T) {
 	if len(x.envelopes()) != 0 {
 		t.Fatal("dry run uploaded")
 	}
-	curs, _ := x.state().cursors()
+	curs, err := x.state().cursors()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(curs) != 0 {
 		t.Fatalf("dry run wrote %d cursors", len(curs))
 	}
@@ -1153,13 +1193,13 @@ func TestMaxBytesContinues(t *testing.T) {
 	for i := 0; i < 10 && len(x.envelopes()) < 10; i++ {
 		x.mustRun("--max-bytes", "1000")
 	}
-	if got := x.envelopes(); len(got) != 10 {
+	got := x.envelopes()
+	if len(got) != 10 {
 		t.Fatalf("%d envelopes after the runs", len(got))
 	}
-	checkNoConflict(t, x.envelopes())
-	for _, r := range x.envelopes() {
+	for _, r := range got {
 		if r.Status != wire.StatusOK {
-			t.Errorf("seq %d %s", r.Envelope.Seq, r.Status)
+			t.Errorf("seq %d %s: %s %s", r.Envelope.Seq, r.Envelope.Key, r.Status, r.Reason)
 		}
 	}
 	x.checkHW()
@@ -1205,8 +1245,10 @@ func TestHeartbeatAfterRun(t *testing.T) {
 	}
 	// A second run with nothing new still heartbeats.
 	x.mustRun()
-	if len(x.srv.Heartbeats(x.sourceID)) != 2 {
+	if idle := x.srv.Heartbeats(x.sourceID); len(idle) != 2 {
 		t.Error("no heartbeat for an idle run")
+	} else if got := idle[1].Outbox.HW; got == 0 || got != hb.Outbox.HW {
+		t.Errorf("idle heartbeat HW=%d, want %d", got, hb.Outbox.HW)
 	}
 }
 

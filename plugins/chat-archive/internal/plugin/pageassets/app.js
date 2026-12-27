@@ -99,6 +99,8 @@
     for (const id of ['pending', 'oldest', 'last-ack']) $(id).textContent = '—';
     $('snapshot-at').textContent = '—';
     $('plugin-version').textContent = 'Version: —';
+    $('plugin-state').className = 'pill';
+    $('plugin-state').textContent = 'State: —';
   }
   function announce(message) { $('announcement').textContent = message; }
   function notice(message, tone = 'info') {
@@ -110,7 +112,6 @@
   function sessionHelp(message) {
     cancel();
     clearPrivate();
-    $('plugin-state').className = 'pill';
     $('plugin-state').textContent = 'State: session required';
     notice(message || 'No compatible remembered console session is available. Sign in to the console using this page’s exact origin and API base' + (root ? ' (' + root + ')' : '') + ', enable “Remember password”, then refresh. Browser storage must be allowed.');
   }
@@ -131,12 +132,11 @@
       return JSON.parse(result);
     } catch { await reader.cancel().catch(() => {}); throw incompatible(); }
   }
-  async function request(endpoint, run) {
+  async function request(run) {
     if (run !== generation) throw new PageError('cancelled', '');
     const session = readSession();
     if (!session) throw new PageError('session', '');
-    if (endpoint !== 'status') throw incompatible();
-    const url = new URL(root + '/v0/management/plugins/chat-archive/' + endpoint);
+    const url = new URL(root + '/v0/management/plugins/chat-archive/status');
     const controller = new AbortController();
     pending.add(controller);
     let timedOut = false;
@@ -276,13 +276,12 @@
     $('workspace').setAttribute('aria-busy', 'true');
     notice('Loading chat archive status…');
     try {
-      const status = validate(await request('status', run));
+      const status = validate(await request(run));
       if (run !== generation) return;
       render(status);
     } catch (error) {
       if (run !== generation) return;
       const failure = error instanceof PageError ? error : incompatible();
-      if (failure.kind === 'cancelled') return;
       if (failure.kind === 'session' || failure.kind === 'auth') { sessionHelp(failure.message); return; }
       clearPrivate();
       notice(failure.message, '');

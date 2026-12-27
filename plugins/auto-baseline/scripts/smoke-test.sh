@@ -34,10 +34,7 @@
 # the redacted sidebar page is fetched at http://<host-ip>:<port>, and the
 # mutating routes are exercised with an Origin header and NO Sec-Fetch-Site,
 # exactly the header shape a browser produces against a plain-HTTP server.
-# If the agent-browser CLI is installed the phase reports it; driving it is
-# not implemented here (no browser was available when this script was
-# written, so no command sequence could be validated), and the phase always
-# runs the curl checks.
+# This phase reproduces the browser headers with curl. It does not drive a browser.
 #
 # Environment:
 #   CPA_SMOKE_IMAGE             Docker image (default pinned v8.0.4 digest)
@@ -70,6 +67,8 @@
 # are never retried after a 401 or 403: CPA bans a client IP for 30 minutes
 # after 5 failed management-key attempts.
 set -Eeuo pipefail
+# Keep the embedded Python assertions active even in optimized environments.
+unset PYTHONOPTIMIZE
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEFAULT_IMAGE="eceasy/cli-proxy-api:v8.0.4@sha256:72205ea2dff7e3e3ef23b03de4e17b169ff7449c02b12f2924a3d4d3eee68b7d"
@@ -146,7 +145,7 @@ if (( ${#LAYOUT_LIST[@]} > 1 )); then
 fi
 LAYOUT="${LAYOUT_LIST[0]}"
 
-required=(curl python3 realpath install sha256sum)
+required=(curl python3 realpath install sha256sum cmp)
 [[ "${RUNNER}" == docker ]] && required+=(docker)
 for command_name in "${required[@]}"; do
   if ! command -v "${command_name}" >/dev/null 2>&1; then
@@ -182,7 +181,6 @@ PLUGIN_VOLUME=""
 LOG_FILE="${ARTIFACT_DIR}/cpa.log"
 BIND_HOST="127.0.0.1"
 ALLOW_REMOTE=false
-HOST_IP=""
 if [[ "${RUNNER}" == docker ]]; then
   # Inside the container CPA listens on all interfaces; Docker publishes the
   # port on the host's loopback only. Requests reach CPA from the bridge
@@ -209,9 +207,6 @@ fi
 if [[ "${RUNNER}" == docker ]]; then
   CPA_ROOT="/CLIProxyAPI"
   AUTH_DIR="/root/.cli-proxy-api"
-else
-  CPA_ROOT=""  # set once TMP_DIR exists
-  AUTH_DIR=""
 fi
 
 refresh_log() {
@@ -236,7 +231,8 @@ cleanup() {
   trap - EXIT INT TERM
   set +e
   if [[ -n "${TMP_DIR}" ]]; then
-    fetch_plugin_file config.yaml.auto-baseline.bak "${ARTIFACT_DIR}/config.bak.yaml"
+    # Browser toggles replace the live backup after the promotion check.
+    fetch_plugin_file config.yaml.auto-baseline.bak "${ARTIFACT_DIR}/config.final.bak.yaml"
     fetch_plugin_file state.json "${ARTIFACT_DIR}/state.json"
   fi
   refresh_log
@@ -460,8 +456,6 @@ start_docker() {
   wait_for_resource_route
 }
 
-BASE=""
-PORT=""
 if [[ "${RUNNER}" == docker ]]; then
   start_docker
 elif [[ -n "${CPA_SMOKE_PORT:-}" ]]; then
@@ -536,6 +530,10 @@ print("status before: effective claude baseline %s from %s, writes to %s, %s lay
 PY
 BEFORE_RUNTIME="$(cpa_effective)"
 printf 'CPA runtime before: %s\n' "${BEFORE_RUNTIME}" | tee "${ARTIFACT_DIR}/runtime.before.txt"
+
+# Capture CPA's normalized file after startup and before any observation.
+cp "${TMP_DIR}/config.yaml" "${ARTIFACT_DIR}/config.pre-promotion.yaml"
+[[ -s "${ARTIFACT_DIR}/config.pre-promotion.yaml" ]] || { printf 'empty pre-promotion config\n' >&2; exit 1; }
 
 send_message() {
   local session="$1" tag="$2"
@@ -689,6 +687,9 @@ else:
 print("config.yaml carries the promoted block where the %s layout requires it; comments, indentation, and other keys preserved" % layout)
 PY
 fetch_plugin_file config.yaml.auto-baseline.bak "${ARTIFACT_DIR}/config.bak.yaml" || { printf 'backup file missing\n' >&2; exit 1; }
+if ! cmp -s "${ARTIFACT_DIR}/config.pre-promotion.yaml" "${ARTIFACT_DIR}/config.bak.yaml"; then
+  printf 'backup differs from the pre-promotion config\n' >&2; exit 1
+fi
 if grep -Fq "${CANDIDATE_UA}" "${ARTIFACT_DIR}/config.bak.yaml"; then
   printf 'backup contains the promoted tuple; it should hold the previous file\n' >&2; exit 1
 fi
@@ -712,11 +713,7 @@ BROWSER_LOG="${ARTIFACT_DIR}/browser-phase.txt"
 say() { printf '%s\n' "$*" | tee -a "${BROWSER_LOG}"; }
 say "browser phase: CPA reachable at ${REMOTE} (non-loopback, plain HTTP)"
 
-if command -v agent-browser >/dev/null 2>&1; then
-  say "agent-browser is installed but this script does not drive it (no browser was available to validate a command sequence when the phase was written); running the curl checks"
-else
-  say "agent-browser is not installed; running the curl checks (they reproduce the exact header shape a browser sends to a plain-HTTP non-loopback origin: Origin present, no Sec-Fetch-Site)"
-fi
+say "Reproducing plain-HTTP browser headers with curl (Origin present, no Sec-Fetch-Site). No browser is driven."
 
 # (1) Redacted sidebar page: 200, CSP with frame-ancestors 'self', "redacted view".
 HDRS="${ARTIFACT_DIR}/resource.headers"
@@ -725,7 +722,7 @@ grep -qiE '^HTTP/[0-9.]+ 200' "${HDRS}" || { say "resource route did not return 
 grep -qiE "^content-security-policy:.*frame-ancestors 'self'" "${HDRS}" || { say "CSP missing frame-ancestors 'self'"; cat "${HDRS}" >&2; exit 1; }
 grep -qiE '^referrer-policy: *no-referrer' "${HDRS}" || { say "Referrer-Policy missing"; exit 1; }
 grep -qiE '^x-content-type-options: *nosniff' "${HDRS}" || { say "X-Content-Type-Options missing"; exit 1; }
-grep -Fq 'redacted view' "${ARTIFACT_DIR}/resource.html" || { say "resource page lacks the redacted pill"; exit 1; }
+grep -Fq '<span class="pill">redacted view</span>' "${ARTIFACT_DIR}/resource.html" || { say "resource page lacks the redacted pill"; exit 1; }
 if grep -Fq "${TMP_DIR}" "${ARTIFACT_DIR}/resource.html"; then say "resource page leaks a filesystem path"; exit 1; fi
 say "(1) GET ${REMOTE}/v0/resource/plugins/auto-baseline/status -> 200, CSP frame-ancestors 'self', redacted view, no paths"
 

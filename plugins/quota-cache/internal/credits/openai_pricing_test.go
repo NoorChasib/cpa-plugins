@@ -530,8 +530,7 @@ func TestOpenAICanonicalModel(t *testing.T) {
 	}
 }
 
-// openAITableDay is the day the OpenAI table was read: every undated row is
-// in force, and no dated one yet.
+// openAITableDay is the day the OpenAI pricing page was read.
 var openAITableDay = time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
 
 // Which row prices an entry on the day the table was read, and what an
@@ -608,7 +607,7 @@ func TestOpenAILookup(t *testing.T) {
 		switch {
 		case tc.priced != "" && (moneyOf(c.at5m) != tc.priced || len(list) != 0):
 			t.Errorf("%s: %s, unpriced %v; want %s", tc.name, moneyOf(c.at5m), list, tc.priced)
-		case tc.unpriced != "" && (c.at5m.Sign() != 0 || len(list) != 1 || list[0].Model != tc.unpriced || list[0].Tokens != tokensOf(tc.usage)):
+		case tc.unpriced != "" && (c.at5m.Sign() != 0 || len(list) != 1 || list[0].Model != tc.unpriced || list[0].Tokens != tc.usage.Input+tc.usage.Output+tc.usage.CacheRead+tc.usage.CacheWrite):
 			t.Errorf("%s: %s, unpriced %v; want %q", tc.name, moneyOf(c.at5m), list, tc.unpriced)
 		}
 		if c.at1h.Cmp(c.at5m) != 0 {
@@ -616,31 +615,55 @@ func TestOpenAILookup(t *testing.T) {
 		}
 	}
 
-	// Every row, undated on the day the table was read and dated on its
-	// date, with tokens of every kind: the 1-hour figure is always the
-	// 5-minute one, and nothing is unpriced.
+	// Price every column while its row is actually in force, including
+	// promotional rows superseded before the pricing page was captured.
 	for _, row := range openAIPriceTable {
 		if row.input == "" && row.output == "" {
 			continue
 		}
 		day := openAITableDay
 		if row.from != "" {
-			day, _ = pricedFrom(row.from)
+			var err error
+			day, err = time.Parse(time.DateOnly, row.from)
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else if replaced := openAIDatedPrices[openAIPriceKey{row.model, row.tier, row.prompt}]; len(replaced) > 0 {
+			day = replaced[0].from.Add(-24 * time.Hour)
 		}
-		u := client.MeterUsage{Model: row.model, Tier: row.tier, Prompt: row.prompt, Input: million, Output: million, CacheRead: million, CacheWrite: million}
-		c := openAIPriceDay(day, []client.MeterUsage{u})
-		if c.at5m.Sign() <= 0 || c.at1h.Cmp(c.at5m) != 0 || len(c.unpriced) != 0 {
-			t.Errorf("%s %s %q on %s: at5m %s at1h %s unpriced %v", row.model, row.tier, row.prompt, day.Format(time.DateOnly), c.at5m.RatString(), c.at1h.RatString(), c.unpriced)
+		for i, column := range []struct {
+			price string
+			usage client.MeterUsage
+		}{
+			{row.input, client.MeterUsage{Input: million}},
+			{row.output, client.MeterUsage{Output: million}},
+			{row.cached, client.MeterUsage{CacheRead: million}},
+			{row.write30m, client.MeterUsage{CacheWrite: million}},
+		} {
+			cell := column.price
+			if cell == "" {
+				cell = row.input
+			}
+			want, ok := new(big.Rat).SetString(cell)
+			if !ok {
+				t.Fatal(cell)
+			}
+			u := column.usage
+			u.Model, u.Tier, u.Prompt = row.model, row.tier, row.prompt
+			c := openAIPriceDay(day, []client.MeterUsage{u})
+			if c.at5m.Cmp(want) != 0 || c.at1h.Cmp(want) != 0 || len(c.unpriced) != 0 {
+				t.Errorf("%s %s %q on %s column %d: at5m %s at1h %s unpriced %v want %s", row.model, row.tier, row.prompt, day.Format(time.DateOnly), i, c.at5m.RatString(), c.at1h.RatString(), c.unpriced, want.RatString())
+			}
 		}
 	}
 
 	// (other) is left out and never listed; entries of one label add up.
 	c := openAIPriceDay(openAITableDay, []client.MeterUsage{
 		{Model: client.MeterOtherModel, Input: 50 * million},
-		{Model: "gpt-6-sol", Tier: client.MeterTierUnknown, Input: million},
+		{Model: "gpt-6-sol", Tier: client.MeterTierUnknown, Input: million, Output: 3, CacheRead: 50, CacheWrite: 700},
 		{Model: "gpt-6-sol", Tier: client.MeterTierUnknown, Prompt: over272K, Output: 200_000},
 	})
-	if c.at5m.Sign() != 0 || len(c.unpriced) != 1 || c.unpriced["gpt-6-sol unknown tier"] != 1_200_000 {
+	if c.at5m.Sign() != 0 || len(c.unpriced) != 1 || c.unpriced["gpt-6-sol unknown tier"] != 1_200_753 {
 		t.Errorf("unpriced %v at %s", c.unpriced, moneyOf(c.at5m))
 	}
 }
@@ -785,33 +808,33 @@ func TestPriceDaysAcrossTheEndOfGPT56SolsPromotion(t *testing.T) {
 // usage, exactly: every fixture organization from each of its days, Claude's
 // and OpenAI's.
 func TestPriceDaysIsTheMergedPriceWithoutADatedRow(t *testing.T) {
-	type case_ struct {
-		provider *Provider
-		merged   func([]client.MeterUsage) costs
-		orgs     map[string]client.MeterOrganization
-	}
-	cases := []case_{}
+	checked := 0
 	for _, f := range fixtures {
 		if m := inputOf(t, f).Meter; m != nil {
-			cases = append(cases, case_{Claude, priceUsage, m.Organizations})
-		}
-	}
-	atTableDay := func(usage []client.MeterUsage) costs { return openAIPriceDay(openAITableDay, usage) }
-	cases = append(cases, case_{OpenAI, atTableDay, openAIInputOf(t).Meter.Organizations})
-	checked := 0
-	for _, c := range cases {
-		for id, org := range c.orgs {
-			for _, day := range org.Days {
-				got, want := c.provider.priceDays(org, day.Start, time.Time{}), c.merged(org.UsageFromDay(day.Start))
-				if got.at5m.Cmp(want.at5m) != 0 || got.at1h.Cmp(want.at1h) != 0 || !maps.Equal(got.unpriced, want.unpriced) {
-					t.Errorf("%s from %s: %s/%s %v, merged %s/%s %v", id, day.Start.Format(time.DateOnly),
-						got.at5m.RatString(), got.at1h.RatString(), got.unpriced, want.at5m.RatString(), want.at1h.RatString(), want.unpriced)
-				}
-				checked++
-			}
+			checked += checkMergedPrices(t, Claude, m.Organizations, priceUsage)
 		}
 	}
 	if checked == 0 {
-		t.Fatal("no day was checked")
+		t.Fatal("no Claude day was checked")
 	}
+	atTableDay := func(usage []client.MeterUsage) costs { return openAIPriceDay(openAITableDay, usage) }
+	if checkMergedPrices(t, OpenAI, openAIInputOf(t).Meter.Organizations, atTableDay) == 0 {
+		t.Fatal("no OpenAI day was checked")
+	}
+}
+
+func checkMergedPrices(t *testing.T, provider *Provider, orgs map[string]client.MeterOrganization, merged func([]client.MeterUsage) costs) int {
+	t.Helper()
+	checked := 0
+	for id, org := range orgs {
+		for _, day := range org.Days {
+			got, want := provider.priceDays(org, day.Start, time.Time{}), merged(org.UsageFromDay(day.Start))
+			if got.at5m.Cmp(want.at5m) != 0 || got.at1h.Cmp(want.at1h) != 0 || !maps.Equal(got.unpriced, want.unpriced) || got.unnamed != want.unnamed {
+				t.Errorf("%s from %s: %s/%s %v, merged %s/%s %v", id, day.Start.Format(time.DateOnly),
+					got.at5m.RatString(), got.at1h.RatString(), got.unpriced, want.at5m.RatString(), want.at1h.RatString(), want.unpriced)
+			}
+			checked++
+		}
+	}
+	return checked
 }

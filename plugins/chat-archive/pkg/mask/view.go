@@ -10,7 +10,7 @@ import (
 // view is a decoded copy of a string for the rules and exact runs. Strings that
 // are themselves JSON text (a tool output holding a JSON document, JSON from a Go program) or that are
 // percent-encoded (URLs, form bodies) carry escapes next to or inside a secret: "\n<token>" has no
-// \b before the token, "\/" breaks a base64 class, "&" hides the "&" of a URL parameter, and
+// \b before the token, "\/" breaks a base64 class, "\u0026" hides the "&" of a URL parameter, and
 // "%3D<value>" glues the value to its name. The view decodes JSON string escapes
 // (\n \r \t \b \f \/ \" \\ and \uXXXX outside the surrogate range) and %XX triplets, each once, left
 // to right. A match in the view is mapped back to the smallest byte range of the original that covers
@@ -158,9 +158,6 @@ func (v *view) rawStart(p int) int {
 
 // rawEnd maps a span's exclusive view end to the original.
 func (v *view) rawEnd(p int) int {
-	if p == 0 {
-		return 0
-	}
 	i, vn, rn := v.seg(p - 1)
 	if i < 0 {
 		return p

@@ -18,19 +18,8 @@ import (
 
 // googleHealth is the parts of /health about the Google Cloud credit.
 type googleHealth struct {
-	GoogleMeter struct {
-		Path      string    `json:"path"`
-		FlushedAt time.Time `json:"flushed_at"`
-		LastError string    `json:"last_error"`
-	} `json:"google_meter"`
-	GoogleCreditState struct {
-		Path              string     `json:"path"`
-		LastError         string     `json:"last_error"`
-		ComputedAt        *time.Time `json:"computed_at"`
-		ValidUntil        *time.Time `json:"valid_until"`
-		SettingsState     string     `json:"settings_state"`
-		QuotaCacheVersion string     `json:"quota_cache_version"`
-	} `json:"google_credit_state"`
+	GoogleMeter       meterFields       `json:"google_meter"`
+	GoogleCreditState creditStateFields `json:"google_credit_state"`
 }
 
 func googleHealthOf(t *testing.T, p *Plugin) googleHealth {
@@ -40,19 +29,6 @@ func googleHealthOf(t *testing.T, p *Plugin) googleHealth {
 		t.Fatal(err)
 	}
 	return h
-}
-
-// commitGoogleState writes raw where Quota Cache publishes the Google Cloud
-// credit state, as its publisher does: a new file renamed over the old.
-func commitGoogleState(t *testing.T, cachePath string, raw []byte) {
-	t.Helper()
-	temp := qc.GoogleCreditsPath(cachePath) + ".tmp"
-	if err := os.WriteFile(temp, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(temp, qc.GoogleCreditsPath(cachePath)); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func googleCreditsOf(doc map[string]any) (map[string]any, bool) {
@@ -67,7 +43,7 @@ func googleCreditsOf(doc map[string]any) (map[string]any, bool) {
 // document, and neither the Claude nor the OpenAI state's report moves with
 // it.
 func TestHealthReportsTheGoogleState(t *testing.T) {
-	p, _, cachePath, _ := newPublishedPlugin(t, "")
+	p, _, cachePath, _ := newPublishedPlugin(t)
 	doc := waitForDocument(t, p, publishedDocument)
 	if _, ok := doc["googleCloudCredits"]; ok {
 		t.Fatalf("a Claude-only install has a Google card: %v", doc["googleCloudCredits"])
@@ -84,7 +60,7 @@ func TestHealthReportsTheGoogleState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	commitGoogleState(t, cachePath, raw)
+	commitState(t, qc.GoogleCreditsPath(cachePath), raw)
 	doc = waitForDocument(t, p, func(doc map[string]any) bool {
 		_, ok := googleCreditsOf(doc)
 		return ok
@@ -113,7 +89,7 @@ func TestHealthReportsTheGoogleState(t *testing.T) {
 		t.Fatalf("the OpenAI state's report moved with the Google state: %+v, was %+v", now, openAI)
 	}
 
-	commitGoogleState(t, cachePath, []byte(`{"schema":1,`))
+	commitState(t, qc.GoogleCreditsPath(cachePath), []byte(`{"schema":1,`))
 	doc = waitForDocument(t, p, func(doc map[string]any) bool {
 		_, ok := googleCreditsOf(doc)
 		return !ok

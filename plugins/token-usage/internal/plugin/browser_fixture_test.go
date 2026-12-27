@@ -40,6 +40,7 @@ func TestSidebarBrowser(t *testing.T) {
 	var mu sync.Mutex
 	scenario := "normal"
 	requests := []map[string]any{}
+	labels := []string{strings.Repeat("a", 256), strings.Repeat("b", 257), strings.Repeat("c", 512), strings.Repeat("é", 256)}
 	streamClosed := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/fixture" {
@@ -174,10 +175,14 @@ func TestSidebarBrowser(t *testing.T) {
 		record["coverage_to"] = cov["to"]
 		record["retention_floor"] = cov["retention_floor"]
 		mu.Unlock()
-		if advancing && endpoint != "status" {
+		rolling := mode == "rolling" || mode == "416"
+		if (advancing || rolling) && endpoint != "status" {
+			if rolling {
+				cov["from"] = "2026-09-09T02:03:04.987654321Z"
+			}
 			from, err := time.Parse(time.RFC3339Nano, r.URL.Query().Get("from"))
 			floor, _ := time.Parse(time.RFC3339Nano, cov["from"])
-			if err != nil || from.Before(floor) {
+			if mode == "416" || (advancing && err != nil) || from.Before(floor) {
 				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 				_ = json.NewEncoder(w).Encode(map[string]any{"error": "outside_retained_coverage", "coverage": cov})
 				return
@@ -188,16 +193,6 @@ func TestSidebarBrowser(t *testing.T) {
 		}
 		if mode == "clipped" {
 			cov["from"] = "2026-09-09T01:02:03.123456789Z"
-		}
-		if (mode == "416" || mode == "rolling") && endpoint != "status" {
-			cov["from"] = "2026-09-09T02:03:04.987654321Z"
-			from, _ := time.Parse(time.RFC3339Nano, r.URL.Query().Get("from"))
-			floor, _ := time.Parse(time.RFC3339Nano, cov["from"])
-			if mode == "416" || from.Before(floor) {
-				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
-				_ = json.NewEncoder(w).Encode(map[string]any{"error": "outside_retained_coverage", "coverage": cov})
-				return
-			}
 		}
 		health := browserCollection()
 		if mode == "degraded" || mode == "stopped" {
@@ -220,11 +215,16 @@ func TestSidebarBrowser(t *testing.T) {
 			value["interval"] = map[string]string{"from": r.URL.Query().Get("from"), "to": r.URL.Query().Get("to")}
 			value["aggregation"] = "provider_model_combined_executors"
 			value["auxiliary_counters_additive"] = false
-			totals := browserTotals(mode == "empty")
-			if mode == "badcounter" {
-				totals["observed_events"] = float64(9007199254740992)
-			}
 			if endpoint == "summary" {
+				totals := browserTotals(mode == "empty")
+				switch mode {
+				case "metadata":
+					totals["executor_types"] = labels
+				case "longexecutor":
+					totals["executor_types"] = []string{strings.Repeat("x", 513)}
+				case "badcounter":
+					totals["observed_events"] = float64(9007199254740992)
+				}
 				value["totals"] = totals
 			} else {
 				rows := []map[string]any{}
@@ -236,6 +236,14 @@ func TestSidebarBrowser(t *testing.T) {
 						row["model"] = fmt.Sprintf("model-%02d", i)
 						if i == 0 {
 							row["model"] = `<img src=x onerror="window.fixtureXSS=true"> & model`
+						}
+						if mode == "metadata" && i < len(labels) {
+							row["provider"], row["model"] = labels[i], labels[i]
+							row["executor_types"] = []string{labels[i]}
+						} else if i == 0 && mode == "longprovider" {
+							row["provider"] = strings.Repeat("x", 513)
+						} else if i == 0 && mode == "longmodel" {
+							row["model"] = strings.Repeat("é", 256) + "x"
 						}
 						rows = append(rows, row)
 					}
@@ -290,8 +298,13 @@ func browserCollection() map[string]any {
 }
 func browserTotals(empty bool) map[string]any {
 	input, events := "9007199254740993", "9007199254740995"
+	tokens := map[string]string{"input_tokens": input, "output_tokens": "200", "total_tokens": "42", "reasoning_tokens": "18", "cached_tokens": "16", "cache_read_tokens": "12", "cache_creation_tokens": "4"}
+	executors := []string{"executor-a", "executor-b"}
 	if empty {
-		input, events = "0", "0"
+		events, executors = "0", []string{}
+		for name := range tokens {
+			tokens[name] = "0"
+		}
 	}
-	return map[string]any{"observed_events": events, "successful_events": events, "failed_events": "0", "anomalous_events": "0", "reported_tokens": map[string]string{"input_tokens": input, "output_tokens": "200", "total_tokens": "42", "reasoning_tokens": "18", "cached_tokens": "16", "cache_read_tokens": "12", "cache_creation_tokens": "4"}, "executor_types": []string{"executor-a", "executor-b"}, "executor_types_truncated": true}
+	return map[string]any{"observed_events": events, "successful_events": events, "failed_events": "0", "anomalous_events": "0", "reported_tokens": tokens, "executor_types": executors, "executor_types_truncated": !empty}
 }

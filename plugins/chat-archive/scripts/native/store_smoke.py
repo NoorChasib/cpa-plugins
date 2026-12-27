@@ -24,7 +24,7 @@ ROOT = HERE.parents[1] if len(HERE.parents) > 1 else HERE
 REPO = ROOT.parents[1] if len(ROOT.parents) > 1 else ROOT  # unused inside the fixture container
 IMAGE = "eceasy/cli-proxy-api@sha256:873ec3df3b673a82f7d956d4636c7736b0c961dc6ee28f9fb403238b2898dc0d"
 PYTHON_IMAGE = "python@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285"
-VERSION = "0.1.7"
+VERSION = "0.2.0"
 STORE_URL = "http://127.0.0.1:8318/registry.json"
 BAD_URL = "http://127.0.0.1:8318/bad-registry.json"
 MANAGEMENT_KEY = "ca-store-smoke-management-" + os.urandom(8).hex()
@@ -53,6 +53,22 @@ PEER_CONFIG = {
     "quota-glance": {"enabled": True, "cache-path": "/work/quota-cache-snapshot.json", "data-dir": "/work/quota-glance"},
     "codex-catalog-filter": {"enabled": True, "models": {"claude-fable-5-1": False}},
 }
+
+
+def peer_summary(peers):
+    return f"{len(peers)} peers coexist" if peers else "peer coexistence unverified"
+
+
+def captured(rows):
+    by_request = {}
+    for status, _, env in rows:
+        if status != "ok":
+            continue
+        rid = env["body"].get("request_id")
+        if rid:
+            by_request.setdefault(rid, set()).add(env["kind"])
+    required = {"exchange.begin", "exchange.response", "exchange.completion"}
+    return next((kinds for kinds in by_request.values() if required <= kinds), None)
 
 
 def host_main(args):
@@ -113,7 +129,6 @@ def host_main(args):
     suffix = "ca-test-store-" + os.urandom(4).hex()
     network, volume, cpa, fixture, seed = suffix + "-net", suffix + "-plugins", suffix + "-cpa", suffix + "-fixture", suffix + "-seed"
     made = []
-    code = 1
     try:
         docker("network", "create", "--internal", network)
         made.append(("network", network))
@@ -142,7 +157,6 @@ def host_main(args):
         docker("run", "-d", "--name", fixture, "--network", "container:" + cpa, "--read-only", "--cap-drop", "ALL",
                "--security-opt", "no-new-privileges", "--cpus", "1", "--memory", "1g", "-e", "PYTHONDONTWRITEBYTECODE=1",
                "-e", "CA_MANAGEMENT_KEY=" + MANAGEMENT_KEY, "-e", "CA_PEERS=" + ",".join(p["id"] for p in published),
-               "-e", "CA_SKIP_PEERS=" + ("1" if args.skip_peers else ""),
                "-e", "CA_CLIENT_KEY=" + config["access"]["api-keys"][0],
                "--mount", f"type=volume,src={volume},dst=/CLIProxyAPI/plugins",
                "--mount", f"type=bind,src={HERE},dst=/fixture/scripts,readonly",
@@ -161,8 +175,7 @@ def host_main(args):
         exit_code = docker("inspect", "--format", "{{.State.ExitCode}}", cpa)
         if exit_code != "0":
             raise RuntimeError("CPA exit code " + exit_code)
-        code = 0
-        print("PASS: official v8.0.60 image: store install, peers coexist, configure, capture, default volume, clean exit", flush=True)
+        print(f"PASS: official v8.0.60 image: store install, {peer_summary(published)}, configure, capture, default volume, clean exit", flush=True)
     finally:
         for kind, target in reversed(made):
             if kind == "container":
@@ -174,7 +187,6 @@ def host_main(args):
             else:
                 subprocess.run(["docker", kind, "rm", target], capture_output=True)
         (cfgdir / "config.yaml").unlink(missing_ok=True)
-    sys.exit(code)
 
 
 def drive():
@@ -208,7 +220,9 @@ def drive():
     fake = H.Fake(Path("/fixture/fakearchive"), work)
 
     def mgmt(path, method="GET", body=None):
-        return H.request(base, "/v0/management/" + path, key=key, body=body, method=method)
+        result = H.request(base, "/v0/management/" + path, key=key, body=body, method=method)
+        H.check(result[0] not in (401, 403), "management authorization failed", result[0])
+        return result
 
     def inventory():
         code, _, raw = mgmt("plugins")
@@ -248,7 +262,7 @@ def drive():
     http_contract.assert_public_headers(headers, shell)
     for unauth in (None, "ca-wrong"):
         assert mgmt("plugins")[0] == 200
-        assert H.request(base, H.STATUS, key=unauth)[0] in (401, 403)
+        assert H.request(base, H.STATUS, key=unauth, expect_refusal=True)[0] in (401, 403)
     # Configure through the management API, the way an operator saves the plugin config page.
     secrets = Path("/CLIProxyAPI/plugins/data/ca-secrets")
     secrets.mkdir(parents=True, mode=0o700)
@@ -256,27 +270,23 @@ def drive():
     (secrets / "hmac").write_text(c.hmac_key)
     for f in secrets.iterdir():
         f.chmod(0o600)
-    c.source_token = fake.token
     patch = {"archive-url": fake.url, "source-token-file": str(secrets / "token"), "hmac-key-file": str(secrets / "hmac")}
     code, _, raw = mgmt("plugins/chat-archive/config", "PATCH", patch)
     assert code == 200, ("config patch", code)
-    H.wait_until(lambda: json.loads(mgmt("plugins/chat-archive/status")[2])["state"] in ("running", "degraded"), 30, "running")
+    H.wait_until(lambda: H.running_status(mgmt("plugins/chat-archive/status")), 30, "running")
     client = os.environ["CA_CLIENT_KEY"]
     body = {"model": "ca-openai", "messages": [{"role": "user", "content": c.markers["request"]}]}
     code, _, _ = H.request(base, "/v1/chat/completions", body=body, headers={"Authorization": "Bearer " + client})
     assert code == 200, ("capture request", code)
 
-    def captured():
-        kinds = {env["kind"] for _, _, env in fake.envelopes()}
-        return kinds if {"exchange.begin", "exchange.response", "exchange.completion"} <= kinds else None
-    kinds = H.wait_until(captured, 30, "envelopes at the fake archive")
+    kinds = H.wait_until(lambda: captured(fake.envelopes()), 30, "acknowledged exchange at the fake archive")
     data = Path("/CLIProxyAPI/plugins/data/chat-archive")
     modes = [(p.name, p.stat().st_mode & 0o777, p.is_dir()) for p in [data, *data.rglob("*")]]
     bad = [(n, oct(m)) for n, m, d in modes if (d and m != 0o700) or (not d and m != 0o600)]
     assert not bad, ("default data path modes", bad)
     assert (data / "outbox.sqlite").exists(), "outbox not at the default data path"
-    print("PASS drive: store install, %d peers coexist, generated config enabled+store, unconfigured status, public shell CSP, "
-          "configured via PATCH, captured %s, default data path 0700/0600" % (len(peers), ",".join(sorted(kinds))), flush=True)
+    print("PASS drive: store install, %s, generated config enabled+store, unconfigured status, public shell CSP, "
+          "configured via PATCH, captured %s, default data path 0700/0600" % (peer_summary(peers), ",".join(sorted(kinds))), flush=True)
     upstream.shutdown()
     fake.close()
     store.shutdown()

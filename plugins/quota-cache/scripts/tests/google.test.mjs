@@ -17,6 +17,7 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {describe, test} from 'node:test'
 import vm from 'node:vm'
+import {FakeElement, FakeForm, FakeText, editorKey} from './editor-dom.mjs'
 
 const assets = new URL('../../internal/plugin/pageassets/', import.meta.url)
 const editorSource = readFileSync(new URL('editor.js', assets), 'utf8')
@@ -26,98 +27,7 @@ const golden = JSON.parse(readFileSync(new URL('../../internal/credits/testdata/
 const openaiGolden = JSON.parse(readFileSync(new URL('../../internal/credits/testdata/golden/degraded-states.openai-credits.json', import.meta.url), 'utf8'))
 
 // ---------------------------------------------------------------------------
-// A document for the editor, as in openai.test.mjs
-
-function compound(text) {
-  if (text === ':scope') return {scope: true}
-  const part = {tag: null, classes: [], attrs: [], id: null, enabled: false}
-  const pattern = /[a-z]+|\.[\w-]+|#[\w-]+|\[([\w-]+)="([^"]*)"\]|:not\(:disabled\)/giy
-  let match
-  while (pattern.lastIndex < text.length && (match = pattern.exec(text))) {
-    const token = match[0]
-    if (token[0] === '.') part.classes.push(token.slice(1))
-    else if (token[0] === '#') part.id = token.slice(1)
-    else if (token[0] === '[') part.attrs.push([match[1], match[2]])
-    else if (token[0] === ':') part.enabled = true
-    else part.tag = token.toUpperCase()
-  }
-  if (!match) throw new Error('unsupported selector ' + text)
-  return part
-}
-function steps(selector) {
-  const out = []
-  let combinator = ' '
-  for (const token of selector.trim().match(/(?:\[[^\]]*\]|[^\s[])+/g)) {
-    if (token === '>') { combinator = '>'; continue }
-    out.push({combinator, part: compound(token)})
-    combinator = ' '
-  }
-  return out
-}
-
-class FakeText {
-  constructor(text) { this.data = String(text); this.parentNode = null }
-  get textContent() { return this.data }
-  isEqualNode(other) { return other instanceof FakeText && other.data === this.data }
-  remove() { if (this.parentNode) this.parentNode.removeChild(this) }
-}
-class FakeElement {
-  constructor(tag) { this.tagName = tag.toUpperCase(); this.attrs = new Map(); this.childNodes = []; this.parentNode = null; this.listeners = {}; this.hidden = false; this.disabled = false }
-  setAttribute(name, value) { this.attrs.set(name, String(value)) }
-  getAttribute(name) { return this.attrs.has(name) ? this.attrs.get(name) : null }
-  hasAttribute(name) { return this.attrs.has(name) }
-  removeAttribute(name) { this.attrs.delete(name) }
-  get attributes() { return [...this.attrs].map(([name, value]) => ({name, value})) }
-  get id() { return this.getAttribute('id') || '' }
-  get parentElement() { return this.parentNode }
-  get className() { return this.getAttribute('class') || '' }
-  set className(value) { this.setAttribute('class', value) }
-  get classes() { return this.className.split(/\s+/).filter(Boolean) }
-  addEventListener(type, listener) { (this.listeners[type] ||= []).push(listener) }
-  click() { for (const listener of this.listeners.click || []) listener({currentTarget: this, preventDefault() {}}) }
-  adopt(node) { const child = typeof node === 'string' ? new FakeText(node) : node; if (child.parentNode) child.parentNode.removeChild(child); child.parentNode = this; return child }
-  append(...nodes) { for (const node of nodes) this.childNodes.push(this.adopt(node)) }
-  prepend(...nodes) { this.childNodes.unshift(...nodes.map(node => this.adopt(node))) }
-  after(...nodes) { const parent = this.parentNode; const at = parent.childNodes.indexOf(this) + 1; parent.childNodes.splice(at, 0, ...nodes.map(node => parent.adopt(node))) }
-  removeChild(node) { const at = this.childNodes.indexOf(node); if (at >= 0) this.childNodes.splice(at, 1); node.parentNode = null; return node }
-  replaceChild(next, old) { const child = this.adopt(next); this.childNodes[this.childNodes.indexOf(old)] = child; old.parentNode = null; return old }
-  replaceWith(node) { this.parentNode.replaceChild(node, this) }
-  replaceChildren(...nodes) { for (const child of [...this.childNodes]) this.removeChild(child); this.append(...nodes) }
-  remove() { if (this.parentNode) this.parentNode.removeChild(this) }
-  get lastChild() { return this.childNodes[this.childNodes.length - 1] || null }
-  get textContent() { return this.childNodes.map(child => child.textContent).join('') }
-  set textContent(text) { this.replaceChildren(String(text)) }
-  isEqualNode(other) {
-    if (!(other instanceof FakeElement) || other.tagName !== this.tagName || other.attrs.size !== this.attrs.size || other.childNodes.length !== this.childNodes.length) return false
-    for (const [name, value] of this.attrs) if (other.getAttribute(name) !== value) return false
-    return this.childNodes.every((child, i) => child.isEqualNode(other.childNodes[i]))
-  }
-  contains(node) { for (let at = node; at; at = at.parentNode) if (at === this) return true; return false }
-  get isConnected() { let at = this; while (at.parentNode) at = at.parentNode; return at.tagName === 'BODY' }
-  getClientRects() { return this.isConnected && !this.hidden ? [{}] : [] }
-  focus() { this.ownerDocument.activeElement = this }
-  scrollIntoView() {}
-  get descendants() { return this.childNodes.filter(child => child instanceof FakeElement).flatMap(child => [child, ...child.descendants]) }
-  matches(part, scope) {
-    if (part.scope) return this === scope
-    return (!part.tag || part.tag === this.tagName) && part.classes.every(name => this.classes.includes(name)) &&
-      part.attrs.every(([name, value]) => this.getAttribute(name) === value) && (!part.id || this.id === part.id) && (!part.enabled || !this.disabled)
-  }
-  querySelectorAll(selector) {
-    const chain = steps(selector)
-    const fits = (element, i) => {
-      if (!element.matches(chain[i].part, this)) return false
-      if (i === 0) return chain[0].part.scope || this.contains(element)
-      if (chain[i].combinator === '>') return !!element.parentNode && fits(element.parentNode, i - 1)
-      for (let at = element.parentNode; at; at = at.parentNode) if (fits(at, i - 1)) return true
-      return false
-    }
-    return this.descendants.filter(element => fits(element, chain.length - 1))
-  }
-  querySelector(selector) { return this.querySelectorAll(selector)[0] || null }
-  get shownText() { return this.hidden ? '' : this.childNodes.map(child => (child instanceof FakeText ? child.data : child.shownText)).join('') }
-}
-class FakeForm extends FakeElement {}
+// A document for the editor
 
 const SECTIONS = ['organizations', 'api-credits', 'renewals', 'openai-organizations', 'openai-api-credits', 'google-billing-accounts', 'google-cloud-credits']
 const ROOT = 'http://127.0.0.1:8317'
@@ -125,7 +35,7 @@ const ROOT = 'http://127.0.0.1:8317'
 // The page's sections as index.html has them, and the editor loaded against
 // a stub page: with no session unless signedIn, when every request is
 // recorded and answered from answers, in order, or never.
-function loadEditor({signedIn = false, answers = []} = {}) {
+function loadEditor({signedIn = false, answers = [], clock = Date} = {}) {
   const body = new FakeElement('body')
   const document = {
     body, activeElement: null, hidden: false, documentElement: {style: {setProperty() {}}},
@@ -158,7 +68,7 @@ function loadEditor({signedIn = false, answers = []} = {}) {
   const context = vm.createContext({
     window: {QuotaCachePage: page, addEventListener() {}}, document, location: {hash: ''}, CSS: {escape: text => text}, HTMLFormElement: FakeForm,
     fetch, setTimeout: () => 0, clearTimeout() {}, AbortSignal: {timeout: () => undefined},
-    TextEncoder, Intl, Date, BigInt, Math, JSON, Object, Array, Number, String, RegExp, Set, Map, Promise, console,
+    TextEncoder, Intl, Date: clock, BigInt, Math, JSON, Object, Array, Number, String, RegExp, Set, Map, Promise, console,
   })
   vm.runInContext(editorSource, context)
   assert.ok(hooks && hooks.logic, 'editor.js attaches itself')
@@ -170,9 +80,6 @@ const settled = () => new Promise(resolve => setImmediate(resolve))
 // ---------------------------------------------------------------------------
 // The statuses
 
-const editorKey = extra => ({available: true, reason: '', revision: '', max_api_credit_items: 16, max_renewal_items: 0, max_batch_bytes: 4096,
-  credentials: [], renewal_orphans: [], api_credit_orphans: [], held_api_credits: [],
-  organizations: {available: true, reason: '', revision: '', max_items: 16, max_ops: 16, items: []}, ...extra})
 // A status of a Quota Cache before the Google Cloud credit: no google_* key.
 const withoutGoogle = () => ({cache_path: '/data/snapshot.json', credit_state: null, editor: editorKey({max_renewal_items: 32}), openai_credits: null, openai_editor: editorKey()})
 // Placeholder keys, as CPA's auth index names them.
@@ -402,11 +309,16 @@ describe('the Google Cloud credit card’s batches and readings', () => {
     const stored = {remainingUsd: '70.00', atEpoch: now}
     const unused = {...settings, reading: stored, readingUnusedReason: 'credentialsChanged'}
     const account = {id: 'gcb-be8f20d6e234', label: 'Ultra 20x', settings: unused}
-    const plan = when => L.creditPlan([account], L.editCredit(L.emptyDraft(), account, account.label, 'reading', {kind: 'set', amount: '70.00', at: L.newReadingAt(stored, when)}),
+    const plan = when => L.creditPlan([account], L.editCredit(L.emptyDraft(), account, account.label, 'reading', {...L.readingEdit(stored, when), amount: '70.00'}),
       when, a => a.settings, {maxItems: 16, maxBytes: 4096}, GOOGLE.creditsKind, GOOGLE.words)
     assert.deepEqual(JSON.parse(JSON.stringify(plan(now + 25).batch.items[0].reading)), {remainingUsd: '70.00', at: '2026-12-18T12:00:25Z'})
     assert.equal(plan(now + 65).batch.items[0].reading.at, '2026-12-18T12:01:00Z')
-    assert.equal(L.newReadingAt(null, now + 25), L.localInputValue(now))
+    assert.equal(L.readingEdit(null, now + 25).at, L.localInputValue(now))
+    const saved = {remainingUsd: '70.00', atEpoch: now + 25}
+    const change = L.readingEdit(saved, now + 90, true)
+    const reopened = L.readingField({...settings, reading: saved}, change, {now: now + 90, words: GOOGLE.words})
+    assert.equal(reopened.changed, false)
+    assert.equal(reopened.desired.at, '2026-12-18T12:00:25Z')
   })
 
   test('its own kind, and a reading from before the latest grant is not refused: grants stack', () => {
@@ -626,6 +538,50 @@ describe('which Google cards a status shows', () => {
     assert.ok(row.querySelector('[aria-label="Enter AI Studio reading for Old reading"]'))
   })
 
+  test('an incomplete baseline keeps the saved reading visible and offers a fresh one', () => {
+    const {hooks, byId} = loadEditor()
+    const status = published()
+    status.google_credits.api_credits.accounts[4].settings.readingUnusedReason = 'baselineIncomplete'
+    hooks.render(status)
+    const row = byId('google-cloud-credits').querySelectorAll('tr').find(tr => tr.textContent.startsWith('Old reading'))
+    assert.match(row.textContent, /incomplete usage baseline; not used/)
+    assert.ok(row.querySelector('[aria-label="Enter AI Studio reading for Old reading"]'))
+  })
+
+  test('the reading shortcut opens one form and focuses only the requested row', () => {
+    const {hooks, byId, document, fetches} = loadEditor({signedIn: true})
+    const status = published()
+    hooks.render(status)
+    const card = byId('google-cloud-credits')
+    const shortcut = card.querySelector('[aria-label="Enter AI Studio reading for Old reading"]')
+    const create = document.createElement
+    const focus = []
+    let forms = 0
+    document.createElement = tag => {
+      const element = create(tag)
+      if (tag === 'form') forms++
+      const original = element.focus.bind(element)
+      element.focus = () => { focus.push(element.id); original() }
+      return element
+    }
+    shortcut.click()
+    assert.deepEqual(focus, ['qc-gcb-credit-4-amount'])
+    assert.equal(forms, 1)
+    assert.equal(document.activeElement, byId('qc-gcb-credit-4-amount'))
+    assert.ok(byId('qc-gcb-credit-4-at').value)
+    shortcut.click()
+    assert.equal(forms, 1, 'a second press must not replace an open draft')
+    byId('qc-gcb-credits-cancel').click()
+    const next = structuredClone(status)
+    next.google_credits.api_credits.accounts.splice(4, 1)
+    hooks.render(next)
+    shortcut.click()
+    assert.equal(hooks.editing(), false, 'a removed account must not open the editor')
+    byId('qc-gcb-credits-edit').click()
+    assert.equal(document.activeElement, byId('qc-gcb-credit-0-monthly'))
+    assert.equal(fetches.length, 0)
+  })
+
   test('editing the Google Cloud credits: what to enter under an empty field, and the grant date', () => {
     const {hooks, byId, fetches} = loadEditor()
     hooks.render(published())
@@ -810,4 +766,109 @@ describe('OpenAI’s cost report on the OpenAI API credits card', () => {
     const plain = byId('openai-api-credits').querySelector('.card-foot').textContent
     assert.ok(plain.includes(' Spend is metered from openai-compatibility traffic') && !plain.includes('cost report'), plain)
   })
+})
+
+function typeInto(input, value) {
+  input.value = value
+  input.listeners.input[0]({target: input})
+}
+
+test('Change preserves the original instant and requires a choice for a typed repeated hour', () => {
+  const previous = process.env.TZ
+  try {
+    process.env.TZ = 'America/New_York'
+    const clock = class extends Date { static now() { return Date.parse('2026-11-01T06:33:00Z') } }
+    const {hooks, byId, fetches} = loadEditor({signedIn: true, clock})
+    const status = published()
+    const stored = status.google_credits.api_credits.accounts[0].settings.reading
+    stored.atEpoch = Date.parse('2026-10-28T08:00:25Z') / 1000
+    hooks.render(status)
+    const card = byId('google-cloud-credits')
+    byId('qc-gcb-credits-edit').click()
+    byId('qc-gcb-credit-0-reading-change').click()
+    const input = byId('qc-gcb-credit-0-at')
+    assert.equal(input.value, '2026-10-28T04:00:25')
+    assert.equal(input.getAttribute('aria-invalid'), 'false')
+    assert.equal(card.querySelector('button.save').disabled, true)
+    assert.match(card.textContent, /no changes/)
+    typeInto(input, '2026-11-01T01:30')
+    const choices = byId('qc-gcb-credit-0-reading-caps').querySelectorAll('button')
+    assert.deepEqual(choices.map(b => b.textContent), ['05:30 UTC', '06:30 UTC'])
+    assert.equal(card.querySelector('button.save').disabled, true)
+    choices[1].click()
+    assert.equal(card.querySelector('button.save').disabled, false)
+    card.querySelector('form').listeners.submit[0]({preventDefault() {}})
+    assert.equal(fetches[0].body.items[0].reading.at, '2026-11-01T06:30:00Z')
+  } finally {
+    if (previous === undefined) delete process.env.TZ
+    else process.env.TZ = previous
+  }
+})
+
+for (const [boundary, at, renews, message] of [
+  ['2026-12-20T12:00:00Z', '2026-12-18T12:00:00Z', '2026-12-15', /last 48 hours/],
+  ['2026-12-20T00:00:00Z', '2026-12-19T12:00:00Z', '2026-12-20', /refilled on/],
+]) {
+  test('submit repaints an invalid reading after ' + boundary, () => {
+    let now = Date.parse(boundary) - 2000
+    const clock = class extends Date { static now() { return now } }
+    const {hooks, byId, fetches} = loadEditor({signedIn: true, clock})
+    const state = structuredClone(openaiGolden)
+    Object.assign(state.api_credits.accounts[0].settings, {reading: null, renews})
+    hooks.render({...withoutGoogle(), openai_credits: state})
+    const card = byId('openai-api-credits')
+    byId('qc-oai-credits-edit').click()
+    byId('qc-oai-credit-0-reading-add').click()
+    typeInto(byId('qc-oai-credit-0-amount'), '12.75')
+    const time = byId('qc-oai-credit-0-at')
+    typeInto(time, L.localInputValue(Date.parse(at) / 1000))
+    assert.equal(card.querySelector('button.save').disabled, false)
+    assert.equal(time.getAttribute('aria-invalid'), 'false')
+    now += 4000
+    card.querySelector('form').listeners.submit[0]({preventDefault() {}})
+    assert.equal(fetches.length, 0)
+    assert.equal(card.querySelector('button.save').disabled, true)
+    assert.equal(time.getAttribute('aria-invalid'), 'true')
+    assert.match(byId('qc-oai-credit-0-reading-caps').textContent, message)
+    assert.match(card.querySelector('.count').textContent, /1 to fix/)
+  })
+}
+
+test('an open removal prompt cannot change a pending organization save', async () => {
+  const {hooks, byId, fetches} = loadEditor({signedIn: true, answers: [{status: 400, body: {error: 'invalid_label', op: 0, field: 'label'}}]})
+  hooks.render(published())
+  const card = byId('google-billing-accounts')
+  byId('qc-gcb-orgs-edit').click()
+  typeInto(byId('qc-gcb-org-0-label'), 'changed')
+  byId('qc-gcb-org-0-remove').click()
+  card.querySelector('form').listeners.submit[0]({preventDefault() {}})
+  assert.deepEqual(fetches[0].body.ops, [{op: 'rename', id: 'gcb-be8f20d6e234', label: 'changed'}])
+  assert.equal(byId('qc-gcb-org-keep').disabled, true)
+  assert.equal(byId('qc-gcb-org-remove').disabled, true)
+  byId('qc-gcb-org-remove').click()
+  assert.equal(byId('qc-gcb-org-0-undo'), null)
+  await settled()
+  assert.equal(byId('qc-gcb-org-remove').disabled, false)
+  byId('qc-gcb-org-remove').click()
+  byId('qc-gcb-org-0-undo').click()
+  assert.equal(byId('qc-gcb-org-0-label').value, 'changed')
+  assert.equal(fetches.length, 1)
+})
+
+test('a key assignment change keeps the credit draft until an explicit retry', async () => {
+  const {hooks, byId, fetches} = loadEditor({signedIn: true, answers: [{status: 503, body: {error: 'organizations_unavailable'}}]})
+  hooks.render(published())
+  const card = byId('google-cloud-credits')
+  const save = () => card.querySelector('form').listeners.submit[0]({preventDefault() {}})
+  card.querySelector('[aria-label="Enter AI Studio reading for Old reading"]').click()
+  typeInto(byId('qc-gcb-credit-4-amount'), '74.25')
+  save()
+  await settled()
+  assert.equal(fetches.length, 1)
+  assert.match(card.querySelector('.edit-foot .notice').textContent, /billing accounts.*Nothing was saved.*Check the assigned keys/)
+  assert.equal(byId('qc-gcb-credit-4-amount').value, '74.25')
+  assert.equal(card.querySelector('button.save').textContent, 'Try again')
+  save()
+  assert.equal(fetches.length, 2)
+  assert.deepEqual(fetches[1].body, fetches[0].body)
 })

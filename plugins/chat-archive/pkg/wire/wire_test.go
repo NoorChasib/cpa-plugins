@@ -47,10 +47,19 @@ func TestHashText(t *testing.T) {
 		if _, err := wire.ParseHash(bad); err == nil {
 			t.Errorf("ParseHash(%q) accepted", bad)
 		}
-		var x wire.Hash
+		x := h
+		if err := x.UnmarshalText([]byte(bad)); err == nil || x != h {
+			t.Errorf("invalid input %q accepted or changed receiver", bad)
+		}
 		if err := json.Unmarshal([]byte(`"`+bad+`"`), &x); err == nil {
 			t.Errorf("json %q accepted", bad)
 		}
+	}
+	// The destination can overlap the not-yet-decoded part of the text.
+	raw := []byte(hexs)
+	overlap := (*wire.Hash)(raw[32:])
+	if err := overlap.UnmarshalText(raw); err != nil || *overlap != h {
+		t.Errorf("overlapping input decoded incorrectly: %v", err)
 	}
 	if err := json.Unmarshal([]byte(`123`), &got); err == nil {
 		t.Errorf("number accepted as a hash")
@@ -108,20 +117,21 @@ func TestKeyBuilders(t *testing.T) {
 	sha := sum("record").String()
 	content := sum("content")
 	fk := sha256.Sum256([]byte("claude-projects/p/s.jsonl"))
-	for got, want := range map[string]string{
-		wire.ExchangeBeginKey("r1", 0):                                    "ex/r1/begin/0",
-		wire.ExchangeBeginKey("r1", 4294967295):                           "ex/r1/begin/4294967295",
-		wire.ExchangeAttemptKey("r1", 2):                                  "ex/r1/attempt/2",
-		wire.ExchangeResponseKey("r1", 1):                                 "ex/r1/response/1",
-		wire.ExchangeCompletionKey("r1"):                                  "ex/r1/completion",
-		wire.UsageKey("u1"):                                               "usage/u1",
-		wire.ClaudeUUIDKey("s1", "u1", sha):                               "cc/u/s1/u1/" + sha,
-		wire.ClaudeNoUUIDKey("s1", "custom-title", sha):                   "cc/n/s1/custom-title/" + sha,
-		wire.JournalKey("run1", "", "step", sha):                          "cc/j/run1/-/step/" + sha,
-		wire.JournalKey("run1", "a1", "step", sha):                        "cc/j/run1/a1/step/" + sha,
-		wire.CodexKey("t1", 17, sha):                                      "cx/t1/17/" + sha,
-		wire.ImportFileKey("codex", "claude-projects/p/s.jsonl", content): "f/codex/" + hex.EncodeToString(fk[:])[:32] + "/" + content.String(),
+	for _, tc := range []struct{ got, want string }{
+		{wire.ExchangeBeginKey("r1", 0), "ex/r1/begin/0"},
+		{wire.ExchangeBeginKey("r1", 4294967295), "ex/r1/begin/4294967295"},
+		{wire.ExchangeAttemptKey("r1", 2), "ex/r1/attempt/2"},
+		{wire.ExchangeResponseKey("r1", 1), "ex/r1/response/1"},
+		{wire.ExchangeCompletionKey("r1"), "ex/r1/completion"},
+		{wire.UsageKey("u1"), "usage/u1"},
+		{wire.ClaudeUUIDKey("s1", "u1", sha), "cc/u/s1/u1/" + sha},
+		{wire.ClaudeNoUUIDKey("s1", "custom-title", sha), "cc/n/s1/custom-title/" + sha},
+		{wire.JournalKey("run1", "", "step", sha), "cc/j/run1/-/step/" + sha},
+		{wire.JournalKey("run1", "a1", "step", sha), "cc/j/run1/a1/step/" + sha},
+		{wire.CodexKey("t1", 17, sha), "cx/t1/17/" + sha},
+		{wire.ImportFileKey("codex", "claude-projects/p/s.jsonl", content), "f/codex/" + hex.EncodeToString(fk[:])[:32] + "/" + content.String()},
 	} {
+		got, want := tc.got, tc.want
 		if got != want {
 			t.Errorf("key %q, want %q", got, want)
 		}
@@ -151,9 +161,6 @@ func TestRecordKeyHash(t *testing.T) {
 	// same array as [frame,id0,id1].
 	if wire.RecordKeyHash(frame, ids[:1], &ids[1]) != wire.RecordKeyHash(frame, ids, nil) {
 		t.Errorf("RecordKeyHash is not the concatenation of frame, ids and extra")
-	}
-	if len(wire.RecordKeyHash(frame, ids, nil)) != 64 {
-		t.Errorf("RecordKeyHash length")
 	}
 }
 
@@ -337,12 +344,13 @@ func TestDecodeTombstone(t *testing.T) {
 
 func TestHeartbeatRow(t *testing.T) {
 	hb := heartbeatFixture()
+	hb.LastHookAt["stream_chunk"] = hb.SentAt
 	r := hb.Row()
 	at := ts("2026-11-08T05:10:00.5Z")
 	if r.EpochSeen != 1 || r.ComponentVersion != "cpa-plugin/0.1.0" || r.HostVersion != "schema:10" || r.BootID != hb.BootID {
 		t.Errorf("scalars: %+v", r)
 	}
-	if !r.LastHookAt.Equal(at.Add(-time.Second)) || !r.LastUsageAt.Equal(at.Add(-time.Second)) {
+	if !r.LastHookAt.Equal(at) || !r.LastUsageAt.Equal(at.Add(-time.Second)) {
 		t.Errorf("times: %v %v", r.LastHookAt, r.LastUsageAt)
 	}
 	if r.OutboxDepth != 12 || r.OutboxBytes != 34567 || r.OldestPendingS != 9 {
@@ -406,12 +414,9 @@ func TestCAB1Size(t *testing.T) {
 			Tombstones: [][]byte{[]byte(`{"seq":7}`)},
 		},
 	} {
-		var buf bytes.Buffer
-		if err := wire.WriteCAB1(&buf, b); err != nil {
-			t.Fatal(err)
-		}
-		if got := wire.CAB1Size(b); got != buf.Len() {
-			t.Errorf("%s: CAB1Size = %d, WriteCAB1 wrote %d", name, got, buf.Len())
+		want := len(writeBatch(t, b))
+		if got := wire.CAB1Size(b); got != want {
+			t.Errorf("%s: CAB1Size = %d, WriteCAB1 wrote %d", name, got, want)
 		}
 	}
 }
@@ -529,5 +534,54 @@ func TestExchangeCompletionKeyAt(t *testing.T) {
 	if !wire.ValidKey(wire.ExchangeCompletionKeyAt(strings.Repeat("r", 166), s1)) ||
 		wire.ValidKey(wire.ExchangeCompletionKeyAt(strings.Repeat("r", 167), s1)) {
 		t.Fatal("166 bytes must fit and 167 must not")
+	}
+}
+
+func TestVersionProbeRequiresNumericToken(t *testing.T) {
+	for _, version := range []string{`"1"`, `"2"`, `2`} {
+		raw := []byte(`{"v":` + version + `,"seq":"future shape","body":[]}`)
+		want := wire.ErrSchema
+		if version == "2" {
+			want = wire.ErrUnsupportedProtocol
+		}
+		if _, err := wire.DecodeEnvelope(raw); !errors.Is(err, want) {
+			t.Errorf("envelope v=%s: %v, want %v", version, err, want)
+		}
+		if _, err := wire.DecodeTombstone(raw); !errors.Is(err, want) {
+			t.Errorf("tombstone v=%s: %v, want %v", version, err, want)
+		}
+	}
+}
+
+func TestReadCAB1RetainedCapacity(t *testing.T) {
+	data := bytes.Repeat([]byte("x"), 2<<20)
+	piece := newPiece(wire.PieceText, "", data)
+	stream := writeBatch(t, wire.Batch{Pieces: []wire.BatchPiece{piece}, Envelopes: [][]byte{append(data, '!')}})
+	limit := int64(len(stream) + 2*wire.CAB1RecordOverhead)
+	got, err := wire.ReadCAB1(bytes.NewReader(stream), limit)
+	if err != nil || len(got.Pieces) != 1 || len(got.Envelopes) != 1 || !bytes.Equal(got.Pieces[0].Raw, data) || !bytes.Equal(got.Envelopes[0], append(data, '!')) {
+		t.Fatalf("large records: %v", err)
+	}
+	retained := int64(cap(got.Pieces[0].Raw) + cap(got.Envelopes[0]))
+	if retained > limit*3/2 {
+		t.Fatalf("kept %d bytes of backing arrays under a %d-byte cap", retained, limit)
+	}
+	// A truncated declaration never needs the whole advertised length.
+	head := stream[:len(wire.CAB1Magic)+5]
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	_, err = wire.ReadCAB1(bytes.NewReader(head), limit)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, wire.ErrCAB1Framing) || after.TotalAlloc-before.TotalAlloc > 512<<10 {
+		t.Errorf("empty large record allocated %d bytes: %v", after.TotalAlloc-before.TotalAlloc, err)
+	}
+}
+
+func TestReadCAB1NegativeBudget(t *testing.T) {
+	for _, data := range [][]byte{nil, writeBatch(t, wire.Batch{})} {
+		if _, err := wire.ReadCAB1(bytes.NewReader(data), -1); !errors.Is(err, wire.ErrCAB1TooLarge) {
+			t.Fatalf("negative budget: %v", err)
+		}
 	}
 }

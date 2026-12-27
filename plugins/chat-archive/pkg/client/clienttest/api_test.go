@@ -39,7 +39,9 @@ var (
 	// Additions.
 	_ func(*clienttest.Server, ...wire.Hash)  = (*clienttest.Server).MarkStaged
 	_ func(*clienttest.Server, string) func() = (*clienttest.Server).Hold
+	_ func(*clienttest.Server, string) bool   = (*clienttest.Server).Holding
 	_ func(*clienttest.Server, wire.Limits)   = (*clienttest.Server).SetLimits
 	_ func(*clienttest.Server, bool)          = (*clienttest.Server).SetPriorKeys
 	_ func(*clienttest.Server) []string       = (*clienttest.Server).Keys
+	_ func(*clienttest.Server) int64          = (*clienttest.Server).RetainedBytes
 )

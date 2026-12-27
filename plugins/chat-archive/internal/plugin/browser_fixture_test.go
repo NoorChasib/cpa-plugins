@@ -53,16 +53,24 @@ func TestSidebarBrowser(t *testing.T) {
 		case statusPath:
 			mu.Lock()
 			statusCalls++
-			current := scenario
+			current, count := scenario, statusCalls
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
+			if current == "forbidden" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			if current == "rejected" || r.Header.Get("Authorization") != "Bearer fixture-management-key" {
 				w.WriteHeader(http.StatusUnauthorized)
 				_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
 				return
 			}
+			if current == "refresh-fails" && count > 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"api_schema": 1, "plugin": ID, "version": Version, "state": "running", "host_schema": 10,
+				"api_schema": 1, "plugin": ID, "version": Version, "state": "degraded", "host_schema": 10,
 				"outbox":   map[string]any{"pending": 12, "oldest_pending_age_s": 75, "pending_bytes": 4096, "pressure": 0},
 				"uploader": map[string]any{"consecutive_failures": 0, "epoch_seen": 1},
 				"calls":    map[string]any{"before_auth": 31, "stream_chunk": 400},

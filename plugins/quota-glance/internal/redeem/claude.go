@@ -98,18 +98,14 @@ func (r *Redeemer) claudeClaim(ctx context.Context, authIndex, token, org, kind 
 		if err != nil {
 			return Result{}, err
 		}
-		now := r.clock()
+		now := r.now()
 		grant, blocked := chooseGrant(status, kind, now)
 		held := status.held(kind, now)
 		if blocked != "" {
 			return Result{Outcome: blocked, RemainingCount: held}, nil
 		}
-		id, err := requestID()
-		if err != nil {
-			return Result{}, ErrUnavailable
-		}
 		claim = pendingClaim{
-			provider: providerClaude, creditID: grant.id, requestID: id, account: org,
+			provider: providerClaude, creditID: grant.id, requestID: requestID(), account: org,
 			createdAt: now, kind: kind, others: held - grant.left, grantLeft: grant.left,
 		}
 		if kind == qc.ResetKindFable {
@@ -123,13 +119,10 @@ func (r *Redeemer) claudeClaim(ctx context.Context, authIndex, token, org, kind 
 		}
 		return Result{}, ErrUnavailable
 	}
-	send := func(ctx context.Context) (protocol.HostHTTPResponse, error) {
-		return r.host.HTTPDo(ctx, request)
-	}
-	return r.spend(ctx, authIndex, claim, isRetry, send, func(response protocol.HostHTTPResponse) answer {
+	return r.spend(ctx, authIndex, claim, isRetry, request, func(response protocol.HostHTTPResponse) answer {
 		got := claudeAnswer(response, claim, isRetry)
 		if kind == qc.ResetKindFable && got.confirmed && got.result.Outcome == OutcomeReset {
-			got.result.FableConfirmedAt = r.clock()
+			got.result.FableConfirmedAt = r.now()
 			got.result.FableBefore = claim.fableBefore
 		}
 		return got
@@ -209,10 +202,7 @@ func (c pendingClaim) leftAfterSpend(root map[string]any) int {
 	if left, ok := countOf(root["resets_left"]); ok {
 		return c.others + left
 	}
-	if c.grantLeft > 0 {
-		return c.others + c.grantLeft - 1
-	}
-	return c.others
+	return c.others + c.grantLeft - 1
 }
 
 // clearedCount counts the distinct windows the claim says it cleared.
@@ -421,7 +411,7 @@ func parseClaudeStatus(value any) (claudeStatus, bool) {
 		return claudeStatus{}, false
 	}
 	status := claudeStatus{eligible: eligible, grants: []claudeGrant{}}
-	if reason, present := block["ineligible_reason"]; present && reason != nil {
+	if reason := block["ineligible_reason"]; reason != nil {
 		if _, ok := reason.(string); !ok {
 			return claudeStatus{}, false
 		}
@@ -473,7 +463,7 @@ func parseClaudeGrant(value any) (claudeGrant, bool) {
 	}
 	// resets_total is optional in Claude Code's schema. Present, it must be a
 	// count, and one that the grant has not overspent.
-	if raw, present := item["resets_total"]; present && raw != nil {
+	if raw := item["resets_total"]; raw != nil {
 		if total, ok := countOf(raw); !ok || left > total {
 			return claudeGrant{}, false
 		}
@@ -542,13 +532,11 @@ func optionalTime(value any) (time.Time, bool) {
 // tests the CPA console applies before it offers the button.
 func (g claudeGrant) spendable(status claudeStatus, now time.Time) bool {
 	switch {
-	case g.paused, !g.usableNow, g.left <= 0:
+	case g.paused, !g.usableNow, !g.live(now):
 		return false
 	case g.requiresLimit && !status.atLimit:
 		return false
 	case !g.startsAt.IsZero() && g.startsAt.After(now):
-		return false
-	case !g.endsAt.IsZero() && !g.endsAt.After(now):
 		return false
 	}
 	return true
@@ -585,48 +573,48 @@ func chooseGrant(status claudeStatus, kind string, now time.Time) (claudeGrant, 
 	if !status.cooldownUntil.IsZero() && status.cooldownUntil.After(now) {
 		return claudeGrant{}, OutcomeCooldown
 	}
-	var spendable, held []claudeGrant
-	for _, grant := range status.grants {
+	// Track the best usable grant separately from the one that explains a
+	// refusal. The provider's recommendation wins within either group.
+	prefer := func(candidate, current *claudeGrant) bool {
+		if current == nil || candidate.id == status.nextGrantID {
+			return true
+		}
+		if current.id == status.nextGrantID {
+			return false
+		}
+		if candidate.endsAt.IsZero() != current.endsAt.IsZero() {
+			return !candidate.endsAt.IsZero()
+		}
+		if !candidate.endsAt.Equal(current.endsAt) {
+			return candidate.endsAt.Before(current.endsAt)
+		}
+		return candidate.id < current.id
+	}
+	var spendable, blocked *claudeGrant
+	for i := range status.grants {
+		grant := &status.grants[i]
 		if grant.kind != kind || grant.kind == qc.ResetKindUnknown {
 			continue
 		}
-		if grant.live(now) {
-			held = append(held, grant)
-		}
 		if grant.spendable(status, now) {
 			if grant.id == status.nextGrantID {
-				return grant, ""
+				return *grant, ""
 			}
-			spendable = append(spendable, grant)
-		}
-	}
-	soonestEnd := func(a, b claudeGrant) bool {
-		if a.endsAt.IsZero() != b.endsAt.IsZero() {
-			return !a.endsAt.IsZero()
-		}
-		if !a.endsAt.Equal(b.endsAt) {
-			return a.endsAt.Before(b.endsAt)
-		}
-		return a.id < b.id
-	}
-	if len(spendable) > 0 {
-		sortStable(spendable, soonestEnd)
-		return spendable[0], ""
-	}
-	if len(held) == 0 {
-		return claudeGrant{}, OutcomeNoCredit
-	}
-	sortStable(held, soonestEnd)
-	preferred := held[0]
-	for _, grant := range held {
-		if grant.id == status.nextGrantID {
-			preferred = grant
+			if prefer(grant, spendable) {
+				spendable = grant
+			}
+		} else if grant.live(now) && prefer(grant, blocked) {
+			blocked = grant
 		}
 	}
 	switch {
-	case preferred.paused:
+	case spendable != nil:
+		return *spendable, ""
+	case blocked == nil:
+		return claudeGrant{}, OutcomeNoCredit
+	case blocked.paused:
 		return claudeGrant{}, OutcomePaused
-	case preferred.requiresLimit && !status.atLimit:
+	case blocked.requiresLimit && !status.atLimit:
 		return claudeGrant{}, OutcomeNotLimited
 	}
 	return claudeGrant{}, OutcomeNoCredit

@@ -115,7 +115,7 @@ func decodeBody(ctx context.Context, body []byte, ce string, maxOut int64) (out 
 		default:
 			return nil, nil, false, nil
 		}
-		if cerr := ctx.Err(); err != nil && cerr != nil {
+		if cerr := ctx.Err(); cerr != nil {
 			return nil, nil, false, cerr
 		}
 		if errors.Is(err, ErrBodyBudget) {
@@ -139,7 +139,7 @@ func isZstd(b []byte) bool {
 // plain already. A compressed stream that merely starts with '{' or '[' is not valid JSON, so it is
 // decoded.
 func isPlainJSON(b []byte) bool {
-	return len(bytes.TrimSpace(b)) > 0 && json.Valid(b)
+	return json.Valid(b)
 }
 
 func unzstd(ctx context.Context, b []byte, maxOut int64) ([]byte, error) {
@@ -198,8 +198,11 @@ func inflate(ctx context.Context, b []byte, maxOut int64) ([]byte, error) {
 		rd := bytes.NewReader(b)
 		if zr, err := zlib.NewReader(rd); err == nil {
 			out, err := readCapped(ctx, zr, maxOut, 64<<10)
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
 			switch {
-			case errors.Is(err, ErrBodyBudget) || ctx.Err() != nil:
+			case errors.Is(err, ErrBodyBudget):
 				return nil, err
 			case err == nil && rd.Len() == 0:
 				return out, nil
@@ -217,39 +220,35 @@ func inflate(ctx context.Context, b []byte, maxOut int64) ([]byte, error) {
 	return out, nil
 }
 
-// gunzip decodes a gzip body of at most maxOut decoded bytes. A stream that does not decode is
-// ErrUndecodableBody (its bytes are never stored, so no compressed plaintext reaches a blob); more than
-// maxOut decoded bytes is ErrBodyBudget, found after reading at most maxOut+1 bytes; ctx's error is
-// returned as is.
+// gunzip reads one bounded gzip layer. decodeBody preserves cancellation
+// and budget errors and lets the caller handle mislabeled plain JSON.
 func gunzip(ctx context.Context, b []byte, maxOut int64) ([]byte, error) {
 	zr, err := gzip.NewReader(bytes.NewReader(b))
 	if err != nil {
-		return nil, fmt.Errorf("%w: gzip: %v", ErrUndecodableBody, err)
+		return nil, err
 	}
 	hint := int64(64 << 10)
-	if len(b) >= 4 {
-		if isize := int64(binary.LittleEndian.Uint32(b[len(b)-4:])); isize <= maxOut {
-			hint = isize
-		}
+	// A valid header consumed at least ten bytes. ISIZE is only a hint.
+	if isize := int64(binary.LittleEndian.Uint32(b[len(b)-4:])); isize <= maxOut {
+		hint = isize
 	}
-	out, err := readCapped(ctx, zr, maxOut, hint)
-	if err != nil && !errors.Is(err, ErrBodyBudget) && ctx.Err() == nil {
-		return nil, fmt.Errorf("%w: gzip: %v", ErrUndecodableBody, err)
-	}
-	return out, err
+	return readCapped(ctx, zr, maxOut, hint)
 }
 
 // readCapped reads r to its end into a buffer that starts at hint bytes and grows, and returns
 // ErrBodyBudget once more than maxOut bytes were read. It asks r for at most decodeChunk bytes a read
 // and returns ctx.Err() as soon as ctx ends, checked before every read.
 func readCapped(ctx context.Context, r io.Reader, maxOut, hint int64) ([]byte, error) {
-	buf := make([]byte, 0, min(hint, maxOut)+1)
+	// Read one byte past the limit to distinguish an exact fit from
+	// overflow, saturating when the caller already allows MaxInt64.
+	bound := min(maxOut, int64(math.MaxInt64-1)) + 1
+	buf := make([]byte, 0, min(hint, bound-1)+1)
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if len(buf) == cap(buf) {
-			next := min(max(2*int64(cap(buf)), 64<<10), maxOut+1)
+			next := min(max(2*int64(cap(buf)), 64<<10), bound)
 			if next <= int64(cap(buf)) {
 				return nil, ErrBodyBudget
 			}

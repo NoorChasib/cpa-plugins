@@ -75,7 +75,7 @@ func (w *writeStats) snapshot(now time.Time) WriterStats {
 	if len(durs) > 0 {
 		slices.Sort(durs)
 		s.CommitP50 = time.Duration(durs[len(durs)/2])
-		s.CommitP99 = time.Duration(durs[min(len(durs)-1, len(durs)*99/100)])
+		s.CommitP99 = time.Duration(durs[len(durs)*99/100])
 	}
 	return s
 }
@@ -135,7 +135,6 @@ func (rt *Runtime) notePopped(g *writeGroup, now time.Time) {
 // reaches the head age's peaks.
 func (rt *Runtime) flushGroup(g *writeGroup) {
 	at := g.reqs[0].at
-	rt.inflightAt.Store(at)
 	defer func() {
 		rt.headAge.Observe(max(time.Now().UnixNano()-at, 0))
 		rt.inflightAt.Store(0)

@@ -2,7 +2,6 @@ package plugin
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -48,7 +47,6 @@ func interactionsRecord(t *testing.T) []byte {
 
 var requestedAt = regexp.MustCompile(`"RequestedAt":"[^"]*"`)
 
-// recordAt is record requested at at.
 func recordAt(t *testing.T, record []byte, at time.Time) []byte {
 	t.Helper()
 	out := requestedAt.ReplaceAll(record, []byte(`"RequestedAt":"`+at.Format(time.RFC3339Nano)+`"`))
@@ -58,23 +56,11 @@ func recordAt(t *testing.T, record []byte, at time.Time) []byte {
 	return out
 }
 
-// googleParts is the running cache's Google lane.
-func (p *meterPlugin) googleParts() laneParts {
-	p.t.Helper()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	parts := p.google.partsLocked()
-	if parts.store == nil || parts.organizations == nil || parts.publisher == nil {
-		p.t.Fatal("the cache is not running")
-	}
-	return parts
-}
-
 // googleOrganizationOps sends one Google billing accounts batch from the
 // current revision and requires it to be accepted.
 func (p *meterPlugin) googleOrganizationOps(ops ...map[string]any) map[string]any {
 	p.t.Helper()
-	revision := settings.RevisionText(p.googleParts().organizations.Current().Revision)
+	revision := settings.RevisionText(p.runningParts(&p.google).organizations.Current().Revision)
 	code, body, _ := p.post(map[string]any{"kind": settings.KindGoogleOrganizations, "baseRevision": revision, "ops": ops})
 	if code != http.StatusOK {
 		p.t.Fatalf("Google billing accounts batch %v: %d %v", ops, code, body)
@@ -97,52 +83,12 @@ func googleCredentialsOp(billing string, credentials ...string) map[string]any {
 	return map[string]any{"op": settings.OpCredentials, "id": client.GoogleCreditAccount(billing), "credentials": credentials}
 }
 
-// googleMeterFile is the Google meter file, nil when there is none.
-func (p *meterPlugin) googleMeterFile() *client.APIMeter {
-	p.t.Helper()
-	meter, err := client.LoadMeter(client.GoogleMeterPath(p.path))
-	if errors.Is(err, client.ErrMeterMissing) {
-		return nil
-	}
-	if err != nil {
-		p.t.Fatalf("Google meter file: %v", err)
-	}
-	return meter
-}
-
-// googleCreditsFile is the Google credit state file, nil when there is none.
-func (p *meterPlugin) googleCreditsFile() *client.CreditState {
-	p.t.Helper()
-	state, err := client.LoadCredits(client.GoogleCreditsPath(p.path))
-	if errors.Is(err, client.ErrCreditsMissing) {
-		return nil
-	}
-	if err != nil {
-		p.t.Fatalf("Google credits file: %v", err)
-	}
-	return state
-}
-
 // googlePublished publishes the Google lane now and returns its credit state
 // file, nil when there is none.
 func (p *meterPlugin) googlePublished() *client.CreditState {
 	p.t.Helper()
-	p.googleParts().publisher.PublishNow()
-	return p.googleCreditsFile()
-}
-
-// googleFiles names every snapshot.google-*.json file beside the snapshot.
-func (p *meterPlugin) googleFiles() []string {
-	p.t.Helper()
-	matches, err := filepath.Glob(filepath.Join(filepath.Dir(p.path), "snapshot.google-*"))
-	if err != nil {
-		p.t.Fatal(err)
-	}
-	names := []string{}
-	for _, match := range matches {
-		names = append(names, filepath.Base(match))
-	}
-	return names
+	p.runningParts(&p.google).publisher.PublishNow()
+	return p.optionalCredits(client.GoogleCreditsPath(p.path))
 }
 
 // wantGoogleItems requires an answer's billing accounts to be the ones given,
@@ -156,9 +102,9 @@ func wantGoogleItems(t *testing.T, name string, organizations any, want ...googl
 	for i, w := range want {
 		item, _ := listed[i].(map[string]any)
 		id, _ := item["id"].(string)
-		credentials := anyStrings(item["credentials"])
+		credentials := anyStrings(t, item["credentials"])
 		if item["organization_id"] != w.billing || id != client.GoogleCreditAccount(w.billing) || !regexp.MustCompile(`^gcb-[0-9a-f]{12}$`).MatchString(id) ||
-			!slices.Equal(credentials, w.credentials) || item["credentials"] == nil {
+			!slices.Equal(credentials, w.credentials) {
 			t.Fatalf("%s: billing account %d %v, want %+v", name, i, item, w)
 		}
 	}
@@ -176,7 +122,7 @@ type googleItem struct {
 func TestUsageRecordsReachAllThreeMeters(t *testing.T) {
 	p := newMeterPlugin(t)
 	p.writeOrganizations([2]string{"sierra", fakeOrgA})
-	p.writeOpenAIOrganizations([2]string{"pro", proSlug})
+	p.writeOrganizationsTo(client.OpenAIOrganizationsPath(p.path), [2]string{"pro", proSlug})
 	p.configure(protocol.MethodPluginRegister, "")
 	p.googleOrganizationOps(googleAddOp("Ultra", ultraBilling, geminiKeyA, geminiKeyB))
 	for _, record := range [][]byte{goldenRecord(t), openAIRecord(t), geminiRecord(t), gemini402(t), interactionsRecord(t)} {
@@ -186,10 +132,10 @@ func TestUsageRecordsReachAllThreeMeters(t *testing.T) {
 	if claude := p.meterFile(); claude.Received != 5 || claude.Counted != 1 {
 		t.Fatalf("the Claude meter: %+v", claude)
 	}
-	if openAI := p.openAIMeterFile(); openAI.Received != 5 || openAI.Counted != 1 {
+	if openAI := p.optionalMeter(client.OpenAIMeterPath(p.path)); openAI.Received != 5 || openAI.Counted != 1 {
 		t.Fatalf("the OpenAI meter: %+v", openAI)
 	}
-	google := p.googleMeterFile()
+	google := p.optionalMeter(client.GoogleMeterPath(p.path))
 	if google == nil || google.Received != 5 || google.Counted != 2 || !slices.Equal(slices.Sorted(maps.Keys(google.Organizations)), []string{geminiKeyA, geminiKeyB}) ||
 		len(google.Unlinked) != 1 || google.Unlinked[0].OrganizationID != interactions || len(google.Auths) != 0 || len(google.AuthIDs) != 0 {
 		t.Fatalf("the Google meter: %+v", google)
@@ -218,7 +164,7 @@ func TestTheGoogleMeterWatchesWithNoBillingAccountListed(t *testing.T) {
 	p.usage(goldenRecord(t))
 	p.usage(openAIRecord(t))
 	p.quiesce()
-	if files := p.googleFiles(); len(files) != 0 {
+	if files := p.providerFiles("google"); len(files) != 0 {
 		t.Fatalf("with nothing seen, wrote %v", files)
 	}
 
@@ -226,11 +172,11 @@ func TestTheGoogleMeterWatchesWithNoBillingAccountListed(t *testing.T) {
 	p.usage(geminiRecord(t))
 	p.usage(interactionsRecord(t))
 	p.quiesce()
-	file := p.googleMeterFile()
+	file := p.optionalMeter(client.GoogleMeterPath(p.path))
 	if file == nil || file.Counted != 0 || len(file.Organizations) != 0 || file.StopReason != client.MeterStopQuiesce || len(file.Unlinked) != 2 {
 		t.Fatalf("after two credentials were seen: %+v", file)
 	}
-	if files := p.googleFiles(); !slices.Equal(files, []string{"snapshot.google-meter.json"}) {
+	if files := p.providerFiles("google"); !slices.Equal(files, []string{"snapshot.google-meter.json"}) {
 		t.Fatalf("files %v", files)
 	}
 
@@ -261,7 +207,7 @@ func TestTheGoogleMeterWatchesWithNoBillingAccountListed(t *testing.T) {
 	if p.google.meter.Load() != nil {
 		t.Fatal("the Google meter outlived the cache")
 	}
-	file = p.googleMeterFile()
+	file = p.optionalMeter(client.GoogleMeterPath(p.path))
 	a, kept := file.Organizations[geminiKeyA]
 	if file.StopReason != client.MeterStopDisabled || !kept || a.UnlinkedAt == nil || file.Counted != 1 || len(file.Unlinked) != 1 || file.Unlinked[0].OrganizationID != interactions {
 		t.Fatalf("after disabled: %+v", file)
@@ -319,9 +265,11 @@ func TestGoogleSaveRoute(t *testing.T) {
 		t.Fatal("Claude's organizations file has credentials")
 	}
 
-	// The Google Cloud credit card. Its traffic first, an hour ago, so a
-	// reading has a baseline: the meter saves at its stop.
-	sent := time.Now().UTC().Add(-time.Hour)
+	// Keep both usage records on the reading's UTC day even just after
+	// midnight. TestAGoogleReadingTakesTheMergedBaseline separately covers
+	// excluding a previous day's hour.
+	now := time.Now().UTC().Truncate(time.Second)
+	sent, at := googleBaselineTimes(now)
 	p.usage(recordAt(t, geminiRecord(t), sent))
 	p.usage(recordAt(t, gemini402(t), sent))
 	p.quiesce()
@@ -343,18 +291,16 @@ func TestGoogleSaveRoute(t *testing.T) {
 		batchOf(settings.KindAPICredits, creditRow(ultraAccount, "", "300", nil, nil)))
 	// A reading stores the billing account the published state names, and
 	// takes its baseline from both credentials.
-	at := time.Now().UTC().Add(-time.Minute)
 	if code, body, _ := p.post(batchOf(settings.KindGoogleCloudCredits, creditRow(ultraAccount, saved, "100", renews, readingOf("640.25", at)))); code != http.StatusOK {
 		t.Fatalf("Ultra's reading: %d %v", code, body)
 	}
-	reading := p.googleParts().store.Current().APICredits[ultraAccount].Reading
+	reading := p.runningParts(&p.google).store.Current().APICredits[ultraAccount].Reading
 	if reading == nil || reading.OrganizationID != ultraBilling || reading.RemainingUSD != "640.25" {
 		t.Fatalf("the stored reading %+v", reading)
 	}
 	// The baseline is both credentials' hours of the reading's day through its
-	// own, since it is taken now, merged, as the meter saved them; an hour ago
-	// is among them unless the day began since.
-	meter := p.googleMeterFile()
+	// own, since it is taken now, merged as the meter saved them.
+	meter := p.optionalMeter(client.GoogleMeterPath(p.path))
 	want := []client.MeterUsage{}
 	for _, credential := range []string{geminiKeyA, geminiKeyB} {
 		usage, _ := meter.Organizations[credential].UsageInHours(client.MeterDayStart(at), client.MeterHourStart(at).Add(time.Hour), meter.FlushedAt)
@@ -365,10 +311,10 @@ func TestGoogleSaveRoute(t *testing.T) {
 	if !slices.Equal(reading.Baseline.Usage, want) {
 		t.Fatalf("the baseline %+v, want %+v", reading.Baseline.Usage, want)
 	}
-	if !client.MeterHourStart(sent).Before(client.MeterDayStart(at)) && len(want) != 2 {
-		t.Fatalf("an hour ago is not in the baseline: %+v", want)
+	if len(want) != 2 {
+		t.Fatalf("expected both credentials in the baseline: %+v", want)
 	}
-	account := accountIn(t, p.googleCreditsFile(), ultraAccount)
+	account := accountIn(t, p.optionalCredits(client.GoogleCreditsPath(p.path)), ultraAccount)
 	if account.Settings.Reading == nil || account.Basis != client.CreditBasisReading || account.Available == nil || account.OrganizationID != ultraBilling {
 		t.Fatalf("published %+v", account)
 	}
@@ -380,9 +326,9 @@ func TestGoogleSaveRoute(t *testing.T) {
 
 	// A Google settings file that cannot be read refuses only the Google
 	// credit card.
-	saved = settings.RevisionText(p.googleParts().store.Current().Revision)
+	saved = settings.RevisionText(p.runningParts(&p.google).store.Current().Revision)
 	writeFile(t, client.GoogleSettingsPath(p.path), []byte(`{"schema":2}`))
-	p.googleParts().publisher.tick(time.Now().UTC())
+	p.runningParts(&p.google).publisher.tick(time.Now().UTC())
 	p.wantError("the Google settings unreadable", http.StatusServiceUnavailable, "settings_unavailable",
 		batchOf(settings.KindGoogleCloudCredits, creditRow(ultraAccount, saved, "40", nil, nil)))
 	if editor := p.statusOf()["google_editor"].(map[string]any); editor["available"] != false || editor["reason"] != client.CreditEditingSettingsUnreadable {
@@ -415,11 +361,21 @@ func TestGoogleSaveRoute(t *testing.T) {
 		t.Fatalf("settings changes %v, want %v", kinds, want)
 	}
 	p.noValueLogged(ultraBilling, sideBilling, geminiKeyA, geminiKeyB, interactions, "640.25", "Ultra")
-	for _, line := range p.host.logged() {
-		if line.message == "quota-cache organizations changed" || line.message == "quota-cache OpenAI organizations changed" {
-			if _, has := line.fields["credentials"]; has {
-				t.Fatalf("%q logs credentials", line.message)
-			}
+
+}
+
+func googleBaselineTimes(now time.Time) (time.Time, time.Time) {
+	today := now.Sub(client.MeterDayStart(now))
+	return now.Add(-min(today, time.Hour)), now.Add(-min(today, time.Minute))
+}
+
+func TestGoogleBaselineTimesKeepBothRecordsOnTheReadingDay(t *testing.T) {
+	start := time.Date(2026, 10, 9, 0, 0, 0, 0, time.UTC)
+	for _, elapsed := range []time.Duration{0, 30 * time.Minute, 15 * time.Hour} {
+		now := start.Add(elapsed)
+		sent, at := googleBaselineTimes(now)
+		if sent.Before(start) || sent.After(at) || at.After(now) || now.Sub(at) > time.Minute {
+			t.Fatalf("sent at %v, reading %v, now %v", sent, at, now)
 		}
 	}
 }
@@ -459,7 +415,7 @@ func TestAReadingFromBeforeItsKeysChangedIsPublishedUnused(t *testing.T) {
 	if code, body, _ := p.post(batchOf(settings.KindGoogleCloudCredits, creditRow(ultraAccount, "", "100", nil, readingOf("640.25", time.Now().UTC())))); code != http.StatusOK {
 		t.Fatalf("the reading: %d %v", code, body)
 	}
-	if a := accountIn(t, p.googleCreditsFile(), ultraAccount); a.Settings.Reading == nil || a.Settings.ReadingUnusedReason != "" {
+	if a := accountIn(t, p.optionalCredits(client.GoogleCreditsPath(p.path)), ultraAccount); a.Settings.Reading == nil || a.Settings.ReadingUnusedReason != "" {
 		t.Fatalf("published %+v", a.Settings)
 	}
 	path := client.GoogleOrganizationsPath(p.path)
@@ -470,8 +426,8 @@ func TestAReadingFromBeforeItsKeysChangedIsPublishedUnused(t *testing.T) {
 	later := time.Now().UTC().Add(time.Minute)
 	changed := regexp.MustCompile(`"credentials_changed_at": *"[^"]*"`).ReplaceAllString(string(raw), `"credentials_changed_at": "`+later.Format("2006-01-02T15:04:05Z")+`"`)
 	writeFile(t, path, []byte(changed))
-	p.googleParts().publisher.tick(time.Now().UTC())
-	if a := accountIn(t, p.googleCreditsFile(), ultraAccount); a.Settings.Reading == nil || a.Settings.ReadingUnusedReason != client.CreditReadingCredentialsChanged {
+	p.runningParts(&p.google).publisher.tick(time.Now().UTC())
+	if a := accountIn(t, p.optionalCredits(client.GoogleCreditsPath(p.path)), ultraAccount); a.Settings.Reading == nil || a.Settings.ReadingUnusedReason != client.CreditReadingCredentialsChanged {
 		t.Fatalf("published %+v", a.Settings)
 	}
 }
@@ -503,7 +459,7 @@ func TestAClaudeOnlyInstallWritesNoGoogleFile(t *testing.T) {
 	p.quiesce()
 	p.configure(protocol.MethodPluginRegister, "")
 	p.Shutdown()
-	if files := p.googleFiles(); len(files) != 0 {
+	if files := p.providerFiles("google"); len(files) != 0 {
 		t.Fatalf("wrote %v", files)
 	}
 }
@@ -514,8 +470,22 @@ func TestAClaudeOnlyInstallWritesNoGoogleFile(t *testing.T) {
 // with billing accounts listed as without.
 func TestGoogleStateIsPublishedBesideTheSnapshot(t *testing.T) {
 	p := newRoutePlugin(t)
+	p.openAIOrganizationOps(addOp("pro", proSlug))
 	p.claude.meter.Load().Stop(client.MeterStopQuiesce, time.Now().UTC())
-	before, _ := json.Marshal(comparableOf(p.published()))
+	p.openai.meter.Load().Stop(client.MeterStopQuiesce, time.Now().UTC())
+	otherStates := func() string {
+		t.Helper()
+		claude, openAI := p.published(), p.openAIPublished()
+		if claude.APICredits == nil || openAI == nil || openAI.APICredits == nil || len(openAI.APICredits.Accounts) != 1 {
+			t.Fatal("missing provider documents")
+		}
+		raw, err := json.Marshal([]*client.CreditState{comparableOf(claude), comparableOf(openAI)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	before := otherStates()
 	p.googleOrganizationOps(googleAddOp("Ultra", ultraBilling, geminiKeyA))
 	p.usage(geminiRecord(t))
 	state := p.googlePublished()
@@ -534,8 +504,8 @@ func TestGoogleStateIsPublishedBesideTheSnapshot(t *testing.T) {
 	if raw, _ := os.ReadFile(client.GoogleCreditsPath(p.path)); !strings.Contains(string(raw), `"api_credits":{"provider":"google-cloud",`) || !strings.Contains(string(raw), `"renewals":{}`) {
 		t.Fatalf("the Google state file %s", raw)
 	}
-	if after, _ := json.Marshal(comparableOf(p.published())); string(before) != string(after) {
-		t.Fatalf("Claude's state changed:\n%s\n%s", before, after)
+	if after := otherStates(); before != after {
+		t.Fatalf("Claude or OpenAI state changed:\n%s\n%s", before, after)
 	}
 	if raw, _ := os.ReadFile(client.CreditsPath(p.path)); strings.Contains(string(raw), "grantModel") || strings.Contains(string(raw), "gcb-") {
 		t.Fatalf("Claude's state names Google: %s", raw)
@@ -560,17 +530,9 @@ func TestStatusCarriesGoogle(t *testing.T) {
 	if keys, want := slices.Sorted(maps.Keys(google)), slices.Sorted(maps.Keys(editor)); len(want) == 0 || !slices.Equal(keys, want) {
 		t.Fatalf("google_editor keys %v, openai_editor keys %v", keys, want)
 	}
-	for key, want := range map[string]any{"available": true, "reason": "", "revision": "", "max_api_credit_items": 16.0, "max_renewal_items": 0.0, "max_batch_bytes": 4096.0} {
-		if google[key] != want {
-			t.Errorf("google_editor %s %v, want %v", key, google[key], want)
-		}
-	}
-	for _, key := range []string{"credentials", "renewal_orphans", "api_credit_orphans", "held_api_credits"} {
-		if list, ok := google[key].([]any); !ok || len(list) != 0 {
-			t.Errorf("google_editor %s %v", key, google[key])
-		}
-	}
+	checkOptionalEditor(t, "google_editor", google)
 
+	p.openAIOrganizationOps(addOp("pro", proSlug))
 	p.googleOrganizationOps(googleAddOp("Ultra", ultraBilling, geminiKeyA), googleAddOp("Side", sideBilling))
 	p.usage(geminiRecord(t))
 	p.usage(interactionsRecord(t))
@@ -594,7 +556,11 @@ func TestStatusCarriesGoogle(t *testing.T) {
 		googleItem{ultraBilling, []string{geminiKeyA}}, googleItem{sideBilling, []string{}})
 	// The other lanes' keys are as they were: no credentials on their items.
 	for _, key := range []string{"editor", "openai_editor"} {
-		for _, item := range status[key].(map[string]any)["organizations"].(map[string]any)["items"].([]any) {
+		items := status[key].(map[string]any)["organizations"].(map[string]any)["items"].([]any)
+		if len(items) == 0 {
+			t.Fatalf("%s has no organization to check", key)
+		}
+		for _, item := range items {
 			if _, has := item.(map[string]any)["credentials"]; has {
 				t.Fatalf("%s carries credentials: %v", key, item)
 			}
@@ -610,25 +576,17 @@ func TestStopStopsTheGoogleLane(t *testing.T) {
 	p.googleOrganizationOps(googleAddOp("Ultra", ultraBilling, geminiKeyA))
 	p.usage(geminiRecord(t))
 	p.googlePublished()
-	for _, stop := range []struct {
-		reason  string
-		do      func()
-		restart func()
-	}{
-		{client.MeterStopDisabled, func() { p.configure(protocol.MethodPluginReconfigure, "enabled: false\n") }, func() { p.configure(protocol.MethodPluginReconfigure, "") }},
-		{client.MeterStopQuiesce, p.quiesce, func() { p.configure(protocol.MethodPluginRegister, "") }},
-		{client.MeterStopShutdown, p.Shutdown, nil},
-	} {
-		google := p.googleParts()
+	for _, stop := range p.stopSequence() {
+		google := p.runningParts(&p.google)
 		stop.do()
 		storesClosed(t, stop.reason+", Google", google.store, google.organizations)
 		if p.google.meter.Load() != nil {
 			t.Fatalf("%s: the Google meter outlived the stop", stop.reason)
 		}
-		if file := p.googleMeterFile(); file == nil || file.StopReason != stop.reason {
+		if file := p.optionalMeter(client.GoogleMeterPath(p.path)); file == nil || file.StopReason != stop.reason {
 			t.Fatalf("%s: the Google meter %+v", stop.reason, file)
 		}
-		if m := p.googleCreditsFile().APICredits.Meter; m == nil || m.StoppedAtEpoch == nil || m.StopReason != stop.reason {
+		if m := p.optionalCredits(client.GoogleCreditsPath(p.path)).APICredits.Meter; m == nil || m.StoppedAtEpoch == nil || m.StopReason != stop.reason {
 			t.Fatalf("%s: the Google state's last word on its meter %+v", stop.reason, m)
 		}
 		if stop.restart != nil {

@@ -14,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	qc "github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-glance/internal/protocol"
+	"github.com/NoorChasib/cpa-plugins/plugins/quota-glance/internal/watch"
 )
 
 type logLine struct {
@@ -113,17 +115,21 @@ func fixtureSnapshot(t *testing.T) []byte {
 
 func configure(t *testing.T, p *Plugin, yaml string) (protocol.Registration, error) {
 	t.Helper()
-	return configureAt(t, p, yaml, 4)
+	return lifecycle(t, p, protocol.MethodPluginRegister, yaml, 4)
 }
 
-// configureAt registers with schema as the one CPA offers.
-func configureAt(t *testing.T, p *Plugin, yaml string, schema uint32) (protocol.Registration, error) {
+func reconfigure(t *testing.T, p *Plugin, yaml string) (protocol.Registration, error) {
+	t.Helper()
+	return lifecycle(t, p, protocol.MethodPluginReconfigure, yaml, 4)
+}
+
+func lifecycle(t *testing.T, p *Plugin, method, yaml string, schema uint32) (protocol.Registration, error) {
 	t.Helper()
 	raw, err := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte(yaml), SchemaVersion: schema})
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := p.Handle(protocol.MethodPluginRegister, raw)
+	result, err := p.Handle(method, raw)
 	if err != nil {
 		return protocol.Registration{}, err
 	}
@@ -160,13 +166,10 @@ func fixtureConfig(cachePath string) string {
 	return "cache-path: " + cachePath + "\ndata-dir: " + filepath.Join(filepath.Dir(cachePath), "data") + "\nweb-token: test-token\nstale-after: 45m\n"
 }
 
-// The document is on the management tree, which CPA has already authenticated
-// by the time Handle sees the request; nothing is presented here.
-func resource(t *testing.T, p *Plugin, suffix string, headers http.Header) protocol.ManagementResponse {
+// dispatch invokes the plugin in process. No test needs a CPA server.
+func dispatch(t *testing.T, p *Plugin, req protocol.ManagementRequest) protocol.ManagementResponse {
 	t.Helper()
-	raw, err := json.Marshal(protocol.ManagementRequest{
-		Method: "GET", Path: "/v0/resource/plugins/quota-glance" + suffix, Headers: headers,
-	})
+	raw, err := json.Marshal(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,19 +180,26 @@ func resource(t *testing.T, p *Plugin, suffix string, headers http.Header) proto
 	return result.(protocol.ManagementResponse)
 }
 
+func postJSON(t *testing.T, p *Plugin, path string, body []byte) protocol.ManagementResponse {
+	t.Helper()
+	return dispatch(t, p, protocol.ManagementRequest{Method: "POST", Path: path, Body: body,
+		Headers: http.Header{"Content-Type": {"application/json"}, "Authorization": {"Bearer test-key"}},
+	})
+}
+
+func resource(t *testing.T, p *Plugin, suffix string, headers http.Header) protocol.ManagementResponse {
+	t.Helper()
+	return dispatch(t, p, protocol.ManagementRequest{Method: "GET", Path: "/v0/resource/plugins/quota-glance" + suffix, Headers: headers})
+}
+
 func summary(t *testing.T, p *Plugin) protocol.ManagementResponse {
 	t.Helper()
-	raw, err := json.Marshal(protocol.ManagementRequest{
-		Method: "GET", Path: "/v0/management/plugins/quota-glance/summary",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := p.Handle(protocol.MethodManagementHandle, raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return result.(protocol.ManagementResponse)
+	return managementGet(t, p, "/v0/management/plugins/quota-glance/summary")
+}
+
+func managementGet(t *testing.T, p *Plugin, path string) protocol.ManagementResponse {
+	t.Helper()
+	return dispatch(t, p, protocol.ManagementRequest{Method: "GET", Path: path, Headers: http.Header{"Authorization": {"Bearer test-key"}}})
 }
 
 func waitForDocument(t *testing.T, p *Plugin, match func(map[string]any) bool) map[string]any {
@@ -215,10 +225,7 @@ func waitForDocument(t *testing.T, p *Plugin, match func(map[string]any) bool) m
 
 func TestPluginServesTheSnapshotItWasPointedAt(t *testing.T) {
 	p, _, _ := newFixturePlugin(t)
-	doc := waitForDocument(t, p, func(doc map[string]any) bool {
-		credentials, _ := doc["credentials"].([]any)
-		return len(credentials) == 7
-	})
+	doc := waitForDocument(t, p, builtDocument)
 	// The runtime builds against the wall clock, and the committed fixture was
 	// observed well before now, so it must be reported as stale rather than
 	// presented as current. Freshness follows observed_at, not written_at.
@@ -239,10 +246,7 @@ func TestPluginServesTheSnapshotItWasPointedAt(t *testing.T) {
 // install, which is the worse failure.
 func TestSnapshotLossServesStaleRatherThanEmpty(t *testing.T) {
 	p, _, cachePath := newFixturePlugin(t)
-	waitForDocument(t, p, func(doc map[string]any) bool {
-		credentials, _ := doc["credentials"].([]any)
-		return len(credentials) == 7
-	})
+	waitForDocument(t, p, builtDocument)
 
 	if err := os.Remove(cachePath); err != nil {
 		t.Fatal(err)
@@ -280,19 +284,6 @@ func TestSnapshotLossServesStaleRatherThanEmpty(t *testing.T) {
 	if !strings.Contains(string(health.Body), "snapshotSchemaUnsupported") {
 		t.Fatalf("health does not surface the schema problem: %s", health.Body)
 	}
-}
-
-func managementGet(t *testing.T, p *Plugin, path string) protocol.ManagementResponse {
-	t.Helper()
-	raw, err := json.Marshal(protocol.ManagementRequest{Method: "GET", Path: path, Headers: http.Header{}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := p.Handle(protocol.MethodManagementHandle, raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return result.(protocol.ManagementResponse)
 }
 
 // Refusing plainly beats serving an empty document that looks like a working
@@ -342,12 +333,12 @@ func TestTheSchemaAnsweredIsTheOneOfferedAtMostSix(t *testing.T) {
 	p, _, cachePath := newFixturePlugin(t)
 	for _, cfg := range []string{fixtureConfig(cachePath), "enabled: false\n"} {
 		for offered, answered := range map[uint32]uint32{4: 4, 5: 5, 6: 6, 9: 6} {
-			registration, err := configureAt(t, p, cfg, offered)
+			registration, err := lifecycle(t, p, protocol.MethodPluginReconfigure, cfg, offered)
 			if err != nil || registration.SchemaVersion != answered {
 				t.Fatalf("%q offered %d: answered %d, %v; want %d", cfg, offered, registration.SchemaVersion, err, answered)
 			}
 		}
-		if _, err := configureAt(t, p, cfg, 3); err == nil {
+		if _, err := lifecycle(t, p, protocol.MethodPluginReconfigure, cfg, 3); err == nil {
 			t.Fatalf("%q: schema 3 accepted", cfg)
 		}
 	}
@@ -370,7 +361,7 @@ func TestManagementAnswersSayWhetherCPAEscapesThem(t *testing.T) {
 		return body
 	}
 	for schema, escaped := range map[uint32]bool{4: true, 5: true, 6: false, 9: false} {
-		if _, err := configureAt(t, p, fixtureConfig(cachePath), schema); err != nil {
+		if _, err := lifecycle(t, p, protocol.MethodPluginReconfigure, fixtureConfig(cachePath), schema); err != nil {
 			t.Fatal(err)
 		}
 		if got := decode(summary(t, p))["stringsEscaped"]; got != escaped {
@@ -417,27 +408,32 @@ func TestManagementRoutesCarryNoMenu(t *testing.T) {
 			t.Fatalf("public resources = %+v", registration.Resources)
 		}
 	}
-	// Exactly two management routes may be anything other than GET: the one
-	// that spends a credit, and the retired settings save, which keeps its
-	// method so CPA keeps dispatching it and changes nothing. (Resource routes
-	// are GET by construction; /spend and /save-settings are the resource
-	// tree's.) A third write route appearing here without a deliberate change
-	// to this list is the thing worth catching.
-	writes := map[string]string{"/plugins/" + ID + "/redeem": "POST", "/plugins/" + ID + "/settings": "POST"}
+	// Consume every expected route once, including the retired settings POST.
+	expected := map[string]string{
+		"/plugins/quota-glance/summary":  "GET",
+		"/plugins/quota-glance/windows":  "GET",
+		"/plugins/quota-glance/health":   "GET",
+		"/plugins/quota-glance/redeem":   "POST",
+		"/plugins/quota-glance/settings": "POST",
+	}
 	for _, route := range registration.Routes {
 		if route.Menu != "" {
 			t.Fatalf("management route %s carries Menu %q, which CPA turns into a public resource", route.Path, route.Menu)
 		}
-		want, isWrite := writes[route.Path]
-		if !isWrite {
-			want = "GET"
+		want, ok := expected[route.Path]
+		if !ok {
+			t.Fatalf("duplicate or unexpected route %s", route.Path)
 		}
+		delete(expected, route.Path)
 		if route.Method != want {
 			t.Fatalf("route %s is %s, want %s", route.Path, route.Method, want)
 		}
 		if route.Path == "/plugins/"+ID+"/settings" && route.Description != retiredSettingsDescription {
 			t.Fatalf("route %s is described %q", route.Path, route.Description)
 		}
+	}
+	if len(expected) != 0 {
+		t.Fatalf("unregistered routes: %v", expected)
 	}
 	if registration.Resources[4].Description != retiredSettingsDescription {
 		t.Fatalf("resource /save-settings is described %q", registration.Resources[4].Description)
@@ -503,11 +499,131 @@ func TestRegisteredTextSurvivesPluginListEscaping(t *testing.T) {
 	}
 }
 
+func currentWatcher(p *Plugin) *watch.Watcher {
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
+	return p.watcher
+}
+
+func TestRejectedReconfigureKeepsTheWorkingRegistration(t *testing.T) {
+	for _, fail := range []string{"store", "watcher"} {
+		t.Run(fail, func(t *testing.T) {
+			p, host, path := newFixturePlugin(t)
+			waitForDocument(t, p, builtDocument)
+			original := currentWatcher(p)
+			if original == nil || !original.State().Watching {
+				t.Fatal("fixture did not attach a watcher")
+			}
+			dir := t.TempDir()
+			nextPath := filepath.Join(dir, "snapshot.json")
+			if err := os.WriteFile(nextPath, fixtureSnapshot(t), 0600); err != nil {
+				t.Fatal(err)
+			}
+			data := filepath.Join(dir, "data")
+			if fail == "store" {
+				if err := os.WriteFile(data, []byte("not a directory"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				p.startWatcher = func(watch.Options) (*watch.Watcher, error) {
+					return nil, errors.New("watcher unavailable")
+				}
+			}
+			cfg := "cache-path: " + nextPath + "\ndata-dir: " + data + "\nweb-token: replacement\nallow-redeem: false\n"
+			if _, err := lifecycle(t, p, protocol.MethodPluginReconfigure, cfg, 6); err == nil {
+				t.Fatal("accepted broken replacement")
+			}
+			if currentWatcher(p) != original {
+				t.Error("original watcher detached")
+			}
+			if res := resource(t, p, "/summary", http.Header{"Authorization": {"Bearer test-token"}}); res.StatusCode != 200 {
+				t.Errorf("original token returned %d", res.StatusCode)
+			}
+			if status, _ := pressReset(t, p, "nobody"); status != 409 {
+				t.Errorf("redeem route returned %d for an unoffered credential, want 409", status)
+			}
+			if len(host.providerRequests()) != 0 {
+				t.Fatal("unoffered credential reached a provider")
+			}
+			// Only the original watcher can publish this new count.
+			snapshot, err := qc.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snapshot.Entries[qc.Key("codex", "codex-noor@example.com.json")].Quota.ResetCredits.AvailableCount = 4
+			fresh, err := json.Marshal(snapshot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path+".next", fresh, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(path+".next", path); err != nil {
+				t.Fatal(err)
+			}
+			waitForDocument(t, p, func(doc map[string]any) bool {
+				return doc["stringsEscaped"] == true && credentialOf(t, doc, "codex-noor@example.com.json")["resetCredits"].(map[string]any)["availableCount"] == float64(4)
+			})
+		})
+	}
+}
+
+func TestStaleRosterRespectsCurrentRedemptionSetting(t *testing.T) {
+	p, host, path := newFixturePlugin(t)
+	check := func(doc map[string]any, enabled bool) {
+		t.Helper()
+		codex := credentialOf(t, doc, "codex-noor@example.com.json")["resetCredits"].(map[string]any)
+		claude := credentialOf(t, doc, "claude-sierra@example.com.json")["resetCredits"].(map[string]any)
+		kinds := claude["kinds"].([]any)
+		if codex["availableCount"] != float64(2) || codex["redeemable"] != enabled || claude["availableCount"] != float64(3) || claude["redeemable"] != false || len(kinds) != 2 {
+			t.Fatalf("unexpected reset offers: codex=%v, claude=%v", codex, claude)
+		}
+		for _, kind := range kinds {
+			if kind.(map[string]any)["redeemable"] != enabled {
+				t.Fatalf("kind %+v: want redeemable=%t", kind, enabled)
+			}
+		}
+	}
+	check(waitForDocument(t, p, builtDocument), true)
+	host.mu.Lock()
+	host.err = errors.New("roster unavailable")
+	host.mu.Unlock()
+	for _, enabled := range []bool{false, true} {
+		if _, err := reconfigure(t, p, fixtureConfig(path)+fmt.Sprintf("allow-redeem: %t\n", enabled)); err != nil {
+			t.Fatal(err)
+		}
+		p.Rebuild()
+		doc := decode(t, summary(t, p))
+		if doc["staleReason"] != "rosterUnavailable" {
+			t.Fatal("expected stale roster")
+		}
+		check(doc, enabled)
+		if !enabled {
+			if status, _ := pressReset(t, p, "codex-noor@example.com.json"); status != 404 {
+				t.Fatalf("redeem status=%d, want 404", status)
+			}
+		}
+	}
+	if len(host.providerRequests()) != 0 {
+		t.Fatal("disabled reset reached the provider")
+	}
+}
+
 func TestDisablingStopsTheWatcherWithoutError(t *testing.T) {
 	p, _, cachePath := newFixturePlugin(t)
+	waitForDocument(t, p, builtDocument)
+	if currentWatcher(p) == nil {
+		t.Fatal("no watcher before disable")
+	}
 	cfg := "enabled: false\ncache-path: " + cachePath + "\ndata-dir: " + filepath.Join(t.TempDir(), "data") + "\n"
-	if _, err := configure(t, p, cfg); err != nil {
+	if _, err := reconfigure(t, p, cfg); err != nil {
 		t.Fatal(err)
+	}
+	if currentWatcher(p) != nil {
+		t.Error("watcher still attached after disable")
+	}
+	if res := summary(t, p); res.StatusCode != http.StatusServiceUnavailable || decode(t, res)["error"] != "disabled" {
+		t.Fatalf("status=%d, want disabled summary", res.StatusCode)
 	}
 	if _, err := p.Handle(protocol.MethodPluginQuiesce, nil); err != nil {
 		t.Fatal(err)
@@ -519,20 +635,14 @@ func TestDisablingStopsTheWatcherWithoutError(t *testing.T) {
 // fallback that every later failure depends on.
 func TestRosterFailureKeepsServingTheLastGoodDocument(t *testing.T) {
 	p, host, cachePath := newFixturePlugin(t)
-	waitForDocument(t, p, func(doc map[string]any) bool {
-		credentials, _ := doc["credentials"].([]any)
-		return len(credentials) == 7
-	})
+	waitForDocument(t, p, builtDocument)
 
 	host.mu.Lock()
 	host.err = errors.New("host unavailable")
 	host.mu.Unlock()
 	p.Rebuild()
 
-	var doc map[string]any
-	if err := json.Unmarshal(summary(t, p).Body, &doc); err != nil {
-		t.Fatal(err)
-	}
+	doc := decode(t, summary(t, p))
 	credentials, _ := doc["credentials"].([]any)
 	if len(credentials) != 7 {
 		t.Fatalf("credentials = %d; a roster failure blanked the dashboard", len(credentials))
@@ -550,9 +660,7 @@ func TestRosterFailureKeepsServingTheLastGoodDocument(t *testing.T) {
 	host.err = nil
 	host.mu.Unlock()
 	p.Rebuild()
-	if err := json.Unmarshal(summary(t, p).Body, &doc); err != nil {
-		t.Fatal(err)
-	}
+	doc = decode(t, summary(t, p))
 	credentials, _ = doc["credentials"].([]any)
 	if len(credentials) != 7 || doc["staleReason"] != "cacheMissing" {
 		t.Fatalf("the last good document was lost: %d credentials, reason %v", len(credentials), doc["staleReason"])
@@ -566,10 +674,7 @@ func TestRosterFailureKeepsServingTheLastGoodDocument(t *testing.T) {
 // the panic value.
 func TestARebuildThatPanicsKeepsServingTheLastDocument(t *testing.T) {
 	p, host, _ := newFixturePlugin(t)
-	waitForDocument(t, p, func(doc map[string]any) bool {
-		credentials, _ := doc["credentials"].([]any)
-		return len(credentials) == 7
-	})
+	waitForDocument(t, p, builtDocument)
 	served := summary(t, p).Headers.Get("ETag")
 
 	host.panicWith("roster for /private/path")
@@ -706,14 +811,12 @@ func TestGeneratedTokenSurvivesRestart(t *testing.T) {
 	}
 
 	// Reconfiguring within a process must not mint a new one either.
-	third := len(second.logged())
-	if _, err := configure(t, q, cfg); err != nil {
+	if _, err := reconfigure(t, q, cfg); err != nil {
 		t.Fatal(err)
 	}
 	if tokenOf(second) != "" {
 		t.Fatal("reconfigure regenerated the token")
 	}
-	_ = third
 	info, err := os.Stat(filepath.Join(dataDir, tokenFile))
 	if err != nil {
 		t.Fatal(err)
@@ -773,19 +876,83 @@ func TestHistoryRecordsSnapshotsNotRebuilds(t *testing.T) {
 		t.Fatalf("history grew from %d to %d samples across five rebuilds of one snapshot", first, got)
 	}
 
-	// A genuinely new snapshot is still recorded. Same readings, later write:
-	// it is the write that makes it an observation.
-	fresh := strings.Replace(string(fixtureSnapshot(t)),
-		`"written_at": "2026-09-10T03:55:00Z"`, `"written_at": "2026-09-10T04:10:00Z"`, 1)
-	if strings.Contains(fresh, "03:55:00Z\",\n  \"next_request") {
-		t.Fatal("fixture write time did not change; the test is asserting nothing")
+	// A new write of the same readings adds exactly one round, even if a
+	// reconfigure opens the same history while a rebuild is appending it.
+	snapshot, err := qc.Load(cachePath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := os.WriteFile(cachePath, []byte(fresh), 0o600); err != nil {
+	snapshot.WrittenAt = snapshot.WrittenAt.Add(15 * time.Minute)
+	fresh, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachePath, fresh, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var builds sync.WaitGroup
+	for range 4 {
+		builds.Go(p.Rebuild)
+	}
+	_, err = reconfigure(t, p, fixtureConfig(cachePath))
+	builds.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.configMu.RLock()
+	current := p.store
+	p.configMu.RUnlock()
+	if disk, memory := samplesOn(t, dataDir), len(current.Samples()); disk != 2*first || memory != disk {
+		t.Fatalf("after two writes, history has %d samples on disk and %d in memory, want %d each", disk, memory, 2*first)
+	}
+}
+
+func TestHistoryFailureIsReportedOnlyOnTheAffectedBuild(t *testing.T) {
+	p, _, cachePath := newFixturePlugin(t)
+	waitForDocument(t, p, builtDocument)
+	read := func() map[string]any {
+		return decode(t, managementGet(t, p, "/v0/management/plugins/quota-glance/health"))
+	}
+	first := read()
+	w := first["watcher"].(map[string]any)
+	if w["watching"] != true || w["directory"] != filepath.Dir(cachePath) || w["reloads"] != float64(1) ||
+		w["backstops"] != float64(0) || w["heartbeats"] != float64(0) || w["last_event"] == nil || w["last_error"] != nil {
+		t.Fatalf("startup watcher=%v", w)
+	}
+	// Take sole control of rebuild timing during the forced write error.
+	if _, err := p.Handle(protocol.MethodPluginQuiesce, nil); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(filepath.Dir(cachePath), "data", "history.json")
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(file, 0700); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := qc.Load(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.WrittenAt = snapshot.WrittenAt.Add(time.Minute)
+	fresh, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cachePath, fresh, 0600); err != nil {
 		t.Fatal(err)
 	}
 	p.Rebuild()
-	if got := samplesOn(t, dataDir); got <= first {
-		t.Fatalf("a new snapshot added no history: %d samples, was %d", got, first)
+	failed := read()
+	if failed["last_error"] != "history cannot be committed" || failed["built_at"] == first["built_at"] || failed["snapshot_written_at"] == first["snapshot_written_at"] {
+		t.Fatalf("failed build health=%v", failed)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	p.Rebuild()
+	if next := read(); next["last_error"] != nil || next["snapshot_written_at"] != failed["snapshot_written_at"] {
+		t.Fatalf("next build health=%v", next)
 	}
 }
 
@@ -819,18 +986,10 @@ func TestARebuildPicksUpNewActivityWithoutANewSnapshot(t *testing.T) {
 		return false
 	})
 
-	for _, raw := range doc["credentials"].([]any) {
-		credential := raw.(map[string]any)
-		if credential["id"] != "claude-agency@example.com.json" {
-			continue
-		}
-		activity := credential["activity"].(map[string]any)
-		if activity["success"].(float64) != 11 || activity["live"] != true {
-			t.Fatalf("activity did not follow the roster: %+v", activity)
-		}
-		return
+	activity := credentialOf(t, doc, "claude-agency@example.com.json")["activity"].(map[string]any)
+	if activity["success"] != float64(11) || activity["live"] != true {
+		t.Fatalf("activity did not follow the roster: %+v", activity)
 	}
-	t.Fatal("the credential vanished from the document")
 }
 
 // One redeemer lives for the life of the plugin. Its journal holds the claims
@@ -841,40 +1000,27 @@ func TestTheRedeemerOutlivesAReconfigure(t *testing.T) {
 	p, host, cachePath := newFixturePlugin(t)
 	dataDir := filepath.Join(filepath.Dir(cachePath), "data")
 	base := "cache-path: " + cachePath + "\ndata-dir: " + dataDir + "\nweb-token: test-token\n"
-	redeemPOST := func() int {
-		raw, _ := json.Marshal(protocol.ManagementRequest{
-			Method: "POST", Path: "/v0/management/plugins/quota-glance/redeem",
-			Headers: http.Header{"Content-Type": {"application/json"}},
-			Body:    []byte(`{"credentialId":"nobody","confirmed":true}`),
-		})
-		result, err := p.Handle(protocol.MethodManagementHandle, raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return result.(protocol.ManagementResponse).StatusCode
-	}
-
 	p.mu.Lock()
 	first := p.redeemer
 	p.mu.Unlock()
 	if first == nil {
 		t.Fatal("redemption is on by default but no redeemer was built")
 	}
-	if _, err := configure(t, p, base+"stale-after: 30m\n"); err != nil {
+	if _, err := reconfigure(t, p, base+"stale-after: 30m\n"); err != nil {
 		t.Fatal(err)
 	}
 	// Switched off, the route is gone; switched back on, it is the same
 	// redeemer, journal and all.
-	if _, err := configure(t, p, base+"allow-redeem: false\n"); err != nil {
+	if _, err := reconfigure(t, p, base+"allow-redeem: false\n"); err != nil {
 		t.Fatal(err)
 	}
-	if status := redeemPOST(); status != http.StatusNotFound {
+	if status, _ := pressReset(t, p, "nobody"); status != http.StatusNotFound {
 		t.Fatalf("redeem with allow-redeem false = %d, want 404", status)
 	}
-	if _, err := configure(t, p, base+"allow-redeem: true\n"); err != nil {
+	if _, err := reconfigure(t, p, base+"allow-redeem: true\n"); err != nil {
 		t.Fatal(err)
 	}
-	if status := redeemPOST(); status != http.StatusConflict {
+	if status, _ := pressReset(t, p, "nobody"); status != http.StatusConflict {
 		t.Fatalf("redeem for a credential the document does not offer = %d, want 409", status)
 	}
 	p.mu.Lock()

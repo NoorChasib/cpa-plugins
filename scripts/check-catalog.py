@@ -1,35 +1,32 @@
 #!/usr/bin/env python3
 """Require the current install catalogs to be self-contained in this repository."""
-import json
 from pathlib import Path
 import re
 import subprocess
 
+from plugin_release import load_catalog, require
+
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = 'https://github.com/NoorChasib/cpa-plugins'
-catalog = json.loads((ROOT / 'registry.json').read_text())
-assert catalog == json.loads((ROOT / 'preview/registry.json').read_text()), 'catalog aliases diverged'
-assert catalog['schema_version'] == 2
+# load_catalog rejects divergent aliases, unknown IDs and duplicates but also
+# supports a new plugin without a first release. Once published, add its ID here.
+PUBLISHED = {'account-health-pushover', 'auto-baseline', 'chat-archive', 'codex-catalog-filter',
+             'quota-cache', 'quota-glance', 'reset-priority', 'token-usage'}
+catalog = load_catalog(ROOT)
 ids = [p['id'] for p in catalog['plugins']]
-# Subset plus floor, rather than an exact list: a plugin awaiting its first
-# release has no entry yet, and a hardcoded list would fail either side of that
-# release. What must never happen is an unknown entry, a duplicate, or a
-# published plugin quietly disappearing.
-KNOWN = {'account-health-pushover', 'auto-baseline', 'chat-archive', 'codex-catalog-filter', 'quota-cache', 'quota-glance', 'reset-priority', 'token-usage'}
-PUBLISHED = {'account-health-pushover', 'auto-baseline', 'quota-cache', 'quota-glance', 'reset-priority', 'token-usage'}
-assert len(ids) == len(set(ids)), 'duplicate plugin entries'
-assert set(ids) <= KNOWN, 'catalog lists an unknown plugin: ' + str(set(ids) - KNOWN)
-assert PUBLISHED <= set(ids), 'a published plugin was dropped: ' + str(PUBLISHED - set(ids))
+missing = PUBLISHED - set(ids)
+require(not missing, 'a published plugin was dropped: ' + str(sorted(missing)))
 for plugin in catalog['plugins']:
-    assert plugin['repository'] == REPOSITORY, plugin['id'] + ': legacy repository'
-    assert plugin['homepage'] == REPOSITORY + '/tree/main/plugins/' + plugin['id']
-    assert plugin['install']['type'] == 'direct', plugin['id'] + ': unpinned release discovery'
-    assert plugin['install']['artifacts']
+    require(plugin['repository'] == REPOSITORY, plugin['id'] + ': legacy repository')
+    require(plugin['homepage'] == REPOSITORY + '/tree/main/plugins/' + plugin['id'], plugin['id'] + ': homepage')
+    require(plugin['install']['type'] == 'direct', plugin['id'] + ': unpinned release discovery')
+    require(plugin['install']['artifacts'], plugin['id'] + ': missing artifacts')
     for artifact in plugin['install']['artifacts']:
-        assert artifact['url'].startswith(REPOSITORY + '/releases/download/'), plugin['id'] + ': external download'
-        assert re.fullmatch(r'[a-f0-9]{64}', artifact['sha256'])
-        assert artifact['size'] > 0
-        assert artifact['url'].endswith('/' + plugin['id'] + '_' + plugin['version'] + '_' + artifact['goos'] + '_' + artifact['goarch'] + '.zip')
+        require(artifact['url'].startswith(REPOSITORY + '/releases/download/'), plugin['id'] + ': external download')
+        require(re.fullmatch(r'[a-f0-9]{64}', artifact['sha256']), plugin['id'] + ': invalid SHA-256')
+        require(artifact['size'] > 0, plugin['id'] + ': invalid artifact size')
+        name = '_'.join((plugin['id'], plugin['version'], artifact['goos'], artifact['goarch'])) + '.zip'
+        require(artifact['url'].endswith('/' + name), plugin['id'] + ': unexpected artifact name')
 print('PASS: both catalogs list ' + str(len(ids)) + ' plugins with pinned downloads exclusively from NoorChasib/cpa-plugins')
 
 # Guard source identity in modules, imports, documentation, and packaging too.
@@ -41,8 +38,8 @@ for name in subprocess.check_output(['git', 'ls-files', '-z'], cwd=ROOT).split(b
         continue
     path = ROOT / name.decode()
     if path.is_file():
-        assert not pattern.search(path.read_bytes()), str(path.relative_to(ROOT)) + ': repository reference outside the unified naming'
+        require(not pattern.search(path.read_bytes()), str(path.relative_to(ROOT)) + ': repository reference outside the unified naming')
 for plugin_id in ids:
     module = (ROOT / 'plugins' / plugin_id / 'go.mod').read_text().splitlines()[0]
-    assert module == 'module github.com/NoorChasib/cpa-plugins/plugins/' + plugin_id, plugin_id + ': module identity'
+    require(module == 'module github.com/NoorChasib/cpa-plugins/plugins/' + plugin_id, plugin_id + ': module identity')
 print('PASS: current tracked files and all Go modules use unified repository identity')

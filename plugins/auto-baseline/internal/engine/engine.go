@@ -74,25 +74,28 @@ type Deps struct {
 	Preview     PreviewFunc
 	Read        ReadFunc
 	DetectMode  func() configfile.DeploymentMode
+	LoadState   func(string) (*statefile.State, error)
 }
 
 // Engine is the plugin's stateful core.
 type Engine struct {
 	mu       sync.Mutex
 	cfg      config.Config
-	rules    fingerprint.Rules
 	clk      clock.Clock
 	log      func(level, message string)
 	runAsync func(func())
 	apply    ApplyFunc
 	read     ReadFunc
 	detect   func() configfile.DeploymentMode
+	load     func(string) (*statefile.State, error)
+	save     func(string, *statefile.State, time.Time) error
 
 	learner *learner.Learner
 	state   *statefile.State
 
-	started bool
-	stopped bool
+	started   bool
+	stopped   bool
+	restoring bool // no save may replace state before its pending records are merged
 	// configGen increments on every Reconfigure; a promotion attempt stamps
 	// the generation it planned under and aborts if it changed before apply.
 	configGen uint64
@@ -104,6 +107,7 @@ type Engine struct {
 	faultMu     sync.Mutex
 	faulted     bool
 	faultReason string
+	faultAt     time.Time
 
 	// mutations counts state changes; savedGen is the generation last
 	// committed to disk. saveMu serializes saves (single flight).
@@ -136,13 +140,9 @@ type Engine struct {
 	// awaitingReload records, per provider, when a written promotion is
 	// still waiting for CPA's hot reload to be observed.
 	awaitingReload map[fingerprint.Provider]time.Time
-	// writeEpoch counts recorded promotion writes. Every config read takes
-	// the current value before it opens the file, and awaitingEpoch holds
-	// the epoch of each awaiting write, so a read that started before a
-	// write was recorded is never mistaken for proof that the write was
-	// lost.
-	writeEpoch    uint64
-	awaitingEpoch map[fingerprint.Provider]uint64
+	// Every read records writeEpoch before opening the file. A read begun
+	// before a successful promotion cannot replace its effective baseline.
+	writeEpoch uint64
 	// deferredLogs collects messages produced under mu; flushLogs emits
 	// them after the lock is released so the host is never called with mu
 	// held.
@@ -164,6 +164,7 @@ type Engine struct {
 
 	saveTimer  clock.Timer
 	retryTimer clock.Timer
+	retryAt    time.Time // earliest outstanding provider cooldown
 
 	promotionInFlight bool
 	rescan            bool
@@ -205,9 +206,11 @@ func New(cfg config.Config, deps Deps) *Engine {
 	if deps.DetectMode == nil {
 		deps.DetectMode = configfile.DetectDeploymentMode
 	}
+	if deps.LoadState == nil {
+		deps.LoadState = statefile.Load
+	}
 	e := &Engine{
 		cfg:            cfg,
-		rules:          cfg.Rules(),
 		clk:            deps.Clock,
 		log:            deps.Log,
 		runAsync:       deps.RunAsync,
@@ -216,10 +219,11 @@ func New(cfg config.Config, deps Deps) *Engine {
 		preview:        deps.Preview,
 		read:           deps.Read,
 		detect:         deps.DetectMode,
+		load:           deps.LoadState,
+		save:           statefile.Save,
 		state:          statefile.New(),
 		effective:      make(map[fingerprint.Provider]configfile.Effective),
 		awaitingReload: make(map[fingerprint.Provider]time.Time),
-		awaitingEpoch:  make(map[fingerprint.Provider]uint64),
 		forcedQueue:    make(map[fingerprint.Provider]fingerprint.Candidate),
 	}
 	e.learner = learner.New(settingsFor(cfg), managedFor(cfg), e.clk.Now)
@@ -253,21 +257,21 @@ func managedFor(cfg config.Config) []fingerprint.Provider {
 // baselines, and arms the periodic save. It is idempotent.
 func (e *Engine) Start() {
 	e.mu.Lock()
-	if e.started {
+	if e.started || e.restoring {
 		e.mu.Unlock()
 		return
 	}
-	e.started = true
+	e.restoring = true
 	e.stopped = false
 	stateDir := e.cfg.StateDir
 	e.mu.Unlock()
 
-	e.loadState(stateDir)
-	e.refreshConfig()
+	dropped := e.restoreState(stateDir)
 
 	e.mu.Lock()
-	dropped := e.importPendingLocked()
-	e.armSaveTimerLocked()
+	if !e.stopped {
+		e.armSaveTimerLocked()
+	}
 	dryRun, path, source := e.cfg.DryRun, e.configPath, e.configSource
 	e.mu.Unlock()
 	if dropped > 0 {
@@ -277,23 +281,26 @@ func (e *Engine) Start() {
 	e.kickPromotion()
 }
 
-// loadState reads the state file from dir into the engine and restores the
-// awaiting-reload markers before the first config read, so a read that
-// already shows the promoted value confirms them.
-func (e *Engine) loadState(dir string) {
-	st, err := statefile.Load(dir)
+// restoreState runs before first admission or behind the migration barrier.
+// Read the destination config after installing its reload markers, but before
+// validating pending records. A newly discovered pause must only be flushed
+// after the learner holds both the restored and the live evidence.
+func (e *Engine) restoreState(dir string) int {
+	st, err := e.load(dir)
 	e.mu.Lock()
+	cfg, migrating := e.cfg, e.started
+	var live []learner.Pending
+	if migrating {
+		live = e.learner.Export()
+		// A migration may also switch config paths. Never validate against
+		// the old baseline, even if reading the destination fails.
+		e.learner = learner.New(settingsFor(cfg), managedFor(cfg), e.clk.Now)
+	}
 	e.state = st
 	e.stateLoaded = err == nil
-	e.stateError = ""
-	if err != nil {
-		e.stateError = sanitize.Error(err)
-	}
+	e.stateError = sanitize.Error(err)
 	e.savedGen = e.mutations
 	e.awaitingReload = make(map[fingerprint.Provider]time.Time)
-	// A restored marker belongs to a write made before this process read
-	// anything, so epoch 0 lets the first read settle it.
-	e.awaitingEpoch = make(map[fingerprint.Provider]uint64)
 	for p, lp := range e.state.LastPromotion {
 		if lp != nil && lp.AwaitingReload {
 			e.awaitingReload[p] = lp.At
@@ -303,13 +310,27 @@ func (e *Engine) loadState(dir string) {
 	if err != nil {
 		e.log("warn", "auto-baseline: state file unusable, starting fresh: "+sanitize.Error(err))
 	}
-}
-
-// importPendingLocked merges restored evidence into the learner.
-func (e *Engine) importPendingLocked() int {
-	dropped := e.learner.Import(e.state.Pending, e.clk.Now())
+	if !migrating || cfg.Enabled {
+		e.refreshConfig()
+	}
+	e.mu.Lock()
+	now := e.clk.Now()
+	dropped := e.learner.Import(e.state.Pending, now)
 	e.state.Pending = nil
+	if migrating {
+		dropped += e.learner.Import(live, now)
+		// A pause restored from the destination cancels parked forces just
+		// like one detected by a fresh reload.
+		for p := range e.state.Paused {
+			delete(e.forcedQueue, p)
+		}
+		e.mutations++
+	}
 	e.restoredDropped = dropped
+	e.started = true
+	e.restoring = false
+	e.mu.Unlock()
+	e.flushLogs()
 	return dropped
 }
 
@@ -330,16 +351,22 @@ func (e *Engine) Reconfigure(cfg config.Config) {
 	writeChanged := old.WriteFingerprint() != cfg.WriteFingerprint()
 	rulesChanged := old.ClassifierFingerprint() != cfg.ClassifierFingerprint()
 	e.configGen++
-	wasStopped := e.stopped
+	started, wasStopped := e.started, e.stopped
+	migrating := started && old.StateDir != cfg.StateDir
 	e.mu.Unlock()
 
 	if writeChanged {
 		e.drain() // write barrier: nothing planned under the old config may proceed
 	}
 
+	if migrating {
+		// Flush the original observations under the original rules.
+		e.saveState(true)
+	}
+
 	e.mu.Lock()
+	e.restoring = migrating
 	e.cfg = cfg
-	e.rules = cfg.Rules()
 	e.learner.Reconfigure(settingsFor(cfg), managedFor(cfg))
 	if rulesChanged {
 		e.learner.Reset()
@@ -355,9 +382,8 @@ func (e *Engine) Reconfigure(cfg config.Config) {
 	// paused after an ineffective promotion. CPA reconfigures the plugin on
 	// every config reload, but only a real settings change gets here.
 	resumed := writeChanged && e.clearPausesLocked()
+	wasFaulted, _ := e.syncFaultLocked(true)
 	e.mu.Unlock()
-	wasFaulted, _ := e.isFaulted()
-	e.setFaulted(false, "")
 
 	if rulesChanged {
 		e.log("info", "auto-baseline: classifier rules changed; pending evidence cleared")
@@ -368,23 +394,24 @@ func (e *Engine) Reconfigure(cfg config.Config) {
 	if wasFaulted {
 		e.log("info", "auto-baseline: fault cleared by reconfigure")
 	}
-	if e.started && old.StateDir != cfg.StateDir {
-		e.migrateState(old.StateDir, cfg.StateDir)
+	if migrating {
+		dropped := e.restoreState(cfg.StateDir)
+		e.log("info", fmt.Sprintf("auto-baseline: state dir changed %s -> %s (merged; %d restored candidate(s) dropped)", old.StateDir, cfg.StateDir, dropped))
 	}
 	if !cfg.Enabled {
 		e.Stop()
 		return
 	}
-	e.mu.Lock()
-	started := e.started
-	e.mu.Unlock()
 	if !started {
 		// Registered disabled, enabled later: the new config is already in
 		// place, so a plain Start does the right thing.
 		e.Start()
 		return
 	}
-	e.refreshConfig()
+	if !migrating {
+		e.refreshConfig()
+		e.flushLogs()
+	}
 	e.mu.Lock()
 	if wasStopped || writeChanged {
 		e.stopped = false
@@ -392,23 +419,6 @@ func (e *Engine) Reconfigure(cfg config.Config) {
 	}
 	e.mu.Unlock()
 	e.kickPromotion()
-}
-
-// migrateState flushes the current state to the old dir, then loads,
-// validates, and merges whatever the new dir holds.
-func (e *Engine) migrateState(oldDir, newDir string) {
-	e.saveStateTo(oldDir, true)
-	e.mu.Lock()
-	live := e.learner.Export()
-	e.mu.Unlock()
-	e.loadState(newDir)
-	e.mu.Lock()
-	dropped := e.importPendingLocked()
-	// Evidence observed since the last flush survives the swap.
-	dropped += e.learner.Import(live, e.clk.Now())
-	e.mutations++
-	e.mu.Unlock()
-	e.log("info", fmt.Sprintf("auto-baseline: state dir changed %s -> %s (merged; %d restored candidate(s) dropped)", oldDir, newDir, dropped))
 }
 
 // drain stops timers and waits for every worker and timer callback to
@@ -450,20 +460,33 @@ func (e *Engine) armTimerLocked(slot *clock.Timer, after time.Duration, name str
 	}
 	e.workers.Add(1)
 	var self clock.Timer
+	defer func() {
+		// A panic while scheduling leaves no callback to own the admission.
+		if self == nil {
+			e.workers.Done()
+		}
+	}()
 	self = e.clk.AfterFunc(after, func() {
 		defer e.workers.Done()
 		defer e.recoverWorker(name)
-		e.mu.Lock()
-		stopped := e.stopped
-		if *slot == self {
-			*slot = nil
-		}
-		e.mu.Unlock()
-		if !stopped {
+		if e.takeTimer(slot, &self) {
 			f()
 		}
 	})
 	*slot = self
+}
+
+// takeTimer ignores a callback superseded by cancellation or rearming.
+// Read self only under mu because a very short timer can fire before
+// AfterFunc returns its handle.
+func (e *Engine) takeTimer(slot, self *clock.Timer) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if *slot != *self {
+		return false
+	}
+	*slot = nil
+	return !e.stopped
 }
 
 // Stop halts timers and promotions, waits for every in-flight worker and
@@ -487,33 +510,50 @@ func (e *Engine) isFaulted() (bool, string) {
 	return e.faulted, e.faultReason
 }
 
-func (e *Engine) setFaulted(faulted bool, reason string) {
+// syncFaultLocked publishes a pending fault to durable state before status,
+// save or reconfiguration. Recovery itself must never need the engine lock.
+func (e *Engine) syncFaultLocked(clearFault bool) (bool, string) {
 	e.faultMu.Lock()
 	defer e.faultMu.Unlock()
-	e.faulted = faulted
-	e.faultReason = reason
+	faulted, reason := e.faulted, e.faultReason
+	if faulted && (e.state.LastError != reason || !e.state.LastErrorAt.Equal(e.faultAt)) {
+		e.state.LastError = reason
+		e.state.LastErrorAt = e.faultAt
+		e.mutations++
+	}
+	if clearFault {
+		e.faulted, e.faultReason = false, ""
+	}
+	return faulted, reason
 }
 
-// recoverWorker converts a panic in a plugin-owned goroutine into a faulted
-// engine state. It must be deferred directly by the goroutine function. It
-// never takes mu: the panic may have happened inside a mu critical section
-// (which defer Unlock has already released by the time this runs, but the
-// engine state under it may be half-updated), so the fault is recorded under
-// faultMu only and mirrored into last_error on the next Status call.
 func (e *Engine) recoverWorker(name string) {
-	recovered := recover()
-	if recovered == nil {
-		return
+	if cause := recover(); cause != nil {
+		e.recordPanic(name, cause)
 	}
-	err := fmt.Errorf("panic in %s: %v", name, recovered)
-	e.setFaulted(true, sanitize.Error(err))
-	e.log("error", "auto-baseline: "+sanitize.Error(err)+"; writes suspended until reconfigure")
+}
+
+// The injected clock or logger may itself be what panicked. Recovery still
+// has to publish the fault and let the worker release its admission.
+func (e *Engine) recordPanic(name string, cause any) (reason string) {
+	reason = sanitize.Error(fmt.Errorf("panic in %s: %v", name, cause))
+	at := time.Now()
+	func() {
+		defer func() { _ = recover() }()
+		at = e.clk.Now()
+	}()
+	e.faultMu.Lock()
+	e.faulted, e.faultReason, e.faultAt = true, reason, at
+	e.faultMu.Unlock()
+	defer func() { _ = recover() }()
+	e.log("error", "auto-baseline: "+reason+"; writes suspended until reconfigure")
+	return reason
 }
 
 // refreshConfig resolves the config path, probes it and the backup dir,
 // detects unsupported deployment modes, and reads effective baselines.
+// Callers flush deferred pause logs once restored evidence is safe to save.
 func (e *Engine) refreshConfig() {
-	defer e.flushLogs()
 	e.mu.Lock()
 	override := e.cfg.ConfigPath
 	backupDir := e.cfg.EffectiveBackupDir()
@@ -575,6 +615,9 @@ func (e *Engine) refreshConfig() {
 // baseline, settles awaiting promotions against it, and informs the learner.
 // readEpoch is the writeEpoch taken before the file was read.
 func (e *Engine) applySnapshotLocked(snap configfile.Snapshot, readEpoch uint64) {
+	if readEpoch < e.writeEpoch {
+		return
+	}
 	e.configHash = snap.SHA256
 	e.configLayout = snap.Layout
 	e.configUpstream = snap.Upstream
@@ -595,20 +638,24 @@ func (e *Engine) applySnapshotLocked(snap configfile.Snapshot, readEpoch uint64)
 				delete(e.state.Paused, p)
 			}
 		}
-		e.state.Baselines[p] = statefile.Baseline{
-			Version:        eff.Version,
-			UserAgent:      eff.UserAgent,
-			PackageVersion: eff.PackageVersion,
-			RuntimeVersion: eff.RuntimeVersion,
-			Explicit:       eff.Explicit,
-			ObservedAt:     now,
-		}
+		e.state.Baselines[p] = baselineAt(eff, now)
 		if _, waiting := e.awaitingReload[p]; waiting {
-			e.settleAwaitingLocked(p, eff, readEpoch, now)
+			e.settleAwaitingLocked(p, eff, now)
 		}
 		e.learner.SetBaseline(p, eff.Version, e.blockedLocked(p, eff))
 	}
 	e.mutations++
+}
+
+func baselineAt(eff configfile.Effective, now time.Time) statefile.Baseline {
+	return statefile.Baseline{
+		Version:        eff.Version,
+		UserAgent:      eff.UserAgent,
+		PackageVersion: eff.PackageVersion,
+		RuntimeVersion: eff.RuntimeVersion,
+		Explicit:       eff.Explicit,
+		ObservedAt:     now,
+	}
 }
 
 // blockedLocked is the reason the learner withholds readiness for a
@@ -632,22 +679,21 @@ func (e *Engine) blockedLocked(p fingerprint.Provider, eff configfile.Effective)
 // provider is paused rather than rewritten every cooldown. A newer value or
 // an unreadable block on disk ends the wait without a pause, since those
 // have their own handling.
-func (e *Engine) settleAwaitingLocked(p fingerprint.Provider, eff configfile.Effective, readEpoch uint64, now time.Time) {
+func (e *Engine) settleAwaitingLocked(p fingerprint.Provider, eff configfile.Effective, now time.Time) {
 	lp := e.state.LastPromotion[p]
 	switch {
 	case lp == nil || lp.DryRun || !lp.AwaitingReload:
 		delete(e.awaitingReload, p)
-		delete(e.awaitingEpoch, p)
 	case configfile.CarriesCandidate(eff, lp.Candidate):
-		e.settlePromotionLocked(p, func(pr *statefile.Promotion) { pr.ConfirmedAt = now })
-	case readEpoch < e.awaitingEpoch[p]:
-		// The read began before this write was recorded; it proves nothing.
+		e.settlePromotionLocked(p, lp, func(pr *statefile.Promotion) { pr.ConfirmedAt = now })
 	case eff.Blocked() != "" || eff.Version.Newer(lp.Candidate.Version):
-		e.settlePromotionLocked(p, func(*statefile.Promotion) {})
+		e.settlePromotionLocked(p, lp, func(*statefile.Promotion) {})
 	default:
 		cand := lp.Candidate
-		e.settlePromotionLocked(p, func(pr *statefile.Promotion) { pr.NotEffectiveAt = now })
+		e.settlePromotionLocked(p, lp, func(pr *statefile.Promotion) { pr.NotEffectiveAt = now })
 		detail := fmt.Sprintf("config.yaml was rewritten after the %s %s write to %s and no longer carries it (CPA resolves the baseline to %s from %s); automatic promotion for %s is paused so the file is not rewritten every cooldown", p, cand.Version, lp.Target, eff.Version, eff.UserAgentSource, p)
+		// A pause cancels the earlier force, but keeps its observation.
+		delete(e.forcedQueue, p)
 		e.state.Paused[p] = &statefile.Pause{At: now, Candidate: cand, Reason: DecisionPromotionNotEffective, Detail: detail}
 		e.state.Counters.Decisions[DecisionPromotionNotEffective]++
 		e.setErrorLocked(fmt.Errorf("%s: %s", DecisionPromotionNotEffective, detail))
@@ -657,21 +703,18 @@ func (e *Engine) settleAwaitingLocked(p fingerprint.Provider, eff configfile.Eff
 
 // settlePromotionLocked ends the wait for p's last promotion and applies
 // outcome to it and to its history entry.
-func (e *Engine) settlePromotionLocked(p fingerprint.Provider, outcome func(*statefile.Promotion)) {
+func (e *Engine) settlePromotionLocked(p fingerprint.Provider, lp *statefile.Promotion, outcome func(*statefile.Promotion)) {
 	delete(e.awaitingReload, p)
-	delete(e.awaitingEpoch, p)
-	if lp := e.state.LastPromotion[p]; lp != nil && lp.AwaitingReload {
-		lp.AwaitingReload = false
-		outcome(lp)
-		for i := range e.state.History {
-			h := &e.state.History[i]
-			if h.Provider == p && h.At.Equal(lp.At) && h.AwaitingReload {
-				h.AwaitingReload = false
-				outcome(h)
-			}
+	lp.AwaitingReload = false
+	outcome(lp)
+	for i := range e.state.History {
+		h := &e.state.History[i]
+		if h.Provider == p && h.At.Equal(lp.At) && h.AwaitingReload {
+			h.AwaitingReload = false
+			outcome(h)
 		}
-		e.mutations++
 	}
+	e.mutations++
 }
 
 // clearPausesLocked lifts every pause and re-derives the learner's block
@@ -715,7 +758,7 @@ func (e *Engine) Observe(headers map[string][]string) {
 	}
 	e.state.Counters.Requests++
 	e.mutations++
-	res := fingerprint.Classify(headers, e.rules)
+	res := fingerprint.Classify(headers, e.cfg.Rules())
 	if !res.OK {
 		if res.Provider == "" {
 			e.state.Counters.Ignored++
@@ -765,17 +808,20 @@ func (e *Engine) startPromotionWorker() bool {
 	e.mu.Unlock()
 	e.runAsync(func() {
 		defer e.workers.Done()
+		ownsSlot := true
 		defer func() {
-			e.mu.Lock()
-			defer e.mu.Unlock()
-			e.promotionInFlight = false
+			// Only an abnormal exit still owns the slot. On a normal exit a
+			// successor may already be running.
+			if ownsSlot {
+				e.mu.Lock()
+				defer e.mu.Unlock()
+				e.promotionInFlight = false
+			}
 		}()
 		defer e.recoverWorker("promotion worker")
-		for {
+		for ownsSlot {
 			e.promotionPass()
-			if !e.workerShouldContinue() {
-				return
-			}
+			ownsSlot = e.workerShouldContinue()
 		}
 	})
 	return true
@@ -785,8 +831,12 @@ func (e *Engine) workerShouldContinue() bool {
 	faulted, _ := e.isFaulted()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	again := (e.rescan || len(e.forcedQueue) > 0) && !e.stopped && !faulted
+	// Only a new request warrants another pass. A blocked or failed force
+	// stays queued until the next kick. Release the slot in the same critical
+	// section so arrivals always either set rescan or launch a successor.
+	again := e.rescan && !e.stopped && !faulted
 	e.rescan = false
+	e.promotionInFlight = again
 	return again
 }
 
@@ -796,15 +846,10 @@ func (e *Engine) workerShouldContinue() bool {
 // attempt aborted by the write barrier leaves it queued for the next pass.
 func (e *Engine) promotionPass() {
 	for _, p := range providers {
-		e.mu.Lock()
-		c, queued := e.forcedQueue[p]
-		e.mu.Unlock()
-		if queued {
-			e.promoteProvider(p, &c, sourceManagement)
-		}
+		e.promoteProvider(p, sourceManagement)
 	}
 	for _, p := range providers {
-		e.promoteProvider(p, nil, sourceObserved)
+		e.promoteProvider(p, sourceObserved)
 	}
 }
 
@@ -817,30 +862,37 @@ func (e *Engine) dequeueForcedLocked(c fingerprint.Candidate) {
 	}
 }
 
-// enqueueForcedLocked keeps the highest version per provider; ties keep the
-// existing entry.
-func (e *Engine) enqueueForcedLocked(c fingerprint.Candidate) {
+// enqueueForcedLocked reports whether this candidate is queued. The highest
+// version wins, with the first candidate retained on ties. A repeat of that
+// same candidate is idempotent.
+func (e *Engine) enqueueForcedLocked(c fingerprint.Candidate) bool {
 	if q, ok := e.forcedQueue[c.Provider]; ok && !c.Version.Newer(q.Version) {
-		return
+		return q.Key() == c.Key()
 	}
 	e.forcedQueue[c.Provider] = c
+	return true
 }
 
 // kickPromotion re-evaluates quorum for every provider (after start,
 // reconfigure, or a cooldown timer).
 func (e *Engine) kickPromotion() {
-	e.mu.Lock()
-	ready := len(e.forcedQueue) > 0
-	for _, p := range providers {
-		if _, ok := e.learner.Ready(p); ok {
-			ready = true
-			break
-		}
-	}
-	e.mu.Unlock()
-	if ready {
+	if e.promotionReady() {
 		e.startPromotionWorker()
 	}
+}
+
+func (e *Engine) promotionReady() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.forcedQueue) != 0 {
+		return true
+	}
+	for _, p := range providers {
+		if _, ok := e.learner.Ready(p); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // Decision buckets for refusals decided against the fresh on-disk read.
@@ -864,6 +916,7 @@ type checkError struct {
 func (c *checkError) Error() string { return c.reason + ": " + c.detail }
 
 var (
+	errCancelled  = errors.New("provider paused or force superseded before the write")
 	errNotNewer   = errors.New("candidate is not newer than the baseline currently on disk")
 	errBelowFloor = errors.New("candidate is below the configured floor")
 	errStopped    = errors.New("plugin stopped before the write")
@@ -880,6 +933,14 @@ func (e *Engine) writeBlockedLocked() string {
 		return "plugin is faulted: " + reason
 	case !e.cfg.Enabled:
 		return "plugin is disabled"
+	}
+	return e.locationBlockedLocked()
+}
+
+// locationBlockedLocked checks the deployment, config and backup locations
+// shared by promotions and operator toggles.
+func (e *Engine) locationBlockedLocked() string {
+	switch {
 	case e.modeUnsupported:
 		return fmt.Sprintf("CPA runs in %s mode (%s) and config-path is not set; automatic writes are disabled", e.mode.Name, e.mode.Reason)
 	case !e.configExists || !e.configWritable:
@@ -891,69 +952,112 @@ func (e *Engine) writeBlockedLocked() string {
 	}
 }
 
-// promoteProvider writes one provider's ready candidate (or the forced
-// candidate) into config.yaml, subject to cooldown, dry-run, and the
-// on-disk re-check. It runs on the background worker only.
-func (e *Engine) promoteProvider(provider fingerprint.Provider, forced *fingerprint.Candidate, source string) {
+// promotionPlan captures everything needed for I/O outside the engine lock.
+type promotionPlan struct {
+	generation, epoch uint64
+	path, backupDir   string
+	floor             fingerprint.Version
+	requireExplicit   bool
+	record            statefile.Promotion
+}
+
+func (e *Engine) planPromotion(provider fingerprint.Provider, source string) *promotionPlan {
 	faulted, _ := e.isFaulted()
 	e.mu.Lock()
-	if e.stopped || faulted || !e.cfg.Manages(provider) {
-		e.mu.Unlock()
-		return
+	defer e.mu.Unlock()
+	if e.stopped || faulted || !e.cfg.Manages(provider) || e.state.Paused[provider] != nil {
+		return nil
 	}
-	gen := e.configGen
+	// Select the force under the same lock that checks pauses. A pending
+	// entry may have been cancelled or replaced while the worker was busy.
+	forced := source == sourceManagement
 	var cand fingerprint.Candidate
-	if forced != nil {
-		cand = *forced
+	if forced {
+		var queued bool
+		cand, queued = e.forcedQueue[provider]
+		if !queued {
+			return nil
+		}
 	} else {
 		ready, ok := e.learner.Ready(provider)
 		if !ok {
-			e.mu.Unlock()
-			return
+			return nil
+		}
+		// A failed force must not get a second retry burst as an observed
+		// candidate in the same pass.
+		if queued, ok := e.forcedQueue[provider]; ok && queued.Key() == ready.Key() {
+			return nil
 		}
 		cand = ready
 	}
 	now := e.clk.Now()
-	if forced == nil {
+	if !forced {
 		if last, ok := e.state.LastWriteAt[provider]; ok {
 			until := last.Add(e.cfg.PromotionCooldown)
 			if now.Before(until) {
-				e.armRetryTimerLocked(until.Sub(now))
-				e.mu.Unlock()
-				return
+				e.armRetryTimerLocked(now, until)
+				return nil
 			}
 		}
 	}
 	dryRun := e.effectiveDryRunLocked()
-	requireExplicit := e.cfg.RequireExplicitBaseline
-	path, backupDir := e.configPath, e.backupDir
-	// The worker is single-flight, so no other write can be recorded between
-	// this point and this attempt's own read.
-	epoch := e.writeEpoch
-	floor := e.cfg.MinVersion(provider)
 	obs, sessions := e.evidenceLocked(provider, cand.Key())
 	if !dryRun {
 		if blocked := e.writeBlockedLocked(); blocked != "" {
 			e.setErrorLocked(fmt.Errorf("cannot promote %s %s: %s", provider, cand.Version, blocked))
-			e.mu.Unlock()
-			return
+			return nil
 		}
 	}
-	e.mu.Unlock()
+
+	return &promotionPlan{
+		generation:      e.configGen,
+		epoch:           e.writeEpoch,
+		path:            e.configPath,
+		backupDir:       e.backupDir,
+		floor:           e.cfg.MinVersion(provider),
+		requireExplicit: e.cfg.RequireExplicitBaseline,
+		record: statefile.Promotion{
+			At:               now,
+			Provider:         provider,
+			Candidate:        cand,
+			DryRun:           dryRun,
+			Forced:           forced,
+			Source:           source,
+			Observations:     obs,
+			DistinctSessions: sessions,
+		},
+	}
+}
+
+// promoteProvider writes one provider's ready candidate (or the forced
+// candidate) into config.yaml, subject to cooldown, dry-run, and the
+// on-disk re-check. It runs on the background worker only.
+func (e *Engine) promoteProvider(provider fingerprint.Provider, source string) {
+	plan := e.planPromotion(provider, source)
+	if plan == nil {
+		return
+	}
+	// The fresh pre-edit read may also discover a lost write for the other provider.
+	defer e.flushLogs()
+	record := plan.record
+	cand := record.Candidate
 
 	// check runs against the FRESH on-disk read inside the read-modify-write.
 	check := func(snap configfile.Snapshot) error {
+		if !e.promotionStillAllowed(plan, snap) {
+			return errCancelled
+		}
 		eff := effectiveFor(snap, provider)
 		if b := eff.Blocked(); b != "" {
 			return &checkError{reason: b, detail: "the provider block in config.yaml cannot be compared against or edited; fix it before the plugin can promote"}
 		}
-		if !dryRun && (!snap.PluginsEnabled || !snap.InstanceEnabled) {
+		if !record.DryRun && (!snap.PluginsEnabled || !snap.InstanceEnabled) {
 			return &checkError{reason: DecisionPluginDisabledOnDisk, detail: "plugins.enabled or plugins.configs.auto-baseline.enabled is not true in config.yaml; the host may have disabled the plugin without quiesce"}
 		}
-		if requireExplicit && !eff.Explicit {
+		if plan.requireExplicit && !eff.Explicit {
 			return &checkError{reason: DecisionBaselineImplicit, detail: "require-explicit-baseline is set and config.yaml carries no explicit " + string(provider) + " baseline"}
 		}
-		if floor.Newer(cand.Version) {
+		if plan.floor.Newer(cand.Version) {
 			return errBelowFloor
 		}
 		if !cand.Version.Newer(eff.Version) {
@@ -962,24 +1066,13 @@ func (e *Engine) promoteProvider(provider fingerprint.Provider, forced *fingerpr
 		return nil
 	}
 
-	record := statefile.Promotion{
-		At:               now,
-		Provider:         provider,
-		Candidate:        cand,
-		DryRun:           dryRun,
-		Forced:           forced != nil,
-		Source:           source,
-		Observations:     obs,
-		DistinctSessions: sessions,
-	}
-
-	if dryRun {
+	if record.DryRun {
 		// Preview runs the same read, check, render, and loop guard as a
 		// live write, without touching the file.
-		snap, err := e.preview(path, cand, check)
+		snap, err := e.preview(plan.path, cand, check)
 		if err != nil {
 			if isCheckFailure(err) {
-				e.handleCheckFailure(provider, cand, snap, epoch, err)
+				e.handleCheckFailure(provider, cand, snap, plan.epoch, err)
 				return
 			}
 			e.recordFailure(fmt.Errorf("dry-run %s %s: %w", provider, cand.Version, err))
@@ -987,19 +1080,9 @@ func (e *Engine) promoteProvider(provider fingerprint.Provider, forced *fingerpr
 		}
 		record.From = effectiveFor(snap, provider).Version
 		record.Target = effectiveFor(snap, provider).TargetPath
-		e.mu.Lock()
-		e.applySnapshotLocked(snap, epoch)
-		e.dequeueForcedLocked(cand)
-		already := e.state.LastPromotion[provider]
-		if already != nil && already.DryRun && already.Candidate.Key() == cand.Key() && already.Target == record.Target {
-			e.mu.Unlock()
-			e.flushLogs()
+		if !e.recordPreview(record, snap, plan.epoch) {
 			return
 		}
-		e.state.RecordPromotion(record)
-		e.mutations++
-		e.mu.Unlock()
-		e.flushLogs()
 		e.log("info", fmt.Sprintf("auto-baseline: dry-run would promote %s baseline %s -> %s (%s) at %s", provider, record.From, cand.Version, describe(cand), record.Target))
 		e.saveState(false)
 		return
@@ -1011,7 +1094,7 @@ func (e *Engine) promoteProvider(provider fingerprint.Provider, forced *fingerpr
 		// Re-check the write barrier and the config generation immediately
 		// before each destructive attempt: Stop or Reconfigure may have run
 		// while an earlier attempt was in progress.
-		if abort := e.preWriteAbort(gen, provider, cand); abort != nil {
+		if abort := e.preWriteAbort(plan.generation, provider, cand); abort != nil {
 			if errors.Is(abort, errStopped) || errors.Is(abort, errGeneration) {
 				// Not terminal: a forced entry stays queued for replay.
 				e.mu.Lock()
@@ -1023,14 +1106,14 @@ func (e *Engine) promoteProvider(provider fingerprint.Provider, forced *fingerpr
 			e.recordFailure(abort)
 			return
 		}
-		snap, err = e.apply(path, backupDir, cand, check)
+		snap, err = e.apply(plan.path, plan.backupDir, cand, check)
 		if !errors.Is(err, configfile.ErrChanged) {
 			break
 		}
 	}
 	if err != nil {
 		if isCheckFailure(err) {
-			e.handleCheckFailure(provider, cand, snap, epoch, err)
+			e.handleCheckFailure(provider, cand, snap, plan.epoch, err)
 			return
 		}
 		e.recordFailure(fmt.Errorf("promote %s %s: %w", provider, cand.Version, err))
@@ -1040,10 +1123,48 @@ func (e *Engine) promoteProvider(provider fingerprint.Provider, forced *fingerpr
 	record.From = before.Version
 	record.Target = before.TargetPath
 	record.AwaitingReload = true
+	// Slow backups and retries do not consume the post-write cooldown.
+	record.At = e.clk.Now()
 
-	e.recordSuccessfulWrite(provider, cand, record, before.Target, now)
+	e.recordSuccessfulWrite(record, before.Target)
 	e.log("info", fmt.Sprintf("auto-baseline: promoted %s baseline %s -> %s (%s) at %s; CPA will hot-reload config.yaml", provider, record.From, cand.Version, describe(cand), record.Target))
 	e.saveState(false)
+}
+
+func (e *Engine) recordPreview(record statefile.Promotion, snap configfile.Snapshot, epoch uint64) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.applySnapshotLocked(snap, epoch)
+	e.dequeueForcedLocked(record.Candidate)
+	already := e.state.LastPromotion[record.Provider]
+	if already != nil && already.DryRun && already.Candidate.Key() == record.Candidate.Key() && already.Target == record.Target {
+		return false
+	}
+	e.state.RecordPromotion(record)
+	e.mutations++
+	return true
+}
+
+// A second promotion may beat CPA's reload. Its fresh pre-edit read must
+// settle the first one before replacing LastPromotion, including a pause if
+// the first write disappeared.
+func (e *Engine) promotionStillAllowed(plan *promotionPlan, snap configfile.Snapshot) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	provider := plan.record.Provider
+	if _, waiting := e.awaitingReload[provider]; waiting {
+		e.applySnapshotLocked(snap, plan.epoch)
+	}
+	if e.state.Paused[provider] != nil {
+		return false
+	}
+	// A pause may have cancelled this force and been cleared by Reset
+	// between planning and the fresh read. Only the current queue can authorize it.
+	if plan.record.Forced {
+		queued, ok := e.forcedQueue[provider]
+		return ok && queued.Key() == plan.record.Candidate.Key()
+	}
+	return true
 }
 
 // isCheckFailure reports whether a promotion attempt was refused by the state
@@ -1051,7 +1172,7 @@ func (e *Engine) promoteProvider(provider fingerprint.Provider, forced *fingerpr
 // pre-write loop guard.
 func isCheckFailure(err error) bool {
 	var ce *checkError
-	return errors.Is(err, errNotNewer) || errors.Is(err, errBelowFloor) || errors.As(err, &ce) || errors.Is(err, configfile.ErrNotEffective)
+	return errors.Is(err, errCancelled) || errors.Is(err, errNotNewer) || errors.Is(err, errBelowFloor) || errors.As(err, &ce) || errors.Is(err, configfile.ErrNotEffective)
 }
 
 // preWriteAbort is the last check before a destructive apply. It runs under
@@ -1065,6 +1186,9 @@ func (e *Engine) preWriteAbort(gen uint64, provider fingerprint.Provider, cand f
 	if gen != e.configGen {
 		return errGeneration
 	}
+	if pause := e.state.Paused[provider]; pause != nil {
+		return fmt.Errorf("cannot promote %s %s: %s", provider, cand.Version, pause.Reason)
+	}
 	if blocked := e.writeBlockedLocked(); blocked != "" {
 		return fmt.Errorf("cannot promote %s %s: %s", provider, cand.Version, blocked)
 	}
@@ -1075,21 +1199,16 @@ func (e *Engine) preWriteAbort(gen uint64, provider fingerprint.Provider, cand f
 // and the new effective baseline in ONE critical section, so a reload that
 // lands during marker installation cannot observe a half-installed state.
 // The section uses defer Unlock so a panic (see postWriteHook) releases mu.
-func (e *Engine) recordSuccessfulWrite(provider fingerprint.Provider, cand fingerprint.Candidate, record statefile.Promotion, target configfile.Layout, now time.Time) {
+func (e *Engine) recordSuccessfulWrite(record statefile.Promotion, target configfile.Layout) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	provider, cand, now := record.Provider, record.Candidate, record.At
 	e.state.RecordPromotion(record)
 	e.state.LastError = ""
 	e.state.LastErrorAt = time.Time{}
 	e.writeEpoch++
 	e.awaitingReload[provider] = now
-	e.awaitingEpoch[provider] = e.writeEpoch
-	// A write that went through (a forced promotion while paused) is tracked
-	// afresh; its own reload check decides whether to pause again.
-	delete(e.state.Paused, provider)
 	e.dequeueForcedLocked(cand)
-	e.learner.Forget(provider, cand.Key())
-	e.learner.SetBaseline(provider, cand.Version, "")
 	// The loop guard verified that the written block supplies every value.
 	written := configfile.Source(target)
 	eff := configfile.Effective{
@@ -1107,27 +1226,26 @@ func (e *Engine) recordSuccessfulWrite(provider fingerprint.Provider, cand finge
 		eff.PackageVersionSource, eff.RuntimeVersionSource = written, written
 	}
 	e.effective[provider] = eff
-	e.state.Baselines[provider] = statefile.Baseline{
-		Version:        cand.Version,
-		UserAgent:      cand.UserAgent,
-		PackageVersion: cand.PackageVersion,
-		RuntimeVersion: cand.RuntimeVersion,
-		Explicit:       true,
-		ObservedAt:     now,
-	}
+	e.learner.SetBaseline(provider, cand.Version, e.blockedLocked(provider, eff))
+	e.state.Baselines[provider] = baselineAt(eff, now)
 	e.mutations++
 	if e.postWriteHook != nil {
 		e.postWriteHook()
 	}
 }
 
-// handleCheckFailure runs when the on-disk baseline turned out to be at least
-// as new as the candidate (someone else raised it), the candidate is below
-// the floor, the on-disk baseline is malformed, or the loop guard refused
-// the rendered file: adopt the on-disk state, drop the candidate, record the
-// decision, no error unless the refusal came from file state.
+// handleCheckFailure keeps evidence for temporary file-state refusals and
+// pauses. A stale or below-floor candidate is forgotten.
 func (e *Engine) handleCheckFailure(provider fingerprint.Provider, cand fingerprint.Candidate, snap configfile.Snapshot, readEpoch uint64, err error) {
+	if !errors.Is(err, errCancelled) {
+		e.recordCheckFailure(provider, cand, snap, readEpoch, err)
+	}
+	e.log("info", fmt.Sprintf("auto-baseline: skipped %s candidate %s: %s", provider, cand.Version, sanitize.Error(err)))
+}
+
+func (e *Engine) recordCheckFailure(provider fingerprint.Provider, cand fingerprint.Candidate, snap configfile.Snapshot, readEpoch uint64, err error) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	if snap.Path != "" {
 		e.applySnapshotLocked(snap, readEpoch)
 	}
@@ -1147,6 +1265,7 @@ func (e *Engine) handleCheckFailure(provider fingerprint.Provider, cand fingerpr
 		e.state.Counters.Decisions[DecisionPromotionNotEffective]++
 		e.setErrorLocked(fmt.Errorf("cannot promote %s %s: %w", provider, cand.Version, err))
 		if snap.SHA256 != "" {
+			delete(e.forcedQueue, provider)
 			e.state.Paused[provider] = &statefile.Pause{
 				At:           e.clk.Now(),
 				Candidate:    cand,
@@ -1161,15 +1280,14 @@ func (e *Engine) handleCheckFailure(provider fingerprint.Provider, cand fingerpr
 	default:
 		e.learner.Forget(provider, cand.Key())
 	}
-	e.mu.Unlock()
-	e.flushLogs()
-	e.log("info", fmt.Sprintf("auto-baseline: skipped %s candidate %s: %s", provider, cand.Version, sanitize.Error(err)))
 }
 
 func (e *Engine) recordFailure(err error) {
-	e.mu.Lock()
-	e.setErrorLocked(err)
-	e.mu.Unlock()
+	func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.setErrorLocked(err)
+	}()
 	e.log("warn", "auto-baseline: "+sanitize.Error(err))
 	e.saveState(false)
 }
@@ -1203,9 +1321,14 @@ func (e *Engine) evidenceLocked(provider fingerprint.Provider, key string) (int,
 	return 0, 0
 }
 
-// armRetryTimerLocked schedules a promotion re-check when a cooldown ends.
-func (e *Engine) armRetryTimerLocked(after time.Duration) {
-	e.armTimerLocked(&e.retryTimer, after, "cooldown timer", e.kickPromotion)
+// The callback scans both providers, so one timer at the earlier deadline
+// is enough. That scan will rearm it for any remaining cooldown.
+func (e *Engine) armRetryTimerLocked(now, until time.Time) {
+	if e.retryTimer != nil && !until.Before(e.retryAt) {
+		return
+	}
+	e.armTimerLocked(&e.retryTimer, until.Sub(now), "cooldown timer", e.kickPromotion)
+	e.retryAt = until
 }
 
 func (e *Engine) armSaveTimerLocked() {
@@ -1224,42 +1347,44 @@ func (e *Engine) armSaveTimerLocked() {
 // outside it, one save at a time, and a generation is only committed when it
 // is at least as new as the last committed one.
 func (e *Engine) saveState(force bool) {
-	e.mu.Lock()
-	dir := e.cfg.StateDir
-	e.mu.Unlock()
-	e.saveStateTo(dir, force)
-}
-
-func (e *Engine) saveStateTo(dir string, force bool) {
 	e.saveMu.Lock()
 	defer e.saveMu.Unlock()
 
-	e.mu.Lock()
-	if !e.started || (e.mutations == e.savedGen && !force) {
-		e.mu.Unlock()
+	dir, st, gen, now := e.snapshotForSave(force)
+	if st == nil {
 		return
 	}
-	gen := e.mutations
-	st := e.state.Clone()
-	st.Pending = e.learner.Export()
-	now := e.clk.Now()
-	e.mu.Unlock()
-
-	err := statefile.Save(dir, st, now)
-
-	e.mu.Lock()
-	if err != nil {
-		e.stateError = sanitize.Error(err)
-	} else {
-		e.stateError = ""
-		if gen >= e.savedGen {
-			e.savedGen = gen
-			e.stateSaveAt = now
-		}
-	}
-	e.mu.Unlock()
+	err := e.save(dir, st, now)
+	e.finishSave(dir, gen, now, err)
 	if err != nil {
 		e.log("warn", "auto-baseline: failed to save state: "+sanitize.Error(err))
+	}
+}
+
+// A save waiting for admission can span a state-dir migration. Capture its
+// destination together with the state, never before acquiring saveMu.
+func (e *Engine) snapshotForSave(force bool) (string, *statefile.State, uint64, time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.syncFaultLocked(false)
+	if !e.started || e.restoring || (e.mutations == e.savedGen && !force) {
+		return "", nil, 0, time.Time{}
+	}
+	st := e.state.Clone()
+	st.Pending = e.learner.Export()
+	return e.cfg.StateDir, st, e.mutations, e.clk.Now()
+}
+
+func (e *Engine) finishSave(dir string, gen uint64, now time.Time, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cfg.StateDir != dir || e.restoring {
+		return
+	}
+	e.stateError = sanitize.Error(err)
+	if err == nil && gen >= e.savedGen {
+		e.savedGen = gen
+		e.stateSaveAt = now
 	}
 }
 
@@ -1293,7 +1418,7 @@ type DryRunOutcome struct {
 // flight and with 503 when writes are disabled. The runtime flag itself only
 // flips when CPA hot-reloads and reconfigures the plugin; until then status
 // reports the toggle as awaiting reload.
-func (e *Engine) SetDryRun(enabled bool) DryRunOutcome {
+func (e *Engine) SetDryRun(enabled bool) (out DryRunOutcome) {
 	path, backupDir, current, early := e.beginDryRunToggle(enabled)
 	if early != nil {
 		return *early
@@ -1307,14 +1432,18 @@ func (e *Engine) SetDryRun(enabled bool) DryRunOutcome {
 		// queued. A real worker must process them.
 		e.mu.Lock()
 		e.promotionInFlight = false
-		pending := e.rescan || len(e.forcedQueue) > 0
+		pending := e.rescan
 		e.rescan = false
 		e.mu.Unlock()
 		if pending {
 			e.startPromotionWorker()
 		}
 	}()
-	defer e.recoverWorker("dry-run toggle")
+	defer func() {
+		if cause := recover(); cause != nil {
+			out = DryRunOutcome{Status: 500, Result: "error", Detail: e.recordPanic("dry-run toggle", cause), DryRun: current}
+		}
+	}()
 
 	snap, changed, err := e.applyDryRun(path, backupDir, enabled, func(snap configfile.Snapshot) error {
 		if !snap.InstancePresent {
@@ -1330,7 +1459,7 @@ func (e *Engine) SetDryRun(enabled bool) DryRunOutcome {
 		e.recordDryRunFailure(snap, enabled, err)
 		e.log("warn", fmt.Sprintf("auto-baseline: dry-run toggle failed: %s", sanitize.Error(err)))
 		status := 500
-		if errors.Is(err, configfile.ErrPluginSubtreeMissing) || errors.Is(err, configfile.ErrUnsupportedShape) || errors.Is(err, configfile.ErrDuplicateKey) || errors.Is(err, configfile.ErrMultiDocument) || errors.Is(err, configfile.ErrCycle) {
+		if errors.Is(err, configfile.ErrPluginSubtreeMissing) || errors.Is(err, configfile.ErrUnsupportedShape) || errors.Is(err, configfile.ErrDuplicateKey) || errors.Is(err, configfile.ErrMultiDocument) || errors.Is(err, configfile.ErrCycle) || errors.Is(err, configfile.ErrNotEffective) {
 			status = 422
 		}
 		var ce *checkError
@@ -1385,18 +1514,9 @@ func (e *Engine) beginDryRunToggle(enabled bool) (path, backupDir string, curren
 	if e.cfg.DryRun == enabled && !e.dryRunPending {
 		return "", "", current, &DryRunOutcome{Status: 200, Result: "unchanged", Detail: fmt.Sprintf("dry-run is already %t", enabled), DryRun: enabled}
 	}
-	// Reuse the write barrier, but the dry-run flag itself must not block
-	// its own toggle and a stopped engine was handled above.
-	blocked := ""
-	switch {
-	case faulted:
+	blocked := e.locationBlockedLocked()
+	if faulted {
 		blocked = "plugin is faulted: " + reason
-	case e.modeUnsupported:
-		blocked = fmt.Sprintf("CPA runs in %s mode (%s) and config-path is not set; automatic writes are disabled", e.mode.Name, e.mode.Reason)
-	case !e.configExists || !e.configWritable:
-		blocked = e.configError
-	case !e.backupWritable:
-		blocked = e.backupError
 	}
 	if blocked != "" {
 		return "", "", current, &DryRunOutcome{Status: 503, Result: "unavailable", Detail: blocked, DryRun: current}
@@ -1497,7 +1617,7 @@ func (e *Engine) ReportObservation(r Report) ReportOutcome {
 		e.mu.Unlock()
 		return ReportOutcome{Reason: "plugin is disabled or stopped"}
 	}
-	res := fingerprint.Classify(headers, e.rules)
+	res := fingerprint.Classify(headers, e.cfg.Rules())
 	if !res.OK {
 		e.state.Counters.Rejected++
 		e.state.Counters.RejectReasons[res.Reason]++
@@ -1516,9 +1636,12 @@ func (e *Engine) ReportObservation(r Report) ReportOutcome {
 	if r.Force {
 		switch d.Reason {
 		case learner.DecisionTracked, learner.DecisionQuorum:
-			e.enqueueForcedLocked(res.Candidate)
-			out.Queued = true
-			out.Reason = "forced promotion queued"
+			out.Queued = e.enqueueForcedLocked(res.Candidate)
+			if out.Queued {
+				out.Reason = "forced promotion queued"
+			} else {
+				out.Reason = "force ignored: another candidate with the same or a higher version is queued"
+			}
 		default:
 			e.mu.Unlock()
 			out.Reason = "force ignored: " + d.Reason

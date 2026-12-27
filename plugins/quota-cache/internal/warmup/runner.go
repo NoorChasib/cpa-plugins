@@ -83,9 +83,7 @@ func (r *CPA) Warm(ctx context.Context, o Options, id Identity) error {
 	// host that knows it honours the pin. The fresh random ID names no
 	// operation, so nothing is cancelled.
 	probe := make([]byte, 16)
-	if _, err := rand.Read(probe); err != nil {
-		return errors.New("runner_unavailable")
-	}
+	rand.Read(probe)
 	if err := r.host.HTTPCancel(ctx, "quota-cache-warmup-probe-"+hex.EncodeToString(probe)); err != nil {
 		if ctx.Err() != nil {
 			return errors.New("runner_unavailable")
@@ -103,10 +101,11 @@ func (r *CPA) Warm(ctx context.Context, o Options, id Identity) error {
 	if provider == "" {
 		provider = auth.Type
 	}
+	listed, runtime := strings.TrimSpace(id.Email), strings.TrimSpace(auth.Email)
 	switch {
 	case auth.AuthIndex != id.AuthIndex || strings.TrimSpace(auth.ID) == "" || (id.ID != "" && auth.ID != id.ID):
 		return errors.New("identity_unknown")
-	case o.allowlist != nil && !strings.EqualFold(strings.TrimSpace(auth.Email), strings.TrimSpace(id.Email)):
+	case (o.allowlist != nil || (listed != "" && runtime != "")) && !strings.EqualFold(runtime, listed):
 		return errors.New("identity_unknown")
 	case !strings.EqualFold(strings.TrimSpace(provider), "claude") || auth.AccountType != "oauth" || auth.RuntimeOnly || !subscribed(id.Plan):
 		return errors.New("subscription_login_required")

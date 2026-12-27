@@ -1,7 +1,6 @@
 package aggregate
 
 import (
-	"encoding/json"
 	"math/big"
 	"strings"
 	"testing"
@@ -70,6 +69,10 @@ func TestBalanceSubtractsExactly(t *testing.T) {
 	b := buildBalance(t, openRouterEntry(at(t, -60), "100.5", "25.123456789"), 5)
 	if b.Remaining != 75.376543211 || b.RemainingText != "$75.38" || b.Purchased != 100.5 || b.Used != 25.123456789 {
 		t.Fatalf("balance = %+v", b)
+	}
+	tiny := buildBalance(t, openRouterEntry(at(t, -60), "100.5", "100.499999999"), 5)
+	if tiny.Remaining != 1e-9 || tiny.RemainingText != "$0.00" {
+		t.Errorf("near-zero difference: %+v", tiny)
 	}
 }
 
@@ -167,37 +170,29 @@ func TestBalanceRefusesWhatIsNotTwoDollarTotals(t *testing.T) {
 // roster.
 func TestBalanceIsNotACredential(t *testing.T) {
 	plain := buildFixture(t)
-	snapshot := loadSnapshot(t, "seven-credentials.json")
-	withoutBalance := Build(Input{
-		Snapshot: func() qc.Snapshot {
-			entries := map[string]qc.Entry{}
-			for key, entry := range snapshot.Entries {
-				if entry.Provider != "openrouter" {
-					entries[key] = entry
-				}
-			}
-			snapshot.Entries = entries
-			return snapshot
-		}(),
-		Identities: fixtureRoster(), StaleAfter: 45 * time.Minute, Redeemable: true, BalanceWarnBelow: 5,
-		Credits: fixtureCredits(t, "seven-credentials"),
-	}, at(t, 0))
+	in := fixtureInput(t)
+	for key, entry := range in.Snapshot.Entries {
+		if entry.Provider == "openrouter" {
+			delete(in.Snapshot.Entries, key)
+		}
+	}
+	withoutBalance := Build(in, at(t, 0))
 	if len(plain.Balances) != 1 || len(withoutBalance.Balances) != 0 {
 		t.Fatalf("balances: with=%d without=%d", len(plain.Balances), len(withoutBalance.Balances))
 	}
 	plain.Balances, withoutBalance.Balances = nil, nil
-	a, _ := json.Marshal(plain)
-	b, _ := json.Marshal(withoutBalance)
-	if string(a) != string(b) {
+	if jsonOf(t, plain) != jsonOf(t, withoutBalance) {
 		t.Fatal("the OpenRouter account changed something other than balances[]")
 	}
 }
 
 func TestNoBalanceIsAnEmptyArrayNotNull(t *testing.T) {
 	doc := Build(Input{Snapshot: qc.Snapshot{Schema: 1, Entries: map[string]qc.Entry{}}}, at(t, 0))
-	raw, _ := json.Marshal(doc)
-	if !strings.Contains(string(raw), `"balances":[]`) {
-		t.Fatalf("document = %s", raw)
+	raw := jsonOf(t, doc)
+	for _, key := range []string{"balances", "credentials", "providers"} {
+		if !strings.Contains(raw, `"`+key+`":[]`) {
+			t.Errorf("%s should be an empty array: %s", key, raw)
+		}
 	}
 }
 

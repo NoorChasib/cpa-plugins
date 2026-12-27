@@ -63,6 +63,19 @@ def query(base, route, interval, **filters):
     return result
 
 
+def assert_model_filters(base, interval, expected):
+    # Both providers report oa-normal. The first also reports other models.
+    first = "openai-compatible-fixture-openai"
+    for provider in (first, "openai-compatible-fixture-second"):
+        totals = query(base, "summary", interval, provider=provider, model="oa-normal")["totals"]
+        want = expected[(provider, "oa-normal")]
+        assert totals["observed_events"] == str(want["events"])
+        assert totals["reported_tokens"] == dict(zip(TOKENS, map(str, want["tokens"])))
+    missing = query(base, "summary", interval, provider=first, model="claude-large")["totals"]
+    assert missing["observed_events"] == "0"
+    assert missing["reported_tokens"] == dict.fromkeys(TOKENS, "0")
+
+
 def start(binary, directory, config, generation):
     path = directory / "config.yaml"
     path.write_text(json.dumps(config))
@@ -81,7 +94,7 @@ def start(binary, directory, config, generation):
                 code, raw = spike.request(base, BASE + "status")
                 if code == 200:
                     status = json.loads(raw)
-                    assert status["storage"] == "sqlite" and status["version"] == "0.1.4", status
+                    assert status["storage"] == "sqlite" and status["version"] == "0.2.0", status
                     assert "fixture_records" not in status and "schema6_probe" not in status
                     no_leak(raw)
                     return proc, log, base, status
@@ -211,9 +224,7 @@ def run(binary, library, directory, upstream, large_upstream, enabled):
             assert row["observed_events"] == str(want["events"])
             assert row["reported_tokens"] == dict(zip(TOKENS, map(str, want["tokens"])))
             assert row["executor_types"] == (["ClaudeExecutor"] if row["provider"] == "claude" else ["OpenAICompatExecutor"])
-        second = query(base, "summary", interval, provider="openai-compatible-fixture-second", model="oa-normal")
-        assert second["totals"]["observed_events"] == "1"
-        assert second["totals"]["reported_tokens"]["input_tokens"] == "100"
+        assert_model_filters(base, interval, expected)
         page = query(base, "models", interval, limit=1, offset=0)
         assert page["models"] == rows[:1] and page["has_more"] is True
         return summary, models

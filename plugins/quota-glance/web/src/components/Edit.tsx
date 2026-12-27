@@ -18,15 +18,6 @@ export function SetHereDot({ title, lead = false }: { title?: string; lead?: boo
   )
 }
 
-/** The middot between the parts of a caption, which a screen reader skips. */
-export function Dot() {
-  return (
-    <span className="qg-edot" aria-hidden="true">
-      ·
-    </span>
-  )
-}
-
 /** The arrow after a link that leaves this page. */
 function OutArrow() {
   return (

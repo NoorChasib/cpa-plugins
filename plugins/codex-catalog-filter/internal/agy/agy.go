@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Model is one entry of CPA's /v1beta/models, as kept for the settings page
@@ -41,12 +42,8 @@ func ParseGeminiList(body []byte) ([]Model, bool) {
 	var doc struct {
 		Models []json.RawMessage `json:"models"`
 	}
-	dec := json.NewDecoder(bytes.NewReader(body))
-	if dec.Decode(&doc) != nil || len(doc.Models) == 0 || len(doc.Models) > maxModels {
+	if json.Unmarshal(body, &doc) != nil || len(doc.Models) == 0 || len(doc.Models) > maxModels {
 		return nil, false
-	}
-	if _, err := dec.Token(); err == nil {
-		return nil, false // trailing data
 	}
 	out := make([]Model, 0, len(doc.Models))
 	seen := make(map[string]bool, len(doc.Models))
@@ -86,7 +83,11 @@ func clip(s string) string {
 	if len(s) <= maxTextSize {
 		return s
 	}
-	return s[:maxTextSize]
+	end := maxTextSize
+	for !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 // nonTextWords are id tokens that mark a model that does not answer in text.
@@ -203,21 +204,14 @@ func Tokens(m Model) (maxTokens, maxOutputTokens int, kind string) {
 	if in <= 0 && out <= 0 {
 		return 0, 0, TokensNone
 	}
-	kind = TokensPassed
+	threshold := OutputClamp
 	if in > 0 {
-		maxTokens = in
+		threshold = in / 2
 	}
-	if out > 0 {
-		limit := OutputClamp
-		if in > 0 && in/2 < limit {
-			limit = in / 2
-		}
-		maxOutputTokens = out
-		if (in > 0 && out > in/2) || (in <= 0 && out > OutputClamp) {
-			maxOutputTokens, kind = min(out, limit), TokensClamped
-		}
+	if out > threshold {
+		return max(in, 0), min(threshold, OutputClamp), TokensClamped
 	}
-	return maxTokens, maxOutputTokens, kind
+	return max(in, 0), max(out, 0), TokensPassed
 }
 
 // thinkingBudgets mirrors CPA's level -> budget table (internal/thinking
@@ -332,10 +326,10 @@ type wireCatalog struct {
 //     nothing of.
 //  2. The list is sorted by id. CPA's own order is not stable: it builds its
 //     list from a Go map and changes it on every configuration reload.
-//  3. The default model comes first and is also defaultModelId; without one,
-//     the first model by id that agy shows is the default.
-//  4. The title model is moved ahead of every other id containing
-//     "flash-lite": agy titles threads with the first such id in list order.
+//  3. A selected default moves to the front. The first visible model is
+//     defaultModelId.
+//  4. A flash-lite title candidate moves ahead of other matches after the
+//     first entry. agy titles threads with the first retained match.
 //  5. At most PlaceholderSlots ids that need a placeholder slot are kept, in
 //     list order; the rest are reported in Preview.Skipped.
 func Build(models []Model, sel Selection) Result {
@@ -359,11 +353,13 @@ func Build(models []Model, sel Selection) Result {
 				}
 			}
 			if len(list) > 0 {
+				kind := "text models"
+				if gemini {
+					kind = "Gemini text models"
+				}
+				preview.Warnings = append(preview.Warnings, reason+", so CPA's "+kind+" are served instead.")
 				break
 			}
-		}
-		if len(list) > 0 {
-			preview.Warnings = append(preview.Warnings, reason+", so CPA's Gemini text models are served instead.")
 		}
 	}
 	if len(list) == 0 {
@@ -371,10 +367,10 @@ func Build(models []Model, sel Selection) Result {
 	}
 	// list is this call's own slice, so sorting never touches models.
 	slices.SortFunc(list, func(a, b Model) int { return strings.Compare(a.ID, b.ID) })
-	list = order(list, sel)
+	order(list, sel)
 
 	used := map[int]bool{}
-	kept := list[:0:0]
+	kept := list[:0]
 	for _, m := range list {
 		entry := Entry{ID: m.ID, NonText: NonText(m)}
 		switch enum, builtin := BuiltinEnum(m.ID); {
@@ -402,7 +398,7 @@ func Build(models []Model, sel Selection) Result {
 	}
 
 	labels := map[string]bool{}
-	wire := wireCatalog{DefaultModelID: kept[0].ID, List: make([]wireEntry, 0, len(kept))}
+	wire := wireCatalog{List: make([]wireEntry, 0, len(kept))}
 	for i, m := range kept {
 		// agy drops image models, so one cannot be its default.
 		if preview.Entries[i].Slot != SlotImage {
@@ -423,7 +419,12 @@ func Build(models []Model, sel Selection) Result {
 	for i, m := range kept {
 		label := Label(m)
 		if labels[label] {
-			label += " (" + m.ID + ")"
+			// A real display name can already contain the generated suffix.
+			base := label + " (" + m.ID + ")"
+			label = base
+			for n := 2; labels[label]; n++ {
+				label = base + " (" + strconv.Itoa(n) + ")"
+			}
 		}
 		labels[label] = true
 		entry := &preview.Entries[i]
@@ -453,10 +454,9 @@ func Build(models []Model, sel Selection) Result {
 	return Result{Body: bytes.TrimSuffix(out.Bytes(), []byte("\n")), Preview: preview}
 }
 
-// order puts the default model first and the title model ahead of the other
-// flash-lite ids, keeping the id order otherwise.
-func order(list []Model, sel Selection) []Model {
-	out := make([]Model, 0, len(list))
+// order puts the default first and promotes a flash-lite title candidate
+// without ever displacing the first entry.
+func order(out []Model, sel Selection) {
 	index := func(id string) int {
 		for i, m := range out {
 			if m.ID == id {
@@ -465,7 +465,6 @@ func order(list []Model, sel Selection) []Model {
 		}
 		return -1
 	}
-	out = append(out, list...)
 	if i := index(sel.DefaultModel); sel.DefaultModel != "" && i > 0 {
 		m := out[i]
 		copy(out[1:i+1], out[:i])
@@ -473,32 +472,22 @@ func order(list []Model, sel Selection) []Model {
 	}
 	// Only an id containing flash-lite can be agy's title model; moving any
 	// other id would change nothing but its flash or pro tier.
-	if strings.Contains(sel.TitleModel, "flash-lite") && sel.TitleModel != out[0].ID {
-		if i := index(sel.TitleModel); i > 0 {
-			first := -1
-			for j := 1; j < i; j++ {
-				if strings.Contains(out[j].ID, "flash-lite") {
-					first = j
-					break
-				}
-			}
-			if first > 0 {
+	if strings.Contains(sel.TitleModel, "flash-lite") {
+		i := index(sel.TitleModel)
+		for j := 1; j < i; j++ {
+			if strings.Contains(out[j].ID, "flash-lite") {
 				m := out[i]
-				copy(out[first+1:i+1], out[first:i])
-				out[first] = m
+				copy(out[j+1:i+1], out[j:i])
+				out[j] = m
+				break
 			}
 		}
 	}
-	return out
 }
 
 func titleWarning(title string, kept []Model) string {
-	inList := false
-	for _, m := range kept {
-		inList = inList || m.ID == title
-	}
 	switch {
-	case !inList:
+	case !slices.ContainsFunc(kept, func(m Model) bool { return m.ID == title }):
 		return "The title model " + title + " is not in the list."
 	case !strings.Contains(title, "flash-lite"):
 		return "agy titles threads with the first model whose id contains flash-lite, so " + title + " is not used for titles."

@@ -162,13 +162,13 @@ func TestEveryGitleaksRuleSynthesized(t *testing.T) {
 }
 
 // allPlaceholders returns every placeholder form mask/v1 can emit: each rule id with and without a
-// tag, and exact.
+// tag, exact values and the untagged overflow placeholder.
 func allPlaceholders(t testing.TB) []string {
 	rs, err := rulesetCompiled()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ph := []string{"[masked:exact:0123456789ab]", "[masked:exact:fedcba987654]"}
+	ph := []string{"[masked:overflow]", "[masked:exact:0123456789ab]", "[masked:exact:fedcba987654]"}
 	for _, r := range rs.rules {
 		ph = append(ph, "[masked:"+r.id+"]", "[masked:"+r.id+":"+tag12(r.id)+"]", "[masked:"+r.id+":9f86d081884c]")
 	}
@@ -221,8 +221,8 @@ func TestPlaceholdersMatchNoRule(t *testing.T) {
 				t.Errorf("rule %s matches placeholder %s", r.id, p)
 			}
 		}
-		if !isPlaceholder(p) {
-			t.Errorf("isPlaceholder(%s) = false", p)
+		if spans := placeholderSpans(p); len(spans) != 1 || spans[0][0] != 0 || spans[0][1] != len(p) {
+			t.Errorf("placeholderSpans(%q)=%v, want one complete span", p, spans)
 		}
 	}
 	for _, p := range ph {
@@ -236,4 +236,37 @@ func TestPlaceholdersMatchNoRule(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestLiteralGlobalAllowlistOnMatchingRule(t *testing.T) {
+	m := singleRule(t, ruleSpec{ID: "literal-test", Regex: `password="([a-zA-Z]+)"`, Keywords: []string{"password"}})
+	for _, word := range []string{"true", "FALSE", "null"} {
+		if got := m.scan(`password="` + word + `"`); len(got) != 0 {
+			t.Errorf("literal %s matched", word)
+		}
+		text := `password="prefix` + word + `suffix"`
+		if got := m.scan(text); len(got) != 1 || text[got[0].start:got[0].end] != "prefix"+word+"suffix" {
+			t.Errorf("longer word containing %s did not match the synthetic rule", word)
+		}
+	}
+}
+
+func TestTwoTaggedRulesUseTheSameTag(t *testing.T) {
+	const value = "syntheticRuleSpan12345"
+	for _, id := range []string{"ca-github", "ca-xai"} {
+		m := singleRule(t, ruleSpec{ID: id, Regex: `demo:([a-zA-Z0-9]+)`, Keywords: []string{"demo:"}})
+		out, hits := m.String("demo:" + value)
+		if hits[id] != 1 || len(hits) != 1 || out != "demo:[masked:"+id+":"+tag12(value)+"]" {
+			t.Errorf("unexpected tag for rule %s", id)
+		}
+	}
+}
+
+func requiredPositive(t testing.TB, sp ruleSpec) string {
+	t.Helper()
+	text, _, ok := synthPositive(t, sp)
+	if !ok {
+		t.Fatalf("missing synthesized positive for %s", sp.ID)
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(text, "synthetic line before\n"), "\nsynthetic line after")
 }

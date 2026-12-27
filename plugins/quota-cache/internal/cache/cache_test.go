@@ -84,9 +84,7 @@ func TestConcurrentRequestsAndRepeatedConsumerReadsMakeOneProviderCall(t *testin
 	if f.calls != 1 {
 		t.Fatalf("provider requests=%d; want 1", f.calls)
 	}
-	if err := c.Step(context.Background(), f.now.Add(14*time.Minute)); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, f.now.Add(14*time.Minute))
 	if f.calls != 1 {
 		t.Fatal("TTL was bypassed")
 	}
@@ -95,9 +93,7 @@ func TestRateLimitPausesSiblingAccountsAndSurvivesRestart(t *testing.T) {
 	c, f, opts := fixture(t)
 	f.accounts = append(f.accounts, Account{Provider: "claude", AuthIndex: "two"}, Account{Provider: "codex", AuthIndex: "three"})
 	f.failure = RateLimited{RetryAfter: f.now.Add(time.Hour)}
-	if err := c.Step(context.Background(), f.now); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, f.now)
 	c.Close()
 	f.failure = nil
 	c2, err := Open(opts, f)
@@ -105,39 +101,25 @@ func TestRateLimitPausesSiblingAccountsAndSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c2.Close()
-	if err := c2.Step(context.Background(), f.now.Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	snapshot, err := client.Load(opts.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	step(t, c2, f.now.Add(time.Minute))
+	snapshot := load(t, opts.Path)
 	if f.calls != 2 {
 		t.Fatalf("other provider should still refresh, calls=%d", f.calls)
 	}
 	if !snapshot.Entries[client.Key("claude", "two")].ObservedAt.IsZero() {
 		t.Fatal("sibling bypassed provider cooldown")
 	}
-	if err := c2.Step(context.Background(), f.now.Add(2*time.Minute)); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c2, f.now.Add(2*time.Minute))
 	if f.calls != 2 {
 		t.Fatal("restart or sibling bypassed Retry-After")
 	}
 }
 func TestFailedRefreshRetainsButDoesNotServeOldObservationAsFresh(t *testing.T) {
 	c, f, opts := fixture(t)
-	if err := c.Step(context.Background(), f.now); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, f.now)
 	f.failure = errors.New("private upstream failure body")
-	if err := c.Step(context.Background(), f.now.Add(15*time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	snapshot, err := client.Load(opts.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, f.now.Add(15*time.Minute))
+	snapshot := load(t, opts.Path)
 	entry := snapshot.Entries[client.Key("claude", "one")]
 	if entry.Percent != 95 || !entry.ObservedAt.Equal(f.now) || entry.LastError != "quota fetch failed" {
 		t.Fatalf("%+v", entry)
@@ -163,13 +145,9 @@ func TestSingleWriterAndCorruptStateFailClosed(t *testing.T) {
 }
 func TestRemovedAccountIsNotServed(t *testing.T) {
 	c, f, opts := fixture(t)
-	if err := c.Step(context.Background(), f.now); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, f.now)
 	f.accounts = nil
-	if err := c.Step(context.Background(), f.now.Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, f.now.Add(time.Minute))
 	if _, err := client.ReadFresh(opts.Path, "claude", "one", f.now.Add(time.Minute), time.Hour); err == nil {
 		t.Fatal("removed account retained")
 	}
@@ -182,17 +160,12 @@ func TestRemovedAccountIsNotServed(t *testing.T) {
 func TestRosterNotReadyLeavesTheSnapshotUntouched(t *testing.T) {
 	c, f, opts := fixture(t)
 	f.accounts = append(f.accounts, Account{Provider: "codex", AuthIndex: "two"})
-	if err := c.Step(context.Background(), f.now); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, f.now)
 	before, err := os.ReadFile(opts.Path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	written, err := client.Load(opts.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	written := load(t, opts.Path)
 	if len(written.Entries) != 2 || f.calls != 1 {
 		t.Fatalf("setup: entries=%d calls=%d", len(written.Entries), f.calls)
 	}
@@ -227,16 +200,11 @@ func TestRosterNotReadyLeavesTheSnapshotUntouched(t *testing.T) {
 	// The real roster: the account still due is polled at once, since the
 	// wait admitted no request and moved no schedule.
 	f.listErr = nil
-	if err := c.Step(context.Background(), at); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, at)
 	if f.calls != 2 {
 		t.Fatalf("provider requests=%d; want 2", f.calls)
 	}
-	s, err := client.Load(opts.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := load(t, opts.Path)
 	for _, key := range []string{client.Key("claude", "one"), client.Key("codex", "two")} {
 		if entry := s.Entries[key]; entry.ObservedAt.IsZero() || entry.LastError != "" {
 			t.Fatalf("%s=%+v", key, entry)
@@ -259,10 +227,7 @@ func TestRosterNotReadyStillWritesTheFirstSnapshot(t *testing.T) {
 	if err := c.Step(context.Background(), f.now); !errors.Is(err, ErrRosterNotReady) {
 		t.Fatalf("err=%v; want ErrRosterNotReady", err)
 	}
-	written, err := client.Load(opts.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	written := load(t, opts.Path)
 	if written.Schema != 1 || len(written.Entries) != 0 || !written.WrittenAt.Equal(f.now) {
 		t.Fatalf("snapshot=%+v; want an empty schema-1 snapshot", written)
 	}
@@ -284,24 +249,17 @@ func TestPollingHistoryIsBoundedRedactedAndPreservedOnRestart(t *testing.T) {
 	c, f, opts := fixture(t)
 	for i := 0; i < 105; i++ {
 		f.now = f.now.Add(opts.Interval)
-		if err := c.Step(context.Background(), f.now); err != nil {
-			t.Fatal(err)
-		}
+		step(t, c, f.now)
 	}
 	f.failure = errors.New("private upstream canary")
-	if err := c.Step(context.Background(), f.now.Add(opts.Interval)); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, f.now.Add(opts.Interval))
 	c.Close()
 	restarted, err := Open(opts, f)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer restarted.Close()
-	s, err := client.Load(opts.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := load(t, opts.Path)
 	if len(s.History) != 100 || s.Totals.Attempts != 106 || s.Totals.Requests != 106 || s.Totals.Successes != 105 || s.Totals.Failures != 1 {
 		t.Fatalf("incorrect bounded history or totals: %d %+v", len(s.History), s.Totals)
 	}
@@ -309,11 +267,19 @@ func TestPollingHistoryIsBoundedRedactedAndPreservedOnRestart(t *testing.T) {
 	if last.Outcome != "failed" || last.Error != "quota fetch failed" || last.HTTPStatus != 200 {
 		t.Fatalf("%+v", last)
 	}
-	if err := restarted.Step(context.Background(), f.now.Add(opts.Interval+time.Second)); err != nil {
-		t.Fatal(err)
-	}
+	step(t, restarted, f.now.Add(opts.Interval+time.Second))
 	if f.calls != 106 {
 		t.Fatal("history caused an extra provider request")
+	}
+	// Force the reopened writer to serialize its own history and totals.
+	f.failure = nil
+	f.now = f.now.Add(2 * opts.Interval)
+	step(t, restarted, f.now)
+	next := load(t, opts.Path)
+	if len(next.History) != 100 || next.Totals.Attempts != 107 || next.Totals.Requests != 107 ||
+		next.Totals.Successes != 106 || next.Totals.Failures != 1 || next.History[98] != last ||
+		next.History[99].Outcome != "success" || f.calls != 107 {
+		t.Fatalf("restart lost history: %d rows, totals %+v, calls %d", len(next.History), next.Totals, f.calls)
 	}
 }
 
@@ -363,33 +329,19 @@ func TestStatusRemainsReadableDuringAProviderCall(t *testing.T) {
 func TestScheduleChangesPreserveHistoryAndCooldowns(t *testing.T) {
 	c, f, opts := fixture(t)
 	start := f.now
-	if err := c.Step(context.Background(), start); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, start)
 	c.SetSchedule(5*time.Minute, time.Second)
-	if err := c.Step(context.Background(), start.Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	s, err := client.Load(opts.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, start.Add(time.Minute))
+	s := load(t, opts.Path)
 	if !s.Entries[client.Key("claude", "one")].NextAttempt.Equal(start.Add(5*time.Minute)) || f.calls != 1 || len(s.History) != 1 {
 		t.Fatal("shorter interval was not persisted without losing history or making an early request")
 	}
 	f.now = start.Add(5 * time.Minute)
 	f.failure = RateLimited{RetryAfter: start.Add(time.Hour)}
-	if err := c.Step(context.Background(), f.now); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, f.now)
 	c.SetSchedule(time.Minute, 20*time.Second)
-	if err := c.Step(context.Background(), start.Add(6*time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	s, err = client.Load(opts.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, start.Add(6*time.Minute))
+	s = load(t, opts.Path)
 	if !s.ProviderCooldown["claude"].Equal(start.Add(time.Hour)) || f.calls != 2 || len(s.History) != 2 || s.Totals.RateLimits != 1 {
 		t.Fatal("schedule edit lost history or shortened rate limit cooldown")
 	}
@@ -400,9 +352,7 @@ func TestScheduleChangesPreserveHistoryAndCooldowns(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restarted.Close()
-	if err := restarted.Step(context.Background(), start.Add(7*time.Minute)); err != nil {
-		t.Fatal(err)
-	}
+	step(t, restarted, start.Add(7*time.Minute))
 	if f.calls != 2 {
 		t.Fatal("restart bypassed cooldown after schedule edit")
 	}
@@ -411,23 +361,14 @@ func TestScheduleChangesPreserveHistoryAndCooldowns(t *testing.T) {
 func TestIncreasingScheduleDefersAdmission(t *testing.T) {
 	c, f, opts := fixture(t)
 	f.accounts = append(f.accounts, Account{Provider: "codex", AuthIndex: "two"})
-	if err := c.Step(context.Background(), f.now); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, f.now)
 	c.SetSchedule(30*time.Minute, time.Minute)
-	if err := c.Step(context.Background(), f.now.Add(10*time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	s, err := client.Load(opts.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, f.now.Add(10*time.Second))
+	s := load(t, opts.Path)
 	if f.calls != 1 || !s.NextRequest.Equal(f.now.Add(time.Minute)) || !s.Entries[client.Key("claude", "one")].NextAttempt.Equal(f.now.Add(30*time.Minute)) {
 		t.Fatal("longer interval or spacing did not defer admission")
 	}
-	if err := c.Step(context.Background(), f.now.Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, f.now.Add(time.Minute))
 	if f.calls != 2 {
 		t.Fatal("new spacing did not admit queued account")
 	}
@@ -439,9 +380,7 @@ func TestExtendedSnapshotPersistsRetainsOnFailureAndReplacesOnSuccess(t *testing
 	// Exercise actual snapshot persistence and admission with extended data.
 	detailed := &detailsFetcher{fakeFetcher: f, quota: &client.Quota{Schema: 1, ObservedAt: f.now, Windows: map[string]client.Window{"five_hour": {UsedPercent: &value}}}}
 	c.fetcher = detailed
-	if err := c.Step(context.Background(), f.now); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, f.now)
 	c.Close()
 	restarted, err := Open(opts, detailed)
 	if err != nil {
@@ -452,13 +391,8 @@ func TestExtendedSnapshotPersistsRetainsOnFailureAndReplacesOnSuccess(t *testing
 		t.Fatalf("restart lost extended data: %v", err)
 	}
 	f.failure = RateLimited{RetryAfter: f.now.Add(time.Hour)}
-	if err := restarted.Step(context.Background(), f.now.Add(opts.Interval)); err != nil {
-		t.Fatal(err)
-	}
-	s, err := client.Load(opts.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	step(t, restarted, f.now.Add(opts.Interval))
+	s := load(t, opts.Path)
 	if s.Entries["claude:one"].Quota == nil {
 		t.Fatal("failure discarded last known extended values")
 	}
@@ -468,9 +402,7 @@ func TestExtendedSnapshotPersistsRetainsOnFailureAndReplacesOnSuccess(t *testing
 	f.failure = nil
 	f.now = f.now.Add(2 * time.Hour)
 	detailed.quota = &client.Quota{Schema: 1, ObservedAt: f.now}
-	if err := restarted.Step(context.Background(), f.now); err != nil {
-		t.Fatal(err)
-	}
+	step(t, restarted, f.now)
 	q, err := client.ReadQuota(opts.Path, "claude", "one", f.now, time.Hour)
 	if err != nil || len(q.Windows) != 0 {
 		t.Fatal("successful response retained fields omitted by provider")
@@ -488,44 +420,26 @@ func (f *detailsFetcher) Fetch(ctx context.Context, a Account, known *client.Acc
 	return o, err
 }
 
-type windowFetcher struct {
-	accounts []Account
-	now      time.Time
-	windows  []client.EntryWindow
-}
-
-func (f *windowFetcher) List(context.Context) ([]Account, error) { return f.accounts, nil }
-func (f *windowFetcher) Fetch(context.Context, Account, *client.AccountDetails) (Observation, error) {
-	return Observation{
-		Percent: 76, ResetAt: f.now.Add(62 * time.Hour), ObservedAt: f.now,
-		Windows: f.windows, Plan: "Max", TierName: "max_20x",
-		RequestSent: true, HTTPStatus: 200,
-	}, nil
-}
-
 // The dashboard reads the file, not the writer's memory. Windows and plan have
 // to survive the atomic-rename commit and come back in the same order, since an
 // unstable order would rewrite the file on every poll.
 func TestCanonicalWindowsAndPlanSurviveTheWriteAndReload(t *testing.T) {
 	now := time.Date(2026, 9, 14, 12, 0, 0, 0, time.UTC)
-	f := &windowFetcher{accounts: []Account{{Provider: "claude", AuthIndex: "one"}}, now: now, windows: []client.EntryWindow{
+	windows := []client.EntryWindow{
 		{Key: client.WindowSession, Title: "Session", UsedPercent: 31, ResetAt: now.Add(75 * time.Minute), ObservedAt: now},
 		{Key: client.WindowWeekly, Title: "Weekly", UsedPercent: 76, ResetAt: now.Add(62 * time.Hour), ObservedAt: now},
 		{Key: client.WindowWeeklyFable, UsedPercent: 100, ResetAt: now.Add(61 * time.Hour), ObservedAt: now},
+	}
+	f := &creditFetcher{accounts: []Account{{Provider: "claude", AuthIndex: "one"}}, result: func(Account) (Observation, error) {
+		return Observation{
+			Percent: 76, ResetAt: now.Add(62 * time.Hour), ObservedAt: now,
+			Windows: windows, Plan: "Max", TierName: "max_20x",
+			RequestSent: true, HTTPStatus: 200,
+		}, nil
 	}}
-	opts := Options{Path: filepath.Join(t.TempDir(), "cache", "snapshot.json"), Interval: 15 * time.Minute, Spacing: 10 * time.Second}
-	c, err := Open(opts, f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	if err := c.Step(context.Background(), now); err != nil {
-		t.Fatal(err)
-	}
-	snapshot, err := client.Load(opts.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c, path := creditCache(t, f)
+	step(t, c, now)
+	snapshot := load(t, path)
 	entry := snapshot.Entries[client.Key("claude", "one")]
 	if len(entry.Windows) != 3 {
 		t.Fatalf("windows=%+v", entry.Windows)
@@ -543,7 +457,7 @@ func TestCanonicalWindowsAndPlanSurviveTheWriteAndReload(t *testing.T) {
 	}
 	// The compatibility surface is unchanged, so existing consumers still read
 	// the regular weekly window exactly as before.
-	fresh, err := client.ReadFresh(opts.Path, "claude", "one", now, 30*time.Minute)
+	fresh, err := client.ReadFresh(path, "claude", "one", now, 30*time.Minute)
 	if err != nil || fresh.Percent != 76 {
 		t.Fatalf("fresh=%+v err=%v", fresh, err)
 	}
@@ -561,15 +475,10 @@ func TestAccountDetailsCarryForwardAndReachTheFetcherAfterRestart(t *testing.T) 
 	started := time.Date(2025, time.January, 31, 9, 15, 0, 0, time.UTC)
 	read := &client.AccountDetails{CheckedAt: start, Plan: "team", SubscriptionStartedAt: &started}
 	f.details = read
-	if err := c.Step(context.Background(), start); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, start)
 	entry := func() client.Entry {
 		t.Helper()
-		s, err := client.Load(opts.Path)
-		if err != nil {
-			t.Fatal(err)
-		}
+		s := load(t, opts.Path)
 		return s.Entries[client.Key("claude", "one")]
 	}
 	if got := entry().AccountDetails; got == nil || got.Plan != "team" || !got.CheckedAt.Equal(start) || f.known[0] != nil {
@@ -578,9 +487,7 @@ func TestAccountDetailsCarryForwardAndReachTheFetcherAfterRestart(t *testing.T) 
 
 	// A successful poll that did not read them leaves them as they were.
 	f.details = nil
-	if err := c.Step(context.Background(), start.Add(opts.Interval)); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, start.Add(opts.Interval))
 	if got := entry().AccountDetails; got == nil || got.Plan != "team" {
 		t.Fatalf("a poll without a read erased the details: %+v", got)
 	}
@@ -590,9 +497,7 @@ func TestAccountDetailsCarryForwardAndReachTheFetcherAfterRestart(t *testing.T) 
 
 	// A failed poll keeps them too, like every other last-known value.
 	f.failure = errors.New("synthetic failure")
-	if err := c.Step(context.Background(), start.Add(2*opts.Interval)); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, start.Add(2*opts.Interval))
 	if got := entry().AccountDetails; got == nil || got.Plan != "team" || got.SubscriptionStartedAt == nil || !got.SubscriptionStartedAt.Equal(started) {
 		t.Fatalf("a failed poll erased the details: %+v", got)
 	}
@@ -605,9 +510,7 @@ func TestAccountDetailsCarryForwardAndReachTheFetcherAfterRestart(t *testing.T) 
 	}
 	defer restarted.Close()
 	// The failure backed the credential off one interval further.
-	if err := restarted.Step(context.Background(), start.Add(4*opts.Interval)); err != nil {
-		t.Fatal(err)
-	}
+	step(t, restarted, start.Add(4*opts.Interval))
 	if len(f.known) != 4 {
 		t.Fatalf("calls=%d", len(f.known))
 	}
@@ -618,9 +521,7 @@ func TestAccountDetailsCarryForwardAndReachTheFetcherAfterRestart(t *testing.T) 
 
 	// A fresh read replaces them.
 	f.details = &client.AccountDetails{CheckedAt: start.Add(5 * opts.Interval), Plan: "enterprise"}
-	if err := restarted.Step(context.Background(), start.Add(5*opts.Interval)); err != nil {
-		t.Fatal(err)
-	}
+	step(t, restarted, start.Add(5*opts.Interval))
 	if got := entry(); got.AccountDetails == nil || got.AccountDetails.Plan != "enterprise" {
 		t.Fatalf("a fresh read did not replace the details: %+v", got.AccountDetails)
 	}

@@ -43,16 +43,17 @@ OpenAI names the organization of every response in an `openai-organization` head
 3. **Without the header, a failed request on an auth index the meter has learned**: the organization that index belongs to. This is what lands a refusal on its organization if OpenAI sends it without the header.
 4. **Without the header, anything else**: ignored. That includes every success without the header, even on a known auth index. An `openai-compatibility` entry also serves upstreams that never send the header, such as OpenRouter or a local server, so a record without it is no sign of OpenAI spend; CPA records the response headers on every success from OpenAI; and CPA keys an auth index by the entry, not by the upstream that answered, so behind a gateway a success without the header is another upstream's and would be priced at OpenAI's rates. Unlike the Claude meter, it counts nothing as foreign or unattributed.
 
-An organization not listed on the page is noted as seen, never counted: it goes to the meter's `unlinked` list, which the page offers to add. Two names that differ only in case are two organizations.
+An organization absent from the page can appear in `unlinked`, the meter’s list of names seen in traffic. Two names that differ only in case identify different organizations.
 
 ## Adding the organization
 
-The OpenAI meter runs whenever Quota Cache's cache runs and its last configuration was accepted, whether or not an OpenAI organization is listed. Until one is, it watches. It keeps only:
+The OpenAI meter runs whenever the cache is running with an accepted configuration. It remembers up to eight unlinked names with request counts and first and last sightings, and maps CPA auth indexes to the last organization seen on each.
 
-- each organization a response named, at most 8, with how many requests named it and when it was first and last seen;
-- the map from CPA auth index to the organization last seen on it.
+- **Never linked.** The meter records the name when seen, without keeping token buckets.
+- **Linked.** The meter keeps usage and refusals from the first link onward. The `counted` counter increases for attempts while linked.
+- **Removed.** The meter continues updating the dormant organization’s usage buckets and refusals, even after the last removal. Those attempts leave `counted` unchanged. Re-adding it restores its history for up to 40 days, subject to the 32-organization cap.
 
-It counts no tokens for an organization that is not listed, and it writes no file until it has seen one: `snapshot.openai-meter.json` appears with the first response that names an organization. A Quota Cache that never serves one writes no OpenAI file at all.
+On a new installation, `snapshot.openai-meter.json` first appears at a successful save after a response names an organization or you add one by hand. A missing file can mean the first save is still pending.
 
 So the organization's name never has to be found by hand:
 
@@ -62,7 +63,7 @@ So the organization's name never has to be found by hand:
 
 You can also type it with **Add organization**. For a personal organization, OpenAI's responses have been seen to name it `user-` followed by 24 letters and digits. This appears to be your user ID, shown in API Platform's profile settings, but OpenAI does not document it. The page warns, without refusing, about a value shaped like an `org-…` Organization ID: OpenAI's responses name the organization differently, so its traffic would not match.
 
-Spend is counted from when the organization is added; its traffic before that is not. Its row then shows that counting began after the cycle started: enter an API Platform reading to correct it. A wrong name typed shows no traffic, and the right one appears under **Seen in traffic** once a response names it.
+A first link starts the organization’s history at the time you add it. Its row then shows that counting began after the cycle started: enter an API Platform reading to correct it. A wrong name typed shows no traffic, and the right one appears under **Seen in traffic** once a response names it.
 
 **Checking the header yourself** is optional. With the project key in `OPENAI_API_KEY`, `curl -s -o /dev/null -D - -H "Authorization: Bearer $OPENAI_API_KEY" https://api.openai.com/v1/models | grep -i '^openai-organization'` prints it. Checked on 2026-12-24, a chat completion's response and `/v1/models`'s both carry the header, with the same name. Quota Cache never makes such a request.
 
@@ -104,7 +105,7 @@ Quota Cache prices the tokens itself, from a table of OpenAI's [pricing page](ht
 - **No figures for long context.** Where the page prices a model by context length but prints no long-context figures for a tier, a long-context request in that tier is unpriced: it never falls back to the short-context row. A model the page prices at one rate whatever the length uses that rate. A tier with no row for the model is unpriced, with no fallback to Standard. So are gpt-5.6-sol's Ultrafast tier, which OpenAI's Responses API reference says is available but the pricing page does not price, gpt-6.3-astra's Flex tier, which the page says it does not support, and its Ultrafast tier, which the page does not list.
 - **Not in the table**: Batch rows, since the Batch API does not pass through CPA, and image, audio, realtime, transcription and embedding models, whose usage is listed as unpriced.
 
-Unpriced usage is listed on the account by model, tier and context, such as `gpt-5.5 fast over 272K`, and makes its estimate a lower bound.
+Unpriced usage is listed on the account by model, tier and context, such as `gpt-5.5 fast over 272K`, and makes its estimate a lower bound. If the meter could not retain a model name, its tokens still make the estimate a lower bound. The account omits the placeholder from its model list.
 
 The table needs a Quota Cache release to change. A change the page announces with its date, such as GPT-6.2's Ultrafast rate above, is in the table ahead of time. GPT-6.3 Astra for Law's promotion runs through 2027-03-31, and those of the other Law configurations, GPT-6 Rosalind and the Healthcare configurations at least through 2026-12-31. No price is published for after any of them.
 
@@ -167,7 +168,7 @@ For a window from an instant A, the cycle's start or a reading's time, to now, l
 meter[A, from) + report[from, until) + meter[until, now)
 ```
 
-and otherwise the meter's alone, as before. For a reading, `meter[A, from)` is the reading's day less the usage counted before the reading on it. A reading entered within 5 minutes of taking it counts only what comes after it, to within those minutes and the meter's last save; an older one counts its whole hour again, since the meter's smallest bucket is a UTC hour. The cycle's start is always 00:00 UTC, so with no day missing a cycle is the report's days from the cycle's first day, then the meter. Each day's amounts are summed exactly, adjustments below zero included. An adjustment can make a cycle's spend negative: `spent` then says so, and what is left is the whole monthly credit, never more.
+and otherwise the meter's alone, as before. For a reading, `meter[A, from)` is the reading's day less the usage counted before the reading on it. A reading entered within 5 minutes of taking it counts only what comes after it, to within those minutes and the meter's last save; an older one counts its whole hour again, since the meter's smallest bucket is a UTC hour. The cycle's start is always 00:00 UTC, so with no day missing a cycle is the report's days from the cycle's first day, then the meter. Each day's amounts are summed exactly, adjustments below zero included. When a negative adjustment makes the cycle’s spend negative, a credit-based balance is capped at the monthly grant. A reading-based balance instead uses the reading less spend since its own timestamp. With a grant, the ceiling is the greater of the grant and the reading. For example, a $10 refund after a $480 reading leaves $490 on a $500 grant. A $510 reading with that refund stays at $510. Use the published `basis` and `left` instead of inferring the balance from `spent`.
 
 The account's `costReport` gives the report's part: the days it covers, what OpenAI says was spent on them, and what the meter priced the same days at, for comparison. The flags that make an estimate a lower bound, a meter gap, dropped or rejected records, a full meter, a late start and unpriced models, count only for the time the meter covers. The meter keeps only the latest dropped, rejected or overflowing record, so one inside the report's days still counts when the meter also covers part of the window before them, where an earlier one could hide. Unpriced models are listed only from the meter's days.
 

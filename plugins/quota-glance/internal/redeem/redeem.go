@@ -7,13 +7,9 @@
 // code. quota-cache still owns every scheduled request; this is a write, made
 // once, on a person's instruction.
 //
-// The action is irreversible. A banked reset is consumed the moment the
-// provider accepts the request — there is no unspend — so every guard here is
-// about not making that request by accident: the credential must be on a
-// provider this package knows, it must hold a reset the provider currently calls
-// spendable, and the caller must have confirmed. The confirmation itself lives
-// in the browser; what this package guarantees is that a request which arrives
-// without one is refused.
+// Spending is irreversible. The caller must obtain confirmation first.
+// The API checks it on both routes before calling Redeem. This package
+// checks the provider and the availability of the selected reset.
 //
 // The other half of the job is the answer that never arrives. A spend request
 // that times out, or comes back in a shape this code cannot read, may or may
@@ -47,21 +43,10 @@ const (
 	// kilobytes.
 	maxResponseBytes = 1 << 20
 
-	// Timeout bounds the whole exchange, and is what the API gives a press. It
-	// is generous because a caller who has already confirmed would rather wait
-	// than be told the outcome is unknown — and it is the longest exchange,
-	// Claude's, that sets it: two reads at readTimeout and one spend at
-	// spendTimeout is 49 seconds. Reading the credential is an in-process call
-	// to CPA and takes none of that in practice; if the reads ever do run so
-	// long that the spend could not have its whole bound, the spend is not
-	// sent at all (see spend).
-	//
-	// CPA puts no deadline of its own on a plugin's management route; the
-	// browser does, at 65 seconds, and a reverse proxy in front of CPA commonly
-	// does at 60. This bound sits under both, so the plugin always answers
-	// before anything in front of it gives up and turns a clean answer into a
-	// dropped connection. The cooldown clear that follows a confirmed reset
-	// (cooldownTimeout) fits in what is left: 49 and 5 is 54.
+	// Timeout is the press budget, including credential lookup. Two Claude
+	// reads, a spend and a cooldown clear can take 54 seconds. A slow lookup
+	// can reduce the time available for the clear or prevent the spend.
+	// Synchronous host calls may outlive their contexts.
 	Timeout = 55 * time.Second
 
 	// readTimeout bounds each request that only reads: Codex's inventory,
@@ -80,7 +65,8 @@ const (
 // provider's: the provider's own codes are mapped onto them so a new code
 // upstream surfaces as something this plugin chose to say, never as raw text.
 const (
-	// OutcomeReset is a reset spent and windows cleared.
+	// OutcomeReset reports a spent reset. CooldownUnconfirmed means Codex
+	// accepted it without confirming which windows were cleared.
 	OutcomeReset = "reset"
 	// OutcomeNothingToReset means the provider accepted the request but no
 	// window needed clearing. The credit is still gone: Codex consumes it on
@@ -97,9 +83,7 @@ const (
 	// OutcomeNotLimited, OutcomeCooldown, OutcomePaused and OutcomeIneligible
 	// are Claude's reasons for not spending, found either in the grant status
 	// read before the claim or in the claim's own answer. Nothing was consumed
-	// in any of them. Claude spends a grant only on an account that is at a
-	// limit, not within a cooldown after the last one, on a grant that is not
-	// paused, for an account that is eligible at all.
+	// in any of them. A grant can explicitly waive the limit requirement.
 	OutcomeNotLimited = "notLimited"
 	OutcomeCooldown   = "cooldown"
 	OutcomePaused     = "paused"
@@ -136,12 +120,8 @@ const (
 	// is not enough to tell CPA its cooldown is stale, so it was left alone.
 	CooldownUnconfirmed = "unconfirmed"
 
-	// cooldownTimeout bounds the clear. It is an in-process call into CPA that
-	// takes no time in practice, but CPA serves it under a lock a store reload
-	// holds and then saves its cooldown state, which may be a database write,
-	// with no deadline of its own. So the bound is enforced here, by not
-	// waiting past it (see clearCooldown), and it fits inside Timeout after
-	// the longest exchange.
+	// cooldownTimeout caps the detached clear. The press waits only for
+	// the part of this interval still inside its own deadline.
 	cooldownTimeout = 5 * time.Second
 )
 
@@ -356,9 +336,6 @@ func (r *Redeemer) claim(authIndex string) bool {
 	if r.inFlight[authIndex] {
 		return false
 	}
-	if r.inFlight == nil {
-		r.inFlight = map[string]bool{}
-	}
 	r.inFlight[authIndex] = true
 	return true
 }
@@ -470,7 +447,7 @@ const (
 // minute ago — Claude refuses a second reset inside its cooldown, which is
 // exactly what it would say if the first one had worked.
 func (r *Redeemer) spend(ctx context.Context, authIndex string, claim pendingClaim, isRetry bool,
-	send func(context.Context) (protocol.HostHTTPResponse, error),
+	request protocol.HostHTTPRequest,
 	interpret func(protocol.HostHTTPResponse) answer,
 ) (Result, error) {
 	if isRetry && !r.withinWindow(claim) {
@@ -495,7 +472,7 @@ func (r *Redeemer) spend(ctx context.Context, authIndex string, claim pendingCla
 	}
 	spendCtx, cancel := context.WithTimeout(ctx, spendTimeout)
 	defer cancel()
-	response, err := send(spendCtx)
+	response, err := r.host.HTTPDo(spendCtx, request)
 	if err != nil {
 		// A transport failure or a timeout after the request may have left. The
 		// provider may have acted on it; nothing here can tell.
@@ -566,8 +543,12 @@ func (r *Redeemer) clearCooldown(ctx context.Context, authIndex string) string {
 	if wait <= 0 {
 		wait = cooldownTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
-	defer cancel()
+	clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(deadline))
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	type reply struct {
 		response protocol.HostRoutingResetCooldownResponse
 		err      error
@@ -576,6 +557,7 @@ func (r *Redeemer) clearCooldown(ctx context.Context, authIndex string) string {
 	// answer and end.
 	done := make(chan reply, 1)
 	go func() {
+		defer cancel()
 		// Nothing above this goroutine recovers, and in a native plugin a
 		// panic that escaped it would abort CPA. A host call that panics is a
 		// failed clear like any other; its value is never reported.
@@ -584,13 +566,13 @@ func (r *Redeemer) clearCooldown(ctx context.Context, authIndex string) string {
 				done <- reply{err: errClearPanicked}
 			}
 		}()
-		response, err := r.host.ResetCooldown(ctx, authIndex)
+		response, err := r.host.ResetCooldown(clearCtx, authIndex)
 		done <- reply{response, err}
 	}()
 	var got reply
 	select {
 	case got = <-done:
-	case <-ctx.Done():
+	case <-timer.C:
 		// An answer that landed as the bound ran out still counts.
 		select {
 		case got = <-done:
@@ -719,16 +701,14 @@ func countOf(value any) (int, bool) {
 
 // requestID is a random 128-bit value in the hyphenated form the providers' own
 // clients send. It identifies one claim and carries nothing about the caller.
-func requestID() (string, error) {
-	raw := make([]byte, 16)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
+func requestID() string {
+	var raw [16]byte
+	rand.Read(raw[:])
 	// Version 4, variant 1, so a server that validates the shape accepts it.
 	raw[6] = raw[6]&0x0f | 0x40
 	raw[8] = raw[8]&0x3f | 0x80
-	hexed := hex.EncodeToString(raw)
-	return strings.Join([]string{hexed[:8], hexed[8:12], hexed[12:16], hexed[16:20], hexed[20:]}, "-"), nil
+	hexed := hex.EncodeToString(raw[:])
+	return strings.Join([]string{hexed[:8], hexed[8:12], hexed[12:16], hexed[16:20], hexed[20:]}, "-")
 }
 
 // sortStable is an insertion sort over a handful of entries, kept here so the

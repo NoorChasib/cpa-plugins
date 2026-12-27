@@ -17,7 +17,6 @@ PATTERNS = {
     "Makefile": [r'^VERSION \?= ' + SEMVER + '$'],
     "scripts/native/run-smoke.sh": [r'\$LIBFLAGS=' + SEMVER + r'" -o "\$WORK/chat-archive-production\.so"'],
     "scripts/native/fuse-smoke.sh": [r'internal/plugin\.Version=' + SEMVER + "'"],
-    "scripts/native/harness.py": [r'^VERSION = "' + SEMVER + '"'],
     "scripts/native/abi_probe.py": [r'meta\["Version"\] == "' + SEMVER + '"', r'"version": "' + SEMVER + '"'],
     "scripts/native/store_smoke.py": [r'^VERSION = "' + SEMVER + '"'],
     "scripts/verify-cpa-package.py": [r'/releases/download/chat-archive/v' + SEMVER, r'const archiveName = "chat-archive_' + SEMVER,
@@ -28,15 +27,19 @@ PATTERNS = {
 
 def validate(root=ROOT):
     registry = json.loads((root / "registry.json").read_text())
-    assert len(registry["plugins"]) == 1 and registry["plugins"][0]["id"] == "chat-archive"
+    if len(registry["plugins"]) != 1 or registry["plugins"][0]["id"] != "chat-archive":
+        raise AssertionError("expected one chat-archive registry entry")
     version = registry["plugins"][0]["version"]
-    assert re.fullmatch(SEMVER, version), "invalid canonical candidate version"
+    if not re.fullmatch(SEMVER, version):
+        raise AssertionError("invalid canonical candidate version")
     for path, patterns in PATTERNS.items():
         text = (root / path).read_text()
         for pattern in patterns:
             values = re.findall(pattern, text, re.M)
-            assert values, f"candidate version binding missing in {path}: {pattern}"
-            assert set(values) == {version}, f"candidate version mismatch in {path}: {values} != {version}"
+            if not values:
+                raise AssertionError(f"candidate version binding missing in {path}: {pattern}")
+            if set(values) != {version}:
+                raise AssertionError(f"candidate version mismatch in {path}: {values} != {version}")
     return version
 
 

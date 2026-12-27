@@ -7,13 +7,19 @@ import (
 
 func credentialOf(t *testing.T, doc Document, id string) Credential {
 	t.Helper()
-	for _, credential := range doc.Credentials {
-		if credential.ID == id {
-			return credential
+	var found *Credential
+	for i := range doc.Credentials {
+		if doc.Credentials[i].ID == id {
+			if found != nil {
+				t.Fatalf("duplicate credential %s", id)
+			}
+			found = &doc.Credentials[i]
 		}
 	}
-	t.Fatalf("document has no credential %s", id)
-	return Credential{}
+	if found == nil {
+		t.Fatalf("document has no credential %s", id)
+	}
+	return *found
 }
 
 func activityIn(t *testing.T, doc Document, id string) *Activity {
@@ -106,7 +112,8 @@ func TestLastRequestIsNeverInTheFuture(t *testing.T) {
 	}
 
 	// An older bucket is dated at its own end rather than at now. The burst
-	// stopped in bucket 7 of 0..19, which closed twelve buckets — 1h50m — back,
+	// stopped in bucket 7 of 0..19. Its end is twelve widths before the current
+	// bucket's end and eleven (1h50m) before the fixture clock at its start,
 	// and that end is the tightest bound the ring supports: the requests
 	// happened somewhere inside those ten minutes and it does not say where.
 	burst := activityIn(t, doc, "claude-charlie@example.com.json")
@@ -144,6 +151,44 @@ func TestAnAbsentRingIsNullAndAnEmptyRingIsZeroes(t *testing.T) {
 	}
 }
 
+func TestActivityAcrossClockChanges(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		now   time.Time
+		first string
+	}{
+		{time.Date(2026, 3, 8, 6, 0, 0, 0, loc), "01:50-03:00"},
+		{time.Date(2026, 11, 1, 4, 0, 0, 0, loc), "01:50-01:00"},
+	} {
+		t.Run(tc.first, func(t *testing.T) {
+			ring := make([]RecentRequest, 20)
+			const width = 10 * time.Minute
+			for i := range ring {
+				start := tc.now.Add(time.Duration(i-19) * width)
+				ring[i].Label = start.Format("15:04") + "-" + start.Add(width).Format("15:04")
+			}
+			if ring[0].Label != tc.first {
+				t.Fatalf("first bucket %q, want %q", ring[0].Label, tc.first)
+			}
+			ring[7].Success = 1
+			got := activityOf(ring, 1, tc.now.UTC())
+			if got.BucketSeconds != 600 || got.WindowSeconds != 12000 {
+				t.Errorf("bucket=%ds, window=%ds", got.BucketSeconds, got.WindowSeconds)
+			}
+			want := tc.now.Add(-11 * width).Unix()
+			if got.LastRequestAtEpoch == nil {
+				t.Fatal("missing last activity")
+			}
+			if *got.LastRequestAtEpoch != want {
+				t.Errorf("last activity=%d, want %d", *got.LastRequestAtEpoch, want)
+			}
+		})
+	}
+}
+
 // Width and span are read off the host's own labels. Hardcoding ten minutes
 // would mislabel every strip the day CPA changed its ring, and the mislabelling
 // would be invisible: the bars would look exactly the same.
@@ -156,7 +201,10 @@ func TestBucketWidthComesFromTheHostsLabels(t *testing.T) {
 		{"ten minutes", tenMinuteRing(nil, nil), 600},
 		{"five minutes", ringOf(12, 5*time.Minute, nil, nil), 300},
 		{"one hour", ringOf(6, time.Hour, nil, nil), 3600},
-		{"spanning midnight", []RecentRequest{{Label: "23:50-00:00"}}, 600},
+		{"spanning midnight", []RecentRequest{{Label: "23:55-00:00"}}, 300},
+		{"full day", []RecentRequest{{Label: "00:00-00:00"}}, 86400},
+		{"tie", []RecentRequest{{Label: "bad"}, {Label: "00:00-00:05"}, {Label: "00:05-00:15"}}, 300},
+		{"nonstandard majority", []RecentRequest{{Label: "01:55-03:00"}, {Label: "03:00-03:05"}, {Label: "03:05-03:10"}}, 300},
 		{"unparseable", []RecentRequest{{Label: "whenever"}}, defaultBucketSeconds},
 		{"no label", []RecentRequest{{}}, defaultBucketSeconds},
 	} {

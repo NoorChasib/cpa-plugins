@@ -93,28 +93,33 @@ var tokensPerMillion = big.NewRat(1_000_000, 1)
 // priceShape is a price as the pricing page prints one: a plain decimal.
 var priceShape = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
 
+// ratePerToken is one cell as dollars per token, the cell standing in for a
+// "–" one when given ("" stands in for nothing, so the cell must parse).
+func ratePerToken(text, standIn string) (*big.Rat, bool) {
+	if text == "" {
+		text = standIn
+	}
+	perMillion, valid := amountOf(text)
+	if !valid || !priceShape.MatchString(text) {
+		return nil, false
+	}
+	return perMillion.Quo(perMillion, tokensPerMillion), true
+}
+
 func parsePrices(table []priceRow) (map[priceKey]rates, error) {
 	parsed := make(map[priceKey]rates, len(table))
 	var failed []string
 	for _, row := range table {
-		var r rates
-		ok := true
-		for _, field := range []struct {
-			into **big.Rat
-			text string
-		}{{&r.input, row.input}, {&r.write5m, row.write5m}, {&r.write1h, row.write1h}, {&r.read, row.read}, {&r.out, row.out}} {
-			perMillion, valid := amountOf(field.text)
-			if !valid || !priceShape.MatchString(field.text) {
-				ok = false
-				break
-			}
-			*field.into = perMillion.Quo(perMillion, tokensPerMillion)
-		}
-		if !ok {
+		input, okInput := ratePerToken(row.input, "")
+		out, okOut := ratePerToken(row.out, "")
+		read, okRead := ratePerToken(row.read, "")
+		write5m, ok5m := ratePerToken(row.write5m, "")
+		write1h, ok1h := ratePerToken(row.write1h, "")
+		if !okInput || !okOut || !okRead || !ok5m || !ok1h {
 			failed = append(failed, row.model)
 			continue
 		}
-		parsed[priceKey{row.model, row.prompt}] = r
+		parsed[priceKey{row.model, row.prompt}] = rates{input: input, out: out, read: read, write5m: write5m, write1h: write1h}
 	}
 	if len(failed) > 0 {
 		return parsed, errors.New("price table rows do not parse: " + strings.Join(failed, ", "))
@@ -193,6 +198,9 @@ func ratesOn(day time.Time, dated []datedRates, undated rates, ok bool) (rates, 
 type costs struct {
 	at5m, at1h *big.Rat
 	unpriced   map[string]uint64
+	// OpenAI records whose model name the meter could not retain. Keep
+	// their tokens separate so the placeholder never appears as a model.
+	unnamed uint64
 }
 
 // noCosts is a window with nothing in it.
@@ -202,7 +210,8 @@ func noCosts() costs {
 
 // add adds other into c: both figures, and the unpriced tokens model by
 // model, saturating.
-func (c costs) add(other costs) {
+func (c *costs) add(other costs) {
+	c.unnamed = addTokens(c.unnamed, other.unnamed)
 	c.at5m.Add(c.at5m, other.at5m)
 	c.at1h.Add(c.at1h, other.at1h)
 	for model, tokens := range other.unpriced {
@@ -215,12 +224,23 @@ func (c costs) add(other costs) {
 // added up. The sums are exact, so a window no price changes inside costs
 // what its usage merged would.
 func (p *Provider) priceDays(org client.MeterOrganization, from, to time.Time) costs {
+	return p.priceWindow(org, from, to, nil)
+}
+
+// A saved baseline belongs only to the first UTC day. Subtract it before
+// adding later days so losing a bucket cannot erase later known spend or
+// unpriced tokens, even when a report or grant divides the window.
+func (p *Provider) priceWindow(org client.MeterOrganization, from, to time.Time, baseline []client.MeterUsage) costs {
 	sum := noCosts()
 	for _, day := range org.Days {
 		if day.Start.Before(from) || (!to.IsZero() && !day.Start.Before(to)) {
 			continue
 		}
-		sum.add(p.priceDay(day.Start, day.Usage))
+		part := p.priceDay(day.Start, day.Usage)
+		if len(baseline) > 0 && day.Start.Equal(from) {
+			part = part.minus(p.priceDay(from, baseline))
+		}
+		sum.add(part)
 	}
 	return sum
 }
@@ -285,6 +305,7 @@ func (c costs) minus(baseline costs) costs {
 		at1h:     nonNegative(new(big.Rat).Sub(c.at1h, baseline.at1h)),
 		unpriced: map[string]uint64{},
 	}
+	out.unnamed = c.unnamed - min(c.unnamed, baseline.unnamed)
 	for model, tokens := range c.unpriced {
 		if before := baseline.unpriced[model]; tokens > before {
 			out.unpriced[model] = tokens - before

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -40,6 +41,25 @@ func (p *gateProvider) FetchWeeklyReset(ctx context.Context, creds providers.Cre
 		return providers.Observation{}, ctx.Err()
 	}
 	return p.result()
+}
+
+// Each signal gets a fresh deadline, including successive waits in one test.
+func waitForSignal(t *testing.T, signal <-chan struct{}, failure string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(time.Second):
+		t.Fatal(failure)
+	}
+}
+
+func (env *testEnv) startReconcile() <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		env.eng.Reconcile(context.Background())
+		close(done)
+	}()
+	return done
 }
 
 func waitForReconcileReservation(t *testing.T, eng *Engine, authIndex string) {
@@ -119,30 +139,18 @@ func TestReconcileReservesFetchBeforeWaitingForWriteback(t *testing.T) {
 	var unlockOnce sync.Once
 	unlockWriteback := func() { unlockOnce.Do(env.eng.writeMu.Unlock) }
 	defer unlockWriteback()
-	done := make(chan struct{})
-	go func() {
-		env.eng.Reconcile(context.Background())
-		close(done)
-	}()
+	done := env.startReconcile()
 
 	waitForReconcileReservation(t, env.eng, "idx-a")
 	unlockWriteback()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("reconcile did not finish after writeback lane release")
-	}
+	waitForSignal(t, done, "reconcile did not finish after writeback lane release")
 }
 
 // TestDeadlineDemotionNotBlockedByReconcileNetworkFetch: while a full
 // reconcile is stuck in provider network work, the exact deadline event must
 // still demote and write back synchronously.
 func TestDeadlineDemotionNotBlockedByReconcileNetworkFetch(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.addAccount("claude", "b", deadline.Add(24*time.Hour))
-	env.reconcile()
+	env, _ := newClaudeDeadlineEnv(t, "a", "b")
 	env.assertDesired(map[string]int{"a": 200, "b": 100})
 
 	// Swap in a blocking provider and start a reconcile that hangs in the
@@ -186,12 +194,11 @@ func TestDeadlineDemotionNotBlockedByReconcileNetworkFetch(t *testing.T) {
 	}
 }
 
-func TestRetryCollectedBeforeReconcileReservationCannotArmAfterward(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.addAccount("claude", "b", deadline.Add(24*time.Hour))
-	env.reconcile()
+// Stop one nanosecond before expiry. The caller installs any other hooks
+// before advancing the clock and holds the first save until it signals release.
+func blockFirstDeadlineSave(t *testing.T) (*testEnv, <-chan struct{}, func()) {
+	t.Helper()
+	env, deadline := newClaudeDeadlineEnv(t, "a", "b")
 	env.clk.Set(deadline.Add(-time.Nanosecond))
 
 	writeStarted := make(chan struct{})
@@ -209,8 +216,11 @@ func TestRetryCollectedBeforeReconcileReservationCannotArmAfterward(t *testing.T
 		close(writeStarted)
 		<-releaseWrite
 	}
-	var releaseWriteOnce sync.Once
-	allowWrite := func() { releaseWriteOnce.Do(func() { close(releaseWrite) }) }
+	return env, writeStarted, sync.OnceFunc(func() { close(releaseWrite) })
+}
+
+func TestRetryCollectedBeforeReconcileReservationCannotArmAfterward(t *testing.T) {
+	env, writeStarted, allowWrite := blockFirstDeadlineSave(t)
 	defer allowWrite()
 
 	gate := &gateProvider{
@@ -232,29 +242,13 @@ func TestRetryCollectedBeforeReconcileReservationCannotArmAfterward(t *testing.T
 		env.clk.Advance(time.Nanosecond)
 		close(deadlineDone)
 	}()
-	select {
-	case <-writeStarted:
-	case <-time.After(time.Second):
-		t.Fatal("deadline flush did not reach writeback")
-	}
+	waitForSignal(t, writeStarted, "deadline flush did not reach writeback")
 
-	reconcileDone := make(chan struct{})
-	go func() {
-		env.eng.Reconcile(context.Background())
-		close(reconcileDone)
-	}()
+	reconcileDone := env.startReconcile()
 	waitForReconcileReservation(t, env.eng, "idx-a")
 	allowWrite()
-	select {
-	case <-deadlineDone:
-	case <-time.After(time.Second):
-		t.Fatal("deadline flush did not finish after write release")
-	}
-	select {
-	case <-gate.started:
-	case <-time.After(time.Second):
-		t.Fatal("reconcile did not reach its provider call")
-	}
+	waitForSignal(t, deadlineDone, "deadline flush did not finish after write release")
+	waitForSignal(t, gate.started, "reconcile did not reach its provider call")
 
 	// The deadline flush collected its retry before writeback, but the later
 	// full-pass reservation invalidated that schedule. It must not arm a detached
@@ -264,38 +258,11 @@ func TestRetryCollectedBeforeReconcileReservationCannotArmAfterward(t *testing.T
 	}
 
 	allowProvider()
-	select {
-	case <-reconcileDone:
-	case <-time.After(time.Second):
-		t.Fatal("reconcile did not finish after provider release")
-	}
+	waitForSignal(t, reconcileDone, "reconcile did not finish after provider release")
 }
 
 func TestReconcilePreadmissionFailureRestoresCollectedImmediateRetry(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.addAccount("claude", "b", deadline.Add(24*time.Hour))
-	env.reconcile()
-	env.clk.Set(deadline.Add(-time.Nanosecond))
-
-	writeStarted := make(chan struct{})
-	releaseWrite := make(chan struct{})
-	var blockMu sync.Mutex
-	blocked := false
-	env.host.beforeSave = func(string) {
-		blockMu.Lock()
-		if blocked {
-			blockMu.Unlock()
-			return
-		}
-		blocked = true
-		blockMu.Unlock()
-		close(writeStarted)
-		<-releaseWrite
-	}
-	var releaseWriteOnce sync.Once
-	allowWrite := func() { releaseWriteOnce.Do(func() { close(releaseWrite) }) }
+	env, writeStarted, allowWrite := blockFirstDeadlineSave(t)
 	defer allowWrite()
 
 	deadlineDone := make(chan struct{})
@@ -303,11 +270,7 @@ func TestReconcilePreadmissionFailureRestoresCollectedImmediateRetry(t *testing.
 		env.clk.Advance(time.Nanosecond)
 		close(deadlineDone)
 	}()
-	select {
-	case <-writeStarted:
-	case <-time.After(time.Second):
-		t.Fatal("deadline flush did not reach writeback")
-	}
+	waitForSignal(t, writeStarted, "deadline flush did not reach writeback")
 
 	// Let roster validation succeed, then fail A's second reconcile read—the
 	// credential read immediately before provider admission.
@@ -328,23 +291,11 @@ func TestReconcilePreadmissionFailureRestoresCollectedImmediateRetry(t *testing.
 		}
 	}
 
-	reconcileDone := make(chan struct{})
-	go func() {
-		env.eng.Reconcile(context.Background())
-		close(reconcileDone)
-	}()
+	reconcileDone := env.startReconcile()
 	waitForReconcileReservation(t, env.eng, "idx-a")
 	allowWrite()
-	select {
-	case <-deadlineDone:
-	case <-time.After(time.Second):
-		t.Fatal("deadline flush did not finish after write release")
-	}
-	select {
-	case <-reconcileDone:
-	case <-time.After(time.Second):
-		t.Fatal("reconcile did not finish after credential read failure")
-	}
+	waitForSignal(t, deadlineDone, "deadline flush did not finish after write release")
+	waitForSignal(t, reconcileDone, "reconcile did not finish after credential read failure")
 
 	// The stale retry collected by the deadline flush was invalidated by the full
 	// pass, but that replacement never reached provider admission. A new immediate
@@ -359,34 +310,12 @@ func TestReconcilePreadmissionFailureRestoresCollectedImmediateRetry(t *testing.
 // replaced at the end of the flush. The newly expired account must be demoted
 // and persisted before deadline-triggered provider work is armed.
 func TestDeadlineCrossedDuringWritebackGetsSecondSynchronousPass(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.addAccount("claude", "b", deadline.Add(24*time.Hour))
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a", "b")
 	env.assertPhysical(map[string]int{"a": 200, "b": 100})
 
 	// Create unrelated physical drift so the next reconcile has a write pass
 	// while the reset deadline is still nominally in the future.
-	env.host.mu.Lock()
-	for i := range env.host.entries {
-		if env.host.entries[i].AuthIndex == "idx-b" {
-			env.host.entries[i].Priority = 999
-		}
-	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(env.host.docs["idx-b"], &doc); err != nil {
-		env.host.mu.Unlock()
-		t.Fatal(err)
-	}
-	doc["priority"] = json.RawMessage(`999`)
-	raw, err := json.Marshal(doc)
-	if err != nil {
-		env.host.mu.Unlock()
-		t.Fatal(err)
-	}
-	env.host.docs["idx-b"] = raw
-	env.host.mu.Unlock()
+	env.host.replacePriority(t, "idx-b", 999)
 
 	// This reconcile performs two validation reads and two provider reads before
 	// its first read-before-write. Move wall time across A's deadline during that
@@ -409,6 +338,96 @@ func TestDeadlineCrossedDuringWritebackGetsSecondSynchronousPass(t *testing.T) {
 	if row.ResetState != string(ResetAwaitingNewWindow) {
 		t.Fatalf("account a reset state = %s, want awaiting_new_window", row.ResetState)
 	}
+	if pending := env.async.pending(); pending != 1 {
+		t.Fatalf("immediate retries after expiry during writeback = %d, want 1", pending)
+	}
+	before := env.claude.callCount(token("a"))
+	env.async.drain()
+	if got := env.claude.callCount(token("a")); got != before+1 {
+		t.Fatalf("post-deadline calls for a = %d, want 1", got-before)
+	}
+}
+
+// heldSaveHost models a physical write followed by a slow runtime upsert.
+// The plugin cannot publish its new current priority until AuthSave returns.
+type heldSaveHost struct {
+	*fakeHost
+	once    sync.Once
+	written chan struct{}
+	release chan struct{}
+}
+
+func (h *heldSaveHost) AuthSave(ctx context.Context, name string, doc json.RawMessage) error {
+	if err := h.fakeHost.AuthSave(ctx, name, doc); err != nil {
+		return err
+	}
+	h.once.Do(func() {
+		close(h.written)
+		<-h.release
+	})
+	return nil
+}
+
+func TestDeadlineFlushWaitsForConflictingPhysicalSave(t *testing.T) {
+	env := newTestEnv(t, defaultConfig())
+	deadline := baseTime.Add(30 * time.Minute)
+	env.addAccount("claude", "a", deadline)
+	env.addAccount("claude", "b", day(1))
+	env.reconcile()
+	env.assertPhysical(map[string]int{"a": 200, "b": 100})
+
+	// Both cached values will match the post-deadline order. Whichever file
+	// the earlier pass repairs first, the physical files will be tied.
+	env.host.replacePriority(t, "idx-a", 100)
+	env.host.replacePriority(t, "idx-b", 200)
+	env.clk.Set(deadline.Add(-time.Nanosecond))
+	host := &heldSaveHost{fakeHost: env.host, written: make(chan struct{}), release: make(chan struct{})}
+	env.eng.host = host
+	release := sync.OnceFunc(func() { close(host.release) })
+	defer release()
+	done := env.startReconcile()
+	waitForSignal(t, host.written, "no repair was saved before expiry")
+	a, _ := env.host.docPriority(t, "idx-a")
+	b, _ := env.host.docPriority(t, "idx-b")
+	if a != b {
+		t.Fatalf("expected a physical tie during repair, got a=%d b=%d", a, b)
+	}
+	fired := make(chan struct{})
+	go func() {
+		env.clk.AdvanceTo(deadline)
+		close(fired)
+	}()
+	// Wait until the actual timer callback has claimed this deadline. The
+	// callback clears nextDeadlineAt before attempting to flush.
+	until := time.Now().Add(time.Second)
+	for {
+		env.eng.mu.Lock()
+		claimed := !env.eng.nextDeadlineAt.Equal(deadline)
+		env.eng.mu.Unlock()
+		if claimed {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("deadline callback did not start during AuthSave")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n := env.async.pending(); n != 0 {
+		t.Errorf("queued %d retries while a conflicting save was in flight", n)
+	}
+	release()
+	for _, ch := range []<-chan struct{}{done, fired} {
+		waitForSignal(t, ch, "writeback did not complete after releasing the save")
+	}
+	env.assertPhysical(map[string]int{"a": 100, "b": 200})
+	if n := env.async.pending(); n != 1 {
+		t.Fatalf("queued %d retries after demotion, want 1", n)
+	}
+	before := env.claude.callCount(token("a"))
+	env.async.drain()
+	if got := env.claude.callCount(token("a")); got != before+1 {
+		t.Fatalf("post-deadline calls for a = %d, want 1", got-before)
+	}
 }
 
 // TestPerformWritesSkipsStaleOrRemovedPlanEntries: a write plan computed
@@ -422,6 +441,9 @@ func TestPerformWritesSkipsStaleOrRemovedPlanEntries(t *testing.T) {
 	env.assertPhysical(map[string]int{"a": 200, "b": 100})
 	savesBefore := env.host.saveCount()
 	getsBefore := len(env.host.getCalls)
+
+	env.eng.writeMu.Lock()
+	defer env.eng.writeMu.Unlock()
 
 	// Stale entry: planned desired no longer matches live desired.
 	stale := []writeItem{{authIndex: "idx-a", provider: "claude", desired: 999, health: HealthHealthy}}
@@ -466,7 +488,7 @@ func (c *hangingCaller) Call(method string, request []byte) ([]byte, error) {
 // TestRequestTimeoutBoundsProviderFetchEndToEnd: a hung upstream must not
 // hang reconciliation; the configured request-timeout applies through
 // engine -> provider -> bridge, including fetches started from
-// context.Background (deadline/recovery retries use the same fetchOne path).
+// context.Background (deadline and recovery retries also use fetchOneInternal).
 func TestRequestTimeoutBoundsProviderFetchEndToEnd(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.RequestTimeout = 50 * time.Millisecond
@@ -480,11 +502,7 @@ func TestRequestTimeoutBoundsProviderFetchEndToEnd(t *testing.T) {
 		"claude": providers.NewClaude(bridge, env.clk.Now),
 	}
 
-	done := make(chan struct{})
-	go func() {
-		env.eng.Reconcile(context.Background())
-		close(done)
-	}()
+	done := env.startReconcile()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -502,9 +520,9 @@ func TestRequestTimeoutBoundsProviderFetchEndToEnd(t *testing.T) {
 	env.assertDesired(map[string]int{"a": 100})
 }
 
-// TestAllFetchPathsShareGlobalConcurrencyLimit drives fetchOne directly, as
-// deadline and recovery retry callbacks do. No more than four provider calls
-// may enter even when many retry-style fetches overlap outside fetchAll.
+// TestAllFetchPathsShareGlobalConcurrencyLimit drives unreserved test fetches
+// through the same semaphore as full reconciliations and generation-checked
+// deadline and recovery retries.
 func TestAllFetchPathsShareGlobalConcurrencyLimit(t *testing.T) {
 	env := newTestEnv(t, defaultConfig())
 	const accounts = 8
@@ -548,6 +566,47 @@ func TestAllFetchPathsShareGlobalConcurrencyLimit(t *testing.T) {
 	wg.Wait()
 }
 
+// Hold an actual deadline retry in the provider before a full pass replaces
+// its reservation. Both producers must share the same four slots.
+func TestRetryAndReconcileShareFourFetchSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const accounts = 8
+		env := newTestEnv(t, defaultConfig())
+		deadline := baseTime.Add(time.Minute)
+		env.addAccount("claude", "a", deadline)
+		for i := 1; i < accounts; i++ {
+			env.addAccount("claude", fmt.Sprintf("account-%d", i), day(i))
+		}
+		env.reconcile()
+		env.clk.AdvanceTo(deadline)
+		gate := &gateProvider{
+			id: "claude", started: make(chan struct{}, accounts+2), release: make(chan struct{}),
+			result: func() (providers.Observation, error) {
+				return providers.Observation{HasWeekly: true, ResetAt: day(9), ObservedAt: env.clk.Now()}, nil
+			},
+		}
+		env.eng.providers["claude"] = gate
+		release := sync.OnceFunc(func() { close(gate.release) })
+		defer release()
+		var wg sync.WaitGroup
+		wg.Go(env.async.drain)
+		synctest.Wait()
+		if got := len(gate.started); got != 1 {
+			t.Fatalf("started retries = %d, want one", got)
+		}
+		wg.Go(func() { env.eng.Reconcile(context.Background()) })
+		synctest.Wait()
+		if got := len(gate.started); got != 4 {
+			t.Fatalf("simultaneous calls = %d, want one retry and three full-pass calls", got)
+		}
+		release()
+		wg.Wait()
+		if got := len(gate.started); got != accounts+1 {
+			t.Fatalf("completed %d calls, want the retry plus all %d accounts", got, accounts)
+		}
+	})
+}
+
 // TestOlderDisableCannotStopNewerEnable reproduces a disable whose Stop waits
 // behind a write while a later enabled configuration is published. The older
 // call must not quiesce the new generation after the write lane opens.
@@ -585,11 +644,7 @@ func TestOlderDisableCannotStopNewerEnable(t *testing.T) {
 	// This call publishes a newer enabled generation without taking writeMu.
 	env.eng.Reconfigure(defaultConfig())
 	releaseWrite()
-	select {
-	case <-disabledDone:
-	case <-time.After(time.Second):
-		t.Fatal("older disabled reconfigure did not finish after write release")
-	}
+	waitForSignal(t, disabledDone, "older disabled reconfigure did not finish after write release")
 
 	env.eng.mu.Lock()
 	stopped := env.eng.stopped
@@ -604,17 +659,9 @@ func TestOlderDisableCannotStopNewerEnable(t *testing.T) {
 // work scheduled before an opt-out cannot survive a disable/enable cycle and
 // perform a provider fetch in the new configuration generation.
 func TestProviderOptOutInvalidatesRetriesAcrossRapidReenable(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	env.addAccount("claude", "a", day(1))
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a")
 	before := env.claude.callCount(token("a"))
-
-	env.eng.mu.Lock()
-	acct := env.eng.accounts["idx-a"]
-	acct.resetState = ResetAwaitingNewWindow
-	acct.resetAt = baseTime
-	env.eng.startRetrySequenceLocked(acct, true)
-	env.eng.mu.Unlock()
+	env.clk.AdvanceTo(deadline)
 
 	// The queued callback is the retry's immediate attempt. Leave the two
 	// reconfiguration reconciles queued so only old retry work is exercised.
@@ -656,28 +703,13 @@ func TestCacheRetryBlockedOnFetchSemaphoreCannotReachProviderAfterStandaloneSwit
 		env.addAccount("claude", "a", day(1))
 		env.reconcile() // no snapshot: a stays unknown and the wave is armed
 
-		for i := 0; i < maxConcurrentFetches; i++ {
-			env.eng.fetchSem <- struct{}{}
-		}
-		done := make(chan struct{})
-		go func() {
-			env.clk.Advance(5 * time.Second) // fires the +5s wave step
-			close(done)
-		}()
-		synctest.Wait()
-		select {
-		case <-done:
-			t.Fatal("the +5s wave step did not wait on fetchSem; no first-confirmation wave was armed")
-		default:
-		}
+		done := blockWaveStep(t, env, 5*time.Second)
 
 		env.host.mu.Lock()
 		getsBefore := len(env.host.getCalls)
 		env.host.mu.Unlock()
 		env.eng.Reconfigure(defaultConfig()) // its reconcile stays queued
-		for i := 0; i < maxConcurrentFetches; i++ {
-			<-env.eng.fetchSem
-		}
+		releaseFetchSem(env)
 		<-done
 
 		if got := env.claude.callCount(token("a")); got != 0 {
@@ -694,9 +726,8 @@ func TestCacheRetryBlockedOnFetchSemaphoreCannotReachProviderAfterStandaloneSwit
 
 // blockWaveStep fills fetchSem, advances the clock by d on its own goroutine
 // to fire a wave step, and returns once that step's reads are blocked on
-// fetchSem. The
-// returned channel closes when the step finishes. It must run inside a
-// synctest bubble that created the engine.
+// fetchSem. The returned channel closes when the step finishes. Run it
+// inside the synctest bubble that created the engine.
 func blockWaveStep(t *testing.T, env *testEnv, d time.Duration) <-chan struct{} {
 	t.Helper()
 	for i := 0; i < maxConcurrentFetches; i++ {
@@ -723,6 +754,17 @@ func releaseFetchSem(env *testEnv) {
 	}
 }
 
+// Install before the first engine work so no logger can race its replacement.
+func (env *testEnv) countDryRunProposals() *atomic.Int64 {
+	var proposals atomic.Int64
+	env.eng.logf = func(_, message string) {
+		if strings.Contains(message, "would set priority") {
+			proposals.Add(1)
+		}
+	}
+	return &proposals
+}
+
 // TestCacheWaveStepAfterStandaloneSwitchWritesNothing: a Reconfigure to
 // standalone mode lands while a wave step's reads wait on fetchSem, so every
 // read drops out. Whether a step observed anything must not depend on the
@@ -734,23 +776,11 @@ func TestCacheWaveStepAfterStandaloneSwitchWritesNothing(t *testing.T) {
 		cfg := cacheConfig(t)
 		cfg.DryRun = true
 		env := newTestEnv(t, cfg)
-		var mu sync.Mutex
-		proposals := 0
-		env.eng.logf = func(_, message string) {
-			if strings.Contains(message, "would set priority") {
-				mu.Lock()
-				proposals++
-				mu.Unlock()
-			}
-		}
+		proposals := env.countDryRunProposals()
 		env.addAccount("claude", "a", day(1))
 		env.addAccount("claude", "b", day(2))
 		env.reconcile() // no snapshot: both stay unknown and the wave is armed
-		mu.Lock()
-		startup := proposals
-		proposals = 0
-		mu.Unlock()
-		if startup == 0 {
+		if proposals.Swap(0) == 0 {
 			t.Fatal("startup logged no dry-run proposals, so a flush would be invisible")
 		}
 
@@ -761,10 +791,8 @@ func TestCacheWaveStepAfterStandaloneSwitchWritesNothing(t *testing.T) {
 		releaseFetchSem(env)
 		<-done
 
-		mu.Lock()
-		defer mu.Unlock()
-		if proposals != 0 {
-			t.Fatalf("a wave step that observed nothing logged %d dry-run proposals, want 0", proposals)
+		if got := proposals.Load(); got != 0 {
+			t.Fatalf("a wave step that observed nothing logged %d dry-run proposals, want 0", got)
 		}
 		if got := env.claude.callCount(token("a")) + env.claude.callCount(token("b")); got != 0 {
 			t.Fatalf("provider calls before the standalone reconcile ran = %d, want 0", got)
@@ -848,11 +876,7 @@ func TestCacheWaveStepSupersededByReconcileWritesNothingMidPass(t *testing.T) {
 			close(plug)
 		}()
 		synctest.Wait()
-		reconcileDone := make(chan struct{})
-		go func() {
-			env.eng.Reconcile(context.Background())
-			close(reconcileDone)
-		}()
+		reconcileDone := env.startReconcile()
 		synctest.Wait() // the pass reserved, dropped c, and queued its reads
 
 		<-env.eng.fetchSem // one slot: the step's reads drop out, then the plug takes it

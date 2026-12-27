@@ -29,10 +29,10 @@ var openAICanaries = []string{"BASEURL-CANARY", "ALIAS-CANARY", "APIKEY-CANARY",
 	"entryname-canary", "abcabcabcabc", "SOURCE-CANARY", "PROJECT-CANARY", "HEADER-CANARY", "COOKIE-CANARY", "BODY-CANARY", "0badf00d",
 	"11111111-2222-4333-8444-666666666666"}
 
-// openAICanaryIn is the first canary text carries, or "".
-func openAICanaryIn(text string) string {
+// canaryIn returns the first listed canary in text, ignoring case.
+func canaryIn(canaries []string, text string) string {
 	lower := strings.ToLower(text)
-	for _, canary := range openAICanaries {
+	for _, canary := range canaries {
 		if strings.Contains(lower, strings.ToLower(canary)) {
 			return canary
 		}
@@ -135,7 +135,7 @@ func TestOpenAIGoldenRecordDecodesAndNamesEveryFieldRead(t *testing.T) {
 	if !keep || rejected || e != want {
 		t.Fatalf("event=%+v keep=%v rejected=%v\nwant %+v", e, keep, rejected, want)
 	}
-	if canary := openAICanaryIn(fmt.Sprintf("%+v %#v", e, e)); canary != "" {
+	if canary := canaryIn(openAICanaries, fmt.Sprintf("%+v %#v", e, e)); canary != "" {
 		t.Fatalf("the event carries %q", canary)
 	}
 }
@@ -209,13 +209,13 @@ func TestOpenAICanariesNeverLeaveTheRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	for what, text := range map[string]string{"file": string(file), "log": log.text()} {
-		if canary := openAICanaryIn(text); canary != "" {
+		if canary := canaryIn(openAICanaries, text); canary != "" {
 			t.Fatalf("the %s carries %q", what, canary)
 		}
 	}
 	for _, raw := range records {
 		e, _, _ := decodeOpenAI(raw, base.Add(time.Minute))
-		if canary := openAICanaryIn(fmt.Sprintf("%+v %#v", e, e)); canary != "" {
+		if canary := canaryIn(openAICanaries, fmt.Sprintf("%+v %#v", e, e)); canary != "" {
 			t.Fatalf("an event carries %q", canary)
 		}
 	}
@@ -601,76 +601,58 @@ func TestEachMeterIgnoresTheOthersRecords(t *testing.T) {
 
 // Every line the OpenAI meter logs names the OpenAI API meter, never Claude.
 func TestOpenAILogLinesNameOpenAI(t *testing.T) {
-	dir := t.TempDir()
-	lines := map[string]logLine{}
-	pick := func(log *fakeLog, level string) {
-		t.Helper()
-		for _, line := range log.logged() {
-			if line.level == level {
-				lines[line.message] = line
-				return
-			}
-		}
-		t.Fatalf("no %s line: %+v", level, log.logged())
-	}
-
-	log := &fakeLog{}
-	started := OpenFor(OpenAI, filepath.Join(dir, "started.json"), []string{slugPro, slugBusiness}, base, log)
-	started.Stop(client.MeterStopShutdown, base)
-	if logged := log.logged(); len(logged) != 1 || logged[0].fields["organizations"] != 2 {
-		t.Fatalf("logged %+v", logged)
-	}
-	pick(log, "info")
-
-	unreadable := filepath.Join(dir, "unreadable.json")
-	if err := os.WriteFile(unreadable, []byte("not json"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	log = &fakeLog{}
-	OpenFor(OpenAI, unreadable, nil, base, log).Stop(client.MeterStopShutdown, base)
-	pick(log, "warn")
-
-	dropping, log := testOpenAIMeter(t, []string{slugPro}, base)
-	for i := 0; i <= intakeSize; i++ {
-		dropping.Offer(openAIRecord(slugPro, base).bytes(), base)
-	}
-	dropping.flushIfDue(base.Add(time.Minute))
-	pick(log, "warn")
-
-	log = &fakeLog{}
-	unsaved := newMeterFor(OpenAI, filepath.Join(dir, "gone", "snapshot.openai-meter.json"), log)
-	unsaved.restore([]string{slugPro}, base)
-	unsaved.flushIfDue(base.Add(time.Minute))
-	pick(log, "warn")
-
-	log = &fakeLog{}
-	failed := OpenFor(OpenAI, filepath.Join(dir, "failed.json"), []string{slugPro}, base, log)
-	failed.beforeApply = func(*event) { panic("injected: BODY-CANARY") }
-	failed.Offer(openAIRecord(slugPro, base).bytes(), base)
-	select {
-	case <-failed.exited:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the worker did not exit")
-	}
-	pick(log, "error")
-
-	want := []string{
+	want := [5]string{
 		"quota-cache OpenAI API meter counting openai-compatibility traffic",
 		"quota-cache could not read its OpenAI API meter file and starts counting again",
 		"quota-cache OpenAI API meter is dropping usage records; OpenAI API credit estimates will be low",
 		"quota-cache cannot save its OpenAI API meter; OpenAI API credit estimates may lose recent spend",
 		"quota-cache OpenAI API meter stopped after an internal error; OpenAI API credit estimates are incomplete until Quota Cache reloads",
 	}
-	for _, message := range want {
-		if _, logged := lines[message]; !logged {
-			t.Fatalf("never logged %q: %v", message, lines)
-		}
+	checkSourceLogs(t, OpenAI, []string{slugPro, slugBusiness}, base, base, openAIRecord(slugPro, base).bytes(), want)
+}
+
+func checkSourceLogs(t *testing.T, source Source, linked []string, at, received time.Time, record []byte, want [5]string) {
+	t.Helper()
+	dir := t.TempDir()
+	start := func(n int) logLine { return logLine{"info", want[0], map[string]any{"organizations": n}} }
+	log := &fakeLog{}
+	started := OpenFor(source, filepath.Join(dir, "started.json"), linked, at, log)
+	started.Stop(client.MeterStopShutdown, at)
+	checkMeterLog(t, log, start(2))
+
+	unreadable := filepath.Join(dir, "unreadable.json")
+	if err := os.WriteFile(unreadable, []byte("not json"), 0600); err != nil {
+		t.Fatal(err)
 	}
-	for message := range lines {
-		if strings.Contains(message, "Claude") || !strings.Contains(message, "OpenAI API meter") || strings.Contains(message, "CANARY") {
-			t.Fatalf("logged %q", message)
-		}
+	log = &fakeLog{}
+	OpenFor(source, unreadable, nil, at, log).Stop(client.MeterStopShutdown, at)
+	checkMeterLog(t, log, logLine{"warn", want[1], nil}, start(0))
+
+	log = &fakeLog{}
+	dropping := newMeterFor(source, filepath.Join(dir, "drop.json"), log)
+	dropping.restore(linked[:1], at)
+	for i := 0; i <= intakeSize; i++ {
+		dropping.Offer(record, received)
 	}
+	dropping.flushIfDue(received.Add(time.Minute))
+	checkMeterLog(t, log, logLine{"warn", want[2], map[string]any{"dropped": uint64(1)}})
+
+	log = &fakeLog{}
+	unsaved := newMeterFor(source, filepath.Join(dir, "gone", "meter.json"), log)
+	unsaved.restore(linked[:1], at)
+	unsaved.flushIfDue(received.Add(time.Minute))
+	checkMeterLog(t, log, logLine{"warn", want[3], nil})
+
+	log = &fakeLog{}
+	failed := OpenFor(source, filepath.Join(dir, "failed.json"), linked[:1], at, log)
+	failed.beforeApply = func(*event) { panic("injected: BODY-CANARY") }
+	failed.Offer(record, received)
+	select {
+	case <-failed.exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the worker did not exit")
+	}
+	checkMeterLog(t, log, start(1), logLine{"error", want[4], nil})
 }
 
 // With no organization listed the OpenAI meter watches: it counts and buckets
@@ -824,4 +806,59 @@ func TestTheOpenAIMeterWritesNoFileUntilItHasAnOrganization(t *testing.T) {
 	claude, _ := testMeter(t, nil, base)
 	claude.flushIfDue(base.Add(time.Minute))
 	load(t, claude.path)
+}
+
+func TestRejectedRecordReachesNextMeterSave(t *testing.T) {
+	m, _ := testOpenAIMeter(t, []string{slugPro}, base)
+	m.flushIfDue(base)
+	at := base.Add(time.Second)
+	m.Offer(openAIRecord("invalid organization", at).bytes(), at)
+	m.flushIfDue(base.Add(time.Minute))
+	got := load(t, m.path)
+	if got.Rejected != 1 || got.Received != 1 || got.LastRejectedAt == nil || !got.LastRejectedAt.Equal(at) {
+		t.Fatalf("missing rejection: %+v", got)
+	}
+	m.flushIfDue(base.Add(2 * time.Minute))
+	if saved := load(t, m.path); !saved.FlushedAt.Equal(got.FlushedAt) {
+		t.Fatal("clean meter saved twice")
+	}
+
+	// Sampling the counters can race the timestamp stores. A later timestamp
+	// alone must also be folded into the next export.
+	m.lastRejectedAt.Store(at.Add(time.Second).Unix())
+	m.flushIfDue(base.Add(3 * time.Minute))
+	if saved := load(t, m.path); saved.LastRejectedAt == nil || !saved.LastRejectedAt.Equal(at.Add(time.Second)) {
+		t.Fatal("lost the final rejection time")
+	}
+}
+
+func TestQueuedTrafficCannotPredateFirstLink(t *testing.T) {
+	for _, delay := range []time.Duration{0, time.Second} {
+		t.Run(delay.String(), func(t *testing.T) {
+			m, _ := testOpenAIMeter(t, nil, base)
+			m.Offer(openAIRecord(slugPro, base).bytes(), base)
+			at := base.Add(delay)
+			m.SetLinked([]string{slugPro}, at)
+			m.drain()
+			if o := org(t, m, slugPro); !o.Since.Equal(at) || len(o.Days) != 0 || len(o.Hours) != 0 || o.LastSeenAt != nil || m.data.Counted != 0 || len(m.data.Unlinked) != 0 {
+				t.Fatalf("pre-link traffic counted: %+v", o)
+			}
+			// A request started before the link but completed afterward counts.
+			w := openAIRecord(slugPro, base.Add(-time.Second))
+			w.Latency = int64(time.Second + delay)
+			feed(m, w.bytes(), at)
+			if o := org(t, m, slugPro); o.LastSeenAt == nil || !o.LastSeenAt.Equal(at) || m.data.Counted != 1 {
+				t.Fatalf("post-link completion lost: %+v", o)
+			}
+			// Dormant traffic belongs to an existing history even if still queued
+			// when the credential is linked again.
+			m.SetLinked(nil, at)
+			m.Offer(openAIRecord(slugPro, at).bytes(), at)
+			m.SetLinked([]string{slugPro}, at)
+			m.drain()
+			if usage := org(t, m, slugPro).UsageFromDay(client.MeterDayStart(base)); len(usage) != 1 || usage[0].Requests != 2 {
+				t.Fatalf("lost history across relink: %+v", usage)
+			}
+		})
+	}
 }

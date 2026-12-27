@@ -67,9 +67,8 @@ func TestBrotliWindowAtFullPoolCounted(t *testing.T) {
 // metadata-only begins (each keeps a 10 KiB model name), nothing waits: the sequencer queues every
 // admitted begin, and the begins past the budget's 87.5% tier are refused at the hook and counted
 // metadata_budget (and metadata_budget.begin). When the writer resumes, every queued begin is written:
-// written plus counted equals offered, and the budget never passed its capacity by more than one
-// begin's estimate error. (0.1.6's hold budget blocked the sequencer here and the hooks counted
-// control_full.)
+// written plus counted equals offered, and the peak stays within the begin tier.
+// (0.1.6's hold budget blocked the sequencer here and the hooks counted control_full.)
 func TestMetadataFullShedsUpstreamCounted(t *testing.T) {
 	rt, e := queueRuntime(t, 1)
 	const capBytes = 2 << 20
@@ -78,7 +77,11 @@ func TestMetadataFullShedsUpstreamCounted(t *testing.T) {
 	var blocked atomic.Bool
 	rt.obWrite = func(ctx context.Context, envs []outbox.NewEnvelope) (outbox.WriteResult, error) {
 		blocked.Store(true)
-		<-gate
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return outbox.WriteResult{}, ctx.Err()
+		}
 		return rt.opts.Outbox.Write(ctx, envs)
 	}
 	e.SetConfig(&hooks.Config{Configured: true, Capture: "metadata", MaxRPC: 8 << 20})
@@ -95,8 +98,8 @@ func TestMetadataFullShedsUpstreamCounted(t *testing.T) {
 	waitUntil(t, "the writer stalled", 2*time.Second, blocked.Load)
 	waitUntil(t, "the control queue drained", 10*time.Second, func() bool { return len(e.Control) == 0 })
 	lost := int(e.Stats.Dropped()["metadata_budget"])
-	if now, peak := rt.MetadataBytes(); peak > capBytes+16<<10 || now > peak {
-		t.Fatalf("metadata budget %d (peak %d) over its %d bytes", now, peak, capBytes)
+	if now, peak := rt.MetadataBytes(); peak > capBytes*7/8 || now > peak {
+		t.Fatalf("metadata budget %d (peak %d) above begin tier %d", now, peak, capBytes*7/8)
 	}
 	if lost == 0 || int(e.Stats.Other()["metadata_budget.begin"]) != lost || e.Stats.Dropped()["control_full"] != 0 {
 		t.Fatalf("metadata_budget %d, by kind %v, control_full %d: want begins refused by the budget only", lost, e.Stats.Other(), e.Stats.Dropped()["control_full"])
@@ -118,6 +121,9 @@ func TestMetadataFullShedsUpstreamCounted(t *testing.T) {
 	}
 	waitUntil(t, "the metadata budget returned", 5*time.Second, func() bool { return e.Metadata.Used() == 0 })
 	_, peak := rt.MetadataBytes()
+	if peak > capBytes*7/8 {
+		t.Fatalf("final metadata peak %d above begin tier %d", peak, capBytes*7/8)
+	}
 	t.Logf("offered %d metadata begins: written %d, metadata_budget %d, budget peak %d of %d", n, begins, lost, peak, capBytes)
 }
 

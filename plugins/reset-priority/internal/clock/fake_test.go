@@ -1,6 +1,7 @@
 package clock
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -19,16 +20,33 @@ func TestFakeFiresInOrderIncludingNestedSchedules(t *testing.T) {
 	clk.Advance(3 * time.Second)
 
 	want := []string{"a", "a.5", "b"}
-	if len(order) != len(want) {
+	if !slices.Equal(order, want) {
 		t.Fatalf("order = %v, want %v", order, want)
-	}
-	for i := range want {
-		if order[i] != want[i] {
-			t.Fatalf("order = %v, want %v", order, want)
-		}
 	}
 	if !clk.Now().Equal(start.Add(3 * time.Second)) {
 		t.Errorf("Now = %s", clk.Now())
+	}
+}
+
+func TestFakeTiedTimersKeepRegistrationOrder(t *testing.T) {
+	clk := NewFake(time.Unix(0, 0))
+	var order []string
+	stopped := clk.AfterFunc(time.Second, func() { t.Fatal("stopped timer ran") })
+	var first Timer
+	first = clk.AfterFunc(time.Second, func() {
+		if first.Stop() {
+			t.Error("a running timer could be stopped")
+		}
+		order = append(order, "first")
+		clk.AfterFunc(0, func() { order = append(order, "nested") })
+	})
+	clk.AfterFunc(time.Second, func() { order = append(order, "second") })
+	if !stopped.Stop() || len(clk.PendingAt()) != 2 {
+		t.Fatal("expected two pending timers")
+	}
+	clk.Advance(time.Second)
+	if !slices.Equal(order, []string{"first", "second", "nested"}) || first.Stop() || len(clk.PendingAt()) != 0 {
+		t.Fatalf("order = %v, pending = %v", order, clk.PendingAt())
 	}
 }
 

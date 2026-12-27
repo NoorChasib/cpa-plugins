@@ -13,13 +13,11 @@ and surface names are ever printed, never a value.
 import base64
 import hashlib
 import json
-import os
 import secrets
 import string
 import urllib.parse
 
 ALNUM = string.ascii_letters + string.digits
-UPPER_ALNUM = string.ascii_uppercase + string.digits
 B64URLISH = ALNUM + "_-"
 
 
@@ -41,7 +39,8 @@ def exact_fp(value):
 
 def pem_block():
     lines = [rand(ALNUM + "+/", 64) for _ in range(12)]
-    return "-----BEGIN RSA PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END RSA PRIVATE KEY-----"
+    # EXAMPLE: a synthetic masking canary with a random body, never a usable key.
+    return "-----BEGIN RSA PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END RSA PRIVATE KEY-----"  # EXAMPLE
 
 
 def jwt():

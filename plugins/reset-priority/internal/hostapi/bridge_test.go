@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -39,31 +41,13 @@ func envelopeWith(t *testing.T, result any) []byte {
 	return env
 }
 
-func TestBridgeAuthListDecodes(t *testing.T) {
-	caller := &scriptedCaller{response: envelopeWith(t, AuthListResponse{Files: []AuthEntry{
-		{AuthIndex: "i1", Name: "a.json", Provider: "claude", Priority: 200},
-	}})}
-	entries, err := NewBridge(caller).AuthList(context.Background())
-	if err != nil {
-		t.Fatalf("AuthList: %v", err)
-	}
-	if len(entries) != 1 || entries[0].Name != "a.json" || entries[0].Priority != 200 {
-		t.Errorf("entries = %+v", entries)
-	}
-	if caller.calls[0].Method != MethodHostAuthList {
-		t.Errorf("method = %s", caller.calls[0].Method)
-	}
-}
-
 func TestBridgeAuthGetRequestShape(t *testing.T) {
-	caller := &scriptedCaller{response: envelopeWith(t, AuthGetResponse{
-		AuthIndex: "i1", Name: "a.json", JSON: json.RawMessage(`{"k":1}`),
-	})}
+	caller := rawEnvelope(`{"ok":true,"result":{"auth_index":"i1","name":"a.json","json":{"k":1}}}`).caller()
 	resp, err := NewBridge(caller).AuthGet(context.Background(), "i1")
 	if err != nil {
 		t.Fatalf("AuthGet: %v", err)
 	}
-	if resp.Name != "a.json" || string(resp.JSON) != `{"k":1}` {
+	if resp.AuthIndex != "i1" || resp.Name != "a.json" || string(resp.JSON) != `{"k":1}` {
 		t.Errorf("resp = %+v", resp)
 	}
 	if got := caller.calls[0].Request; got != `{"auth_index":"i1"}` {
@@ -73,10 +57,10 @@ func TestBridgeAuthGetRequestShape(t *testing.T) {
 
 func TestBridgeAuthGetRuntimeWireShapes(t *testing.T) {
 	// The audited host wraps the list-shaped runtime entry in an "auth" key.
-	caller := &scriptedCaller{response: envelopeWith(t, AuthGetRuntimeResponse{Auth: AuthEntry{
-		AuthIndex: "i1", Name: "a.json", Provider: "claude",
-		Status: "error", StatusMessage: "unauthorized", Disabled: false,
-	}})}
+	caller := rawEnvelope(`{"ok":true,"result":{"auth":{
+		"auth_index":"i1","name":"a.json","provider":"claude",
+		"status":"error","status_message":"unauthorized","disabled":false
+	}}}`).caller()
 	entry, err := NewBridge(caller).AuthGetRuntime(context.Background(), "i1")
 	if err != nil {
 		t.Fatalf("AuthGetRuntime: %v", err)
@@ -160,6 +144,16 @@ type gatedCaller struct {
 	response []byte
 }
 
+func newGatedCaller(t *testing.T) *gatedCaller {
+	t.Helper()
+	return &gatedCaller{
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+		finished: make(chan struct{}),
+		response: envelopeWith(t, HTTPResponse{StatusCode: 200}),
+	}
+}
+
 func (c *gatedCaller) Call(method string, request []byte) ([]byte, error) {
 	close(c.started)
 	<-c.release
@@ -167,39 +161,43 @@ func (c *gatedCaller) Call(method string, request []byte) ([]byte, error) {
 	return c.response, nil
 }
 
-// TestBridgeHTTPDoHonorsContextCancellation: HTTPDo must return as soon as
-// the context ends, while the non-cancellable native callback continues in
-// the background and remains eligible for shutdown draining.
-func TestBridgeHTTPDoHonorsContextCancellation(t *testing.T) {
-	caller := &gatedCaller{
-		started:  make(chan struct{}),
-		release:  make(chan struct{}),
-		finished: make(chan struct{}),
-		response: envelopeWith(t, HTTPResponse{StatusCode: 200}),
-	}
+// cancelInFlight lets the caller abandon a blocked callback. Even a failed
+// assertion must release the worker's process-wide admission.
+func cancelInFlight(t *testing.T) (*Bridge, *gatedCaller, func()) {
+	t.Helper()
+	caller := newGatedCaller(t)
+	release := sync.OnceFunc(func() { close(caller.release) })
+	t.Cleanup(release)
 	bridge := NewBridge(caller)
-
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {
 		_, err := bridge.HTTPDo(ctx, HTTPRequest{Method: "GET", URL: "https://example.com"})
 		errCh <- err
 	}()
-
-	<-caller.started // the native call is in flight and blocked
+	select {
+	case <-caller.started:
+	case err := <-errCh:
+		t.Fatalf("HTTPDo returned before entering the host: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("HTTPDo never entered the host")
+	}
 	cancel()
 	select {
 	case err := <-errCh:
 		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("err = %v, want context.Canceled", err)
+			t.Fatalf("HTTPDo err = %v, want context.Canceled", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatalf("HTTPDo did not return after context cancellation")
+		t.Fatal("HTTPDo did not return after context cancellation")
 	}
+	return bridge, caller, release
+}
 
-	// The abandoned native call still completes. Native shutdown is
-	// responsible for draining it before the host callback table is released.
-	close(caller.release)
+func TestBridgeHTTPDoHonorsContextCancellation(t *testing.T) {
+	_, caller, release := cancelInFlight(t)
+	release()
 	select {
 	case <-caller.finished:
 	case <-time.After(5 * time.Second):
@@ -210,56 +208,29 @@ func TestBridgeHTTPDoHonorsContextCancellation(t *testing.T) {
 // TestBridgeHTTPDoHonorsDeadline: an expired deadline surfaces as
 // DeadlineExceeded even though the native call never returns in time.
 func TestBridgeHTTPDoHonorsDeadline(t *testing.T) {
-	caller := &gatedCaller{
-		started:  make(chan struct{}),
-		release:  make(chan struct{}),
-		finished: make(chan struct{}),
-		response: envelopeWith(t, HTTPResponse{StatusCode: 200}),
-	}
-	t.Cleanup(func() {
-		close(caller.release)
-		select {
-		case <-caller.finished:
-		case <-time.After(5 * time.Second):
-			t.Errorf("native callback did not complete during cleanup")
+	// Virtual time cannot advance to the deadline until the callback has entered and blocked.
+	synctest.Test(t, func(t *testing.T) {
+		caller := newGatedCaller(t)
+		t.Cleanup(func() {
+			close(caller.release)
+			select {
+			case <-caller.finished:
+			case <-time.After(5 * time.Second):
+				t.Errorf("native callback did not complete during cleanup")
+			}
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		_, err := NewBridge(caller).HTTPDo(ctx, HTTPRequest{Method: "GET", URL: "https://example.com"})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
 		}
 	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	_, err := NewBridge(caller).HTTPDo(ctx, HTTPRequest{Method: "GET", URL: "https://example.com"})
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("err = %v, want context.DeadlineExceeded", err)
-	}
 }
 
 func TestBridgeQuiesceRejectsNewCallbacksAndDrainWaits(t *testing.T) {
-	caller := &gatedCaller{
-		started:  make(chan struct{}),
-		release:  make(chan struct{}),
-		finished: make(chan struct{}),
-		response: envelopeWith(t, HTTPResponse{StatusCode: 200}),
-	}
-	bridge := NewBridge(caller)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errCh := make(chan error, 1)
-	go func() {
-		_, err := bridge.HTTPDo(ctx, HTTPRequest{Method: "GET", URL: "https://example.com"})
-		errCh <- err
-	}()
-	released := false
-	defer func() {
-		if !released {
-			close(caller.release)
-		}
-	}()
-	<-caller.started
-	cancel()
-	if err := <-errCh; !errors.Is(err, context.Canceled) {
-		t.Fatalf("HTTPDo err = %v, want context.Canceled", err)
-	}
-
+	bridge, _, release := cancelInFlight(t)
 	bridge.Quiesce()
 	if _, err := bridge.AuthList(context.Background()); !errors.Is(err, ErrBridgeShuttingDown) {
 		t.Fatalf("new callback err = %v, want ErrBridgeShuttingDown", err)
@@ -276,8 +247,7 @@ func TestBridgeQuiesceRejectsNewCallbacksAndDrainWaits(t *testing.T) {
 	case <-time.After(20 * time.Millisecond):
 	}
 
-	close(caller.release)
-	released = true
+	release()
 	select {
 	case <-drained:
 	case <-time.After(5 * time.Second):

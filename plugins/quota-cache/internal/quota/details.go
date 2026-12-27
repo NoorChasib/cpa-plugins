@@ -100,19 +100,6 @@ func addBalance(q *client.Quota, id string, b client.Balance) {
 	q.Balances[id] = b
 }
 
-// claudeLimits reads the structured limits[] array.
-//
-// Anthropic moved live quota out of the flat seven_day_* keys and into this
-// array; the flat keys are still present on the response but arrive null, so a
-// reader that only knows them sees a credential with a session and a weekly and
-// nothing else — the model-scoped allowances, Fable among them, simply vanish.
-// addWindow already drops the nulled flat keys, so both shapes can be read and
-// whichever carries data wins.
-//
-// Each entry is self-describing: a kind, a percent, a reset instant, and for a
-// scoped limit the model it applies to. Scoped entries are keyed by that model
-// rather than by a fixed list, so a model Anthropic adds later appears on its
-// own instead of needing a release here.
 // claudeConcept names the window a flat key describes, in the same vocabulary
 // claudeLimits reports. Empty for a key the structured array has no equivalent
 // of, which is then always read from the flat key.
@@ -130,12 +117,23 @@ func claudeConcept(id string) string {
 	return ""
 }
 
-func claudeLimits(q *client.Quota, root map[string]any) map[string]bool {
-	covered := map[string]bool{}
-	items, ok := root["limits"].([]any)
-	if !ok {
-		return covered
-	}
+// claudeLimits reads the structured limits[] array.
+//
+// Anthropic moved live quota out of the flat seven_day_* keys and into this
+// array; the flat keys are still present on the response but arrive null, so a
+// reader that only knows them sees a credential with a session and a weekly and
+// nothing else — the model-scoped allowances, Fable among them, simply vanish.
+// Return the stored ID of each concept so a flat percentage can complete
+// a reset-only limit without adding a second canonical row. The weekly
+// headline follows parseClaude's precedence in canonicalWindows.
+//
+// Each entry is self-describing: a kind, a percent, a reset instant, and for a
+// scoped limit the model it applies to. Scoped entries are keyed by that model
+// rather than by a fixed list, so a model Anthropic adds later appears on its
+// own instead of needing a release here.
+func claudeLimits(q *client.Quota, root map[string]any) map[string]string {
+	covered := map[string]string{}
+	items, _ := root["limits"].([]any)
 	for _, item := range items {
 		entry, ok := item.(map[string]any)
 		if !ok {
@@ -173,7 +171,7 @@ func claudeLimits(q *client.Quota, root map[string]any) map[string]bool {
 		// Only claim the concept if the window was actually stored: a value
 		// addWindow rejected must not suppress the flat key that still has one.
 		if len(q.Windows) > before {
-			covered[concept] = true
+			covered[concept] = id
 		}
 	}
 	return covered
@@ -206,10 +204,15 @@ func parseDetails(provider string, root map[string]any, now time.Time) *client.Q
 		// under a machine name.
 		covered := claudeLimits(q, root)
 		for _, id := range []string{"five_hour", "seven_day", "seven_day_oauth_apps", "seven_day_opus", "seven_day_sonnet", "seven_day_cowork"} {
-			if concept := claudeConcept(id); concept != "" && covered[concept] {
+			w := object(root, id)
+			if source := covered[claudeConcept(id)]; source != "" {
+				window := q.Windows[source]
+				if window.UsedPercent == nil {
+					window.UsedPercent = percent(w, "utilization")
+					q.Windows[source] = window
+				}
 				continue
 			}
-			w := object(root, id)
 			duration := int64(604800)
 			if id == "five_hour" {
 				duration = 18000
@@ -334,9 +337,6 @@ func parseDetails(provider string, root map[string]any, now time.Time) *client.Q
 // among them, only when the count says there is something to expire.
 func resetCredits(root map[string]any) *client.ResetCredits {
 	o := object(root, "rate_limit_reset_credits", "rateLimitResetCredits")
-	if o == nil {
-		return nil
-	}
 	n, ok := integerField(o, "available_count", "availableCount")
 	if !ok || n <= 0 || n > maxDetails {
 		return nil
@@ -408,7 +408,8 @@ func parseResetGrant(item any) (resetGrant, bool) {
 // shape is not a stable API, so anything wrong with it yields nil — the
 // dashboard says nothing — and never a failed poll.
 //
-// Ids and labels are read and discarded. What survives is a count, a date, and
+// IDs support deduplication and selection. Labels are ignored. Neither is
+// persisted. What survives is a count, a date, and
 // the provider's reason none can be spent now, if it gives one, both over every
 // grant and again for each kind of reset the account holds.
 func claudeResetGrants(q *client.Quota, block map[string]any, now time.Time) *client.ResetCredits {
@@ -492,14 +493,8 @@ func claudeResetKinds(eligible, atLimit bool, block map[string]any, live []reset
 		entry.Hold, entry.HoldUntil = resetGrantHold(eligible, atLimit, block, grants, next, now)
 		kinds = append(kinds, entry)
 	}
-	// ClaudeResetKind gives each kind its own rank; the name only breaks a tie
-	// should that ever change, so the order never follows map iteration.
 	sort.Slice(kinds, func(i, j int) bool {
-		a, b := client.ResetKindRank(kinds[i].Kind), client.ResetKindRank(kinds[j].Kind)
-		if a != b {
-			return a < b
-		}
-		return kinds[i].Kind < kinds[j].Kind
+		return client.ResetKindRank(kinds[i].Kind) < client.ResetKindRank(kinds[j].Kind)
 	})
 	return kinds
 }
@@ -572,23 +567,17 @@ func resetGrantHold(eligible, atLimit bool, block map[string]any, live []resetGr
 // already returned for a zero count, and a kind is judged only once it has a
 // grant.
 func preferredResetGrant(live []resetGrant, next string) resetGrant {
+	best := live[0]
 	for _, g := range live {
 		if g.id == next {
 			return g
 		}
+		earlier := !g.endsAt.IsZero() && (best.endsAt.IsZero() || g.endsAt.Before(best.endsAt))
+		if earlier || (g.endsAt.Equal(best.endsAt) && g.id < best.id) {
+			best = g
+		}
 	}
-	ordered := append([]resetGrant(nil), live...)
-	sort.Slice(ordered, func(i, j int) bool {
-		a, b := ordered[i], ordered[j]
-		if a.endsAt.IsZero() != b.endsAt.IsZero() {
-			return !a.endsAt.IsZero()
-		}
-		if !a.endsAt.Equal(b.endsAt) {
-			return a.endsAt.Before(b.endsAt)
-		}
-		return a.id < b.id
-	})
-	return ordered[0]
+	return best
 }
 
 func codexGroup(q *client.Quota, id string, g map[string]any, now time.Time, feature string) {

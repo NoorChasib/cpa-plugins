@@ -43,18 +43,24 @@ func TestABIEnvelopes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var env protocol.Envelope
-	if err := json.Unmarshal(raw, &env); err != nil {
+	// Check the keys CPA reads independently of the plugin's JSON tags.
+	var success, failure map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &success); err != nil {
 		t.Fatal(err)
 	}
-	if !env.OK || env.Error != nil || string(env.Result) != `{"registered":true}` {
+	if string(success["ok"]) != "true" || success["error"] != nil || string(success["result"]) != `{"registered":true}` {
 		t.Fatalf("envelope = %s", raw)
 	}
 	raw = errorEnvelope("rejected", "request rejected")
-	if err := json.Unmarshal(raw, &env); err != nil {
+	if err := json.Unmarshal(raw, &failure); err != nil {
 		t.Fatal(err)
 	}
-	if env.OK || env.Error == nil || env.Error.Code != "rejected" {
+	var detail map[string]string
+	if err := json.Unmarshal(failure["error"], &detail); err != nil {
+		t.Fatal(err)
+	}
+	if string(failure["ok"]) != "false" || failure["result"] != nil ||
+		detail["code"] != "rejected" || detail["message"] != "request rejected" {
 		t.Fatalf("envelope = %s", raw)
 	}
 }
@@ -134,17 +140,29 @@ func TestInterceptCallsAlwaysPassThroughOnFailure(t *testing.T) {
 	if raw, ok := handleCall(protocol.MethodResponseInterceptAfter, []byte(`{}`)); !ok || string(raw) != string(interceptPassThrough) {
 		t.Fatalf("uninitialized = %s", raw)
 	}
-	install(t, stubNativePlugin{handle: func(string, []byte) (any, error) { panic("boom") }})
+	calls := 0
+	install(t, stubNativePlugin{handle: func(string, []byte) (any, error) {
+		calls++
+		panic("boom")
+	}})
 	if raw, ok := handleCall(protocol.MethodResponseInterceptAfter, []byte(`{}`)); !ok || string(raw) != string(interceptPassThrough) {
 		t.Fatalf("panic = %s", raw)
+	}
+	if calls != 1 {
+		t.Fatalf("small panic request dispatched %d times", calls)
 	}
 	// Oversized: never handed to the plugin.
 	big := make([]byte, protocol.MaxInterceptRequestBytes+1)
 	if raw, ok := handleCall(protocol.MethodResponseInterceptAfter, big); !ok || string(raw) != string(interceptPassThrough) {
 		t.Fatalf("oversized = %s", raw)
 	}
-	if _, ok := handleCall(protocol.MethodManagementHandle, make([]byte, protocol.MaxRequestBytes+1)); ok {
-		t.Fatal("oversized management call accepted")
+	raw, ok := handleCall(protocol.MethodManagementHandle, make([]byte, protocol.MaxRequestBytes+1))
+	var env protocol.Envelope
+	if ok || json.Unmarshal(raw, &env) != nil || env.OK || env.Error == nil || env.Error.Code != "invalid_request" {
+		t.Errorf("oversized management result = %s", raw)
+	}
+	if calls != 1 {
+		t.Fatalf("dispatched %d oversized requests", calls-1)
 	}
 }
 
@@ -238,5 +256,40 @@ func TestNestedInterceptDuringShutdownDoesNotDeadlock(t *testing.T) {
 	<-outer
 	if !nestedOK || string(nested) != string(interceptPassThrough) {
 		t.Fatalf("nested call = %s", nested)
+	}
+}
+
+func BenchmarkInterceptPassThrough(b *testing.B) {
+	p := stubNativePlugin{handle: func(string, []byte) (any, error) { return struct{}{}, nil }}
+	b.ReportAllocs()
+	for b.Loop() {
+		encoded, ok := dispatch(p, protocol.MethodResponseInterceptAfter, nil)
+		if !ok || len(encoded) != len(interceptPassThrough) {
+			b.Fatal("not passed through")
+		}
+	}
+}
+
+func TestDispatchPreservesSuccessWireValues(t *testing.T) {
+	for _, tc := range []struct {
+		method string
+		value  any
+		want   string
+	}{
+		{protocol.MethodPluginQuiesce, nil, `{"ok":true,"result":null}`},
+		{protocol.MethodManagementHandle, []byte{}, `{"ok":true,"result":""}`},
+		{protocol.MethodManagementHandle, []byte{0, 255}, `{"ok":true,"result":"AP8="}`},
+		{protocol.MethodManagementHandle, "<&>", `{"ok":true,"result":"\u003c\u0026\u003e"}`},
+		{protocol.MethodResponseInterceptAfter, struct{}{}, `{"ok":true,"result":{}}`},
+		{protocol.MethodResponseInterceptAfter, protocol.ResponseInterceptResponse{Body: []byte{0, 255}}, `{"ok":true,"result":{"Body":"AP8="}}`},
+	} {
+		called := false
+		p := stubNativePlugin{handle: func(string, []byte) (any, error) {
+			called = true
+			return tc.value, nil
+		}}
+		if raw, ok := dispatch(p, tc.method, nil); !called || !ok || string(raw) != tc.want {
+			t.Errorf("%s %T: called %v, result %q, want %q", tc.method, tc.value, called, raw, tc.want)
+		}
 	}
 }

@@ -32,14 +32,11 @@ const (
 	compatRenewal = "ffffffffffffff01"
 )
 
-// compatNow is when compatSaves makes its first save.
-var compatNow = time.Date(2026, 10, 9, 14, 0, 0, 0, time.UTC)
-
 // compatSaves are the two saves the Quota Glance side made: a renewal date,
 // then a credit with a new reading whose baseline comes from a meter.
 func compatSaves(t *testing.T, s *Store) {
 	t.Helper()
-	now := compatNow
+	now := time.Date(2026, 10, 9, 14, 0, 0, 0, time.UTC)
 	if _, err := s.Apply(Batch{Kind: KindRenewals, Renewals: []RenewalItem{{ID: compatRenewal, Date: ptr("2026-11-01")}}}, nil, now); err != nil {
 		t.Fatal(err)
 	}
@@ -68,12 +65,9 @@ func TestSettingsFileIsGlanceCompatible(t *testing.T) {
 		from := uint64(0)
 		if path != "" {
 			name = strings.TrimSuffix(filepath.Base(path), ".json")
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			raw := readFile(t, path)
 			// It loads to exactly the values Quota Glance's decoder gives.
-			v, err := decode(raw)
+			v, err := decodeFor(Claude, raw)
 			if err != nil {
 				t.Errorf("%s: does not load: %v", name, err)
 				continue
@@ -90,10 +84,7 @@ func TestSettingsFileIsGlanceCompatible(t *testing.T) {
 		// The same saves write the bytes Quota Glance's store writes.
 		s := Open(snapshot)
 		compatSaves(t, s)
-		saved, err := os.ReadFile(s.Path())
-		if err != nil {
-			t.Fatal(err)
-		}
+		saved := readFile(t, s.Path())
 		want := readGlance(t, name+".saved.json")
 		// Each save writes at least the time in Unix seconds where Quota
 		// Glance's went one past the file's revision, so a page that read a
@@ -107,7 +98,7 @@ func TestSettingsFileIsGlanceCompatible(t *testing.T) {
 		// And Quota Glance's file re-encodes to itself here: the encoding is
 		// Quota Glance's for the same values, and what this package commits
 		// loads back under the same rules.
-		v, err := decode(want)
+		v, err := decodeFor(Claude, want)
 		if err != nil {
 			t.Errorf("%s: Quota Glance's saved file does not load: %v", name, err)
 			continue
@@ -128,10 +119,15 @@ func TestSettingsFileIsGlanceCompatible(t *testing.T) {
 // Every other rev is left as it is.
 func renumbered(t *testing.T, raw []byte, from uint64) []byte {
 	t.Helper()
-	v, err := decode(raw)
+	v, err := decodeFor(Claude, raw)
 	first := v.Renewals[compatRenewal].Rev
 	if err != nil || first <= from || v.Revision <= first {
 		t.Fatalf("revision %d, first save %d, from %d: %v", v.Revision, first, from, err)
+	}
+	// Verify the actual file before renumbering. A decode/encode cycle can
+	// otherwise hide new wire fields that older readers reject.
+	if canonical, err := encode(v); err != nil || !bytes.Equal(raw, canonical) {
+		t.Fatalf("on-disk settings differ from their canonical encoding: %v", err)
 	}
 	glance := map[uint64]uint64{first: from + 1, v.Revision: from + 2}
 	renumber := func(rev uint64) uint64 {
@@ -159,9 +155,5 @@ func renumbered(t *testing.T, raw []byte, from uint64) []byte {
 
 func readGlance(t *testing.T, name string) []byte {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("testdata", "legacy", "glance", name))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
+	return readFile(t, filepath.Join("testdata", "legacy", "glance", name))
 }

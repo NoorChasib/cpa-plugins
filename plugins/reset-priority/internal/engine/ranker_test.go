@@ -31,13 +31,6 @@ func TestRankCounts(t *testing.T) {
 					t.Errorf("rank %d (%s): priority = %d, want %d", i, key, got[key], want)
 				}
 			}
-			// Earliest reset gets the highest priority; latest the floor.
-			if got["acct-00"] != 100*n {
-				t.Errorf("earliest priority = %d, want %d", got["acct-00"], 100*n)
-			}
-			if got[fmt.Sprintf("acct-%02d", n-1)] != 100 {
-				t.Errorf("latest priority = %d, want 100", got[fmt.Sprintf("acct-%02d", n-1)])
-			}
 		})
 	}
 }
@@ -84,11 +77,6 @@ func TestRankPriorityArithmeticSaturatesInsteadOfWrapping(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Rank overflow saturation = %v, want %v", got, want)
-	}
-	for key, priority := range got {
-		if priority < 0 {
-			t.Errorf("%s priority wrapped negative: %d", key, priority)
-		}
 	}
 }
 
@@ -148,8 +136,8 @@ func TestRankTimezoneOffsetsCompareAsInstants(t *testing.T) {
 	earlierUTC := instant.Add(-time.Second).UTC()
 
 	got := Rank([]RankEntry{
-		futureEntry("tz-a", instant),
 		futureEntry("tz-b", sameInstantUTC),
+		futureEntry("tz-a", instant),
 		futureEntry("early", earlierUTC),
 	}, 100, 100)
 	if got["early"] != 300 {
@@ -166,13 +154,23 @@ func TestRankSecondLevelPrecision(t *testing.T) {
 	// correctly; no truncation to days or minutes.
 	day := time.Date(2026, 9, 3, 13, 12, 41, 0, time.UTC)
 	got := Rank([]RankEntry{
-		futureEntry("later-second", day.Add(1*time.Second)),
-		futureEntry("earlier-second", day),
-		futureEntry("later-nano", day.Add(500*time.Millisecond)),
+		futureEntry("a", day.Add(time.Second)),
+		futureEntry("c", day),
+		futureEntry("b", day.Add(500*time.Millisecond)),
 	}, 100, 100)
-	want := map[string]int{"earlier-second": 300, "later-nano": 200, "later-second": 100}
+	want := map[string]int{"c": 300, "b": 200, "a": 100}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Rank = %v, want %v", got, want)
+	}
+}
+
+func TestRankDuplicateKeyKeepsLastSortedPriority(t *testing.T) {
+	got := Rank([]RankEntry{
+		futureEntry("x", day(4)), futureEntry("a", day(1)),
+		futureEntry("x", day(2)), futureEntry("b", day(3)),
+	}, 100, 100)
+	if want := map[string]int{"a": 400, "b": 200, "x": 100}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("repeated key: got %v, want %v", got, want)
 	}
 }
 

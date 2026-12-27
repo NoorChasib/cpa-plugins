@@ -56,7 +56,7 @@ def main():
 
     def register(path=database, schema=6, method=b"plugin.register"):
         cfg = {"database-path": str(path), "batch-size": 1, "flush-interval": "10ms",
-               "store": {"id": "token-usage", "version": "0.1.4", "install": {"type": "direct"}}}
+               "store": {"id": "token-usage", "version": "0.2.0", "install": {"type": "direct"}}}
         raw = json.dumps({"schema_version": schema, "config_yaml": base64.b64encode(json.dumps(cfg).encode()).decode()}).encode()
         return call(method, raw)
 
@@ -67,8 +67,6 @@ def main():
         return response["StatusCode"], json.loads(base64.b64decode(response["Body"]))
 
     try:
-        # Empty YAML is now a valid captured-CWD default. Keep malformed wire,
-        # unknown options, relative paths, and old schemas fail-closed.
         for raw in (b'{"schema_version":6,"config_yaml":"invalid!"}',
                     json.dumps({"schema_version": 6, "config_yaml": base64.b64encode(b"unknown: true").decode()}).encode()):
             assert call(b"plugin.register", raw)[0] != 0

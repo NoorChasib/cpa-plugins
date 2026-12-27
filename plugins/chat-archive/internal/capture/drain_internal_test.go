@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,7 +11,6 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/safego"
-	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/mask"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
 )
 
@@ -20,15 +18,8 @@ import (
 // bound passed), so StopBy drains the queues. withWriter starts the writer.
 func stoppingRuntime(t *testing.T, withWriter bool) (*Runtime, *hooks.Engine, *outbox.Outbox) {
 	t.Helper()
-	e := hooks.NewEngine()
-	ob, err := outbox.Open(outbox.Options{Dir: filepath.Join(t.TempDir(), "data"), CapBytes: 1 << 40, Retention: time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ob.Close() })
-	m, _ := mask.New(mask.Config{})
-	rt := &Runtime{opts: Options{Engine: e, Outbox: ob, Workers: 1, Masker: NewMaskerHolder(m, 0, 1<<20)}, prefix: NewPrefixMap()}
-	rt.initContexts()
+	rt, e := queueRuntime(t, 1)
+	ob := rt.opts.Outbox
 	if withWriter {
 		safego.Loop(rt.writerCtx, &rt.writerWG, "writer", e.Stats.Panic, rt.writer)
 	} // else nobody takes a write
@@ -91,7 +82,9 @@ func TestDrainedBodyCompletionCountedWhenWriterBusy(t *testing.T) {
 	if n := e.Stats.Dropped()["stopped"]; n != 2 {
 		t.Fatalf("dropped.stopped = %d, want 2 (the drained body and its completion)", n)
 	}
-	if items, _ := ob.Pending(context.Background(), time.Now(), 10, 1<<30); len(items) != 0 {
+	if items, err := ob.Pending(context.Background(), time.Now(), 10, 1<<30); err != nil {
+		t.Fatalf("read pending after stop: %v", err)
+	} else if len(items) != 0 {
 		t.Fatalf("pending = %d", len(items))
 	}
 }

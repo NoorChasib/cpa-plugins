@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"strings"
+	"slices"
 	"testing"
 	"time"
 
@@ -20,18 +20,6 @@ func keysOf(windows []client.EntryWindow) []string {
 	return out
 }
 
-func equal(got, want []string) bool {
-	if len(got) != len(want) {
-		return false
-	}
-	for i := range got {
-		if got[i] != want[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func TestClaudeCanonicalWindowsAndSubscription(t *testing.T) {
 	o := fetchDetails(t, "claude", `{"subscription":{"plan":"Max","tierName":"max_20x"},`+
 		`"five_hour":{"utilization":31,"resets_at":"2026-09-14T13:15:00Z"},`+
@@ -43,7 +31,7 @@ func TestClaudeCanonicalWindowsAndSubscription(t *testing.T) {
 
 	want := []string{client.WindowSession, client.WindowWeekly, client.WindowWeeklyFable,
 		client.WindowModelWeekly, "raw:claude:seven_day_cowork"}
-	if got := keysOf(o.Windows); !equal(got, want) {
+	if got := keysOf(o.Windows); !slices.Equal(got, want) {
 		t.Fatalf("keys=%v want %v", got, want)
 	}
 	// Entry-level fields keep their existing meaning: the regular weekly window.
@@ -91,7 +79,7 @@ func TestClaudeReadsTheStructuredLimitsArray(t *testing.T) {
 		`"scope":{"model":{"display_name":"Sonnet"}}}]}`)
 
 	want := []string{client.WindowSession, client.WindowWeekly, client.WindowWeeklyFable, client.WindowModelWeekly}
-	if got := keysOf(o.Windows); !equal(got, want) {
+	if got := keysOf(o.Windows); !slices.Equal(got, want) {
 		t.Fatalf("keys=%v want %v", got, want)
 	}
 	if o.Windows[2].UsedPercent != 88 || o.Windows[2].Title != "Weekly (Fable)" {
@@ -124,14 +112,9 @@ func TestClaudeFlatKeysAndLimitsArrayDoNotDuplicate(t *testing.T) {
 		`{"kind":"weekly_scoped","percent":80,"resets_at":"2026-09-17T02:59:00Z",`+
 		`"scope":{"model":{"display_name":"Fable"}}}]}`)
 
-	want := []string{client.WindowSession, client.WindowWeekly, client.WindowWeeklyFable}
-	if got := keysOf(o.Windows); !equal(got, want) {
+	want := []string{"session", "weekly", "weekly_fable"}
+	if got := keysOf(o.Windows); !slices.Equal(got, want) {
 		t.Fatalf("keys=%v want %v", got, want)
-	}
-	for _, w := range o.Windows {
-		if strings.HasPrefix(w.Key, "raw:") {
-			t.Fatalf("a duplicate surfaced as a second card: %s (%q)", w.Key, w.Title)
-		}
 	}
 }
 
@@ -147,7 +130,7 @@ func TestClaudeKeepsWindowsTheArrayDoesNotCover(t *testing.T) {
 		`{"kind":"weekly_scoped","percent":33,"scope":{"model":{"display_name":"Haiku"}}}]}`)
 
 	want := []string{client.WindowWeekly, client.WindowModelWeekly, "raw:claude:seven_day_cowork"}
-	if got := keysOf(o.Windows); !equal(got, want) {
+	if got := keysOf(o.Windows); !slices.Equal(got, want) {
 		t.Fatalf("keys=%v want %v", got, want)
 	}
 }
@@ -159,11 +142,18 @@ func TestClaudeFlatKeySurvivesAnUnusableArrayEntry(t *testing.T) {
 		`"seven_day":{"utilization":54,"resets_at":"2026-09-17T03:00:00Z"},`+
 		`"limits":[{"kind":"weekly_all","percent":null,"resets_at":null}]}`)
 
-	if got := keysOf(o.Windows); !equal(got, []string{client.WindowWeekly}) {
+	if got := keysOf(o.Windows); !slices.Equal(got, []string{client.WindowWeekly}) {
 		t.Fatalf("keys=%v; the flat key must still be read", got)
 	}
 	if o.Windows[0].UsedPercent != 54 {
 		t.Fatalf("weekly=%v want 54", o.Windows[0].UsedPercent)
+	}
+	if raw := o.Quota.Windows["seven_day"]; raw.UsedPercent == nil || *raw.UsedPercent != 54 {
+		t.Fatal("flat weekly detail missing despite canonical synthesis")
+	}
+	session := fetchDetails(t, "claude", `{"five_hour":{"utilization":31},"limits":[{"kind":"session","percent":null,"resets_at":null}]}`)
+	if len(session.Windows) != 1 || session.Windows[0].Key != client.WindowSession || session.Windows[0].UsedPercent != 31 {
+		t.Fatalf("flat session fallback: %+v", session.Windows)
 	}
 }
 
@@ -202,10 +192,7 @@ func TestClaudeUsageRequestIdentifiesItself(t *testing.T) {
 	if _, err := Fetch(context.Background(), d, "claude", []byte(`{"access_token":"synthetic-secret"}`), now); err != nil {
 		t.Fatal(err)
 	}
-	agent := ""
-	if values := d.request.Headers["User-Agent"]; len(values) > 0 {
-		agent = values[0]
-	}
+	agent := header(d.request, "User-Agent")
 	if agent != "claude-cli/2.1.280 (external, cli)" {
 		t.Fatalf("User-Agent = %q; Anthropic rate-limits anything that is not Claude Code far harder", agent)
 	}
@@ -221,7 +208,7 @@ func TestCodexCanonicalWindowsUseDurationNotSlotAndRenewal(t *testing.T) {
 		`"spend_control":{"individual_limit":{"limit":"50.00","used":"10.00","reset_after_seconds":2592000}}}`)
 
 	want := []string{client.WindowSession, client.WindowWeekly, client.WindowModelSession}
-	if got := keysOf(o.Windows); !equal(got, want) {
+	if got := keysOf(o.Windows); !slices.Equal(got, want) {
 		t.Fatalf("keys=%v want %v", got, want)
 	}
 	if o.Windows[0].UsedPercent != 40 || o.Windows[1].UsedPercent != 25 {
@@ -249,17 +236,12 @@ func TestCodexShortWindowOnlyAccountInventsNoWeekly(t *testing.T) {
 		t.Fatal("account without a weekly window reported a weekly observation")
 	}
 	want := []string{client.WindowSession, client.WindowModelWeekly, client.WindowModelWeekly}
-	if got := keysOf(o.Windows); !equal(got, want) {
+	if got := keysOf(o.Windows); !slices.Equal(got, want) {
 		t.Fatalf("keys=%v want %v", got, want)
 	}
 	// Per-model windows are ordered by model so the snapshot is stable.
 	if o.Windows[1].Model != "code_review" || o.Windows[2].Model != "spark" {
 		t.Fatalf("model ordering unstable: %+v", o.Windows)
-	}
-	for _, w := range o.Windows {
-		if w.Key == client.WindowWeekly {
-			t.Fatal("synthesized a weekly window from a failed primary observation")
-		}
 	}
 }
 
@@ -269,7 +251,7 @@ func TestXAISharedPoolIsCreditsAndProductsAreRaw(t *testing.T) {
 		`"productUsage":[{"product":"BUILD","usagePercent":22}]}}`)
 
 	want := []string{client.WindowCredits, "raw:xai:product/BUILD"}
-	if got := keysOf(o.Windows); !equal(got, want) {
+	if got := keysOf(o.Windows); !slices.Equal(got, want) {
 		t.Fatalf("keys=%v want %v", got, want)
 	}
 	if o.Windows[0].UsedPercent != 28 || o.Plan != "SuperGrok Heavy" {
@@ -310,9 +292,6 @@ func TestCanonicalUsedPercentIs76NotRemaining24(t *testing.T) {
 	if weekly.UsedPercent != 76 {
 		t.Fatalf("UsedPercent=%v; it must carry USED capacity (76), not remaining (24)", weekly.UsedPercent)
 	}
-	if remaining := 100 - weekly.UsedPercent; remaining != 24 {
-		t.Fatalf("100-used=%v want 24", remaining)
-	}
 }
 
 // The extended parser rejects a negative percentage while the primary parser
@@ -324,7 +303,7 @@ func TestWeeklyIsSynthesizedWhenOnlyTheWeeklyWindowWasRejected(t *testing.T) {
 		`"seven_day":{"utilization":-1,"resets_at":"2026-09-10T03:00:00Z"}}`)
 
 	want := []string{client.WindowSession, client.WindowWeekly}
-	if got := keysOf(o.Windows); !equal(got, want) {
+	if got := keysOf(o.Windows); !slices.Equal(got, want) {
 		t.Fatalf("keys=%v want %v; a rejected weekly percentage must still yield a weekly window", got, want)
 	}
 	weekly := o.Windows[1]
@@ -353,7 +332,7 @@ func TestXAIKeepsCreditsAndNeverGainsASpuriousWeekly(t *testing.T) {
 	o = fetchDetails(t, "xai", `{"config":{"creditUsagePercent":-5,`+
 		`"currentPeriod":{"end":"2026-10-01T00:00:00Z"},"productUsage":[{"product":"BUILD","usagePercent":22}]}}`)
 	want := []string{client.WindowCredits, "raw:xai:product/BUILD"}
-	if got := keysOf(o.Windows); !equal(got, want) {
+	if got := keysOf(o.Windows); !slices.Equal(got, want) {
 		t.Fatalf("keys=%v want %v", got, want)
 	}
 }
@@ -378,7 +357,7 @@ func TestCollidingCanonicalIdentitiesAreDemotedNotDuplicated(t *testing.T) {
 		t.Fatalf("%d weekly windows emitted for one credential: %+v", weekly, o.Windows)
 	}
 	// Nothing is lost: the demoted window is still present, generically.
-	if got := keysOf(o.Windows); !equal(got, []string{client.WindowWeekly, "raw:codex:regular/secondary"}) {
+	if got := keysOf(o.Windows); !slices.Equal(got, []string{client.WindowWeekly, "raw:codex:regular/secondary"}) {
 		t.Fatalf("keys=%v", got)
 	}
 }
@@ -392,9 +371,9 @@ func TestRepeatedParsesOfOneResponseAreByteIdentical(t *testing.T) {
 		`"code_review_rate_limit":{"primary_window":{"used_percent":4,"limit_window_seconds":18000}},` +
 		`"additional_rate_limits":[{"limit_name":"code_review",` +
 		`"rate_limit":{"primary_window":{"used_percent":77,"limit_window_seconds":18000}}}]}`
-	first, _ := json.Marshal(fetchDetails(t, "codex", body).Windows)
+	first := mustJSON(t, fetchDetails(t, "codex", body).Windows)
 	for i := 0; i < 40; i++ {
-		again, _ := json.Marshal(fetchDetails(t, "codex", body).Windows)
+		again := mustJSON(t, fetchDetails(t, "codex", body).Windows)
 		if !bytes.Equal(first, again) {
 			t.Fatalf("parse %d differs; map iteration order is reaching the output\nfirst: %s\nagain: %s", i, first, again)
 		}
@@ -431,5 +410,37 @@ func TestPlanLabelsWithPunctuationSurvive(t *testing.T) {
 	o := fetchDetails(t, "claude", `{"subscription":{"plan":"bad\nvalue"},"seven_day":{"utilization":5}}`)
 	if o.Plan != "" {
 		t.Fatalf("plan=%q; a malformed label must be dropped", o.Plan)
+	}
+}
+
+func TestClaudeWeeklyMatchesPrimaryDuringMigration(t *testing.T) {
+	for _, tc := range []struct {
+		name, flat string
+		want       float64
+		day        int
+	}{
+		{"flat wins", `{"utilization":54,"resets_at":"2026-09-17T03:00:00Z"}`, 54, 17},
+		{"first usable structured limit", `null`, 90, 18},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := fetchDetails(t, "claude", `{"seven_day":`+tc.flat+`,"limits":[
+    {"kind":"weekly_all","percent":90,"resets_at":"2026-09-18T03:00:00Z"},
+    {"kind":"weekly_all","percent":10,"resets_at":"2026-09-19T03:00:00Z"}]}`)
+			if o.Percent != tc.want || !o.ResetAt.Equal(time.Date(2026, 9, tc.day, 3, 0, 0, 0, time.UTC)) || len(o.Windows) != 1 || o.Windows[0].Key != client.WindowWeekly || o.Windows[0].UsedPercent != o.Percent || !o.Windows[0].ResetAt.Equal(o.ResetAt) {
+				t.Fatalf("primary %v %v, windows %+v", o.Percent, o.ResetAt, o.Windows)
+			}
+		})
+	}
+}
+
+func TestClaudeResetOnlyLimitsRetainFlatUsage(t *testing.T) {
+	o := fetchDetails(t, "claude", `{"seven_day":{"utilization":54},"five_hour":{"utilization":31},"seven_day_opus":{"utilization":82},"limits":[
+ {"kind":"session","percent":null,"resets_at":"2026-09-14T13:15:00Z"},
+ {"kind":"weekly_scoped","scope":{"model":{"display_name":"Fable"}},"resets_at":"2026-09-17T03:00:00Z"}]}`)
+	if got := keysOf(o.Windows); !slices.Equal(got, []string{client.WindowSession, client.WindowWeekly, client.WindowWeeklyFable}) {
+		t.Fatalf("missing or duplicate windows: %v", got)
+	}
+	if o.Windows[0].UsedPercent != 31 || !o.Windows[0].ResetAt.Equal(time.Date(2026, 9, 14, 13, 15, 0, 0, time.UTC)) || o.Windows[2].UsedPercent != 82 || !o.Windows[2].ResetAt.Equal(time.Date(2026, 9, 17, 3, 0, 0, 0, time.UTC)) {
+		t.Fatalf("windows %+v", o.Windows)
 	}
 }

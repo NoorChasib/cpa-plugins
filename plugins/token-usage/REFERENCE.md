@@ -10,7 +10,7 @@ The page provides:
 
 - Input tokens, output tokens and observed usage events for the selected interval.
 - Last 24 hours by default, 7/30-day presets, and an exact custom UTC interval.
-- Case-sensitive, exact-match provider/model filters; 25-row pages and expandable raw counters/executor provenance.
+- Case-sensitive, exact-match provider and model filters of up to 512 UTF-8 bytes each, 25-row pages and expandable raw counters with executor provenance.
 - Last persistence, retention coverage, local collection health and best-effort diagnostics.
 - The Account Health/Auto Baseline visual family, system light/dark mode, keyboard controls and a horizontally scrollable model table on small screens.
 
@@ -34,9 +34,7 @@ No charts, pricing, CSV, rollups/all-time guarantee, account/alias drilldown, cr
 
 ### CPA store sources
 
-Use one of these sources:
-
-Add the combined source once:
+Add the combined catalog once.
 
 ```text
 https://raw.githubusercontent.com/NoorChasib/cpa-plugins/main/registry.json
@@ -81,7 +79,7 @@ If valid configuration cannot initially open storage, registration metadata, the
 
 The sidebar automatically makes three read-only authenticated GETs in order: `/status`, `/summary`, then `/models`, under `/v0/management/plugins/token-usage`. CPA's existing management-key authentication protects every private route; each private `Menu` stays empty. The public resource `/v0/resource/plugins/token-usage/status` serves **fixed HTML/CSS/JavaScript bytes with zero private runtime values**. It is a page loader, not a public usage snapshot.
 
-The browser reads only a compatible session from its own origin, rechecks credentials for each request, and sends them only in the authorization header to the three allowlisted same-origin paths. Valid keys containing internal spaces are supported; unsafe line breaks/NUL, leading or trailing whitespace, and values the browser cannot represent in an HTTP header are rejected before any request. Redirects and HTML login responses are rejected. Logout/storage changes or 401/403 clear private values, abort requests and stop retries. Keys are not persisted again, passed in URLs/messages, logged, or requested in a new form. The console storage formats are reversible obfuscation, **not encryption**. The page reads both: `enc::v2::`, keyed by host, written by Management Center v1.27.0 and later; and legacy `enc::v1::`, keyed by host and user agent, written by older consoles.
+The browser reads only a compatible session from its own origin, rechecks credentials for each request, and sends them only in the authorization header to the three allowlisted same-origin paths. Valid keys containing internal spaces are supported; unsafe line breaks/NUL, leading or trailing whitespace, and values the browser cannot represent in an HTTP header are rejected before any request. Redirects and HTML login responses are rejected. Logout/storage changes or 401/403 clear private values, abort requests and stop retries. Keys are not persisted again, passed in URLs/messages, logged, or requested in a new form. The console storage formats are reversible obfuscation, **not encryption**. Token Usage 0.1.4 added support for the newer format. Management Center v1.27.0 and later writes `enc::v2::`, keyed by host. Older consoles write `enc::v1::`, keyed by host and user agent. The sidebar reads both.
 
 A restrictive hashed-script/style CSP permits same-origin connections and framing only (`frame-ancestors 'self'`); private strings render as text. This does not isolate installed same-origin scripts from one another: they share the console credential trust boundary. Do not broaden CORS/framing or expose management publicly to work around session incompatibility.
 
@@ -89,11 +87,11 @@ For integrations, the [private API reference](docs/runtime-contract.md#private-a
 
 ## Compatibility and verification
 
-Target: **Linux amd64**, Go `c-shared`, ABI **1**, RPC schema **6**; CPA **v7.2.155**, commit `7fac6b15bcfe5ea55c18c9eaec8e5b7e6457d974`. The audited console codecs are official Management Center **v1.27.2**, commit `f154fa9380825c4fe94bc577a9abaa7e505f8875` (current `enc::v2::`), and **v1.22.15**, commit `ed5f1c48e11ba7335f1e8f676f228c280196af85` (legacy `enc::v1::`). These were source-audited and exercised with synthetic sessions written by those exact codecs, not through a full console sign-in. No pin establishes the version of your deployed console or reverse proxy. Other platforms/versions are not validated.
+Token Usage targets **Linux amd64**, Go `c-shared`, ABI **1** and RPC schema **6**. The source-built smoke test pins CPA **v7.2.155** at `7fac6b15bcfe5ea55c18c9eaec8e5b7e6457d974`. The current store acceptance workflow pins the official CPA **v8.0.4** image. The audited console codecs are official Management Center **v1.27.2**, commit `f154fa9380825c4fe94bc577a9abaa7e505f8875` (current `enc::v2::`), and **v1.22.15**, commit `ed5f1c48e11ba7335f1e8f676f228c280196af85` (legacy `enc::v1::`). These were source-audited and exercised with synthetic sessions written by those exact codecs, not through a full console sign-in. No pin establishes the version of your deployed console or reverse proxy. Other platforms/versions are not validated.
 
-The module needs Go 1.26.0+, CGO and a compatible C toolchain; SQLite is bundled by `github.com/mattn/go-sqlite3`. Candidate installation/startup passed in the exact official image **`eceasy/cli-proxy-api@sha256:3990e4de484ac5caac80164ee3a60d0ba521320dcda193a2ef71a5ad2e2c768b`**, Linux amd64, Debian bookworm/glibc **2.36**, cwd `/CLIProxyAPI`. This does not identify your deployed image or promise Alpine/musl/older-glibc compatibility. Historical source-built and current official-image evidence are separated in [development](docs/development.md).
+The module needs Go 1.26.0+, CGO and a compatible C toolchain; SQLite is bundled by `github.com/mattn/go-sqlite3`. The historical **0.1.1** candidate passed installation and startup in the exact official image **`eceasy/cli-proxy-api@sha256:3990e4de484ac5caac80164ee3a60d0ba521320dcda193a2ef71a5ad2e2c768b`**, Linux amd64, Debian bookworm/glibc **2.36**, cwd `/CLIProxyAPI`. This does not identify your deployed image or promise Alpine/musl/older-glibc compatibility. See [development](docs/development.md) for current image pins and the historical acceptance record.
 
-**Final post-review local gates passed:** `make ci` with **39 Python contracts**, Go tests, both production/nativefixture race and vet variants, and builds; **71 actual real-browser scenarios**, with zero axe light/dark violations or incomplete checks; **2 ABI probes, 30 nativefixture and 38 production HTTP executions**; actual official-image store/default-volume/native-browser/restart acceptance; and final package/checksum/**both CPA SDK installer** validation. The browser regressions include real moving coverage, mature-retention presets loading automatically in one three-request sequence, exact young-history/custom ranges and compatible HTTP-header keys.
+**Historical 0.1.1 local verification** included `make ci` with 39 Python contracts, Go tests, production and nativefixture race and vet checks, and both builds. All 71 browser scenarios passed with zero axe violations or incomplete checks in either theme. The run also covered two ABI probes, 30 nativefixture and 38 production HTTP executions, the official-image store installation and restart, package checksums and both CPA SDK installers. The range tests exercised moving retention, exact custom and young-history ranges, and HTTP header compatibility.
 
 The real store handler generated only `enabled` plus `store`, with no database-path, then native metadata/menu/auth and SQLite collection worked on **one plugins volume**. Restart preserved history; one new event increased the count from **1 to 2**, which the native page rendered using a pinned-codec synthetic remembered session and **real authenticated CPA JSON**. Actual HTTP security headers, a positive CSP blocked-inline-script probe, unavailable-storage 503 and fixed public bytes passed. An optional, manually executed checksum-locked published-v0.1.0 negative control reproduced installation succeeding but native registration failing; that control is not a CI gate. This is **not** full console login/sidebar-navigation testing or an operator installation.
 

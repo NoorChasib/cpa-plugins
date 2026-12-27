@@ -67,7 +67,7 @@ func (p *Plugin) management(raw []byte) protocol.ManagementResponse {
 	if err != nil {
 		return failure(http.StatusBadRequest, "invalid_request")
 	}
-	// The public resource returns fixed bytes before looking at any query or state.
+	// After validation, the public resource ignores query values and plugin state.
 	if req.Method == http.MethodGet && req.Path == resourcePath {
 		return sidebarResponse()
 	}
@@ -135,10 +135,15 @@ func (p *Plugin) requeue(q url.Values) protocol.ManagementResponse {
 		// honest refusal beats a silent no-op.
 		return failure(http.StatusBadRequest, "unsupported_option")
 	}
-	if p.currentState() != StateRunning {
+	// Bind the job to the running outbox and its current exclusive sequence
+	// bound without letting a reconfiguration intervene.
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.state != StateRunning || p.rt == nil {
 		return failure(http.StatusServiceUnavailable, "not_running")
 	}
-	id, ok := p.jobs.enqueue(reason, flags["remask"], p.now())
+	meta := p.rt.ob.Meta()
+	id, ok := p.jobs.enqueue(reason, flags["remask"], p.now(), meta.OutboxID, meta.NextSeq)
 	if !ok {
 		return failure(http.StatusConflict, "job_running")
 	}
@@ -149,17 +154,18 @@ func (p *Plugin) requeue(q url.Values) protocol.ManagementResponse {
 
 // Job is one requeue job; status shows its progress as counts.
 type Job struct {
-	ID         string    `json:"id"`
-	Reason     string    `json:"reason"`
-	Remask     bool      `json:"remask"`
-	State      string    `json:"state"` // queued | running | done | failed
-	Processed  uint64    `json:"processed"`
-	Requeued   uint64    `json:"requeued"`
-	Skipped    uint64    `json:"skipped"`
-	Failed     uint64    `json:"failed"`
-	CreatedAt  time.Time `json:"created_at"`
-	FinishedAt time.Time `json:"finished_at,omitzero"`
-	cursor     uint64
+	ID             string    `json:"id"`
+	Reason         string    `json:"reason"`
+	Remask         bool      `json:"remask"`
+	State          string    `json:"state"` // queued | running | done | failed
+	Processed      uint64    `json:"processed"`
+	Requeued       uint64    `json:"requeued"`
+	Skipped        uint64    `json:"skipped"`
+	Failed         uint64    `json:"failed"`
+	CreatedAt      time.Time `json:"created_at"`
+	FinishedAt     time.Time `json:"finished_at,omitzero"`
+	outboxID       string
+	cursor, before uint64
 }
 
 type jobQueue struct {
@@ -169,14 +175,15 @@ type jobQueue struct {
 	done []Job
 }
 
-func (q *jobQueue) enqueue(reason string, remask bool, now time.Time) (string, bool) {
+func (q *jobQueue) enqueue(reason string, remask bool, now time.Time, outboxID string, before uint64) (string, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.cur != nil {
 		return "", false
 	}
 	q.n++
-	q.cur = &Job{ID: "rq-" + strconv.FormatUint(q.n, 10), Reason: reason, Remask: remask, State: "queued", CreatedAt: now.UTC()}
+	q.cur = &Job{ID: "rq-" + strconv.FormatUint(q.n, 10), Reason: reason, Remask: remask, State: "queued", CreatedAt: now.UTC(),
+		outboxID: outboxID, before: before}
 	return q.cur.ID, true
 }
 

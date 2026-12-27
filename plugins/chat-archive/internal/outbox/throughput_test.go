@@ -37,6 +37,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -196,22 +197,38 @@ func readProcIO(t *testing.T) procIO {
 		t.Fatalf("/proc/self/io: %v", err)
 	}
 	defer f.Close()
-	var pi procIO
-	sc := bufio.NewScanner(f)
+	pi, err := parseProcIO(f)
+	if err != nil {
+		t.Fatalf("/proc/self/io: %v", err)
+	}
+	return pi
+}
+
+func parseProcIO(r io.Reader) (procIO, error) {
+	pi := procIO{writeBytes: -1, wchar: -1}
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
-		k, v, ok := strings.Cut(sc.Text(), ": ")
-		if !ok {
+		k, v, _ := strings.Cut(sc.Text(), ":")
+		if k != "write_bytes" && k != "wchar" {
 			continue
 		}
-		n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		switch k {
-		case "write_bytes":
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil || n < 0 {
+			return procIO{}, fmt.Errorf("invalid %s counter", k)
+		}
+		if k == "write_bytes" {
 			pi.writeBytes = n
-		case "wchar":
+		} else {
 			pi.wchar = n
 		}
 	}
-	return pi
+	if err := sc.Err(); err != nil {
+		return procIO{}, err
+	}
+	if pi.writeBytes < 0 || pi.wchar < 0 {
+		return procIO{}, fmt.Errorf("incomplete write counters")
+	}
+	return pi, nil
 }
 
 // copyOutbox copies a closed outbox directory, keeping the modes Open checks, and syncs the copy so
@@ -304,9 +321,10 @@ func runCell(t *testing.T, base, root string, seed int64, prefill int, dur time.
 			t.Fatal(err)
 		}
 	}
+	var delay *diskstall.Handle
 	if co.fsync > 0 {
-		h := diskstall.Arm(diskstall.Rule{Dir: dir, Ops: diskstall.Sync, Delay: co.fsync})
-		defer h.Disarm()
+		delay = diskstall.Arm(diskstall.Rule{Dir: dir, Ops: diskstall.Sync, Delay: co.fsync})
+		defer delay.Disarm()
 	}
 	walSync := diskstall.Arm(diskstall.Rule{Dir: dir, Ops: diskstall.Sync, Files: diskstall.WAL}) // counts only
 	defer walSync.Disarm()
@@ -315,6 +333,9 @@ func runCell(t *testing.T, base, root string, seed int64, prefill int, dur time.
 	load := cellLoad(seed, prefill, co.name)
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
+	stopWorkers := sync.OnceFunc(func() { close(stop); wg.Wait() })
+	defer stopWorkers() // also join on Fatal, before closing the outbox
+	var ackErr, saveErr error
 	var acks, saves int
 	if co.ackStorm {
 		wg.Add(1)
@@ -327,7 +348,11 @@ func runCell(t *testing.T, base, root string, seed int64, prefill int, dur time.
 				default:
 				}
 				items, err := o.Pending(context.Background(), time.Now(), wire.TargetCommitEnvelopes, wire.TargetCommitBytes)
-				if err != nil || len(items) == 0 {
+				if err != nil {
+					ackErr = fmt.Errorf("pending: %w", err)
+					return
+				}
+				if len(items) == 0 {
 					time.Sleep(25 * time.Millisecond)
 					continue
 				}
@@ -335,9 +360,11 @@ func runCell(t *testing.T, base, root string, seed int64, prefill int, dur time.
 				for i, it := range items {
 					outs[i] = Outcome{Seq: it.Seq, Kind: OutAck}
 				}
-				if err := o.Apply(context.Background(), 1, 0, outs); err == nil {
-					acks++
+				if err := o.Apply(context.Background(), 1, 0, outs); err != nil {
+					ackErr = fmt.Errorf("apply: %w", err)
+					return
 				}
+				acks++
 			}
 		}()
 	}
@@ -354,9 +381,11 @@ func runCell(t *testing.T, base, root string, seed int64, prefill int, dur time.
 				case <-tick.C:
 				}
 				b := BootCounters{BootID: "b0", StartedAt: time.Now(), Component: "bench", Version: "0", N: n, Dropped: map[string]uint64{"bench": n}}
-				if err := o.SaveBootCounters(context.Background(), b); err == nil {
-					saves++
+				if err := o.SaveBootCounters(context.Background(), b); err != nil {
+					saveErr = err
+					return
 				}
+				saves++
 			}
 		}()
 	}
@@ -374,12 +403,31 @@ func runCell(t *testing.T, base, root string, seed int64, prefill int, dur time.
 			t.Fatalf("%s: write: %v", co.name, err)
 		}
 		lat = append(lat, time.Since(t0))
+		if len(res.Inserted) != len(g) {
+			t.Fatalf("%s: inserted %d of %d envelopes", co.name, len(res.Inserted), len(g))
+		}
 		envs += len(res.Inserted)
 	}
 	elapsed := time.Since(start)
 	after := readProcIO(t)
-	close(stop)
-	wg.Wait()
+	stopWorkers()
+	if ackErr != nil || saveErr != nil {
+		t.Fatalf("%s: competing worker failed: ack=%v save=%v", co.name, ackErr, saveErr)
+	}
+	if delay != nil {
+		if st := delay.Stats(); st.Affected == 0 || st.Waited <= 0 {
+			t.Fatalf("%s: no delayed syncs", co.name)
+		}
+	}
+	if co.ackStorm && acks == 0 {
+		t.Fatalf("%s: no acknowledgments", co.name)
+	}
+	if co.saveGap > 0 && saves == 0 {
+		t.Fatalf("%s: no counter saves in %s (interval %s); increase CA_WRITE_BENCH_SECONDS to measure the storm", co.name, elapsed, co.saveGap)
+	}
+	if after.writeBytes <= before.writeBytes || after.wchar <= before.wchar {
+		t.Fatalf("%s: nonpositive storage counter delta: before=%+v after=%+v", co.name, before, after)
+	}
 	wal1, db1 := walSync.Stats().Matched, dbSync.Stats().Matched
 	if co.legacy {
 		var cs int
@@ -388,7 +436,7 @@ func runCell(t *testing.T, base, root string, seed int64, prefill int, dur time.
 		}
 	}
 	slices.Sort(lat)
-	return cellResult{
+	r := cellResult{
 		name: co.name, envelopes: envs, elapsed: elapsed,
 		p50: lat[len(lat)/2], p99: lat[min(len(lat)*99/100, len(lat)-1)],
 		writeBytesEnv: float64(after.writeBytes-before.writeBytes) / float64(envs),
@@ -396,6 +444,10 @@ func runCell(t *testing.T, base, root string, seed int64, prefill int, dur time.
 		commits:       len(lat), acks: acks, saves: saves, walSyncs: wal1 - wal0, dbSyncs: db1 - db0,
 		refsPerBegin: float64(load.beginRefs) / float64(max(load.begins, 1)),
 	}
+	if rate := r.perSec(); rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
+		t.Fatalf("%s: invalid throughput %g", co.name, rate)
+	}
+	return r
 }
 
 func benchEnvInt(name string, def int) int {
@@ -434,6 +486,7 @@ func TestWriteThroughputGates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer o.Close()
 	load := newBenchLoad(seed, "prefill")
 	pstart := time.Now()
 	// The prefill is not measured: 50 exchanges per transaction (the same rows in fewer commits).
@@ -442,32 +495,41 @@ func TestWriteThroughputGates(t *testing.T) {
 		for ; len(g) < 5*benchGroup && n < prefill; n++ {
 			g = append(g, load.exchange(true)...)
 		}
-		if _, err := o.Write(context.Background(), g); err != nil {
+		res, err := o.Write(context.Background(), g)
+		if err != nil {
 			t.Fatal(err)
+		}
+		if len(res.Inserted) != len(g) {
+			t.Fatalf("prefill: inserted %d of %d envelopes", len(res.Inserted), len(g))
 		}
 	}
 	var refRows, pieceRows, pages, pageSize int64
-	o.db.QueryRow("SELECT count(*) FROM envelope_refs").Scan(&refRows)
-	o.db.QueryRow("SELECT count(*) FROM pieces").Scan(&pieceRows)
-	o.db.QueryRow("PRAGMA page_count").Scan(&pages)
-	o.db.QueryRow("PRAGMA page_size").Scan(&pageSize)
+	for _, q := range []struct {
+		query string
+		value *int64
+	}{
+		{"SELECT count(*) FROM envelope_refs", &refRows}, {"SELECT count(*) FROM pieces", &pieceRows},
+		{"PRAGMA page_count", &pages}, {"PRAGMA page_size", &pageSize},
+	} {
+		if err := o.db.QueryRow(q.query).Scan(q.value); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := o.Close(); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("prefill: %d keyframe exchanges in %.1f s; %d ref rows, %d pieces, %.1f MiB",
 		prefill, time.Since(pstart).Seconds(), refRows, pieceRows, float64(pages*pageSize)/(1<<20))
-	cell := func(t *testing.T, co cellOpts) cellResult {
-		if la, err := os.ReadFile("/proc/loadavg"); err == nil {
-			t.Logf("load before %q: %s", co.name, strings.TrimSpace(string(la)))
-		}
-		r := runCell(t, base, root, seed, prefill, dur, co)
-		t.Log(r)
-		return r
-	}
 	logLoad := func(t *testing.T, when string) {
 		if la, err := os.ReadFile("/proc/loadavg"); err == nil {
 			t.Logf("load %s: %s", when, strings.TrimSpace(string(la)))
 		}
+	}
+	cell := func(t *testing.T, co cellOpts) cellResult {
+		logLoad(t, fmt.Sprintf("before %q", co.name))
+		r := runCell(t, base, root, seed, prefill, dur, co)
+		t.Log(r)
+		return r
 	}
 	// G1 and G2: back to back, from the same prefilled state with the same load.
 	t.Run("G1G2", func(t *testing.T) {
@@ -475,7 +537,7 @@ func TestWriteThroughputGates(t *testing.T) {
 		coarseKF := cell(t, cellOpts{name: "keyframe 0.1.7 writer", keyframe: true})
 		cell(t, cellOpts{name: "delta 0.1.7 writer (reference)"})
 		logLoad(t, "after the cells")
-		if coarseKF.writeBytesEnv == 0 {
+		if coarseKF.writeBytesEnv <= 0 {
 			t.Error("G1: no bytes reached storage; /proc/self/io write_bytes is not accounted on this file system")
 		} else if kib := coarseKF.writeBytesEnv / 1024; kib > benchG1MaxKiB {
 			t.Errorf("G1: keyframe exchanges wrote %.1f KiB to storage per envelope, limit %d", kib, benchG1MaxKiB)
@@ -504,4 +566,22 @@ func TestWriteThroughputGates(t *testing.T) {
 			t.Errorf("G3: an ack and counter-save storm cost %.1f%% of throughput, limit %.0f%%", 100*cost, 100*benchG3MaxCost)
 		}
 	})
+}
+
+func TestProcIORequiresCompleteCounters(t *testing.T) {
+	const valid = "wchar: 101\nread_bytes: 12\nwrite_bytes: 42\n"
+	if got, err := parseProcIO(strings.NewReader(valid)); err != nil || got.writeBytes != 42 || got.wchar != 101 {
+		t.Fatalf("valid counters: %+v %v", got, err)
+	}
+	for name, s := range map[string]string{
+		"truncated":     "wchar: 202\n",
+		"missing_wchar": "write_bytes: 102\n",
+		"malformed":     "wchar: 202\nwrite_bytes: bad\n",
+		"negative":      "wchar: -1\nwrite_bytes: 12\n",
+		"scanner":       valid + strings.Repeat("x", 128<<10),
+	} {
+		if _, err := parseProcIO(strings.NewReader(s)); err == nil {
+			t.Errorf("accepted %s sample", name)
+		}
+	}
 }

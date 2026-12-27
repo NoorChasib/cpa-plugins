@@ -3,7 +3,6 @@ package protocol
 import (
 	"encoding/json"
 	"net/http"
-	"time"
 )
 
 // Spans are raw value spans that alias the RPC buffer. They are valid only during the call.
@@ -22,12 +21,9 @@ func decodeInto(val []byte, v any) error {
 }
 
 func decodeHeaders(val []byte) (http.Header, error) {
-	if IsNull(val) {
-		return nil, nil
-	}
 	var h http.Header
-	if err := json.Unmarshal(val, &h); err != nil {
-		return nil, ErrSyntax
+	if err := decodeInto(val, &h); err != nil {
+		return nil, err
 	}
 	return h, nil
 }
@@ -312,7 +308,6 @@ type UsageSecrets struct {
 func DecodeUsage(raw []byte, fn func(*Usage, UsageSecrets)) (Usage, error) {
 	var r Usage
 	var apiKey, source, authID []byte
-	var latency, ttft int64
 	err := Fields(raw, func(k, v []byte) (err error) {
 		switch string(k) {
 		case "RequestID":
@@ -366,9 +361,9 @@ func DecodeUsage(raw []byte, fn func(*Usage, UsageSecrets)) (Usage, error) {
 		case "RequestedAt":
 			err = decodeInto(v, &r.RequestedAt)
 		case "Latency":
-			err = decodeInto(v, &latency)
+			err = decodeInto(v, &r.Latency)
 		case "TTFT":
-			err = decodeInto(v, &ttft)
+			err = decodeInto(v, &r.TTFT)
 		case "Failed":
 			r.Failed, _ = boolValue(v)
 		case "Failure":
@@ -394,7 +389,6 @@ func DecodeUsage(raw []byte, fn func(*Usage, UsageSecrets)) (Usage, error) {
 	if err != nil {
 		return Usage{}, err
 	}
-	r.Latency, r.TTFT = time.Duration(latency), time.Duration(ttft)
 	// One allocation sized from the raw spans (an unescaped string is never longer than its
 	// JSON form), so append never reallocates and leaves a copy behind.
 	var stack [512]byte

@@ -51,39 +51,40 @@ func (mm *memo) Get(key wire.Hash) (string, mask.Hits, bool) {
 }
 
 func (mm *memo) Add(key wire.Hash, out string, hits mask.Hits) {
+	if len(out) > memoBudget {
+		return
+	}
 	mm.mu.Lock()
 	defer mm.mu.Unlock()
+	if _, ok := mm.m[key]; ok {
+		return
+	}
 	if mm.bytes+len(out) > memoBudget {
 		mm.m = map[wire.Hash]memoEntry{}
 		mm.bytes = 0
 	}
-	if _, ok := mm.m[key]; !ok {
-		mm.m[key] = memoEntry{out: out, hits: hits}
-		mm.bytes += len(out)
-	}
+	mm.m[key] = memoEntry{out: out, hits: hits}
+	mm.bytes += len(out)
 }
 
 // mask masks s, through the memo when s is at least memoMin bytes.
 func (mm *memo) mask(ctx context.Context, m *mask.Masker, s string, st *runStats) (string, error) {
-	if len(s) < memoMin {
-		out, hits, err := m.StringContext(ctx, s)
-		if err != nil {
-			return "", err
+	var key wire.Hash
+	if len(s) >= memoMin {
+		key = sha256.Sum256([]byte(s))
+		if out, hits, ok := mm.Get(key); ok {
+			st.addHits(hits)
+			return out, nil
 		}
-		st.addMasked(int64(len(s)), hits)
-		return out, nil
-	}
-	key := wire.Hash(sha256.Sum256([]byte(s)))
-	if out, hits, ok := mm.Get(key); ok {
-		st.addHits(hits)
-		return out, nil
 	}
 	out, hits, err := m.StringContext(ctx, s)
 	if err != nil {
 		return "", err
 	}
 	st.addMasked(int64(len(s)), hits)
-	mm.Add(key, out, hits)
+	if len(s) >= memoMin {
+		mm.Add(key, out, hits)
+	}
 	return out, nil
 }
 
@@ -119,11 +120,7 @@ func (s *runStats) addHits(hits mask.Hits) {
 	if len(hits) == 0 {
 		return
 	}
-	s.mu.Lock()
-	for k, v := range hits {
-		s.matches[k] += uint64(v)
-	}
-	s.mu.Unlock()
+	s.addMasked(0, hits)
 }
 
 func (s *runStats) drop(name string) {

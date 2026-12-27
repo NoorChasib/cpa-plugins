@@ -80,6 +80,7 @@ type agyModel struct {
 	ID               string `json:"id"`
 	DisplayName      string `json:"display_name"`
 	Label            string `json:"label"`
+	BaseLabel        string `json:"base_label,omitempty"` // before disambiguation, only when different
 	Description      string `json:"description,omitempty"`
 	InputTokenLimit  int    `json:"input_token_limit,omitempty"`
 	OutputTokenLimit int    `json:"output_token_limit,omitempty"`
@@ -214,11 +215,10 @@ func antigravitySection(client config.Antigravity, view clientsView, seen *seenC
 	// every configuration reload.
 	models = slices.SortedFunc(slices.Values(models), func(a, b agy.Model) int { return strings.Compare(a.ID, b.ID) })
 	positions := map[string]int{}
-	entries := map[string]agy.Entry{}
 	skipped := map[string]bool{}
 	if out.Preview != nil {
 		for i, entry := range out.Preview.Entries {
-			positions[entry.ID], entries[entry.ID] = i+1, entry
+			positions[entry.ID] = i + 1
 		}
 		for _, id := range out.Preview.Skipped {
 			skipped[id] = true
@@ -235,8 +235,12 @@ func antigravitySection(client config.Antigravity, view clientsView, seen *seenC
 		}
 		item.MaxTokens, item.MaxOutputTokens, item.Tokens = agy.Tokens(m)
 		item.ThinkingBudget, _ = agy.ThinkingBudget(m.ID)
-		if entry, ok := entries[m.ID]; ok {
-			item.InList, item.Position, item.Slot, item.Placeholder, item.Label = true, positions[m.ID], entry.Slot, entry.Placeholder, entry.DisplayName
+		if position, ok := positions[m.ID]; ok {
+			entry := out.Preview.Entries[position-1]
+			if item.Label != entry.DisplayName {
+				item.BaseLabel = item.Label
+			}
+			item.InList, item.Position, item.Slot, item.Placeholder, item.Label = true, position, entry.Slot, entry.Placeholder, entry.DisplayName
 		}
 		out.Models = append(out.Models, item)
 	}

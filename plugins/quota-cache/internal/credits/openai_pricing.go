@@ -3,7 +3,6 @@ package credits
 import (
 	"errors"
 	"fmt"
-	"math/big"
 	"regexp"
 	"sort"
 	"strings"
@@ -340,13 +339,13 @@ func parseOpenAIPrices(table []openAIPriceRow) (map[openAIPriceKey]rates, map[op
 			}
 			continue
 		}
-		input, okInput := openAIRateOf(row.input, "")
-		out, okOut := openAIRateOf(row.output, "")
-		read, okRead := openAIRateOf(row.cached, row.input)
-		write, okWrite := openAIRateOf(row.write30m, row.input)
+		input, okInput := ratePerToken(row.input, "")
+		out, okOut := ratePerToken(row.output, "")
+		read, okRead := ratePerToken(row.cached, row.input)
+		write, okWrite := ratePerToken(row.write30m, row.input)
 		// The 12-hour rate is never priced, but a cell that does not parse
 		// is still a row read wrong.
-		_, ok12h := openAIRateOf(row.write12h, row.input)
+		_, ok12h := ratePerToken(row.write12h, row.input)
 		if !okInput || !okOut || !okRead || !okWrite || !ok12h {
 			failed = append(failed, name)
 			continue
@@ -371,19 +370,6 @@ func parseOpenAIPrices(table []openAIPriceRow) (map[openAIPriceKey]rates, map[op
 		return parsed, dated, longContext, errors.New("OpenAI price table rows do not parse: " + strings.Join(failed, ", "))
 	}
 	return parsed, dated, longContext, nil
-}
-
-// openAIRateOf is one cell as dollars per token, the cell standing in for a
-// "–" one when given ("" stands in for nothing, so the cell must parse).
-func openAIRateOf(text, standIn string) (*big.Rat, bool) {
-	if text == "" {
-		text = standIn
-	}
-	perMillion, valid := amountOf(text)
-	if !valid || !priceShape.MatchString(text) {
-		return nil, false
-	}
-	return perMillion.Quo(perMillion, tokensPerMillion), true
 }
 
 // openAIDateSuffix is a dated snapshot, "-2026-08-01".
@@ -411,13 +397,10 @@ func openAIRowOn(day time.Time, key openAIPriceKey) (rates, bool) {
 // falls back to Standard. ok is false when unpriced.
 func openAIRatesOf(day time.Time, model, tier, prompt string) (rates, bool) {
 	canonical := openAICanonicalModel(model)
-	if r, ok := openAIRowOn(day, openAIPriceKey{canonical, tier, prompt}); ok {
-		return r, true
-	}
 	if prompt == over272K && !openAILongContextModels[canonical] {
-		return openAIRowOn(day, openAIPriceKey{canonical, tier, ""})
+		prompt = ""
 	}
-	return rates{}, false
+	return openAIRowOn(day, openAIPriceKey{canonical, tier, prompt})
 }
 
 // openAIPriceDay prices one day of usage as priceUsage does, with
@@ -429,6 +412,7 @@ func openAIPriceDay(day time.Time, usage []client.MeterUsage) costs {
 	c := noCosts()
 	for _, u := range usage {
 		if u.Model == client.MeterOtherModel {
+			c.unnamed = addTokens(c.unnamed, tokensOf(u))
 			continue
 		}
 		r, ok := openAIRatesOf(day, u.Model, u.Tier, u.Prompt)
@@ -442,7 +426,7 @@ func openAIPriceDay(day time.Time, usage []client.MeterUsage) costs {
 		c.at5m.Add(c.at5m, tokenCost(u.CacheRead, r.read))
 		c.at5m.Add(c.at5m, tokenCost(u.CacheWrite, r.write5m))
 	}
-	c.at1h = new(big.Rat).Set(c.at5m)
+	c.at1h.Set(c.at5m)
 	return c
 }
 

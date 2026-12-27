@@ -143,24 +143,25 @@ type sessionRequest struct {
 	Authorization string `json:"authorization"`
 }
 
-func runServedSessionReader(t *testing.T, cases []sessionCase) [][]sessionRequest {
+func runSidebarHarness(t *testing.T, harness string, args map[string]any) []byte {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
 		if os.Getenv("CI") != "" {
-			t.Fatal("node is required in CI to execute the served session reader")
+			t.Fatal("node is required in CI to execute the served sidebar")
 		}
-		t.Skip("node not found; the served session reader needs Node to execute")
+		t.Skip("node not found; the served sidebar needs Node to execute")
 	}
 	scripts := regexp.MustCompile(`(?s)<script>(.*?)</script>`).FindAllSubmatch(sidebarResponse().Body, -1)
 	if len(scripts) != 1 {
 		t.Fatalf("script elements = %d, want one", len(scripts))
 	}
-	input, err := json.Marshal(map[string]any{"script": string(scripts[0][1]), "cases": cases})
+	args["script"] = string(scripts[0][1])
+	input, err := json.Marshal(args)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(node, "-e", sessionHarness)
+	cmd := exec.Command(node, "-e", harness)
 	cmd.Stdin = bytes.NewReader(input)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -168,6 +169,12 @@ func runServedSessionReader(t *testing.T, cases []sessionCase) [][]sessionReques
 	if err != nil {
 		t.Fatalf("node harness: %v\n%s", err, stderr.String())
 	}
+	return out
+}
+
+func runServedSessionReader(t *testing.T, cases []sessionCase) [][]sessionRequest {
+	t.Helper()
+	out := runSidebarHarness(t, sessionHarness, map[string]any{"cases": cases})
 	var results [][]sessionRequest
 	if err := json.Unmarshal(out, &results); err != nil || len(results) != len(cases) {
 		t.Fatalf("harness output %q: %v", out, err)
@@ -219,23 +226,38 @@ func TestSidebarReadsConsoleStorageCodecs(t *testing.T) {
 }
 
 // statusHarness runs the served script with a fetch stub answering every status request with
-// the given HTTP status and JSON body, then reports the requests made and the rendered text.
+// the given response and an optional failing refresh. The clock runs pending page timers only.
 const statusHarness = `'use strict';
 const vm = require('node:vm');
-const { script, storage, status, body } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const { script, storage, status, body, refresh } = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
 const elements = new Map();
+const timers = new Map();
+let clock = 0, nextTimer = 0;
+const settle = () => new Promise(resolve => setImmediate(resolve));
+async function runTimers() {
+  await settle();
+  for (let step = 0; step < 32 && timers.size; step++) {
+    const [id, timer] = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+    if (timer.at > 86400000) break;
+    timers.delete(id);
+    clock = timer.at;
+    timer.run();
+    await settle();
+  }
+}
 const element = (id) => {
   if (!elements.has(id)) {
     const el = { id, hidden: false, textContent: '', className: '', children: [], attrs: {},
       replaceChildren(...c) { this.children = c; if (!c.length) this.textContent = ''; },
       append(...c) { this.children.push(...c); }, setAttribute(k, v) { this.attrs[k] = v; },
-      addEventListener() {}, hasChildNodes() { return this.children.length > 0; } };
+      addEventListener(type, fn) { this[type] = fn; }, hasChildNodes() { return this.children.length > 0; } };
     elements.set(id, el);
   }
   return elements.get(id);
 };
 const created = [];
 const requests = [];
+let releaseLate;
 const host = '127.0.0.1:8317';
 const context = {
   location: { protocol: 'http:', host, origin: 'http://' + host, pathname: '/v0/resource/plugins/chat-archive/status' },
@@ -245,48 +267,63 @@ const context = {
   addEventListener() {},
   fetch: async (url, options) => {
     requests.push({ url, authorization: options.headers.Authorization });
-    const bytes = new TextEncoder().encode(JSON.stringify(body));
+    const second = requests.length === 2;
+    if (second && refresh === 'superseded') await new Promise(resolve => { releaseLate = resolve; });
+    if (second && refresh === 'network') throw new Error('offline');
+    if (second && refresh === 'timeout') return new Promise((_, reject) =>
+      options.signal.addEventListener('abort', () => reject(new Error('timeout'))));
+    const reply = second && refresh === 'schema' ? {} :
+        second && refresh === 'superseded' ? { ...body, reason: 'stale' } : body;
+    const bytes = new TextEncoder().encode(JSON.stringify(reply));
     let sent = false;
     return { status, ok: status >= 200 && status < 300, headers: { get: () => 'application/json' },
       body: { getReader: () => ({ read: async () => sent ? { done: true } : (sent = true, { done: false, value: bytes }), cancel: async () => {} }) } };
   },
-  setTimeout: () => 0, clearTimeout() {},
+  setTimeout(fn, ms, ...args) {
+    const id = ++nextTimer;
+    timers.set(id, { at: clock + ms, run: () => fn(...args) });
+    return id;
+  },
+  clearTimeout(id) { timers.delete(id); },
   AbortController, Headers, URL, URLSearchParams, TextEncoder, TextDecoder, atob
 };
 context.window = context;
 vm.runInNewContext(script, context);
-setTimeout(() => {
+(async () => {
+  await runTimers();
+  const initial = element('plugin-state').textContent;
+  if (refresh) {
+    element('refresh').click();
+    if (refresh === 'superseded') {
+      await settle();
+      element('refresh').click();
+      await settle();
+      releaseLate();
+    }
+    await runTimers();
+  }
   const texts = [...elements.values()].map((e) => e.textContent).join('\n');
-  process.stdout.write(JSON.stringify({ requests, texts, notice: element('notice').textContent }));
-}, 50);
+  process.stdout.write(JSON.stringify({ requests, texts, initial, pending: timers.size,
+    state: element('plugin-state').textContent, pill: element('plugin-state').className,
+    hidden: element('workspace').hidden, notice: element('announcement').textContent }));
+})().catch(err => { console.error(err); process.exitCode = 1; });
 `
 
 type statusRun struct {
-	Requests []sessionRequest `json:"requests"`
-	Texts    string           `json:"texts"`
-	Notice   string           `json:"notice"`
+	Requests             []sessionRequest `json:"requests"`
+	Texts                string           `json:"texts"`
+	Notice               string           `json:"notice"`
+	Initial, State, Pill string
+	Hidden               bool
+	Pending              int
 }
 
-func runServedStatus(t *testing.T, status int, body any) statusRun {
+func runServedStatus(t *testing.T, status int, body any, refresh string) statusRun {
 	t.Helper()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal("node is required in CI to execute the served page")
-		}
-		t.Skip("node not found; the served page needs Node to execute")
-	}
-	scripts := regexp.MustCompile(`(?s)<script>(.*?)</script>`).FindAllSubmatch(sidebarResponse().Body, -1)
-	input, _ := json.Marshal(map[string]any{"script": string(scripts[0][1]), "storage": map[string]string{"cli-proxy-auth": sessionVectorV2},
-		"status": status, "body": body})
-	cmd := exec.Command(node, "-e", statusHarness)
-	cmd.Stdin = bytes.NewReader(input)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("node harness: %v\n%s", err, stderr.String())
-	}
+	out := runSidebarHarness(t, statusHarness, map[string]any{
+		"storage": map[string]string{"cli-proxy-auth": sessionVectorV2},
+		"status":  status, "body": body, "refresh": refresh,
+	})
 	var run statusRun
 	if err := json.Unmarshal(out, &run); err != nil {
 		t.Fatalf("harness output: %v", err)
@@ -297,11 +334,11 @@ func runServedStatus(t *testing.T, status int, body any) statusRun {
 // A rejected session stops the page: one request, no retry, the session help shown.
 func TestSidebarStopsOnAuthRejection(t *testing.T) {
 	for _, code := range []int{401, 403} {
-		run := runServedStatus(t, code, map[string]string{"error": "unauthorized"})
-		if len(run.Requests) != 1 {
-			t.Errorf("HTTP %d: requests = %d, want exactly one (no retry)", code, len(run.Requests))
+		run := runServedStatus(t, code, map[string]string{"error": "unauthorized"}, "")
+		if len(run.Requests) != 1 || run.Pending != 0 {
+			t.Errorf("HTTP %d: requests=%d timers=%d, want one request and no retry", code, len(run.Requests), run.Pending)
 		}
-		if !strings.Contains(run.Texts, "session was rejected") {
+		if !strings.Contains(run.Texts, "session was rejected") || run.State != "State: session required" || !run.Hidden {
 			t.Errorf("HTTP %d: notice does not explain the rejected session", code)
 		}
 	}
@@ -316,7 +353,7 @@ func TestSidebarRendersCountersOnly(t *testing.T) {
 		"outbox": map[string]any{"pending": 3, "oldest_pending_age_s": 42, "pending_bytes": 2048},
 		"calls":  map[string]any{"before_auth": 7}, "dropped": map[string]any{"body_budget": 1, content: 5},
 		"faults": []any{"write_unavailable", content}, "prompt": content, "reason": content}
-	run := runServedStatus(t, 200, body)
+	run := runServedStatus(t, 200, body, "")
 	if len(run.Requests) != 1 || run.Requests[0].URL != "http://127.0.0.1:8317/v0/management/plugins/chat-archive/status" {
 		t.Fatalf("requests = %+v", run.Requests)
 	}
@@ -326,6 +363,48 @@ func TestSidebarRendersCountersOnly(t *testing.T) {
 	for _, want := range []string{"write_unavailable", "body_budget 1", "State: running"} {
 		if !strings.Contains(run.Texts, want) {
 			t.Errorf("rendered page lacks %q", want)
+		}
+	}
+}
+
+func TestSidebarClearsStateAfterFailedRefresh(t *testing.T) {
+	body := map[string]any{"api_schema": 1, "plugin": ID, "version": "0.1.0", "state": "running", "reason": "previous"}
+	for _, failure := range []string{"network", "timeout", "schema"} {
+		t.Run(failure, func(t *testing.T) {
+			got := runServedStatus(t, 200, body, failure)
+			if got.Initial != "State: running (previous)" || len(got.Requests) != 2 || got.Pending != 0 ||
+				!got.Hidden || got.State != "State: —" || got.Pill != "pill" || got.Notice == "" {
+				t.Fatalf("initial=%q requests=%d timers=%d hidden=%v state=%q class=%q notice=%q", got.Initial, len(got.Requests), got.Pending, got.Hidden, got.State, got.Pill, got.Notice)
+			}
+		})
+	}
+}
+
+func TestSidebarIgnoresSupersededRefresh(t *testing.T) {
+	body := map[string]any{"api_schema": 1, "plugin": ID, "version": "0.1.0", "state": "running", "reason": "current"}
+	got := runServedStatus(t, 200, body, "superseded")
+	if len(got.Requests) != 3 || got.Pending != 0 || got.Hidden || got.State != "State: running (current)" || strings.Contains(got.Texts, "stale") {
+		t.Fatalf("superseded refresh: requests=%d timers=%d hidden=%v state=%q", len(got.Requests), got.Pending, got.Hidden, got.State)
+	}
+}
+
+func TestSidebarDispatchAfterQueryValidation(t *testing.T) {
+	p := New(nil)
+	for _, tc := range []struct {
+		query any
+		code  int
+	}{
+		{map[string][]string{"sample": {"ignored"}}, http.StatusOK},
+		{map[string][]string{"sample": {strings.Repeat("x", 16<<10)}}, http.StatusBadRequest},
+		{map[string]int{"sample": 1}, http.StatusBadRequest},
+	} {
+		raw, err := json.Marshal(map[string]any{"Method": "GET", "Path": resourcePath, "Query": tc.query})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := p.management(raw)
+		if r.StatusCode != tc.code || tc.code == http.StatusOK && !bytes.Equal(r.Body, sidebarResponse().Body) {
+			t.Errorf("query produced status %d, want %d and fixed bytes on success", r.StatusCode, tc.code)
 		}
 	}
 }

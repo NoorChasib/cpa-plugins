@@ -86,7 +86,8 @@ no duplicates. A chosen window that leaves the summary stays in the list,
 marked unavailable, and reads **—** until it returns; it keeps the title the
 dashboard gives it (Claude · Weekly (Fable), using quota-glance's own provider
 and row titles). Until the first summary arrives, chosen windows have no
-reading yet and are not reported as missing.
+reading yet and are not reported as missing. A valid summary with no windows
+means all saved windows are currently missing.
 
 ### Letters
 
@@ -186,9 +187,10 @@ or reload the page. The bridge reuses the page’s successful same-origin GET
 request, including its authentication, proxy prefix, and ETag. Native messages
 contain only quota IDs, labels, percentages, and freshness state. Unauthorized
 responses stop background credential retries until the page signs in
-successfully again. With Icon only no readout timer runs; opening Settings
-before any summary has loaded requests it once (now, or when the page next
-finishes loading) so the windows can be chosen.
+successfully again. With Icon only no readout timer runs. Opening Settings
+when there are no windows requests the summary once, now or when the page
+next finishes loading. Reopening Settings after an empty summary can load
+newly available windows.
 
 Before repeating a request made with the CPA console's key, the bridge checks
 that the server answers at all: a `HEAD` request, without credentials, for the
@@ -298,10 +300,12 @@ ordered `windows` (one to three `{providerID, rowID}`), `badge` (`always`,
 `whenProvidersDiffer` or `off`) and `showsAppIcon`. Unknown or malformed
 values fall back to their defaults. Saving Settings always stores it; saving
 a different dashboard URL resets the windows to Claude Session + Claude
-Weekly and keeps the style. If a dashboard's first summary has no Claude
-rows and the windows are still that default pair, they become its first
-provider's first two rows (recorded per URL in `menuBarReadoutFirstSummary`,
-so this happens once).
+Weekly and keeps the style, badge and icon. This also applies when returning
+to an earlier URL. If the first nonempty summary after a change has no Claude
+rows and the windows are still that default pair, they become the first
+provider's first two rows. The app records the current URL in
+`menuBarReadoutFirstSummary` so saving the same URL or relaunching does
+not repeat this step.
 
 On the first launch of 0.4.0 the value is resolved once and written back,
 first match wins:

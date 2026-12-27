@@ -8,7 +8,6 @@ package capture
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -19,7 +18,6 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/safego"
-	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/mask"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
 )
 
@@ -33,6 +31,7 @@ func (c *fakeClock) step() time.Time { return time.Unix(0, c.ns.Add(int64(time.M
 func (c *fakeClock) advance(d time.Duration) { c.ns.Add(int64(d)) }
 
 type rig struct {
+	meta     map[string]any
 	t        *testing.T
 	e        *hooks.Engine
 	rt       *Runtime
@@ -44,10 +43,9 @@ type rig struct {
 }
 
 type rigOpts struct {
-	maxRPC  int
-	capture string
-	ob      *outbox.Outbox // shared outbox (a second instance); nil = a new one
-	clk     *fakeClock
+	httpStream bool
+	maxRPC     int
+	capture    string
 }
 
 func newRig(t *testing.T, o rigOpts) *rig {
@@ -58,25 +56,11 @@ func newRig(t *testing.T, o rigOpts) *rig {
 	if o.capture == "" {
 		o.capture = "full"
 	}
-	e := hooks.NewEngine()
-	clk := o.clk
-	if clk == nil {
-		clk = &fakeClock{}
-		clk.ns.Store(time.Date(2026, 11, 18, 3, 0, 0, 0, time.UTC).UnixNano())
-	}
+	rt, e := queueRuntime(t, 1)
+	ob := rt.opts.Outbox
+	clk := &fakeClock{}
+	clk.ns.Store(time.Date(2026, 11, 18, 3, 0, 0, 0, time.UTC).UnixNano())
 	e.Now = clk.Now
-	ob := o.ob
-	if ob == nil {
-		var err error
-		ob, err = outbox.Open(outbox.Options{Dir: filepath.Join(t.TempDir(), "data"), CapBytes: 1 << 40, Retention: time.Hour})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { ob.Close() })
-	}
-	m, _ := mask.New(mask.Config{})
-	rt := &Runtime{opts: Options{Engine: e, Outbox: ob, Workers: 1, Masker: NewMaskerHolder(m, 0, 1<<20)}, prefix: NewPrefixMap()}
-	rt.initContexts()
 	safego.Loop(rt.runCtx, &rt.wg, "worker", e.Stats.Panic, rt.worker)
 	safego.Loop(rt.writerCtx, &rt.writerWG, "writer", e.Stats.Panic, rt.writer)
 	t.Cleanup(func() {
@@ -89,7 +73,11 @@ func newRig(t *testing.T, o rigOpts) *rig {
 	e.SetConfig(&hooks.Config{Configured: true, Capture: o.capture, MaxRPC: o.maxRPC})
 	e.Start()
 	clk.step()
-	return &rig{t: t, e: e, rt: rt, ob: ob, sq: newSeqState(), clk: clk}
+	meta := rigMeta
+	if o.httpStream {
+		meta = map[string]any{"request_path": "/v1/responses"}
+	}
+	return &rig{meta: meta, t: t, e: e, rt: rt, ob: ob, sq: newSeqState(), clk: clk}
 }
 
 func rawJSON(v any) []byte {
@@ -116,62 +104,61 @@ func (r *rig) collect() {
 	}
 }
 
-// Hooks: each advances the clock first, so every hook has its own start time, which it returns.
+// Hooks: each advances the clock first, so every hook has its own start time. ba returns it.
 
 func (r *rig) ba(rid, text string) time.Time {
 	at := r.clk.step()
-	r.e.BeforeAuth(rawJSON(map[string]any{"RequestID": rid, "SourceFormat": "openai-response", "Model": "model-x", "RequestedModel": "model-x",
-		"Body": []byte(`{"type":"response.create","model":"model-x","input":"` + text + `"}`), "Metadata": rigMeta}))
-	r.collect()
-	return at
-}
-
-func (r *rig) raw(method string, raw []byte) time.Time {
-	at := r.clk.step()
-	switch method {
-	case protocol.MethodRequestInterceptBefore:
-		r.e.BeforeAuth(raw)
-	case protocol.MethodRequestComplete:
-		r.e.Complete(raw)
+	ws := r.meta["execution_session_id"] != nil
+	body := map[string]any{"model": "model-x", "input": text}
+	if ws {
+		body["type"] = "response.create"
+	} else {
+		body["stream"] = true
 	}
+	r.e.BeforeAuth(rawJSON(map[string]any{"RequestID": rid, "SourceFormat": "openai-response", "Model": "model-x", "RequestedModel": "model-x",
+		"Body": rawJSON(body), "Stream": !ws, "Metadata": r.meta}))
 	r.collect()
 	return at
 }
 
-func (r *rig) aa(rid string) time.Time {
-	at := r.clk.step()
-	r.e.AfterAuth(rawJSON(map[string]any{"RequestID": rid, "ToFormat": "codex", "Model": "model-x", "Metadata": rigMeta}))
+func (r *rig) aa(rid string) {
+	r.clk.step()
+	r.e.AfterAuth(rawJSON(map[string]any{"RequestID": rid, "ToFormat": "codex", "Model": "model-x", "Metadata": r.meta}))
 	r.collect()
-	return at
 }
 
-func (r *rig) chunk(rid string, index int, body string) time.Time {
-	at := r.clk.step()
+func (r *rig) chunk(rid string, index int, body string) {
+	r.clk.step()
 	m := map[string]any{"RequestID": rid, "SourceFormat": "openai-response", "Model": "model-x", "RequestedModel": "model-x",
-		"ChunkIndex": index, "Metadata": rigMeta}
+		"ChunkIndex": index, "Metadata": r.meta}
 	if index < 0 {
 		m["ResponseHeaders"] = map[string][]string{"Content-Type": {"text/event-stream"}}
 	} else {
+		if r.meta["execution_session_id"] == nil {
+			body = "data: " + body + "\n\n"
+		}
 		m["Body"] = []byte(body)
 	}
 	r.e.StreamChunk(rawJSON(m))
 	r.collect()
-	return at
 }
 
-func (r *rig) response(rid, id string) time.Time {
-	at := r.clk.step()
+func (r *rig) response(rid, id string) {
+	r.clk.step()
 	r.e.Response(rawJSON(map[string]any{"RequestID": rid, "SourceFormat": "openai-response", "Model": "model-x", "RequestedModel": "model-x",
 		"ResponseHeaders": map[string][]string{"Content-Type": {"application/json"}}, "OriginalRequest": []byte("{}"),
-		"Body": []byte(`{"id":"` + id + `","object":"response","status":"completed","output":[]}`), "StatusCode": 200, "Metadata": rigMeta}))
+		"Body": []byte(`{"id":"` + id + `","object":"response","status":"completed","output":[]}`), "StatusCode": 200, "Metadata": r.meta}))
 	r.collect()
-	return at
 }
 
 func completeRaw(rid, outcome string, started, completed time.Time) []byte {
+	return completeWithMeta(rid, outcome, started, completed, rigMeta)
+}
+
+func completeWithMeta(rid, outcome string, started, completed time.Time, meta map[string]any) []byte {
 	m := map[string]any{"RequestID": rid, "SourceFormat": "openai-response", "Model": "model-x", "RequestedModel": "model-x",
 		"Stream": true, "Outcome": outcome, "StatusCode": map[string]int{"succeeded": 200, "failed": 429, "canceled": 0}[outcome],
-		"CompletedAt": completed, "Metadata": rigMeta}
+		"CompletedAt": completed, "Metadata": meta}
 	if !started.IsZero() {
 		m["StartedAt"] = started
 	}
@@ -180,7 +167,7 @@ func completeRaw(rid, outcome string, started, completed time.Time) []byte {
 
 func (r *rig) complete(rid, outcome string, started, completed time.Time) {
 	r.clk.step()
-	r.e.Complete(completeRaw(rid, outcome, started, completed))
+	r.e.Complete(completeWithMeta(rid, outcome, started, completed, r.meta))
 	r.collect()
 }
 
@@ -277,7 +264,7 @@ func (r *rig) read() got {
 	return g
 }
 
-// waitFor polls the outbox until cond holds, then waits for the workers to go idle.
+// waitFor polls the outbox until cond holds.
 func (r *rig) waitFor(what string, cond func(got) bool) got {
 	r.t.Helper()
 	deadline := time.Now().Add(10 * time.Second)

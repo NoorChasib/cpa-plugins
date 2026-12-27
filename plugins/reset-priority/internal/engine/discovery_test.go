@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -188,7 +189,7 @@ func TestQuarantineClassificationPrecedence(t *testing.T) {
 		},
 		{
 			name:     "429 with incidental forbidden",
-			entry:    hostapi.AuthEntry{Status: "error", StatusMessage: "429 too many requests: forbidden by rate limiter"},
+			entry:    hostapi.AuthEntry{Status: "error", StatusMessage: "HTTP 429 forbidden"},
 			wantQuar: false,
 		},
 		{
@@ -432,18 +433,14 @@ func TestDiscoveryUnrelatedProviderUntouched(t *testing.T) {
 func TestDiscoveryRuntimeOnlyEntriesSkipped(t *testing.T) {
 	env := newTestEnv(t, defaultConfig())
 	env.addAccount("claude", "a", day(1))
-	env.host.setEntry(hostapi.AuthEntry{
-		AuthIndex:   "idx-rt",
-		Name:        "runtime-only",
-		Provider:    "claude",
-		Status:      "active",
-		RuntimeOnly: true,
-		Source:      "file",
-		Path:        "/auth/runtime-only",
-	}, map[string]any{"type": "claude"})
+	env.addAccount("claude", "rt", day(2))
+	env.host.updateEntry("idx-rt", func(e *hostapi.AuthEntry) { e.RuntimeOnly = true })
 	env.reconcile()
 	env.assertDesired(map[string]int{"a": 100})
-	if _, ok := env.statusRow("runtime-only"); ok {
+	if slices.Contains(env.host.getCalls, "idx-rt") {
+		t.Error("runtime-only credential was read")
+	}
+	if _, ok := env.statusRow("rt"); ok {
 		t.Errorf("runtime-only auth appears in status")
 	}
 }

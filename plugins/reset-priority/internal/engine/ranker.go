@@ -52,16 +52,15 @@ func Rank(entries []RankEntry, floor, step int) map[string]int {
 	// Build priorities from the floor upward so no account-count
 	// multiplication can overflow. Once the native int ceiling is reached,
 	// later additions saturate there rather than wrapping into negative values.
-	priorities := make([]int, len(ordered))
+	out := make(map[string]int, len(ordered))
 	priority := floor
 	for i := len(ordered) - 1; i >= 0; i-- {
-		priorities[i] = priority
+		// Preserve the last sorted occurrence when callers repeat a key.
+		key := ordered[i].Key
+		if _, ranked := out[key]; !ranked {
+			out[key] = priority
+		}
 		priority = saturatingAdd(priority, step)
-	}
-
-	out := make(map[string]int, len(ordered))
-	for i, entry := range ordered {
-		out[entry.Key] = priorities[i]
 	}
 	return out
 }

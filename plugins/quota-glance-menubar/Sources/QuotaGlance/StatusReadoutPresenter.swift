@@ -86,9 +86,7 @@ final class StatusReadoutPresenter {
         case .appIcon:
             return ReadoutRenderer.appIcon
         case let .drawn(cells, options, providers):
-            var marks: [String: LogoMark] = [:]
-            for provider in providers { marks[provider] = logos.mark(for: provider) }
-            return ReadoutRenderer.image(cells: cells, options: options, marks: marks)
+            return ReadoutRenderer.image(cells: cells, options: options, marks: logos.marks(for: providers))
         }
     }
 

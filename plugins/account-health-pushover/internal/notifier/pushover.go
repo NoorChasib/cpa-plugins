@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -23,21 +22,21 @@ const ProductionEndpoint = "https://api.pushover.net/1/messages.json"
 var retryBackoffs = []time.Duration{0, 5 * time.Second, 10 * time.Second}
 
 type Message struct {
-	Kind       string
-	Title      string
-	Body       string
-	Priority   int
-	Provider   string
-	AccountKey string
-	Label      string
-	Reason     string
+	Kind     string
+	Title    string
+	Body     string
+	Priority int
+	Provider string
+	Label    string
+	Reason   string
 }
 
 type DeliveryResult struct {
-	Accepted    bool
-	Unattempted bool
-	At          time.Time
-	Error       string
+	Accepted           bool
+	Unattempted        bool
+	ConfigurationError bool
+	At                 time.Time
+	Error              string
 }
 
 type Status struct {
@@ -57,6 +56,7 @@ type Client struct {
 	now      func() time.Time
 
 	mu     sync.RWMutex
+	queue  <-chan Job
 	status Status
 }
 
@@ -96,7 +96,7 @@ func (c *Client) Send(ctx context.Context, message Message) DeliveryResult {
 	credentials, credentialStatus := c.cfg.ResolveCredentials(nil)
 	c.setConfiguration(credentialStatus)
 	if credentialStatus.State != "configured" {
-		result := DeliveryResult{Error: credentialStatus.Error}
+		result := DeliveryResult{ConfigurationError: true, Error: credentialStatus.Error}
 		c.record(result, "")
 		return result
 	}
@@ -119,7 +119,7 @@ func (c *Client) Send(ctx context.Context, message Message) DeliveryResult {
 
 	var final DeliveryResult
 	var remaining string
-	for attempt, backoff := range retryBackoffs {
+	for _, backoff := range retryBackoffs {
 		if backoff > 0 {
 			if err := c.sleep(ctx, backoff); err != nil {
 				final = DeliveryResult{Error: "Pushover send canceled"}
@@ -129,7 +129,7 @@ func (c *Client) Send(ctx context.Context, message Message) DeliveryResult {
 		result, retry, apiRemaining := c.sendOnce(ctx, form)
 		remaining = apiRemaining
 		final = result
-		if result.Accepted || !retry || attempt == len(retryBackoffs)-1 {
+		if !retry {
 			break
 		}
 	}
@@ -149,17 +149,10 @@ func (c *Client) sendOnce(ctx context.Context, form url.Values) (DeliveryResult,
 	}
 	defer resp.Body.Close()
 	remaining := sanitizeHeader(resp.Header.Get("X-Limit-App-Remaining"))
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
-	if readErr != nil {
-		return DeliveryResult{Error: "could not read Pushover response"}, resp.StatusCode >= 500, remaining
-	}
-	var payload struct {
-		Status int `json:"status"`
-	}
-	jsonErr := json.Unmarshal(body, &payload)
-	if resp.StatusCode == http.StatusOK && jsonErr == nil && payload.Status == 1 {
-		return DeliveryResult{Accepted: true, At: c.now().UTC()}, false, remaining
-	}
+	const maxResponse = 16 << 10
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	// A truncated body cannot change the retry policy or diagnosis of a
+	// known error status. Acceptance still requires a complete success body.
 	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout {
 		return DeliveryResult{Error: fmt.Sprintf("Pushover service error (HTTP %d)", resp.StatusCode)}, true, remaining
 	}
@@ -168,6 +161,16 @@ func (c *Client) sendOnce(ctx context.Context, form url.Values) (DeliveryResult,
 	}
 	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
 		return DeliveryResult{Error: fmt.Sprintf("Pushover rejected request (HTTP %d)", resp.StatusCode)}, false, remaining
+	}
+	if readErr != nil || len(body) > maxResponse {
+		return DeliveryResult{Error: "could not read Pushover response"}, false, remaining
+	}
+	var payload struct {
+		Status int `json:"status"`
+	}
+	jsonErr := json.Unmarshal(body, &payload)
+	if resp.StatusCode == http.StatusOK && jsonErr == nil && payload.Status == 1 {
+		return DeliveryResult{Accepted: true, At: c.now().UTC()}, false, remaining
 	}
 	if jsonErr != nil {
 		return DeliveryResult{Error: "Pushover returned an invalid response"}, false, remaining
@@ -178,13 +181,14 @@ func (c *Client) sendOnce(ctx context.Context, form url.Values) (DeliveryResult,
 func (c *Client) Snapshot() Status {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.status
+	status := c.status
+	status.NotificationQueue = len(c.queue)
+	return status
 }
 
-func (c *Client) setQueue(size int, dropped uint64) {
+func (c *Client) recordDrop() {
 	c.mu.Lock()
-	c.status.NotificationQueue = size
-	c.status.NotificationDropped = dropped
+	c.status.NotificationDropped++
 	c.mu.Unlock()
 }
 
@@ -240,7 +244,6 @@ type Dispatcher struct {
 	cancel         context.CancelFunc
 	done           chan struct{}
 	stopTimeout    time.Duration
-	dropped        atomic.Uint64
 
 	stopMu                 sync.Mutex
 	stateMu                sync.Mutex
@@ -248,7 +251,6 @@ type Dispatcher struct {
 	accepting              bool
 	started                bool
 	stopping               bool
-	pending                int
 	pendingJobs            map[*dispatchState]Job
 	idle                   chan struct{}
 	flush                  chan struct{}
@@ -266,9 +268,15 @@ func NewDispatcher(client *Client, queueSize int, coalesceWindow time.Duration) 
 	ctx, cancel := context.WithCancel(context.Background())
 	idle := make(chan struct{})
 	close(idle)
+	// Each monitor owns one client and dispatcher. Sample the live queue
+	// at snapshot time so a delayed worker cannot publish stale counters.
+	queue := make(chan Job, queueSize)
+	client.mu.Lock()
+	client.queue = queue
+	client.mu.Unlock()
 	return &Dispatcher{
 		client:         client,
-		queue:          make(chan Job, queueSize),
+		queue:          queue,
 		coalesceWindow: coalesceWindow,
 		ctx:            ctx,
 		cancel:         cancel,
@@ -335,12 +343,12 @@ func (d *Dispatcher) StopAndWait() {
 	jobs, started := d.beginStop()
 	d.abandonJobsAsync(jobs)
 	d.discardQueue()
-	for _, job := range jobs {
-		<-job.state.done
-	}
 	if started {
 		<-d.done
 	}
+	// Admission is closed. Idle covers all job completions, including a
+	// callback already owned by another resolver. Losing resolvers can
+	// outlive it, so they still require their own final join.
 	d.stateMu.Lock()
 	idle := d.idle
 	d.stateMu.Unlock()
@@ -349,8 +357,10 @@ func (d *Dispatcher) StopAndWait() {
 }
 
 func (d *Dispatcher) beginStop() ([]Job, bool) {
-	d.BeginDrain()
+	// Immediate stop must close admission and cancel atomically with respect
+	// to markAttempted. Only an explicit graceful drain should open flush.
 	d.stateMu.Lock()
+	d.accepting = false
 	d.stopping = true
 	d.cancel()
 	jobs := make([]Job, 0, len(d.pendingJobs))
@@ -410,23 +420,20 @@ func (d *Dispatcher) Enqueue(job Job) bool {
 	d.stateMu.Lock()
 	defer d.stateMu.Unlock()
 	if !d.accepting {
-		d.dropped.Add(1)
-		d.updateQueueStatus()
+		d.client.recordDrop()
 		return false
 	}
+	// Every job published to the worker or the pending map owns a state.
 	job.state = &dispatchState{done: make(chan struct{})}
 	select {
 	case d.queue <- job:
-		if d.pending == 0 {
+		if len(d.pendingJobs) == 0 {
 			d.idle = make(chan struct{})
 		}
-		d.pending++
 		d.pendingJobs[job.state] = job
-		d.updateQueueStatus()
 		return true
 	default:
-		d.dropped.Add(1)
-		d.updateQueueStatus()
+		d.client.recordDrop()
 		return false
 	}
 }
@@ -464,12 +471,14 @@ func (d *Dispatcher) resolve(job Job, result DeliveryResult, callback bool) bool
 }
 
 func (d *Dispatcher) claimResolution(job Job, unattempted bool) bool {
-	if job.state == nil {
-		return false
-	}
 	d.stateMu.Lock()
 	defer d.stateMu.Unlock()
-	if _, pending := d.pendingJobs[job.state]; !pending || job.state.resolving || (unattempted && job.state.attempted) {
+	if _, pending := d.pendingJobs[job.state]; !pending || job.state.resolving {
+		return false
+	}
+	// If stop claimed bookkeeping and is still running the hook, let its
+	// resolver perform the validity check and callback after it finishes.
+	if unattempted && (job.state.attempted || job.state.abandonmentState != 2) {
 		return false
 	}
 	job.state.resolving = true
@@ -480,11 +489,8 @@ func (d *Dispatcher) finishResolution(job Job) {
 	d.stateMu.Lock()
 	if _, pending := d.pendingJobs[job.state]; pending {
 		delete(d.pendingJobs, job.state)
-		if d.pending > 0 {
-			d.pending--
-		}
 		close(job.state.done)
-		if d.pending == 0 {
+		if len(d.pendingJobs) == 0 {
 			close(d.idle)
 		}
 	}
@@ -492,20 +498,14 @@ func (d *Dispatcher) finishResolution(job Job) {
 }
 
 func (d *Dispatcher) isPending(job Job) bool {
-	if job.state == nil {
-		return false
-	}
 	d.stateMu.Lock()
 	_, pending := d.pendingJobs[job.state]
-	pending = pending && !job.state.resolving
+	pending = pending && !d.stopping && !job.state.resolving
 	d.stateMu.Unlock()
 	return pending
 }
 
 func (d *Dispatcher) noteAbandonment(job Job) {
-	if job.state == nil {
-		return
-	}
 	d.stateMu.Lock()
 	_, pending := d.pendingJobs[job.state]
 	if !pending || job.state.attempted || job.state.abandonmentState != 0 {
@@ -525,9 +525,7 @@ func (d *Dispatcher) completeAbandonment(job Job) {
 		job.Abandon()
 	}
 	d.stateMu.Lock()
-	if job.state != nil && job.state.abandonmentState != 2 {
-		job.state.abandonmentState = 2
-	}
+	job.state.abandonmentState = 2
 	d.stateMu.Unlock()
 }
 
@@ -555,7 +553,6 @@ func (d *Dispatcher) abandonJobs(jobs []Job) {
 func (d *Dispatcher) abandonJobsAsync(jobs []Job) {
 	d.resolverWG.Add(len(jobs))
 	for _, job := range jobs {
-		job := job
 		go func() {
 			defer d.resolverWG.Done()
 			d.resolveUnattempted(job)
@@ -581,7 +578,6 @@ func (d *Dispatcher) drainQueue() {
 		case job := <-d.queue:
 			d.resolveUnattempted(job)
 		default:
-			d.updateQueueStatus()
 			return
 		}
 	}
@@ -592,7 +588,6 @@ func (d *Dispatcher) discardQueue() {
 		select {
 		case <-d.queue:
 		default:
-			d.updateQueueStatus()
 			return
 		}
 	}
@@ -633,29 +628,25 @@ func (d *Dispatcher) markAttempted(jobs []Job) []Job {
 
 func (d *Dispatcher) run() {
 	defer close(d.done)
+worker:
 	for {
 		select {
 		case <-d.ctx.Done():
-			d.abandonUnattempted()
-			d.drainQueue()
-			return
+			break worker
 		case first := <-d.queue:
 			batch, ok := d.collect(first)
 			if !ok {
 				d.abandonJobs(batch)
-				d.abandonUnattempted()
-				d.drainQueue()
-				return
+				break worker
 			}
-			d.updateQueueStatus()
 			d.deliverBatch(d.ctx, batch)
 			if d.ctx.Err() != nil {
-				d.abandonUnattempted()
-				d.drainQueue()
-				return
+				break worker
 			}
 		}
 	}
+	d.abandonUnattempted()
+	d.drainQueue()
 }
 
 // collect gathers jobs that arrive within the coalesce window. It reports
@@ -754,17 +745,13 @@ func (d *Dispatcher) deliverBatch(parent context.Context, batch []Job) {
 	}
 }
 
-func (d *Dispatcher) updateQueueStatus() {
-	d.client.setQueue(len(d.queue), d.dropped.Load())
-}
-
 const maxPushoverMessageRunes = 1024
 
 func splitCoalescedJobs(jobs []Job) [][]Job {
 	groups := make([][]Job, 0, 1)
-	current := make([]Job, 0, len(jobs))
+	var current []Job
 	for _, job := range jobs {
-		candidate := append(append([]Job(nil), current...), job)
+		candidate := append(current, job)
 		if len(current) > 0 && utf8.RuneCountInString(coalescedMessage(candidate).Body) > maxPushoverMessageRunes {
 			groups = append(groups, current)
 			current = []Job{job}
@@ -782,6 +769,22 @@ func coalescedMessage(jobs []Job) Message {
 	first := jobs[0].Message
 	var title string
 	switch first.Kind {
+	case "quota_warning", "quota_exhausted":
+		first.Title = "CLIProxyAPI: weekly limits almost used"
+		if first.Kind == "quota_exhausted" {
+			first.Title = "CLIProxyAPI: weekly limits reached"
+		}
+		// Use the same account details for splitting and actual delivery.
+		// A successful batch latches every account in this partition.
+		var body strings.Builder
+		for _, job := range jobs {
+			body.WriteString(BoundText(job.Message.Provider, 32))
+			body.WriteString(": ")
+			body.WriteString(job.Message.Body)
+			body.WriteByte('\n')
+		}
+		first.Body = strings.TrimSpace(body.String())
+		return first
 	case "recovery":
 		title = "CLIProxyAPI: multiple accounts recovered"
 	case "reminder":
@@ -810,19 +813,16 @@ func coalescedMessage(jobs []Job) Message {
 }
 
 func BoundText(value string, maxRunes int) string {
-	value = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return ' '
-		}
-		return r
-	}, value)
-	value = strings.TrimSpace(value)
-	return truncate(value, maxRunes)
+	return boundNotificationText(value, maxRunes, false)
 }
 
 func BoundMessage(value string, maxRunes int) string {
+	return boundNotificationText(value, maxRunes, true)
+}
+
+func boundNotificationText(value string, maxRunes int, keepLayout bool) string {
 	value = strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\t' {
+		if keepLayout && (r == '\n' || r == '\t') {
 			return r
 		}
 		if unicode.IsControl(r) {
@@ -830,8 +830,7 @@ func BoundMessage(value string, maxRunes int) string {
 		}
 		return r
 	}, value)
-	value = strings.TrimSpace(value)
-	return truncate(value, maxRunes)
+	return truncate(strings.TrimSpace(value), maxRunes)
 }
 
 func truncate(value string, maxRunes int) string {

@@ -49,6 +49,14 @@ final class ReadoutLettersTests: XCTestCase {
         // Whatever else is chosen, or in which order, the letter is computed from the summary's rows.
         XCTAssertEqual(alone, "Ws")
         XCTAssertEqual(ReadoutLetters.letter(for: spark, among: rows.reversed()), "Ws")
+
+        let sage = sel("codex", "model_weekly:sage")
+        var state = QuotaReadoutState()
+        let windows = [spark, sage].map { QuotaWindow(selection: $0, title: $0.rowID, remainingPercent: 50) }
+        state.receive(QuotaReadoutSnapshot(stale: false, windows: windows))
+        XCTAssertEqual(state.cells(for: [spark]).map(\.letter), ["Wsp"])
+        XCTAssertEqual(state.cells(for: [spark, sage]).map(\.letter), ["Wsp", "Wsa"])
+        XCTAssertEqual(state.cells(for: [sage, spark]).map(\.letter), ["Wsa", "Wsp"])
     }
 
     func testANewRowWithASharedInitialChangesTheLetterAndTheClashReFires() {

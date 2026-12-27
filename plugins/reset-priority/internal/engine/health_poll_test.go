@@ -30,7 +30,7 @@ func recoverAccount(env *testEnv, authIndex string) {
 
 // TestQuarantinePersistsSentinelToPhysicalDocument covers orchestrator
 // decision M3 directly: the quarantine sentinel reaches the physical auth
-// JSON, every unrelated field survives verbatim, and the rest of the pool is
+// JSON, unrelated fields retain their values, and the rest of the pool is
 // ranked as if the quarantined account did not exist.
 func TestQuarantinePersistsSentinelToPhysicalDocument(t *testing.T) {
 	env := newTestEnv(t, defaultConfig())
@@ -132,6 +132,43 @@ func TestQuarantineSentinelWrittenOnceWithoutChurn(t *testing.T) {
 		t.Fatalf("health polls ran %d runtime probes over 5 intervals, want at least 5", got)
 	}
 	env.assertPhysical(map[string]int{"a": 0, "b": 100})
+}
+
+func TestHealthPollRecoveryWithoutPluginWrite(t *testing.T) {
+	env := newTestEnv(t, defaultConfig())
+	env.addAccount("claude", "a", day(1))
+	env.host.replacePriority(t, "idx-a", 0)
+	quarantineAccount(env, "idx-a")
+	env.reconcile()
+	if env.host.saveCount() != 0 {
+		t.Fatal("the pre-existing sentinel was rewritten")
+	}
+	// With no plugin save to explain the change, active alone is evidence.
+	env.host.updateEntry("idx-a", func(e *hostapi.AuthEntry) {
+		e.Status, e.StatusMessage = "active", ""
+	})
+	env.clk.Advance(healthPollInterval)
+	env.assertPhysical(map[string]int{"a": 100})
+}
+
+func TestHealthPollRecoveryByFileModificationAlone(t *testing.T) {
+	env := newTestEnv(t, defaultConfig())
+	env.addAccount("claude", "a", day(1))
+	quarantineAccount(env, "idx-a")
+	env.reconcile()
+	env.assertPhysical(map[string]int{"a": 0})
+	env.clk.Advance(healthPollInterval)
+	if env.host.listCount() != 1 {
+		t.Fatal("the sentinel's own modification time triggered recovery")
+	}
+	env.host.updateEntry("idx-a", func(e *hostapi.AuthEntry) {
+		e.ModTime = baseTime.Add(time.Nanosecond)
+	})
+	env.clk.Advance(healthPollInterval)
+	if row, _ := env.statusRow("a"); row.Health != string(HealthHealthy) || row.ResetState != string(ResetConfirmed) {
+		t.Fatalf("a newer file alone did not restore the account: %s/%s", row.Health, row.ResetState)
+	}
+	env.assertPhysical(map[string]int{"a": 100})
 }
 
 // TestHealthPollDetectsRuntimeSelfRecoveryPromptly is the latency guarantee:
@@ -274,7 +311,14 @@ func TestHealthPollDisarmedWhenAllAccountsHealthy(t *testing.T) {
 // carries no health information and must not move the account or stop the
 // poll.
 func TestHealthPollProbeErrorsNeverTransitionHealth(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
+	t.Run("sentinel written", func(t *testing.T) { checkProbeErrors(t, false) })
+	t.Run("no sentinel timestamp in dry run", func(t *testing.T) { checkProbeErrors(t, true) })
+}
+
+func checkProbeErrors(t *testing.T, dryRun bool) {
+	cfg := defaultConfig()
+	cfg.DryRun = dryRun
+	env := newTestEnv(t, cfg)
 	env.addAccount("claude", "a", day(1))
 	env.reconcile()
 
@@ -288,6 +332,9 @@ func TestHealthPollProbeErrorsNeverTransitionHealth(t *testing.T) {
 	env.host.mu.Unlock()
 	env.clk.Advance(3 * healthPollInterval)
 
+	if got := env.host.runtimeCallCount(); got != 3 {
+		t.Fatalf("runtime probes = %d, want 3", got)
+	}
 	if row, _ := env.statusRow("a"); row.Health != string(HealthQuarantined) {
 		t.Fatalf("probe error changed health to %s, want quarantined", row.Health)
 	}

@@ -1,6 +1,8 @@
 package aggregate
 
 import (
+	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,6 +49,68 @@ func TestSessionRecoveryRequiresBothExhaustedWindows(t *testing.T) {
 	}
 }
 
+func TestSessionNamesTheFirstUsableRecoveryBeforeGrouping(t *testing.T) {
+	const a, b = "claude-a@example.com.json", "claude-b@example.com.json"
+	for _, tc := range []struct {
+		name              string
+		sessionA, weeklyA int64
+		usedA             float64
+		want              string
+	}{
+		{"later in catalog", 3630, 7200, 20, "b resets"},
+		{"mixed return after first refill", 7200, 3630, 100, "b resets"},
+		{"mixed return before first refill", 7200, 3590, 100, "a becomes available"},
+		{"tie in catalog order", 3600, 7200, 20, "a resets"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := rowOf(t, buildAccounts(t, map[string][]qc.EntryWindow{
+				a: {win(qc.WindowSession, 50, at(t, tc.sessionA)), win(qc.WindowWeekly, tc.usedA, at(t, tc.weeklyA))},
+				b: {win(qc.WindowSession, 50, at(t, 3600)), win(qc.WindowWeekly, 20, at(t, 86400))},
+			}, nil), "claude", qc.WindowSession)
+			wantTime := min(tc.weeklyA, int64(3600))
+			if !epochIs(row.Aggregate.SoonestResetAtEpoch, at(t, wantTime)) || !strings.Contains(row.Aggregate.Subtext, tc.want+" in ") {
+				t.Errorf("want %q at +%ds: %+v", tc.want, wantTime, row.Aggregate)
+			}
+			first, second := entryOf(t, row, a), entryOf(t, row, b)
+			if !first.ResetsNext || !second.ResetsNext || first.RecoveryShare <= 0 || second.RecoveryShare <= 0 ||
+				math.Abs(first.RecoveryShare+second.RecoveryShare-row.Aggregate.ProjectedGainFraction) > 1e-12 {
+				t.Fatalf("missing grouped shares: %+v", row.Entries)
+			}
+		})
+	}
+}
+
+func TestGroupedSessionMustWaitForBothLimits(t *testing.T) {
+	for _, offsets := range [][2]int64{{3600, 3630}, {3630, 3600}} {
+		row := rowOf(t, buildAccounts(t, map[string][]qc.EntryWindow{
+			"claude-a@example.com.json": {win(qc.WindowSession, 100, at(t, offsets[0])), win(qc.WindowWeekly, 100, at(t, offsets[1]))},
+		}, nil), "claude", qc.WindowSession)
+		if !epochIs(row.Aggregate.SoonestResetAtEpoch, at(t, 3630)) || row.Aggregate.SoonestResetInSeconds == nil || *row.Aggregate.SoonestResetInSeconds != 3630 {
+			t.Errorf("first reset alone gave capacity with offsets %v: %+v", offsets, row.Aggregate)
+		}
+	}
+}
+
+func TestTinySessionGainsHaveNamedShares(t *testing.T) {
+	row := rowOf(t, buildAccounts(t, map[string][]qc.EntryWindow{
+		"claude-a@example.com.json": {win(qc.WindowSession, 6e-8, at(t, 3600))},
+		"claude-b@example.com.json": {win(qc.WindowSession, 6e-8, at(t, 3600))},
+		"claude-c@example.com.json": {win(qc.WindowSession, 50, at(t, 7200))},
+	}, nil), "claude", qc.WindowSession)
+	if !epochIs(row.Aggregate.SoonestResetAtEpoch, at(t, 3600)) || !strings.Contains(row.Aggregate.Subtext, "a resets") || row.Aggregate.ProjectedGainFraction <= 0 {
+		t.Fatalf("missing first recovery: %+v", row.Aggregate)
+	}
+	for _, id := range []string{"claude-a@example.com.json", "claude-b@example.com.json"} {
+		entry := entryOf(t, row, id)
+		if !entry.ResetsNext || entry.RecoveryShare <= 0 || math.Abs(2*entry.RecoveryShare-row.Aggregate.ProjectedGainFraction) > 1e-16 {
+			t.Errorf("missing tiny gain for %s: %+v", id, entry)
+		}
+	}
+	if entryOf(t, row, "claude-c@example.com.json").ResetsNext {
+		t.Fatal("included later refill")
+	}
+}
+
 func TestSessionWeeklyUnlockRecomputesTheMean(t *testing.T) {
 	row := rowOf(t, buildAccounts(t, map[string][]qc.EntryWindow{
 		"claude-active@example.com.json":  {win(qc.WindowSession, 20, at(t, 10800)), win(qc.WindowWeekly, 20, at(t, 86400))},
@@ -59,6 +123,15 @@ func TestSessionWeeklyUnlockRecomputesTheMean(t *testing.T) {
 	}
 	if !epochIs(row.Aggregate.SoonestResetAtEpoch, at(t, 3600)) || !epochIs(row.Aggregate.FullAtEpoch, at(t, 10800)) {
 		t.Fatalf("forecast times = %+v", row.Aggregate)
+	}
+}
+
+func TestSessionUsesTheFirstWeeklyEvenWhenItsUnlockIsUnknown(t *testing.T) {
+	row := rowOf(t, buildAccounts(t, map[string][]qc.EntryWindow{
+		"claude-a": {win(qc.WindowSession, 60, at(t, 3600)), win(qc.WindowWeekly, 100, time.Time{}), win(qc.WindowWeekly, 0, at(t, 7200))},
+	}, nil), "claude", qc.WindowSession)
+	if !row.Entries[0].HeldOut || row.Aggregate.SoonestResetAtEpoch != nil || row.Aggregate.FullAtEpoch != nil || row.Entries[0].ResetsNext {
+		t.Fatalf("a duplicate weekly supplied a false unlock: %+v", row)
 	}
 }
 

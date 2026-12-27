@@ -64,7 +64,7 @@ Any save from CPA's Management Center panel, including a Plugin Store install, r
 
 ## 3. Choose an installation method
 
-- [Custom Plugin Store](custom-plugin-store.md) (recommended once a release is published).
+- [Custom Plugin Store](custom-plugin-store.md) for Linux amd64.
 - Manual installation (below).
 
 ## Manual Linux installation
@@ -72,14 +72,17 @@ Any save from CPA's Management Center panel, including a Plugin Store install, r
 ### Determine the container architecture
 
 ```bash
-docker exec <container> uname -m     # x86_64 -> linux_amd64, aarch64 -> linux_arm64
+docker exec <container> uname -m     # x86_64 for the published archive, aarch64 needs a local build
 ```
 
 ### Install a release archive
 
+Auto Baseline 0.1.7 has one published target, Linux amd64. The release checks skip the optional glibc 2.17 gate. Confirm compatibility with your image or use a matching local build.
+
 ```bash
+set -euo pipefail
 VERSION=0.1.7          # release version without the leading v
-PLATFORM=linux_amd64   # or linux_arm64
+PLATFORM=linux_amd64
 curl --fail --silent --show-error --location --remote-name \
   "https://github.com/NoorChasib/cpa-plugins/releases/download/auto-baseline/v${VERSION}/auto-baseline_${VERSION}_${PLATFORM}.zip"
 curl --fail --silent --show-error --location --remote-name \
@@ -94,7 +97,7 @@ The library must be at the plugin directory root and named exactly `auto-baselin
 
 ### Install a local build
 
-Build on a machine whose GLIBC is not newer than the container's, or use the manylinux release workflow:
+For Linux arm64 or a different glibc runtime, run these commands from `plugins/auto-baseline` on the container’s architecture with a compatible C toolchain and glibc. The plugin-local manylinux workflow is a historical reference.
 
 ```bash
 make build

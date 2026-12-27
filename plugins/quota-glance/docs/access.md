@@ -28,10 +28,12 @@ timer, costs the whole address its management access in about five minutes.
 
 ## Which door the page uses
 
-- **The password first, then the console.** A browser holding both uses the
-  password, so it never touches CPA's management sign-in at all.
-- **The password door is open** when a password is saved in this browser and
-  the plugin has not refused it in this document.
+- **The password comes first.** A working dashboard password keeps requests
+  on the resource routes. After a password refusal, a summary read may use
+  the remembered console session in a separate management request.
+- **The password door is open** while this page has a password the plugin
+  has not refused. If storage rejects a new password, this page uses it
+  until reload. The Access dialog indicates when it could not be saved.
 - **The console door is open** when the console's storage holds a key that
   passes the [strict reader](#reading-the-consoles-session) and no
   [latch](#when-cpa-refuses-a-key) holds that key back.
@@ -46,7 +48,7 @@ timer, costs the whole address its management access in about five minutes.
   the other door could spend a second reset.
 - **With no door open the page sends nothing** — no read, no press. It shows
   the sign-in screen, or, with figures already on screen, keeps them under a
-  banner saying the sign-in was refused, and the reset buttons go.
+  banner explaining that the sign-in was lost or refused. Reset buttons go away.
 - **The document is polled every 60 seconds while a door is open** and the page
   is visible, and not at all while none is. After a press the plugin answers
   with `refreshRequested: true`, it is every 5 seconds until the document
@@ -256,21 +258,22 @@ and kind of reset, only while it does not know what the plugin did with it:
 - **The answer was not the plugin's.** The request failed; a response at 500
   or above did not carry one of the plugin's own error codes — a gateway's
   page, or a gateway's own JSON such as `{"message":"Endpoint request timed
-  out"}`; or a 2xx could not be read.
+  out"}`; or a 2xx lacked a JSON object with a nonblank string `outcome`.
 - **A repeat of such a press was turned away before the plugin ran** — the
   password refused, CPA refusing the console key, redeeming switched off a
   moment, a proxy's own 4xx. That says nothing about the press it repeated,
   so the notice says that press is still unknown, and the press after it still
   sends the same id.
 
-Pressing the same button again in that time sends the same id — a Claude
-account's Fable button never reuses its full button's id, nor the other way
-round, and the plugin refuses an id reused for another kind — and the plugin's press ledger
-answers it with whatever the first copy came to, marked with
-`X-Quota-Glance-Replayed: 1`, rather than spending again; the page prefixes
-that answer with "From your earlier press:". The plugin's own answer settles
-the id, and so does a new press turned away. Ids live in memory, so a reload
-forgets them, which is no worse than the plugin restarting.
+Pressing the same button again in that time sends the same id. The same
+running plugin can return its recorded answer with
+`X-Quota-Glance-Replayed: 1`. The page labels it "From your earlier press:".
+The plugin's own answer settles the id, and so does a new press turned away.
+Reloading the page loses the browser's pending ids.
+
+The browser keeps separate ids for Claude reset kinds. A full reset after a
+lost Fable answer can spend another reset. The plugin blocks another kind
+only while it still has an unresolved provider claim for that account.
 
 The ledger, the claim journal behind it, and every status a press can come back
 with are in
@@ -322,9 +325,8 @@ fenced off from everything that treats a GET as safe:
   press id all travel in headers, so a link, a prefetch, a crawler, a link
   unfurler or a cache that holds the URL holds nothing that can spend.
 - **An explicit confirmation**, as on the POST.
-- **A single-use press id**, and a ledger that answers any second copy with the
-  first copy's answer, so a transport that resends a GET it believes is safe
-  gets an answer and not a second spend.
+- **A press id** lets the same plugin instance replay the first answer for
+  ten minutes after it finishes. Reconfiguration preserves this record.
 - **Fetch metadata.** A request the browser marks as a navigation, a prefetch
   or coming from another site is refused before the password is looked at.
 - **No early data.** A request that may have arrived as TLS 0-RTT data, which
@@ -355,10 +357,10 @@ through the existing POST:
 | Where | Reads with | Spends with | Link to Quota Cache's page | Failed CPA sign-ins it can cause |
 | --- | --- | --- | --- | --- |
 | CPA sidebar, no password saved | the console key, every 60 s while visible (5 s for up to three minutes after a reset is spent) | `POST .../management/.../redeem` | yes, in a new tab | at most 1 per refused key |
-| CPA sidebar or any tab, password saved | the password | `GET .../resource/.../spend` | only if a console session is also remembered, in a new tab | none |
-| A browser tab or a phone | the password | `GET .../spend` | only if a console session is also remembered there | none, and no `allow-remote` needed |
-| A tab with no password but a remembered console session on the same address | the console key | `POST .../redeem` | yes, in a new tab | as the sidebar |
-| Menu bar app | the password; the app's readout repeats the page's last successful summary request every 60 s or so | `GET .../spend`, which the readout leaves alone | no, even signed in to the console inside the app | none — unless signed in to the console inside the app with no password, then at most 2 per refused key |
+| CPA sidebar or any tab, working password | the password | `GET .../resource/.../spend` | only if a console session is also remembered, in a new tab | none |
+| A browser tab or phone with a working password | the password | `GET .../spend` | only if a console session is also remembered there | none, and no `allow-remote` needed |
+| A tab with a missing or refused password and a remembered console session on the same address | the console key | `POST .../redeem` | yes, in a new tab | as the sidebar |
+| Menu bar app | the password; the app's readout repeats the page's last successful summary request every 60 s or so | `GET .../spend`, which the readout leaves alone | no, even signed in to the console inside the app | none — unless signed in to the console inside the app without a working password, then at most 2 per refused key |
 
 The menu bar readout watches only `GET` requests to the two summary paths. It
 passes everything else through untouched, `/spend` included, and drops its
@@ -375,13 +377,13 @@ sign-ins:
 | A saved password that works | 0, automatic or manual |
 | A console-only browser whose key goes stale | 1 per refused key per browser profile. On a plain-HTTP address, where there are no Web Locks, also 1 from each other tab whose request was already on its way when the first refusal landed — a browser restoring several tabs at once |
 | A console request whose answer is lost | the requests the browser itself resends for that one request, then none until **Try again** |
-| The menu bar app signed in to the console inside the app, with no password | 2 per refused key: 1 from the page, 1 from the readout |
+| The menu bar app signed in to the console inside the app, without a working password | 2 per refused key: 1 from the page, 1 from the readout |
 | **Try it again** | 1 per click |
 
-None of these reaches CPA's 5 without five deliberate actions, with one
-exception: five or more tabs loading at the same moment on a plain-HTTP
-address, with a stale console key and no saved password. A saved password, or
-HTTPS, closes it.
+Simultaneous tabs on plain HTTP can reach five failed sign-ins with a
+stale console key and no working dashboard password. A working password
+keeps reads on the resource route. On HTTPS, browsers with Web Locks
+serialize console requests across tabs.
 
 ## Guarantees
 
@@ -456,11 +458,12 @@ in the file. 11 is the menu bar app's
 - **Forged requests, prefetchers, crawlers, link unfurlers.** Nothing is
   ambient: neither CPA nor the plugin sets a cookie. These get `401` (the
   plugin's limiter only) or `403 cross_site`, and nothing is spent.
-- **Replays.** A browser's own resend, a proxy retrying a GET against another
-  upstream, and an edge replaying 0-RTT data all carry the same press id, so
-  the ledger returns the first answer; 0-RTT also gets `425`. A plugin restart
-  empties the ledger, and the worst case is then what it was before 0.5.0; the
-  claim journal still covers an unknown outcome.
+- **Replays.** Each plugin instance has its own in-memory press ledger and
+  provider claim journal. A restart or replacement forgets both. A proxy
+  retry to another backend can spend a second reset even with the same id.
+  Disable automatic retries on these routes and route repeat presses to
+  the same instance. A request carrying `Early-Data` is refused with `425`
+  before the ledger lookup.
 - **Logs.** CPA never request-logs a GET. Its access log records the path and a
   query with any `token` parameter masked. On `/spend` the account id travels
   only in a header, and the password only in `Authorization`; a `?token=` link
@@ -495,18 +498,23 @@ On the Mac, with this repository checked out:
 1. In `plugins/quota-glance`, run `go run ./tools/fixtureserve -redeem reset`.
    It serves fixture data on `127.0.0.1:8787` with the password `dev-token`,
    and answers a press with a stand-in that contacts no provider.
-2. In the app's **Settings**, set the URL to
-   `http://127.0.0.1:8787/v0/resource/plugins/quota-glance/app`.
-3. Sign in with `dev-token`.
-4. Press **Use one** on a row of the Codex **Banked resets** card and confirm. The outcome line should start
-   "Reset applied".
-5. Choose a quota under **Menu bar quota** and check the readout keeps
-   updating.
-6. Open the key at the top right and choose **Sign out**. The page reloads to
-   the sign-in screen, and from the readout's next update, about a minute
-   later, it shows **—%**.
-7. Restore your real URL and choose the menu bar quota again; changing the URL
-   clears it.
+2. Note your current URL, menu bar style and selected windows. In
+   **Settings**, set the URL to
+   `http://127.0.0.1:8787/v0/resource/plugins/quota-glance/app` and click
+   **Save and Open**. Changing the URL resets the selected windows.
+3. Sign in to the local fixture with `dev-token`. Check that the address
+   still points to `127.0.0.1:8787` before confirming any action.
+4. Press **Use one** on the fixture's Codex **Banked resets** card and
+   confirm. The outcome line should start "Reset applied".
+5. In **Settings → Menu bar**, set **Show** to **Percent**, choose the
+   first entry under **Windows**, then click **Save and Open**. Check
+   that the readout updates.
+6. Open the key at the top right and choose **Sign out**. The fixture
+   returns to sign-in. On the next update, about a minute later, Percent
+   shows **—%**. The default Lettered pair instead shows dashes for
+   missing windows. Icon only has no percentage.
+7. Restore the original URL with **Save and Open**, then restore the
+   previous style and windows and save again. Stop the fixture.
 
 Never check this against a real CPA or a real account: a press there spends a
 real reset.

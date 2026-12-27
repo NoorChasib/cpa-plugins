@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -101,16 +102,16 @@ func classify(root, rel string) (fileRef, bool) {
 	case n == 6 && parts[2] == "subagents" && parts[3] == "workflows" && strings.HasPrefix(parts[4], "wf_"):
 		switch {
 		case agentFile:
-			f.Role, f.AgentID, f.RunID = RoleWorkflowAgent, strings.TrimSuffix(strings.TrimPrefix(name, "agent-"), ".jsonl"), parts[4]
+			f.Role, f.AgentID = RoleWorkflowAgent, strings.TrimSuffix(strings.TrimPrefix(name, "agent-"), ".jsonl")
 		case metaFile:
-			f.Role, f.Whole, f.RunID = FileAgentMeta, true, parts[4]
+			f.Role, f.Whole = FileAgentMeta, true
 		case name == "journal.jsonl":
 			f.Role, f.RunID = RoleWorkflowJournal, parts[4]
 		default:
 			return f, false
 		}
 	case n == 4 && parts[2] == "workflows" && strings.HasPrefix(name, "wf_") && strings.HasSuffix(name, ".json"):
-		f.Role, f.Whole, f.RunID = FileWorkflowRun, true, strings.TrimSuffix(name, ".json")
+		f.Role, f.Whole = FileWorkflowRun, true
 	case n >= 5 && parts[2] == "workflows" && parts[3] == "scripts" && strings.HasSuffix(name, ".js"):
 		f.Role, f.Whole = FileWorkflowScript, true
 	case n == 4 && parts[2] == "tool-results":
@@ -137,11 +138,11 @@ func discover(roots map[string]string) ([]fileRef, error) {
 			continue
 		}
 		dir, err := filepath.EvalSymlinks(dir)
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		if _, err := os.Stat(dir); err != nil {
-			continue
+		if err != nil {
+			return nil, errors.New("cannot resolve an importer root")
 		}
 		err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -173,8 +174,8 @@ func discover(roots map[string]string) ([]fileRef, error) {
 			out = append(out, f)
 			return nil
 		})
-		if err != nil {
-			return nil, err
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, errors.New("cannot enumerate an importer root")
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })

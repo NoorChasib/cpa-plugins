@@ -46,7 +46,9 @@ final class AppSettings {
     /// Saves the dashboard URL and the readout together. A different dashboard
     /// resets the windows to the default pair and keeps the style, badge and icon.
     func save(_ location: DashboardLocation, readout: MenuBarReadout) {
-        self.readout = self.location == location ? readout : readout.resettingWindows()
+        let changed = self.location != location
+        if changed { defaults.removeObject(forKey: firstSummaryKey) }
+        self.readout = changed ? readout.resettingWindows() : readout
         defaults.set(location.url.absoluteString, forKey: locationKey)
     }
 
@@ -55,11 +57,9 @@ final class AppSettings {
         save(location, readout: readout)
     }
 
-    /// The first summary of a dashboard without Claude rows replaces the untouched
-    /// default pair with its first provider's first two rows. Only the first
-    /// summary per dashboard URL counts, so a provider briefly missing later
-    /// never rewrites the choice. Returns true if the windows changed.
-    @discardableResult
+    /// The first nonempty summary after a dashboard change can replace the
+    /// untouched default pair. Re-saving this URL or relaunching preserves
+    /// the choice even if a provider is briefly missing later.
     func adoptFirstSummary(_ windows: [QuotaWindow]) -> Bool {
         guard !windows.isEmpty, let url = location?.url.absoluteString,
               defaults.string(forKey: firstSummaryKey) != url else { return false }

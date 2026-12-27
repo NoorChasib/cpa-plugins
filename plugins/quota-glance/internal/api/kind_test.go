@@ -21,17 +21,14 @@ type doorAnswer struct {
 	redeemer *fakeRedeemer
 }
 
-// pressBothDoors sends the same press object down the POST door and, with a
-// press id of its own, down the GET door, each against a fresh API, after
-// setup has had its say on that API's redeemer.
-func pressBothDoors(t *testing.T, body map[string]any, setup ...func(*fakeRedeemer)) map[string]doorAnswer {
+// Each route gets a fresh API and the same scripted error. Only the GET
+// requires a press ID.
+func pressBothDoors(t *testing.T, body map[string]any, redeemErr error) map[string]doorAnswer {
 	t.Helper()
 	out := map[string]doorAnswer{}
 	for _, door := range []string{"POST", "GET"} {
 		a, redeemer := redeemableAPI(t)
-		for _, change := range setup {
-			change(redeemer)
-		}
+		redeemer.err = redeemErr
 		var res protocol.ManagementResponse
 		if door == "POST" {
 			res = post(a, redeemPath, nil, body)
@@ -50,8 +47,10 @@ func pressBothDoors(t *testing.T, body map[string]any, setup ...func(*fakeRedeem
 // The kind a press names reaches the redeemer as it was sent, through either
 // door, and the answer says which kind it was.
 func TestAPressCarriesItsKindToTheRedeemerAndBack(t *testing.T) {
+	// Both the account and its grants carry a cooldown hint. The provider
+	// must still be asked afresh on either route.
 	for _, kind := range []string{"full", "fable"} {
-		for door, got := range pressBothDoors(t, map[string]any{"credentialId": claudeID, "confirmed": true, "kind": kind}) {
+		for door, got := range pressBothDoors(t, map[string]any{"credentialId": claudeID, "confirmed": true, "kind": kind}, nil) {
 			if got.res.StatusCode != http.StatusOK || decodeBody(t, got.res)["kind"] != kind {
 				t.Fatalf("%s %s: %d %s", kind, door, got.res.StatusCode, got.res.Body)
 			}
@@ -62,7 +61,7 @@ func TestAPressCarriesItsKindToTheRedeemerAndBack(t *testing.T) {
 	}
 	// Codex names no kind, and its answer says so with a null rather than by
 	// leaving the field out, so a client reads one shape.
-	for door, got := range pressBothDoors(t, map[string]any{"credentialId": codexID, "confirmed": true}) {
+	for door, got := range pressBothDoors(t, map[string]any{"credentialId": codexID, "confirmed": true}, nil) {
 		body := decodeBody(t, got.res)
 		if kind, present := body["kind"]; got.res.StatusCode != http.StatusOK || !present || kind != nil {
 			t.Fatalf("codex %s: %d %s, want kind null", door, got.res.StatusCode, got.res.Body)
@@ -90,7 +89,7 @@ func TestAPressNamingNoSpendableKindIsMalformed(t *testing.T) {
 		"the API's own": "five_hour",
 	} {
 		for _, credential := range []string{claudeID, codexID} {
-			for door, got := range pressBothDoors(t, map[string]any{"credentialId": credential, "confirmed": true, "kind": kind}) {
+			for door, got := range pressBothDoors(t, map[string]any{"credentialId": credential, "confirmed": true, "kind": kind}, nil) {
 				if got.res.StatusCode != http.StatusBadRequest || decodeBody(t, got.res)["error"] != "invalid_request" {
 					t.Fatalf("%s on %s %s: %d %s, want 400 invalid_request", name, credential, door, got.res.StatusCode, got.res.Body)
 				}
@@ -101,7 +100,7 @@ func TestAPressNamingNoSpendableKindIsMalformed(t *testing.T) {
 		}
 	}
 	// Confirmation is still checked first.
-	for door, got := range pressBothDoors(t, map[string]any{"credentialId": claudeID, "confirmed": false, "kind": "monthly"}) {
+	for door, got := range pressBothDoors(t, map[string]any{"credentialId": claudeID, "confirmed": false, "kind": "monthly"}, nil) {
 		if decodeBody(t, got.res)["error"] != "confirmation_required" {
 			t.Fatalf("%s: unconfirmed with a bad kind: %s", door, got.res.Body)
 		}
@@ -119,7 +118,7 @@ func TestAClaudePressMustNameAKind(t *testing.T) {
 		// Its resets may be of any kind, so it is told the same.
 		"kinds unread": {"credentialId": claudeOldID, "confirmed": true},
 	} {
-		for door, got := range pressBothDoors(t, body) {
+		for door, got := range pressBothDoors(t, body, nil) {
 			if got.res.StatusCode != http.StatusBadRequest || string(got.res.Body) != `{"error":"kind_required","refreshRequested":false}` {
 				t.Fatalf("%s %s: %d %s, want 400 kind_required", name, door, got.res.StatusCode, got.res.Body)
 			}
@@ -129,7 +128,7 @@ func TestAClaudePressMustNameAKind(t *testing.T) {
 		}
 	}
 	// On Codex the same press is as it always was.
-	for door, got := range pressBothDoors(t, map[string]any{"credentialId": codexID, "confirmed": true, "kind": nil}) {
+	for door, got := range pressBothDoors(t, map[string]any{"credentialId": codexID, "confirmed": true, "kind": nil}, nil) {
 		if got.res.StatusCode != http.StatusOK {
 			t.Fatalf("codex %s with a null kind: %d %s", door, got.res.StatusCode, got.res.Body)
 		}
@@ -151,7 +150,7 @@ func TestAPressForAKindTheDocumentDoesNotOfferIsRefused(t *testing.T) {
 		"Codex naming Fable":                {"credentialId": codexID, "kind": "fable"},
 	} {
 		body["confirmed"] = true
-		for door, got := range pressBothDoors(t, body) {
+		for door, got := range pressBothDoors(t, body, nil) {
 			if got.res.StatusCode != http.StatusConflict || string(got.res.Body) != `{"error":"not_redeemable","refreshRequested":false}` {
 				t.Fatalf("%s %s: %d %s, want 409 not_redeemable", name, door, got.res.StatusCode, got.res.Body)
 			}
@@ -181,7 +180,7 @@ func TestTheRedeemersKindRefusalsAreAnsweredAsCodes(t *testing.T) {
 			`{"error":"other_kind_unresolved","pendingKind":null,"refreshRequested":false,"retryUntilEpoch":null}`},
 	} {
 		body := map[string]any{"credentialId": claudeID, "confirmed": true, "kind": "full"}
-		for door, got := range pressBothDoors(t, body, func(r *fakeRedeemer) { r.err = one.err }) {
+		for door, got := range pressBothDoors(t, body, one.err) {
 			if got.res.StatusCode != one.status || string(got.res.Body) != one.body {
 				t.Fatalf("%s %s: %d %s, want %d %s", name, door, got.res.StatusCode, got.res.Body, one.status, one.body)
 			}

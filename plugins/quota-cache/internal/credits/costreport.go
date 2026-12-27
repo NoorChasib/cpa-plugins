@@ -45,16 +45,12 @@ type costView struct {
 	// days is each covered day's amount, by its start in Unix seconds.
 	days map[int64]*big.Rat
 	// lastError is the entry's last_error, "" for a poll under way and
-	// costsFailed for a retry under way, and failing is set when there is
-	// one.
+	// costsFailed for a retry under way.
 	lastError   string
-	failing     bool
 	lastAttempt time.Time
 	// matched is how the report applies to each organization it applies
-	// to: client.CreditCostReportMatchedHeader or ...MatchedOnly. other is
-	// set when a report applies to none.
+	// to: client.CreditCostReportMatchedHeader or ...MatchedOnly.
 	matched map[string]string
-	other   bool
 }
 
 // costViewOf is the provider's view of in.OpenAICosts for the accounts, nil
@@ -75,7 +71,6 @@ func costViewOf(in Input, provider *Provider, accounts []*creditAccount, now tim
 	case c.Failures > 0:
 		v.lastError = costsFailed
 	}
-	v.failing = v.lastError != ""
 	r := c.Report
 	if r == nil {
 		return v
@@ -123,7 +118,6 @@ func costViewOf(in Input, provider *Provider, accounts []*creditAccount, now tim
 			v.matched[organization] = client.CreditCostReportMatchedOnly
 		}
 	}
-	v.other = len(v.matched) == 0
 	return v
 }
 
@@ -176,13 +170,7 @@ type reportPart struct {
 // The meter's part before from is, for a reading, the reading's day less its
 // baseline. Only the meter's parts can be unpriced, or cost more with 1-hour
 // cache writes. The part is nil when the report covers none of the window.
-func (a *creditAccount) spendSince(org client.MeterOrganization, anchor, day time.Time, baseline *[]client.MeterUsage) (costs, *reportPart) {
-	less := func(c costs) costs {
-		if baseline == nil {
-			return c
-		}
-		return c.minus(a.provider.priceDay(day, *baseline))
-	}
+func (a *creditAccount) spendSince(org client.MeterOrganization, anchor, day time.Time, baseline []client.MeterUsage) (costs, *reportPart) {
 	if v := a.costs; v != nil && a.matchedBy != "" {
 		from := day
 		if anchor.After(day) {
@@ -193,14 +181,14 @@ func (a *creditAccount) spendSince(org client.MeterOrganization, anchor, day tim
 		}
 		if v.until.After(from) {
 			part := &reportPart{from: from, until: v.until, amount: v.sum(from, v.until), metered: a.provider.priceDays(org, from, v.until).at5m}
-			total := less(a.provider.priceDays(org, day, from))
+			total := a.provider.priceWindow(org, day, from, baseline)
 			total.add(a.provider.priceDays(org, v.until, time.Time{}))
 			total.at5m.Add(total.at5m, part.amount)
 			total.at1h.Add(total.at1h, part.amount)
 			return total, part
 		}
 	}
-	return less(a.provider.priceDays(org, day, time.Time{})), nil
+	return a.provider.priceWindow(org, day, time.Time{}, baseline), nil
 }
 
 // meteredAt reports whether an event at t, of a kind the meter keeps only the

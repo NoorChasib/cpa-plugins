@@ -1,6 +1,5 @@
 // Package packaging encodes the CPA Plugin Store artifact and registry
-// naming rules so they can be validated in CI before release workflows
-// exist. Rules audited against CLIProxyAPI commit
+// naming rules for local checks. Rules audited against CLIProxyAPI commit
 // 81e1b5374f99c212f196f34956eeed964a46b8fa and the official
 // CLIProxyAPI-Plugins-Store registry (schema_version 1).
 package packaging
@@ -30,11 +29,8 @@ func ValidatePluginID(id string) error {
 
 // LibraryExtension returns the shared-library extension for a GOOS.
 //
-// The accepted set is exactly the GOOS values in ReleasePlatforms. FreeBSD is
-// deliberately absent: README.md and docs/release.md both document it as a
-// non-target, no release job builds it, and these CGO c-shared libraries are
-// never cross-compiled, so naming a .so for it would only produce an artifact
-// that is never built, published, or checksummed.
+// These are the operating systems in the historical native CGO c-shared
+// matrix in REFERENCE.md. ArchiveName also checks the architecture.
 func LibraryExtension(goos string) (string, error) {
 	switch goos {
 	case "linux":

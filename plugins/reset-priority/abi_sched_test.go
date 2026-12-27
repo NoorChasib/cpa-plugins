@@ -15,10 +15,6 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/reset-priority/internal/plugin"
 )
 
-// These tests decide scheduler.pick envelopes in pure Go. They never touch
-// nativeShuttingDown, which abi_lifecycle_test.go turns on for good: the
-// native gate's verdict is passed to schedulerPickEnvelope instead.
-
 // routingAt is the instant Quota Cache's api-credits-routing fixtures
 // describe.
 var routingAt = time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
@@ -90,29 +86,36 @@ func pickFixture(t *testing.T) []byte {
 // handled:false envelope, and a routed pick exactly the handled one.
 func TestSchedulerPickNeverReturnsAnError(t *testing.T) {
 	request := pickFixture(t)
-	routed := routingRuntime(t, true)
-	if got := schedulerPickEnvelope(routed, false, false, request); string(got) != routedEnvelope {
+	calls := 0
+	routed := routingRuntime(t, true, plugin.WithBeforeSchedulerPick(func() { calls++ }))
+	if got := schedulerPickEnvelope(routed, false, request); string(got) != routedEnvelope {
 		t.Fatalf("routed pick = %s; want %s", got, routedEnvelope)
 	}
 	panicking := routingRuntime(t, true, plugin.WithBeforeSchedulerPick(func() { panic("PANIC-VALUE-CANARY") }))
 	for _, tc := range []struct {
-		name                  string
-		rt                    *plugin.Runtime
-		shuttingDown, invalid bool
-		raw                   []byte
+		name    string
+		rt      *plugin.Runtime
+		invalid bool
+		raw     []byte
 	}{
-		{"no runtime", nil, false, false, request},
-		{"shutting down", routed, true, false, request},
-		{"invalid request", routed, false, true, nil},
-		{"invalid and shutting down", routed, true, true, nil},
-		{"panicking pick", panicking, false, false, request},
-		{"bad JSON", routed, false, false, []byte(`{"Candidates":`)},
-		{"empty request", routed, false, false, nil},
-		{"routing off", routingRuntime(t, false), false, false, request},
-		{"never configured", plugin.NewRuntime(quietHost{}, plugin.WithClock(clock.NewFake(routingAt))), false, false, request},
+		{"no runtime", nil, false, request},
+		{"invalid request", routed, true, nil},
+		{"panicking pick", panicking, false, request},
+		{"bad JSON", routed, false, []byte(`{"Candidates":`)},
+		{"empty request", routed, false, nil},
+		{"routing off", routingRuntime(t, false), false, request},
+		{"never configured", plugin.NewRuntime(quietHost{}, plugin.WithClock(clock.NewFake(routingAt))), false, request},
 	} {
-		if got := schedulerPickEnvelope(tc.rt, tc.shuttingDown, tc.invalid, tc.raw); !bytes.Equal(got, unhandledEnvelope) {
+		before := calls
+		if got := schedulerPickEnvelope(tc.rt, tc.invalid, tc.raw); !bytes.Equal(got, unhandledEnvelope) {
 			t.Errorf("%s: %s; want %s", tc.name, got, unhandledEnvelope)
+		}
+		wantCalls := 0
+		if tc.rt == routed && !tc.invalid {
+			wantCalls = 1
+		}
+		if got := calls - before; got != wantCalls {
+			t.Errorf("%s: router entries = %d, want %d", tc.name, got, wantCalls)
 		}
 	}
 	if string(unhandledEnvelope) != `{"ok":true,"result":{"handled":false}}` {
@@ -197,7 +200,7 @@ func TestSchedulerPickMatchesCPAsContract(t *testing.T) {
 		t.Fatalf("the fixture is not the second pick it should be: %s", raw)
 	}
 
-	routed := schedulerPickEnvelope(routingRuntime(t, true), false, false, raw)
+	routed := schedulerPickEnvelope(routingRuntime(t, true), false, raw)
 	for _, tc := range []struct {
 		envelope []byte
 		want     pickResponse

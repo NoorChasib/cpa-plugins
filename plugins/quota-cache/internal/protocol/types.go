@@ -8,8 +8,7 @@ import (
 )
 
 const (
-	ABIVersion    uint32 = 1
-	SchemaVersion uint32 = 4
+	ABIVersion uint32 = 1
 
 	MethodPluginRegister     = "plugin.register"
 	MethodPluginReconfigure  = "plugin.reconfigure"

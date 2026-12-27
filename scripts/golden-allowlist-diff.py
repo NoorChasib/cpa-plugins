@@ -120,8 +120,6 @@ def plain(value):
     """value as JSON text, for a message."""
     if value is GONE:
         return '(removed)'
-    if isinstance(value, Masked):
-        value = value.value
     return json.dumps(value, default=lambda v: v.value if isinstance(v, Masked) else json.loads(v.text),
                       separators=(',', ':'))
 
@@ -129,8 +127,6 @@ def plain(value):
 def matches(document, path, prefix=()):
     """Each (object, key, location) where path, with * for every item of a
     list, names a key present in document. location is a dotted path."""
-    if not path:
-        return []
     head, rest = path[0], path[1:]
     if head == '*':
         if not isinstance(document, list):
@@ -167,8 +163,6 @@ def where(parts):
 def differences(old, new, parts=()):
     """Every place old and new differ, as (path, old, new); masked values only
     where one side is masked and the other is not."""
-    if isinstance(old, Masked) or isinstance(new, Masked):
-        return [] if old == new else [(where(parts), old, new)]
     if isinstance(old, dict) and isinstance(new, dict):
         if list(old) != list(new):
             return [(where(parts) + ' (keys)', list(old), list(new))]

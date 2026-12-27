@@ -28,7 +28,7 @@ const FLAG_TONE: Record<string, string> = { low: "qg-chip-low", critical: "qg-ch
  * accounts at once has no name, its count as the figure: "5 incomplete".
  * Nothing when every account is fine, so a calm card has a calm fold line.
  */
-export function Flags({ flags }: { flags: Pick<FoldFlag, "id" | "name" | "figure" | "word" | "tone">[] }) {
+export function Flags({ flags }: { flags: FoldFlag[] }) {
   if (flags.length === 0) return null
   return (
     <span className="qg-flags">

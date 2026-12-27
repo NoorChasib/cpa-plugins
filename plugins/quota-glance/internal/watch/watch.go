@@ -2,11 +2,9 @@
 //
 // Mostly that means turning quota-cache's writes into reload events: there is
 // no event bus between CPA plugins and no host callback that reports a cache
-// refresh, so the files themselves are the signal. quota-cache writes four
-// that this reads, the snapshot and the Claude, OpenAI and Google credit
-// states it publishes beside it, and a write to any of them reloads. The
-// heartbeat covers the half of the document the files do not carry — request
-// activity, which the host roster reports and which moves between writes.
+// refresh. The snapshot, three credit states (Claude, OpenAI and Google)
+// and warm-up status can each trigger a rebuild. A heartbeat picks up
+// request activity from the host roster between file changes.
 package watch
 
 import (
@@ -136,18 +134,11 @@ func Start(opts Options) (*Watcher, error) {
 		return nil, errors.New("cache path cannot be resolved")
 	}
 	opts.Path = path
-	if opts.CreditsPath != "" {
-		if opts.CreditsPath, err = filepath.Abs(opts.CreditsPath); err != nil {
-			return nil, errors.New("credit state path cannot be resolved")
+	for _, credit := range []*string{&opts.CreditsPath, &opts.OpenAICreditsPath, &opts.GoogleCreditsPath} {
+		if *credit == "" {
+			continue
 		}
-	}
-	if opts.OpenAICreditsPath != "" {
-		if opts.OpenAICreditsPath, err = filepath.Abs(opts.OpenAICreditsPath); err != nil {
-			return nil, errors.New("credit state path cannot be resolved")
-		}
-	}
-	if opts.GoogleCreditsPath != "" {
-		if opts.GoogleCreditsPath, err = filepath.Abs(opts.GoogleCreditsPath); err != nil {
+		if *credit, err = filepath.Abs(*credit); err != nil {
 			return nil, errors.New("credit state path cannot be resolved")
 		}
 	}
@@ -169,7 +160,7 @@ func Start(opts Options) (*Watcher, error) {
 		// a minute instead of immediately.
 		w.setError("snapshot directory cannot be watched; falling back to polling")
 	} else {
-		w.setWatching(true)
+		w.setWatching()
 	}
 	go w.run()
 	return w, nil
@@ -184,9 +175,8 @@ func (w *Watcher) Begin() {
 }
 
 func (w *Watcher) Close() {
-	// Unblock a run loop still waiting to begin, so Close never hangs on a
-	// watcher whose owner failed partway through wiring.
-	w.Begin()
+	// The startup wait also listens for stop. Opening the begin gate here
+	// could let a cancelled replacement publish before stop is closed.
 	w.once.Do(func() {
 		close(w.stop)
 		<-w.done
@@ -215,12 +205,9 @@ func (w *Watcher) setError(message string) {
 	w.opts.Logf(message)
 }
 
-func (w *Watcher) setWatching(watching bool) {
+func (w *Watcher) setWatching() {
 	w.stateMu.Lock()
-	w.state.Watching = watching
-	if watching {
-		w.state.LastError = ""
-	}
+	w.state.Watching, w.state.LastError = true, ""
 	w.stateMu.Unlock()
 }
 
@@ -258,9 +245,8 @@ func (w *Watcher) fingerprints() fingerprints {
 // watched reports whether an event names one of the watched files.
 func (w *Watcher) watched(name string) bool {
 	name = filepath.Clean(name)
-	return name == w.opts.Path || (w.opts.CreditsPath != "" && name == w.opts.CreditsPath) ||
-		(w.opts.OpenAICreditsPath != "" && name == w.opts.OpenAICreditsPath) ||
-		(w.opts.GoogleCreditsPath != "" && name == w.opts.GoogleCreditsPath) || (w.opts.WarmupPath != "" && name == w.opts.WarmupPath)
+	return name == w.opts.Path || name == w.opts.CreditsPath || name == w.opts.OpenAICreditsPath ||
+		name == w.opts.GoogleCreditsPath || name == w.opts.WarmupPath
 }
 
 func (w *Watcher) run() {
@@ -271,9 +257,7 @@ func (w *Watcher) run() {
 	case <-w.stop:
 		return
 	}
-	// Close releases the gate to avoid hanging on a watcher that was never
-	// begun, so re-check: without this the startup read still runs, and Close
-	// then waits on the very callback it was cancelling.
+	// A real Begin and Close may race. Prefer a stop already received.
 	select {
 	case <-w.stop:
 		return
@@ -365,7 +349,7 @@ func (w *Watcher) run() {
 			} else if err := w.fs.Add(w.dir); err != nil {
 				w.setError("snapshot directory cannot be watched; falling back to polling")
 			} else {
-				w.setWatching(true)
+				w.setWatching()
 			}
 			current := w.fingerprints()
 			if current != seen {

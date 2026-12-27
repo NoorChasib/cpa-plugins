@@ -78,22 +78,10 @@ func TestResetInventoryFailuresNeverTouchThePoll(t *testing.T) {
 func TestARateLimitedResetInventoryDoesNotPauseCodex(t *testing.T) {
 	host := newCodexHost()
 	host.statuses[codexResetCreditsURL] = 429
-	opts := cache.Options{Path: filepath.Join(t.TempDir(), "cache", "snapshot.json"), Interval: 15 * time.Minute, Spacing: time.Second}
-	current, err := cache.Open(opts, fetcherWith(host, ""))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer current.Close()
 	now := time.Now().UTC()
-	if err := current.Step(context.Background(), now); err != nil {
-		t.Fatal(err)
-	}
-	snapshot, err := client.Load(opts.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	snapshot := pollOnce(t, host, now)
 	entry := snapshot.Entries[client.Key("codex", "two")]
-	if entry.LastError != "" || entry.Failures != 0 || entry.Percent != 40 || !entry.NextAttempt.Equal(now.Add(opts.Interval)) {
+	if entry.LastError != "" || entry.Failures != 0 || entry.Percent != 40 || !entry.NextAttempt.Equal(now.Add(15*time.Minute)) {
 		t.Fatalf("entry = %+v", entry)
 	}
 	if pause := snapshot.ProviderCooldown["codex"]; !pause.IsZero() || snapshot.Totals.RateLimits != 0 {

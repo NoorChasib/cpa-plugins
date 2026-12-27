@@ -49,9 +49,8 @@ func (h *Hash) UnmarshalText(text []byte) error {
 		}
 	}
 	var out Hash
-	if _, err := hex.Decode(out[:], text); err != nil {
-		return fmt.Errorf("wire: hash: %w", err)
-	}
+	// The length and alphabet above guarantee exactly one complete hash.
+	hex.Decode(out[:], text)
 	*h = out
 	return nil
 }

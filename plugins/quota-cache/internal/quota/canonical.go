@@ -88,15 +88,9 @@ func mapClaude(id string) canonical {
 		return canonical{key: client.WindowModelWeekly, model: scope, title: "Weekly (" + scope + ")"}
 	}
 	switch id {
-	case limitsSession:
+	case limitsSession, "five_hour":
 		return canonical{key: client.WindowSession, title: "Session"}
-	case limitsWeeklyAll:
-		return canonical{key: client.WindowWeekly, title: "Weekly"}
-	}
-	switch id {
-	case "five_hour":
-		return canonical{key: client.WindowSession, title: "Session"}
-	case "seven_day":
+	case limitsWeeklyAll, "seven_day":
 		return canonical{key: client.WindowWeekly, title: "Weekly"}
 	case "seven_day_opus":
 		return canonical{key: client.WindowWeeklyFable, title: "Weekly (Fable)"}
@@ -111,25 +105,25 @@ func mapClaude(id string) canonical {
 // window's declared duration decides the canonical key, never the slot name.
 // The "regular" group is the account-wide limit; every other group is a
 // per-feature or per-model limit and carries its name as Model.
-func mapCodex(id string, duration int64, hasDuration bool) canonical {
+func mapCodex(id string, duration int64) canonical {
 	group := id
 	if cut := strings.LastIndex(id, "/"); cut > 0 {
 		group = id[:cut]
 	}
 	if group == "regular" {
-		switch {
-		case hasDuration && duration == sessionWindowSeconds:
+		switch duration {
+		case sessionWindowSeconds:
 			return canonical{key: client.WindowSession, title: "Session"}
-		case hasDuration && duration == weeklyWindowSeconds:
+		case weeklyWindowSeconds:
 			return canonical{key: client.WindowWeekly, title: "Weekly"}
 		}
 		return raw("codex", id)
 	}
 	model := strings.TrimPrefix(group, "additional/")
-	switch {
-	case hasDuration && duration == sessionWindowSeconds:
+	switch duration {
+	case sessionWindowSeconds:
 		return canonical{key: client.WindowModelSession, model: model, title: "Session (" + model + ")"}
-	case hasDuration && duration == weeklyWindowSeconds:
+	case weeklyWindowSeconds:
 		return canonical{key: client.WindowModelWeekly, model: model, title: "Weekly (" + model + ")"}
 	}
 	return raw("codex", id)
@@ -149,11 +143,10 @@ func mapWindow(provider, id string, w client.Window) canonical {
 	case "claude":
 		return mapClaude(id)
 	case "codex":
-		duration := int64(0)
-		if w.DurationSeconds != nil {
-			duration = *w.DurationSeconds
+		if w.DurationSeconds == nil {
+			return raw(provider, id)
 		}
-		return mapCodex(id, duration, w.DurationSeconds != nil)
+		return mapCodex(id, *w.DurationSeconds)
 	case "xai":
 		return mapXAI(id)
 	}
@@ -165,28 +158,11 @@ func mapWindow(provider, id string, w client.Window) canonical {
 // Grok's headline figure is its shared credit pool, which is a consumable
 // balance rather than a rate window. Synthesis is keyed off this so a provider
 // never gains a window it does not actually have.
-func primaryKeyOf(provider string) string {
+func primaryKeyOf(provider string) (key, title string) {
 	if provider == "xai" {
-		return client.WindowCredits
+		return client.WindowCredits, "Credits"
 	}
-	return client.WindowWeekly
-}
-
-func titleOf(key string) string {
-	switch key {
-	case client.WindowCredits:
-		return "Credits"
-	case client.WindowWeekly:
-		return "Weekly"
-	}
-	return key
-}
-
-// derived pairs a canonical window with the upstream id it came from. The id is
-// kept only to break ordering ties; it never reaches the wire.
-type derived struct {
-	window client.EntryWindow
-	source string
+	return client.WindowWeekly, "Weekly"
 }
 
 func identityOf(w client.EntryWindow) string { return w.Key + "\x00" + w.Model }
@@ -214,7 +190,7 @@ func canonicalWindows(provider string, q *client.Quota, primary Observation) []c
 	}
 	sort.Strings(ids)
 
-	items := make([]derived, 0, len(ids))
+	items := make([]client.EntryWindow, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		w := q.Windows[id]
@@ -244,40 +220,35 @@ func canonicalWindows(provider string, q *client.Quota, primary Observation) []c
 		if w.ResetsAt != nil {
 			window.ResetAt = *w.ResetsAt
 		}
-		items = append(items, derived{window: window, source: id})
+		if provider == "claude" && window.Key == client.WindowWeekly && !primary.ObservedAt.IsZero() {
+			// Keep the canonical row in step with parseClaude's flat-first,
+			// first-usable precedence when the two shapes disagree.
+			window.UsedPercent, window.ResetAt = primary.Percent, primary.ResetAt
+		}
+		items = append(items, window)
 	}
 
-	if key := primaryKeyOf(provider); !primary.ObservedAt.IsZero() && !seen[key+"\x00"] {
-		items = append(items, derived{window: client.EntryWindow{
+	if key, title := primaryKeyOf(provider); !primary.ObservedAt.IsZero() && !seen[key+"\x00"] {
+		items = append(items, client.EntryWindow{
 			Key:         key,
-			Title:       titleOf(key),
-			UsedPercent: clampPercent(primary.Percent),
+			Title:       title,
+			UsedPercent: primary.Percent,
 			ResetAt:     primary.ResetAt,
 			ObservedAt:  primary.ObservedAt,
-		}})
+		})
 	}
 
 	sort.Slice(items, func(i, j int) bool {
 		a, b := items[i], items[j]
-		if ra, rb := order(a.window.Key), order(b.window.Key); ra != rb {
+		if ra, rb := order(a.Key), order(b.Key); ra != rb {
 			return ra < rb
 		}
-		if a.window.Key != b.window.Key {
-			return a.window.Key < b.window.Key
+		if a.Key != b.Key {
+			return a.Key < b.Key
 		}
-		if a.window.Model != b.window.Model {
-			return a.window.Model < b.window.Model
-		}
-		// Total order: without this last tie-break two windows sharing a key
-		// and model compare equal in both directions and sort.Slice leaves
-		// their order up to the randomized map iteration that produced them.
-		return a.source < b.source
+		return a.Model < b.Model
 	})
-	windows := make([]client.EntryWindow, 0, len(items))
-	for _, item := range items {
-		windows = append(windows, item.window)
-	}
-	return windows
+	return items
 }
 
 // identity reads the subscription fields the dashboard shows beside a

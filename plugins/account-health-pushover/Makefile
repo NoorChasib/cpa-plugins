@@ -4,7 +4,7 @@ GO ?= go
 GOFMT ?= gofmt
 PLUGIN_ID := account-health-pushover
 MODULE := github.com/NoorChasib/cpa-plugins/plugins/account-health-pushover
-VERSION ?= 0.6.0
+VERSION ?= 0.7.0
 LDFLAGS := -X $(MODULE)/internal/plugin.Version=$(VERSION)
 GOOS ?= $(shell $(GO) env GOOS)
 GOARCH ?= $(shell $(GO) env GOARCH)
@@ -28,7 +28,8 @@ fmt:
 	$(GOFMT) -w .
 
 fmt-check:
-	@test -z "$$($(GOFMT) -l .)" || { $(GOFMT) -l .; exit 1; }
+	@files="$$($(GOFMT) -l .)" || exit $$?; \
+	test -z "$$files" || { printf 'Run gofmt on:\n%s\n' "$$files" >&2; exit 1; }
 
 test:
 	$(GO) test ./...
@@ -53,15 +54,14 @@ package-current: c-shared
 	python3 scripts/package-release.py --library $(LIB) --archive $(ARCHIVE) --entry $(PLUGIN_ID).$(LIB_EXT)
 
 checksums:
-	@cd dist && if command -v sha256sum >/dev/null 2>&1; then \
+	@set -o pipefail; cd dist && if command -v sha256sum >/dev/null 2>&1; then \
 		sha256sum $(PLUGIN_ID)_*.zip | sort > checksums.txt; \
 	else \
 		shasum -a 256 $(PLUGIN_ID)_*.zip | sort > checksums.txt; \
 	fi
 
 # Verifies whatever platform archives exist in dist (e.g. the single archive
-# from `make package-current`). The release workflow's verify-bundle/publish
-# jobs run the full five-platform check via verify-release-full semantics.
+# from `make package-current`). The full target checks the historical bundle.
 verify-release:
 	./scripts/verify-release.sh --partial dist
 

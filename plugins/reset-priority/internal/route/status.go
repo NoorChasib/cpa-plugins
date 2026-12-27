@@ -81,7 +81,12 @@ func (r *Router) Status(now time.Time) Status {
 	s := base()
 	s.Enabled, s.Declared = r.enabled.Load(), r.declared.Load()
 	t := r.table.Load()
-	s.TableReason = r.tableReason(t, now).String()
+	// Only status distinguishes a build failure from an absent table.
+	if r.buildFailed.Load() {
+		s.TableReason = ReasonBuildFailed.String()
+	} else {
+		s.TableReason = t.reasonAt(now).String()
+	}
 	s.Reason = s.TableReason
 	if !s.Enabled {
 		s.Reason = ReasonDisabled.String()
@@ -98,10 +103,10 @@ func (r *Router) Status(now time.Time) Status {
 	}
 	s.Exploring = r.exploring()
 
-	s.LastPickAt, s.LastRoutedAt = nanosOrNil(r.lastPickAt.Load()), nanosOrNil(r.lastRoutedAt.Load())
-	s.LastDecision = Reason(r.lastDecision.Load()).String()
-	if org := r.lastRoutedOrg.Load(); org != nil {
-		s.LastRoutedOrg = *org
+	decision := Reason(r.lastDecision.Load())
+	s.LastPickAt, s.LastDecision = nanosOrNil(r.lastPickAt[decision].Load()), decision.String()
+	if dest := r.lastRouted.Load(); dest != nil {
+		s.LastRoutedAt, s.LastRoutedOrg = nanosOrNil(dest.at.Load()), dest.org
 	}
 
 	c := &s.Counters
@@ -144,26 +149,6 @@ func base() Status {
 		}
 	}
 	return s
-}
-
-// tableReason is the first reason t would not route at now, or ReasonNone,
-// whether routing is on or off.
-func (r *Router) tableReason(t *Table, now time.Time) Reason {
-	switch {
-	case r.buildFailed.Load():
-		return ReasonBuildFailed
-	case t == nil:
-		return ReasonNoTable
-	case t.Reason != ReasonNone:
-		return t.Reason
-	case now.Sub(t.BuiltAt) > MaxTableAge:
-		return ReasonTableStale
-	case now.Sub(t.MeterFlushedAt) > MaxMeterAge:
-		return ReasonMeterStale
-	case t.ValidUntil != nil && !now.Before(*t.ValidUntil):
-		return ReasonCreditsStale
-	}
-	return ReasonNone
 }
 
 func orgStatus(o *Org) OrgStatus {

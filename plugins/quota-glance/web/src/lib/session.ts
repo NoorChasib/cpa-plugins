@@ -22,7 +22,6 @@ import {
   pagePrefix,
   readConsoleKey,
   rereadAfter,
-  retryBlocked,
   rootOf,
   type Serial,
   type StorageLike,
@@ -143,8 +142,9 @@ export function quotaCacheURL(section: QuotaCacheSection): string | null {
 
 /** What the Access control shows about this browser's two ways in. */
 export interface AccessState {
-  /** A dashboard password is saved in this browser. */
+  /** A dashboard password is available to this page. */
   tokenSaved: boolean
+  tokenTemporary: boolean
   /** It is saved, and the plugin refused it in this document. */
   tokenRefused: boolean
   /** The console holds a key this page could use: remembered, for this CPA. */
@@ -164,6 +164,7 @@ export function accessState(): AccessState {
   const open = doors(env, saved, token.refused())
   return {
     tokenSaved: saved !== null,
+    tokenTemporary: token.temporary(),
     tokenRefused: saved !== null && !open.some((door) => door.kind === "token"),
     consoleFound: key !== null,
     consoleLatch: key === null ? null : consoleLatch(env, key),
@@ -184,6 +185,7 @@ const sameLatch = (a: ConsoleLatch | null, b: ConsoleLatch | null): boolean =>
 
 const sameState = (a: AccessState, b: AccessState): boolean =>
   a.tokenSaved === b.tokenSaved &&
+  a.tokenTemporary === b.tokenTemporary &&
   a.tokenRefused === b.tokenRefused &&
   a.consoleFound === b.consoleFound &&
   a.reading === b.reading &&
@@ -278,6 +280,4 @@ export function resumeConsole(): void {
 }
 
 /** Whether "Try it again" is pointless right now: CPA's ban has not lifted. */
-export function consoleRetryBlocked(latch: ConsoleLatch | null, now: number): boolean {
-  return retryBlocked(latch, now)
-}
+export { retryBlocked as consoleRetryBlocked } from "./access"

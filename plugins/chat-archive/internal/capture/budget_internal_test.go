@@ -2,14 +2,12 @@ package capture
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
-	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/mask"
 )
 
 // TestBodyReservationHeldUntilWritten: the part of a begin's content-pool reservation that its
@@ -18,17 +16,8 @@ import (
 // bodies into the freed pool. A small body's envelope retains more than its reservation, which is
 // topped up from the pool to what the envelope retains (plugin 0.1.7).
 func TestBodyReservationHeldUntilWritten(t *testing.T) {
-	e := hooks.NewEngine()
-	ob, err := outbox.Open(outbox.Options{Dir: filepath.Join(t.TempDir(), "data"), CapBytes: 1 << 40, Retention: time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ob.Close()
-	m, _ := mask.New(mask.Config{})
-	rt := &Runtime{opts: Options{Engine: e, Outbox: ob, Workers: 1, Masker: NewMaskerHolder(m, 0, 1<<20)},
-		prefix: NewPrefixMap()}
-	rt.initContexts()
-	defer rt.drainStop()
+	rt, e := queueRuntime(t, 1)
+	ob := rt.opts.Outbox
 
 	body := []byte(`{"model":"m","max_tokens":1,"messages":[{"role":"user","content":"synthetic budget text"}]}`)
 	need := int64(len(body)) * hooks.BodyReserveFactor

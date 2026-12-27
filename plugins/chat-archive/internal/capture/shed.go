@@ -108,6 +108,15 @@ func (rt *Runtime) swap(r *writeReq) {
 	}
 }
 
+// StopShedAt reports the stop's scheduled fallback threshold, or zero
+// before StopBy. Shedding can still be false while a commit is stalled.
+func (rt *Runtime) StopShedAt() time.Time {
+	if at := rt.shedFrom.Load(); at != 0 {
+		return time.Unix(0, at)
+	}
+	return time.Time{}
+}
+
 // Shedding reports whether the writer's last pop ran with a shed condition holding.
 func (rt *Runtime) Shedding() bool { return rt.shedding.Load() }
 

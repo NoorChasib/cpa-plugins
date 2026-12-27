@@ -390,8 +390,8 @@ same run with 0.1.5 reproduced the incident (alias written, deleted on load,
    ready while it runs is never lost; `Stop` waits for it (write barrier).
 5. **Persistence** (`internal/statefile`): `state-dir/state.json`, atomic
    temp+rename (the state dir is a normal directory). Saved on promotion, every
-   5 minutes when dirty, and on quiesce/shutdown. Corrupt or missing state
-   starts fresh with a warning.
+   5 minutes when dirty, and on quiesce/shutdown. A missing file starts
+   fresh. Corrupt state starts fresh with a warning.
 6. **Effective baseline discovery** (`internal/configfile`): at
    register/reconfigure and before every promotion the plugin resolves the
    Claude and Codex header defaults and `disable-codex-cloaking` leaf by leaf
@@ -406,7 +406,7 @@ same run with 0.1.5 reproduced the incident (alias written, deleted on load,
 
 | Rule | Enforcement |
 | --- | --- |
-| Never downgrade, never re-promote an equal version | `learner.eligibleLocked` rejects candidates not strictly newer than the recorded baseline; `engine.promoteProvider` re-reads the file and runs the same check against the fresh on-disk value inside `configfile.Apply`'s `check` hook; a failed check adopts the on-disk baseline and drops the candidate without error. |
+| Never downgrade, never re-promote an equal version | `learner.rejectionLocked` rejects candidates not strictly newer than the recorded baseline; `engine.promoteProvider` re-reads the file and runs the same check against the fresh on-disk value inside `configfile.Apply`'s `check` hook; a failed check adopts the on-disk baseline and drops the candidate without error. |
 | Never overwrite an explicit value the plugin cannot read | An explicit `user-agent` that does not parse marks the provider `Malformed`; the learner keeps collecting evidence but reports `baseline_malformed` instead of readiness, the pre-write check refuses, and status warns. The compiled default is never used as a comparable baseline when an explicit value exists. When a later read shows a valid baseline, evaluation resumes on the retained evidence. `require-explicit-baseline: true` additionally refuses any implicit baseline (`baseline_implicit`). |
 | Never write below a floor | `claude-min-version` / `codex-min-version` (defaults = compiled defaults) are enforced in the learner and again in the promotion check, protecting against a config file that carries an ancient explicit baseline. |
 | Internally consistent tuples only | A candidate is built from one request; the key includes package-version and runtime-version; the learner never merges keys. Claude UA is canonicalized so `sdk-ts, agent-sdk/...` never reaches the baseline. |
@@ -421,7 +421,7 @@ same run with 0.1.5 reproduced the incident (alias written, deleted on load,
 | Stop is a write barrier | `Engine.Stop` (JSON quiesce, `enabled: false` via reconfigure, native shutdown) cancels timers, waits for every worker and timer callback in the WaitGroup (timers are counted into it before they are armed, so no Add can race a Wait), and `promoteProvider` re-checks the barrier and its config generation under the lock immediately before every `apply`. A reconfigure that changes a write-affecting field (`config-path`, `backup-dir`, `state-dir`, `dry-run`, floors, `manage-*`, `enabled`, `require-explicit-baseline`) drains the same way before swapping the config; a `state-dir` change flushes to the old dir, then loads, validates, and merges the new one. Lifecycle RPCs are serialized by a runtime-level mutex. |
 | The host may disable the plugin without quiesce | At the audited revision `pluginhost.ApplyConfig` simply skips a plugin whose instance is disabled (`internal/pluginhost/host.go:254`) or drops every plugin when `plugins.enabled` is false (`:220-228`); no `plugin.quiesce` is sent. Two safeguards cover this: an invalid reconfigure quiesces the old engine before returning `invalid_config` (the host drops the capabilities without quiesce), and the fresh read before every write must show both `plugins.enabled` and `plugins.configs.auto-baseline.enabled` true (`plugin_disabled_on_disk` otherwise). |
 | Plugin bugs cannot take CPA down | Every plugin-owned goroutine and timer callback defers a recover that marks the engine `faulted` (writes suspended until reconfigure) under a separate fault mutex, never `mu`, so a panic while `mu` is held cannot deadlock; every `mu` critical section on the worker path uses `defer Unlock`. WaitGroup and in-flight flags are still released. `Dispatch` recovers panics into error envelopes. |
-| Forced promotions are never lost | The management `force` queue keeps the highest version per provider (ties keep the first); an entry stays queued until its attempt reaches a terminal outcome, and an attempt aborted by the write barrier leaves it queued so an enabling reconfigure replays it. |
+| Forced promotion replay | The management `force` queue keeps the highest version per provider (ties keep the first). A write barrier leaves the entry queued for an enabling reconfigure. After a blocked attempt or I/O failure, the worker waits for new work, a cooldown or a reconfigure. A provider pause cancels its queued force and retains the observation for normal quorum evaluation after resume. |
 | Reload confirmation is value-correlated | A written promotion is marked `awaiting_reload` in the same critical section that records it. It is confirmed only when a later read of `config.yaml` (on `plugin.reconfigure`, restart, or any refresh) shows exactly the promoted tuple; a two-minute grace period ends in a status warning. |
 | Hot path is cheap and cannot break requests | `Observe` does bounded header parsing and bounded map bookkeeping under one mutex; no I/O, no host callbacks, no blocking on the worker; the interceptor decodes a Headers-only projection and always returns the precomputed empty response `{}` ("no changes", `adapters_interceptors.go:128-137`); decode failures are answered as no-ops. |
 
@@ -493,8 +493,10 @@ same run with 0.1.5 reproduced the incident (alias written, deleted on load,
   of ambient reverse-proxy credentials. The unauthenticated resource route
   serves a redacted view (baselines, candidate tuples, counters; no paths,
   errors, or identifiers) that upgrades itself only with a management key the
-  browser already holds for the same origin. The `dry-run` route is the one
-  operator-driven write outside the baseline keys; it edits only
+  browser already holds for the same origin. A separate operator action
+  requests the full view through an authenticated reverse proxy. The
+  `dry-run` route is the one operator-driven write outside the baseline
+  keys. It edits only
   `plugins.configs.auto-baseline.dry-run`, through the same node surgery and
   write discipline, and never creates the subtree.
 - **Data at rest**: `state.json` records session IDs (opaque UUIDs) and
@@ -532,9 +534,10 @@ same run with 0.1.5 reproduced the incident (alias written, deleted on load,
    header dump if needed).
 5. **Codex requires `disable-codex-cloaking: true`** for a learned UA to take
    effect (section 6). The plugin never sets that flag itself.
-6. **One writer assumption.** Multiple CPA instances sharing one `config.yaml`
-   would each learn independently; the sha256 check prevents lost updates but
-   not redundant identical writes.
+6. **Use one writer per config file.** The final SHA-256 comparison detects
+   changes made before that check. There is no cross-process lock. Two CPA
+   instances can both pass the check, then one can overwrite the other’s
+   changes even if both readbacks succeed.
 7. **Platform.** `/proc/self/cmdline` discovery of `-config` is Linux-only;
    elsewhere set `config-path` or rely on `<cwd>/config.yaml`.
 8. **v8 scope.** In the v8 layout CPA applies the header defaults to OAuth

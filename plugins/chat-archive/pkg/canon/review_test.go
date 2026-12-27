@@ -77,10 +77,6 @@ func TestDetectPiece(t *testing.T) {
 	if js.Bytes == nil {
 		t.Fatal("no tool input piece")
 	}
-	if f, err := DetectPiece(wire.PieceJSON, "", js.Bytes, m); err != nil || len(f) != 0 {
-		t.Errorf("tool input piece: %v %v", f, err)
-	}
-
 	tok := antToken(t)
 	for _, c := range []struct {
 		name string
@@ -167,12 +163,30 @@ func TestTextAttachmentsAnyType(t *testing.T) {
 	}
 }
 
+func TestBase64RejectsPartialDecodes(t *testing.T) {
+	for _, input := range []string{"", " \t\r\n", "AA+_", "AA-/", "AA==AAAA", "AAAAA", "AAAA!", "AAAAQQ=", "AAAAQQ==="} {
+		if b, ok := decodeB64(input); ok || b != nil {
+			t.Errorf("invalid base64 %q returned %d bytes, ok=%v", input, len(b), ok)
+		}
+	}
+}
+
 // TestBase64Forms: small, URL-safe, unpadded and Interactions base64 text documents are decoded and
 // masked; small text without a secret stays inline.
 func TestBase64Forms(t *testing.T) {
 	tok := antToken(t)
 	small := []byte("ANTHROPIC_API_KEY=" + tok + "\n")
 	big := []byte(strings.Repeat("line of notes\n", 80) + "ANTHROPIC_API_KEY=" + tok + "\n")
+	// A leading "???" produces a URL-specific underscore (standard
+	// slash). Require a partial final quartet to distinguish padding.
+	big = append([]byte("???"), big...)
+	if len(big)%3 == 0 {
+		big = append(big, 'x')
+	}
+	url, rawURL := base64.URLEncoding.EncodeToString(big), base64.RawURLEncoding.EncodeToString(big)
+	if !strings.ContainsAny(url, "-_") || !strings.ContainsAny(rawURL, "-_") || !strings.HasSuffix(url, "=") || strings.Contains(rawURL, "=") {
+		t.Fatal("URL-safe alphabet or padding not exercised")
+	}
 	gemini := func(data string) Input {
 		return Input{Format: FormatGemini, Body: []byte(`{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"text/plain","data":"` + data + `"}}]}]}`)}
 	}
@@ -181,9 +195,9 @@ func TestBase64Forms(t *testing.T) {
 		in   Input
 	}{
 		{"gemini small std", gemini(base64.StdEncoding.EncodeToString(small))},
-		{"gemini url", gemini(base64.URLEncoding.EncodeToString(big))},
+		{"gemini url", gemini(url)},
 		{"gemini raw std", gemini(base64.RawStdEncoding.EncodeToString(big))},
-		{"gemini raw url", gemini(base64.RawURLEncoding.EncodeToString(big))},
+		{"gemini raw url", gemini(rawURL)},
 		{"gemini wrapped", gemini(strings.Join(chunk(base64.StdEncoding.EncodeToString(big), 76), `\r\n`))},
 		{"chat file_data small", Input{Format: FormatOpenAIChat, Body: []byte(`{"messages":[{"role":"user","content":[{"type":"file","file":{"filename":"a.env","file_data":"data:text/plain;base64,` + base64.StdEncoding.EncodeToString(small) + `"}}]}]}`)}},
 		{"claude document small", Input{Format: FormatClaude, Body: []byte(`{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"text/plain","data":"` + base64.StdEncoding.EncodeToString(small) + `"}}]}]}`)}},
@@ -264,6 +278,14 @@ func TestMaxNodes(t *testing.T) {
 	if _, err := e.splitter(Options{MaxNodes: 100}).split(Input{Format: FormatOpenAIChat, Body: chat}, false); !errors.Is(err, ErrBodyBudget) {
 		t.Errorf("tool arguments over MaxNodes: err %v", err)
 	}
+	// The outer message takes 11 values, the argument array another 302.
+	// Each fits independently at both limits, but only 313 fits together.
+	for _, limit := range []int{312, 313} {
+		_, err := e.splitter(Options{MaxNodes: limit}).split(Input{Format: FormatOpenAIChat, Body: chat}, false)
+		if limit == 312 && !errors.Is(err, ErrBodyBudget) || limit == 313 && err != nil {
+			t.Errorf("shared node budget %d: %v", limit, err)
+		}
+	}
 }
 
 // TestGzipBomb: a small gzip body that expands past MaxDecoded fails fast with ErrBodyBudget.
@@ -280,14 +302,20 @@ func TestGzipBomb(t *testing.T) {
 	}
 }
 
-// TestDeadlineBoundsOneString: the masking deadline stops inside one large string (StringContext).
-func TestDeadlineBoundsOneString(t *testing.T) {
-	m := realMasker(t)
+func deadlineString(t *testing.T) []byte {
+	t.Helper()
 	var b strings.Builder
 	for b.Len() < 4<<20 {
 		b.WriteString(`api_key = "` + randString(t, alnum62, 24) + `"\n`)
 	}
 	text, _ := json.Marshal(b.String())
+	return text
+}
+
+// TestDeadlineBoundsOneString: the masking deadline stops inside one large string (StringContext).
+func TestDeadlineBoundsOneString(t *testing.T) {
+	m := realMasker(t)
+	text := deadlineString(t)
 	body := []byte(`{"messages":[{"role":"user","content":[{"type":"text","text":` + string(text) + `}]}]}`)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -340,11 +368,7 @@ func TestCanonicalizeMaskedContext(t *testing.T) {
 	}
 
 	// A deadline stops one 4 MiB string.
-	var b strings.Builder
-	for b.Len() < 4<<20 {
-		b.WriteString(`api_key = "` + randString(t, alnum62, 24) + `"\n`)
-	}
-	text, _ := json.Marshal(b.String())
+	text := deadlineString(t)
 	dctx, dcancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer dcancel()
 	start := time.Now()

@@ -43,10 +43,10 @@ public struct RecoverySchedule: Equatable {
     private var pageFailures = 0
     private var pollFailures = 0
     private var stalls = 0
-    /// Ticks since the page loaded without a reading. Nil once it has one, or
-    /// while no page is loaded.
+    /// Count only after the load finishes. A reading or an unanswered console
+    /// request ends stall detection for that document, even during the load.
     private var unreadTicks: Int?
-    private var held = false
+    private var loading = false
 
     public init() {}
 
@@ -54,6 +54,7 @@ public struct RecoverySchedule: Equatable {
     public mutating func pageFailed(_ failure: Failure) -> TimeInterval {
         defer { pageFailures += 1 }
         pending = .page
+        loading = false
         unreadTicks = nil
         return Self.step(failure == .network ? Self.networkDelays + Self.slowDelays : Self.slowDelays, pageFailures)
     }
@@ -61,7 +62,8 @@ public struct RecoverySchedule: Equatable {
     /// A page load began, by the user or by a due retry.
     public mutating func pageStarted() {
         if pending == .page { pending = nil }
-        unreadTicks = nil
+        loading = true
+        unreadTicks = 0
     }
 
     /// A page finished loading. Its failures are forgotten but its stalls are
@@ -69,8 +71,10 @@ public struct RecoverySchedule: Equatable {
     /// faster, and is loaded again at most `stalledReloads` times.
     public mutating func pageLoaded() {
         pageFailures = 0
-        held = false
-        unreadTicks = 0
+        // The script runs at document start. Preserve an early report when
+        // didFinish arrives, but still handle a load with no start callback.
+        if !loading { unreadTicks = 0 }
+        loading = false
         if pending == .page { pending = nil }
     }
 
@@ -89,13 +93,20 @@ public struct RecoverySchedule: Equatable {
         if pending == .poll { pending = nil }
     }
 
-    /// A reading arrived: the page and its polls work.
-    public mutating func received() {
+    /// Icon only stops readout work, including reloads for missing readings.
+    /// A failed navigation still needs recovery, and a console hold survives.
+    public mutating func cancelReadoutRetries() {
+        cancelStalledReload()
+        if pending == .poll { pending = nil }
+        if unreadTicks != nil { unreadTicks = 0 }
         pollFailures = 0
         stalls = 0
-        held = false
+    }
+
+    /// A reading arrived: the page and its polls work.
+    public mutating func received() {
+        cancelReadoutRetries()
         unreadTicks = nil
-        if pending == .poll { pending = nil }
     }
 
     /// A console request in this page got no answer. CPA may have counted it,
@@ -104,7 +115,14 @@ public struct RecoverySchedule: Equatable {
     /// that fails (a crash, say) is still retried on its steps, and the fresh
     /// page may present the key once more each time.
     public mutating func consoleUnanswered() {
-        held = true
+        cancelStalledReload()
+        unreadTicks = nil
+    }
+
+    private mutating func cancelStalledReload() {
+        // Only a loaded page counts unread ticks. A failed navigation also
+        // queues .page, but pageFailed stops counting and must keep its retry.
+        if pending == .page && unreadTicks != nil { pending = nil }
     }
 
     /// A readout tick polled the loaded page. Returns the delay before loading
@@ -112,7 +130,7 @@ public struct RecoverySchedule: Equatable {
     /// nil after `stalledReloads` such loads until a reading arrives or the
     /// steps start over.
     public mutating func ticked() -> TimeInterval? {
-        guard let ticks = unreadTicks.map({ $0 + 1 }), !held, stalls < Self.stalledReloads,
+        guard !loading, let ticks = unreadTicks.map({ $0 + 1 }), stalls < Self.stalledReloads,
               pending != .page else { return nil }
         guard ticks >= Self.stalledTicks else {
             unreadTicks = ticks

@@ -3,8 +3,10 @@ package plugin
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"runtime"
+	"runtime/debug"
 	"runtime/metrics"
 	"time"
 
@@ -81,10 +83,22 @@ func (p *Plugin) refreshSnapshot(ctx context.Context, rs *runtimeState) {
 	if err != nil {
 		if prev := p.snap.Load(); prev != nil && prev.ob == rs.ob {
 			p.snap.Store(&snapshot{at: prev.at, outbox: prev.outbox, ok: false, ob: rs.ob})
-			return
+		} else {
+			p.snap.Store(nil)
 		}
+		return
 	}
-	p.snap.Store(&snapshot{at: p.now().UTC(), outbox: s, ok: err == nil, ob: rs.ob})
+	p.snap.Store(&snapshot{at: p.now().UTC(), outbox: s, ok: true, ob: rs.ob})
+}
+
+// A stopped instance can still show its last snapshot. Active readers
+// must never combine one outbox's counts with another runtime's identity.
+func (p *Plugin) snapshotFor(rs *runtimeState) *snapshot {
+	sn := p.snap.Load()
+	if sn != nil && rs != nil && sn.ob != rs.ob {
+		return nil
+	}
+	return sn
 }
 
 // maintenance: status snapshot every 5 s; GC, pressure ladder and idle sweep every 60 s;
@@ -169,9 +183,6 @@ func (p *Plugin) runJob(ctx context.Context, rs *runtimeState) {
 	if j == nil {
 		return
 	}
-	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	dead, err := rs.ob.DeadLetters(rctx, j.Reason, j.cursor, RequeueChunk)
 	finish := func(state string) {
 		q.mu.Lock()
 		j.State, j.FinishedAt = state, p.now().UTC()
@@ -182,6 +193,16 @@ func (p *Plugin) runJob(ctx context.Context, rs *runtimeState) {
 		q.cur = nil
 		q.mu.Unlock()
 		rs.up.Notify()
+	}
+	if rs.ob.Meta().OutboxID != j.outboxID {
+		finish("failed")
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	dead, err := rs.ob.DeadLetters(rctx, j.Reason, j.cursor, j.before, RequeueChunk)
+	if ctx.Err() != nil {
+		return // resume on the same outbox after reconfiguration
 	}
 	if err != nil {
 		finish("failed")
@@ -218,7 +239,7 @@ func (p *Plugin) runJob(ctx context.Context, rs *runtimeState) {
 		j.cursor = d.Seq
 		q.mu.Unlock()
 	}
-	if len(dead) < RequeueChunk {
+	if len(dead) < RequeueChunk || j.cursor+1 >= j.before {
 		finish("done")
 	}
 }
@@ -239,7 +260,7 @@ func (p *Plugin) pushLoop(ctx context.Context, rs *runtimeState) {
 		case <-t.C:
 		}
 		var s pushalert.Snapshot
-		if sn := p.snap.Load(); sn != nil {
+		if sn := p.snapshotFor(rs); sn != nil {
 			s.OldestPendingAgeS, s.Pressure = sn.outbox.OldestPendingAgeS, sn.outbox.Pressure
 		}
 		s.Dropped, s.Faults = p.engine.Stats.Dropped(), p.engine.Stats.Faults()
@@ -253,10 +274,11 @@ func (p *Plugin) pushLoop(ctx context.Context, rs *runtimeState) {
 
 // ---- status and heartbeat ----
 
-func readRuntime(rs *runtimeState, rt *capture.Runtime, pool *hooks.Pool) wire.RuntimeStats {
+func readRuntime(rt *capture.Runtime, pool *hooks.Pool) wire.RuntimeStats {
 	samples := []metrics.Sample{
 		{Name: "/memory/classes/total:bytes"},
 		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/unused:bytes"},
 		{Name: "/gc/cycles/total:gc-cycles"},
 	}
 	metrics.Read(samples)
@@ -266,16 +288,21 @@ func readRuntime(rs *runtimeState, rt *capture.Runtime, pool *hooks.Pool) wire.R
 		}
 		return 0
 	}
-	s := wire.RuntimeStats{Sys: val(0), HeapInuse: val(1), GCCycles: val(2), Goroutines: uint64(runtime.NumGoroutine())}
-	if lim := debugMemLimit(); lim > 0 {
+	s := wire.RuntimeStats{Sys: val(0), HeapInuse: val(1) + val(2), GCCycles: val(3), Goroutines: uint64(runtime.NumGoroutine())}
+	if lim := debug.SetMemoryLimit(-1); lim > 0 { // a negative argument reads the applied limit
 		s.MemLimit = uint64(lim)
 	}
 	s.InflightBodyBytes = uint64(max(pool.Used()-pool.StreamUsed(), 0))
-	if rt != nil {
-		s.StreamAccumBytes = uint64(max(rt.StreamAccumBytes(), 0))
-		s.ActiveStreams = uint64(max(rt.ActiveStreams(), 0))
-	}
+	s.StreamAccumBytes = uint64(max(rt.StreamAccumBytes(), 0))
+	s.ActiveStreams = uint64(max(rt.ActiveStreams(), 0))
 	return s
+}
+
+func reportedState(state string, faults []string) string {
+	if state == StateRunning && len(faults) > 0 {
+		return StateDegraded
+	}
+	return state
 }
 
 // heartbeat builds one heartbeat (counts, names and times only).
@@ -284,23 +311,21 @@ func (p *Plugin) heartbeat(rs *runtimeState, state string) wire.Heartbeat {
 	hs := st.Hooks()
 	if state == "" {
 		state = StateRunning
-		if len(st.Faults()) > 0 {
-			state = StateDegraded
-		}
 	}
+	faults := st.Faults()
 	hb := wire.Heartbeat{
 		V: wire.ProtocolV1, OutboxID: rs.ob.Meta().OutboxID, BootID: p.bootID, N: p.hbN.Add(1), SentAt: p.now().UTC(),
-		StartedAt: p.startedAt, Component: "cpa-plugin", Version: Version, State: state, MaskVersion: mask.Version,
+		StartedAt: p.startedAt, Component: "cpa-plugin", Version: Version, State: reportedState(state, faults), MaskVersion: mask.Version,
 		RulesetSHA: mask.RulesetSHA256(), ExactRev: rs.masker.Get().Rev, LastHookAt: hs.LastHookAt, LastUsageAt: hs.LastUsageAt,
 		Calls: hs.Calls, HookErrors: hs.Errors, Panics: st.Panics(), Dropped: st.Dropped(), HookP50us: hs.P50us, HookP99us: hs.P99us,
-		Uploader: rs.up.Stats(), Runtime: readRuntime(rs, rs.capture, p.engine.Pool), Masker: rs.capture.MaskerStats(),
-		Faults: st.Faults(),
+		Uploader: rs.up.Stats(), Runtime: readRuntime(rs.capture, p.engine.Pool), Masker: rs.capture.MaskerStats(),
+		Faults: faults,
 	}
 	hb.Runtime.WritePath = p.heartbeatWritePath(rs)
 	if s := p.hostSchema.Load(); s > 0 {
-		hb.HostVersion = sprint("schema:%d", s)
+		hb.HostVersion = fmt.Sprintf("schema:%d", s)
 	}
-	if sn := p.snap.Load(); sn != nil {
+	if sn := p.snapshotFor(rs); sn != nil {
 		hb.Outbox = sn.outbox.OutboxStats
 	}
 	return hb
@@ -343,7 +368,8 @@ func (p *Plugin) status() map[string]any {
 	rs, cfg, state, reason := p.rt, p.cfg, p.state, p.reason
 	p.mu.RUnlock()
 	st := p.engine.Stats
-	hs := st.Hooks()
+	hs, dropped := st.Hooks(), st.Dropped()
+	faults := st.Faults()
 	tokenRef := func(env, file string) string {
 		switch {
 		case env != "":
@@ -354,7 +380,7 @@ func (p *Plugin) status() map[string]any {
 		return "missing"
 	}
 	out := map[string]any{
-		"api_schema": 1, "plugin": ID, "version": Version, "schema": protocol.SchemaVersion, "state": state, "boot_id": p.bootID,
+		"api_schema": 1, "plugin": ID, "version": Version, "schema": protocol.SchemaVersion, "state": reportedState(state, faults), "boot_id": p.bootID,
 		"started_at": p.startedAt,
 		"config": map[string]any{
 			"archive_url_configured": cfg.ArchiveURL != "", "source_token": tokenRef(cfg.SourceTokenEnv, cfg.SourceTokenFile),
@@ -362,11 +388,12 @@ func (p *Plugin) status() map[string]any {
 			"workers": cfg.Workers, "outbox_cap_bytes": cfg.OutboxCapBytes, "replay_retention_hours": cfg.ReplayRetentionHours,
 			"memory_limit_mib": cfg.MemoryLimitMiB, "max_rpc_mib": cfg.MaxRPCMiB, "data_dir_default": cfg.DataDir == "",
 			"account_labels": len(cfg.Labels()), "exact_fingerprints": len(cfg.ExactFPs()),
-			"pushover": tokenRef(cfg.PushoverAppTokenEnv, cfg.PushoverAppTokenFile) != "missing",
+			"pushover": tokenRef(cfg.PushoverAppTokenEnv, cfg.PushoverAppTokenFile) != "missing" &&
+				tokenRef(cfg.PushoverUserKeyEnv, cfg.PushoverUserKeyFile) != "missing",
 		},
 		"last_hook_at": hs.LastHookAt, "last_usage_at": hs.LastUsageAt, "calls": hs.Calls, "hook_errors": hs.Errors,
-		"hook_p50_us": hs.P50us, "hook_p99_us": hs.P99us, "dropped": st.Dropped(), "counters": st.Other(),
-		"recovered_panics": st.Panics(), "recovered_panic_types": st.PanicTypes(), "faults": st.Faults(), "requeue_jobs": p.jobs.snapshot(),
+		"hook_p50_us": hs.P50us, "hook_p99_us": hs.P99us, "dropped": dropped, "counters": st.Other(),
+		"recovered_panics": st.Panics(), "recovered_panic_types": st.PanicTypes(), "faults": faults, "requeue_jobs": p.jobs.snapshot(),
 		"pool": map[string]int64{"used": p.engine.Pool.Used(), "stream": p.engine.Pool.StreamUsed(), "peak": p.engine.Pool.Peak(),
 			"cap": p.engine.Pool.Cap()},
 	}
@@ -376,7 +403,7 @@ func (p *Plugin) status() map[string]any {
 	if s := p.hostSchema.Load(); s > 0 {
 		out["host_schema"] = s
 	}
-	if sn := p.snap.Load(); sn != nil {
+	if sn := p.snapshotFor(rs); sn != nil {
 		out["outbox"] = sn.outbox.OutboxStats
 		out["dead_letters"] = sn.outbox.DeadByReason
 		out["unclean_runs"] = sn.outbox.UncleanRuns
@@ -385,7 +412,7 @@ func (p *Plugin) status() map[string]any {
 	if rs != nil {
 		out["uploader"] = rs.up.Stats()
 		out["masker"] = rs.capture.MaskerStats()
-		out["runtime"] = readRuntime(rs, rs.capture, p.engine.Pool)
+		out["runtime"] = readRuntime(rs.capture, p.engine.Pool)
 		out["media_fetch_queue"] = rs.up.Media().Len()
 		// 0.1.7's write queue has no slot limit and no hold budget: queue_entries and the hold_* keys are
 		// kept for readers of 0.1.6's status and report 0. Peaks are since the start; the writer's rate
@@ -400,7 +427,7 @@ func (p *Plugin) status() map[string]any {
 			"hold_bytes": 0, "hold_peak_bytes": 0, "hold_budget_bytes": 0,
 			"metadata_bytes": meta, "metadata_peak_bytes": metaPeak, "metadata_budget_bytes": p.engine.Metadata.Cap(),
 			"head_age_ms": wp.HeadAge.Milliseconds(), "head_age_peak_ms": wp.HeadAgePeak.Milliseconds(),
-			"shedding": shedding, "shed_bodies": st.Dropped()["write_shed"],
+			"shedding": shedding, "shed_bodies": dropped["write_shed"],
 			"commits": wp.Writer.Commits, "envelopes_per_s": round2(wp.Writer.EnvelopesPerS),
 			"commit_p50_ms": durMS(wp.Writer.CommitP50), "commit_p99_ms": durMS(wp.Writer.CommitP99),
 			"maintain_deferred_s": int64(maintDeferred(rs).Seconds())}

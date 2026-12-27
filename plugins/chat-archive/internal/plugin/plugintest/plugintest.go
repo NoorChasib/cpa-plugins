@@ -52,8 +52,7 @@ func New(t testing.TB, host labels.Host, extra string) *Harness {
 
 // Lifecycle returns a plugin.register / reconfigure body.
 func Lifecycle(yaml string) []byte {
-	b, _ := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte(yaml), SchemaVersion: 10})
-	return b
+	return enc(protocol.LifecycleRequest{ConfigYAML: []byte(yaml), SchemaVersion: 10})
 }
 
 func enc(v any) []byte {

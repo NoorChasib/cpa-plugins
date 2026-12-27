@@ -8,6 +8,8 @@ package capture
 
 import (
 	"encoding/json"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -96,22 +98,15 @@ func (o *orderRig) kinds() []string {
 
 // keyKindOf names an exchange key's part (begin, attempt, response, completion).
 func keyKindOf(k string) string {
-	var parts [4]string
-	n := 0
-	for i, j := 0, 0; i <= len(k) && n < 4; i++ {
-		if i == len(k) || k[i] == '/' {
-			parts[n] = k[j:i]
-			n++
-			j = i + 1
-		}
+	parts := strings.SplitN(k, "/", 4)
+	if len(parts) < 3 {
+		return ""
 	}
 	return parts[2]
 }
 
 func sameKinds(got []string, want ...string) bool {
-	b1, _ := json.Marshal(got)
-	b2, _ := json.Marshal(want)
-	return string(b1) == string(b2)
+	return slices.Equal(got, want)
 }
 
 // TestOrderGateBeginFirst: the response's worker and the attempt's sequencer step finish before the
@@ -157,9 +152,7 @@ func TestOrderGateBeginFirst(t *testing.T) {
 func TestOrderGateMetadataBegin(t *testing.T) {
 	o := newOrderRig(t)
 	const rid = "og-2"
-	if !o.e.Pool.TryReserve(o.e.Pool.Cap() * hooks.RequestPoolPermille / 1000) {
-		t.Fatal("pool")
-	}
+	o.fillRequestShare()
 	o.beforeAuth(rid)
 	o.response(rid)
 	beginC, resp := o.control(), o.handoff()
@@ -181,9 +174,7 @@ func TestOrderGateMetadataBegin(t *testing.T) {
 func TestOrderGateRefusedBegin(t *testing.T) {
 	o := newOrderRig(t)
 	const rid = "og-3"
-	if !o.e.Pool.TryReserve(o.e.Pool.Cap() * hooks.RequestPoolPermille / 1000) {
-		t.Fatal("pool")
-	}
+	o.fillRequestShare()
 	fill := o.e.Metadata.Cap()*7/8 + 1
 	o.e.Metadata.Adjust(fill)
 	o.beforeAuth(rid)
@@ -219,8 +210,7 @@ func TestOrderGateBeginDropped(t *testing.T) {
 
 	// Opened, then closed without endBegin: the sweep queues what it held.
 	const rid2 = "og-5"
-	o.afterAuth(rid2) // creates the entry
-	o.e.With(rid2, false, func(en *hooks.Entry) { en.BeginsOpen++ })
+	o.openBegin(rid2)
 	o.rt.onControl(o.sq, o.control())
 	if o.rt.heldRecords() != 1 {
 		t.Fatalf("held %d", o.rt.heldRecords())

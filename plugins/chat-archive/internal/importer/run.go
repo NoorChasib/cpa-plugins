@@ -11,9 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -66,9 +68,6 @@ type runOpts struct {
 // fileState is one file being read in this run.
 type fileState struct {
 	ref      fileRef
-	cur      Cursor
-	has      bool
-	fh       *os.File
 	scanGen  uint32
 	ackEnd   int64 // persisted end_offset
 	ackOrd   int64
@@ -92,10 +91,8 @@ type unitRec struct {
 	raw     []byte
 
 	done       bool
-	status     wire.Status
 	reason     wire.Reason
 	deadReason string // dead.reason
-	tombReason string // set for local dead letters
 	rules      []string
 	missing    int
 	requeue    *Dead // requeue: the dead row this unit re-sends
@@ -103,15 +100,16 @@ type unitRec struct {
 
 type tombState struct {
 	TombRow
-	acked bool
-	isNew bool
+	acked    bool
+	isNew    bool
+	ackSaved bool
 }
 
 type batch struct {
 	units  []*unitRec
 	nEnv   int
 	bytes  int64 // estimated commit bytes: envelopes and inline pieces (wire.TargetCommitBytes)
-	held   int64 // bytes of every distinct piece the batch holds, any size (maxHeldBytes)
+	held   int64 // retained piece bytes, including duplicate buffers (maxHeldBytes)
 	pieces map[wire.Hash]bool
 }
 
@@ -119,7 +117,6 @@ type batch struct {
 type runner struct {
 	env    *Env
 	ctx    context.Context
-	paths  Paths
 	cfg    Config
 	token  string
 	st     *State
@@ -155,7 +152,7 @@ type runner struct {
 func (e *Env) newRunner(o runOpts) (*runner, error) {
 	p := pathsFor(e.Home)
 	r := &runner{
-		env: e, ctx: context.Background(), paths: p, opts: o, stats: newRunStats(),
+		env: e, ctx: context.Background(), opts: o, stats: newRunStats(),
 		have: map[wire.Hash]bool{}, scripts: map[string]map[[32]byte]bool{}, coverage: map[string]map[string]bool{},
 		bootID: randomHex(16), started: e.now(), faults: map[string]bool{}, limits: wire.DefaultLimits,
 	}
@@ -219,6 +216,12 @@ func (r *runner) start() error {
 			}
 		}
 	}
+	// A retry after a restore reuses this runner. A previous view cannot tell
+	// us which responses or pieces the current archive still holds.
+	clear(r.coverage)
+	clear(r.have)
+	clear(r.scripts) // workflow deduplication depends on this view's size limits
+	r.hw = self.Outboxes[r.meta.OutboxID]
 	r.mismatch = false
 	cfg := mask.Config{ExactRev: self.Exact.Rev}
 	for _, h := range self.Exact.FPs {
@@ -314,10 +317,10 @@ func (r *runner) sweep() error {
 			sel = append(sel, f)
 		}
 	}
-	if r.opts.backfill {
-		orderByFirstRecord(sel)
-	}
 	r.files = sel
+	if r.opts.backfill {
+		sel = r.backfillFiles(sel)
+	}
 	bt := &batch{pieces: map[wire.Hash]bool{}}
 	for _, f := range sel {
 		if r.limitHit {
@@ -331,6 +334,38 @@ func (r *runner) sweep() error {
 		return err
 	}
 	return r.flushTombstones()
+}
+
+func (r *runner) unchanged(f fileRef) bool {
+	cur, ok := r.cursors[f.Key]
+	return ok && cur.matchesFile(f)
+}
+
+// Older incomplete cursors also store mtime zero. Only trust an epoch
+// timestamp when the acknowledged range proves that we reached the end.
+// Compressed sizes cannot be compared with decompressed offsets, so those
+// rare files resume at the saved offset and check for EOF.
+func (c Cursor) matchesFile(f fileRef) bool {
+	if c.Size < 0 || c.Inode != f.Inode || c.Size != f.Size || c.MtimeNS != f.MtimeNS {
+		return false
+	}
+	if c.MtimeNS != 0 {
+		return true
+	}
+	return !f.Zstd && c.EndOffset == f.Size && (!f.Whole || f.Size != 0 || c.LastSeq != 0)
+}
+
+// Order only files we would process. Opening an unchanged compressed rollout
+// just to sort it also starts a decompressor. Keep r.files intact for backlog.
+func (r *runner) backfillFiles(files []fileRef) []fileRef {
+	var pending []fileRef
+	for _, f := range files {
+		if !r.unchanged(f) {
+			pending = append(pending, f)
+		}
+	}
+	orderByFirstRecord(pending)
+	return pending
 }
 
 // orderByFirstRecord sorts files by their first record's timestamp (whole files and files without one
@@ -366,10 +401,10 @@ func orderByFirstRecord(files []fileRef) {
 // processFile reads one file from its cursor: unchanged files are skipped; a changed inode,
 // a size below end_offset or a changed head starts a rescan from 0 with scan_gen + 1.
 func (r *runner) processFile(f fileRef, bt *batch) error {
-	cur, has := r.cursors[f.Key]
-	if has && cur.Size >= 0 && cur.Inode == f.Inode && cur.Size == f.Size && cur.MtimeNS == f.MtimeNS {
+	if r.unchanged(f) {
 		return nil
 	}
+	cur, has := r.cursors[f.Key]
 	if r.opts.maxBytes > 0 && r.stats.bytesRead >= r.opts.maxBytes {
 		// --max-bytes reached (a whole file read last can pass it): this file waits for the next run.
 		r.limitHit = true
@@ -384,13 +419,16 @@ func (r *runner) processFile(f fileRef, bt *batch) error {
 	}
 	defer fh.Close()
 	r.stats.files++
-	fs := &fileState{ref: f, cur: cur, has: has, fh: fh}
+	fs := &fileState{ref: f}
 	if has {
 		fs.ackSeq, fs.ackObx = cur.LastSeq, cur.OutboxID
 	}
 	fs.prefix = readPrefix(fh, min(f.Size, headBytes))
 	if f.Whole {
-		return r.processWhole(fs, bt)
+		if has {
+			fs.scanGen = cur.ScanGen + 1
+		}
+		return r.processWhole(fs, fh, bt)
 	}
 	start, ord := int64(0), int64(0)
 	if has {
@@ -405,19 +443,14 @@ func (r *runner) processFile(f fileRef, bt *batch) error {
 		}
 	}
 	fs.ackEnd, fs.ackOrd = start, ord
-	var cf *codexFile
-	if f.Role == RoleCodexRollout {
-		if cf, err = r.codexInfo(f); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil // compressed or restored by Codex since it was opened: read again next run
-			}
-			return err
-		}
-	}
 	if _, err := fh.Seek(start, io.SeekStart); err != nil {
 		return err
 	}
-	return r.readLines(fs, cf, bufio.NewReaderSize(fh, 1<<20), start, ord, bt)
+	br := bufio.NewReaderSize(fh, 1<<20)
+	if f.Role == RoleCodexRollout {
+		return r.readRollout(fs, br, start, ord, bt)
+	}
+	return r.readLines(fs, nil, br, start, ord, bt)
 }
 
 // processCompressed reads a rollout Codex compressed in place as its decompressed content. The cursor's
@@ -440,7 +473,7 @@ func (r *runner) processCompressed(f fileRef, cur Cursor, has bool, bt *batch) e
 		}
 	}()
 	r.stats.files++
-	fs := &fileState{ref: f, cur: cur, has: has}
+	fs := &fileState{ref: f}
 	if has {
 		fs.ackSeq, fs.ackObx = cur.LastSeq, cur.OutboxID
 	}
@@ -481,22 +514,28 @@ func (r *runner) processCompressed(f fileRef, cur Cursor, has bool, bt *batch) e
 		}
 	}
 	fs.ackEnd, fs.ackOrd = start, ord
-	br := bufio.NewReaderSize(rd, 1<<20)
-	if _, err := br.Peek(1); err != nil {
-		if !errors.Is(err, io.EOF) {
-			r.stats.drop("zst_error")
-			return nil
-		}
-		// Nothing past the cursor (Codex compressed a rollout already read): record the new stat only,
-		// without the header and coverage passes.
+	return r.readRollout(fs, bufio.NewReaderSize(rd, 1<<20), start, ord, bt)
+}
+
+// readRollout is shared by plain and compressed rollouts once their cursors
+// have been validated. A stat-only change needs no header or coverage pass.
+func (r *runner) readRollout(fs *fileState, br *bufio.Reader, start, ord int64, bt *batch) error {
+	if _, err := br.Peek(1); errors.Is(err, io.EOF) {
 		fs.complete = true
-		return r.fileDone(fs, 0)
+		return r.fileDone(fs)
+	} else if err != nil && fs.ref.Zstd {
+		r.stats.drop("zst_error")
+		return nil
 	}
-	cf, err := r.codexInfo(f)
+	cf, err := r.codexInfo(fs.ref, !r.opts.dryRun)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} // compressed or restored since discovery
+	if fs.ref.Zstd && errors.Is(err, errRolloutRead) {
+		r.stats.drop("read_error")
+		return nil
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil // restored by Codex since it was opened: the plain file is read next run
-		}
 		return err
 	}
 	return r.readLines(fs, cf, br, start, ord, bt)
@@ -505,7 +544,6 @@ func (r *runner) processCompressed(f fileRef, cur Cursor, has bool, bt *batch) e
 // readLines reads the complete lines of fs from rd, which is positioned at off (line ordinal ord).
 func (r *runner) readLines(fs *fileState, cf *codexFile, rd *bufio.Reader, off, ord int64, bt *batch) error {
 	f := fs.ref
-	units := 0
 	for {
 		if r.opts.maxBytes > 0 && r.stats.bytesRead >= r.opts.maxBytes {
 			r.limitHit = true
@@ -548,24 +586,20 @@ func (r *runner) readLines(fs *fileState, cf *codexFile, rd *bufio.Reader, off, 
 				r.countRecord(bl)
 			}
 		}
-		units++
 		if err := r.add(bt, u); err != nil {
 			return err
 		}
 	}
-	return r.fileDone(fs, units)
+	return r.fileDone(fs)
 }
 
 // processWhole re-reads a whole file (import.file) when its stat changed.
-func (r *runner) processWhole(fs *fileState, bt *batch) error {
+func (r *runner) processWhole(fs *fileState, fh io.Reader, bt *batch) error {
 	t0 := time.Now()
-	bl, n, err := r.b.readWhole(fs.ref, fs.fh, r.embeddedScripts)
+	bl, n, err := r.b.readWhole(fs.ref, fh, r.embeddedScripts)
 	r.stats.took(time.Since(t0))
 	if errors.Is(err, errRead) {
 		return nil
-	}
-	if fs.has {
-		fs.scanGen = fs.cur.ScanGen + 1
 	}
 	r.stats.bytesRead += n
 	u := &unitRec{fs: fs, length: n, end: n}
@@ -577,37 +611,43 @@ func (r *runner) processWhole(fs *fileState, bt *batch) error {
 		u.b = bl
 		r.stats.records++
 	}
+	// The batch knows the entire file is complete even if add flushes it now.
 	fs.complete = true
-	if err := r.add(bt, u); err != nil {
-		return err
-	}
-	return r.fileDone(fs, 1)
+	return r.add(bt, u)
 }
 
-// fileDone records a file that produced no unit (only its stat changed) at once; files with units are
-// recorded when their batch is acknowledged.
-func (r *runner) fileDone(fs *fileState, units int) error {
-	if units > 0 && fs.pending > 0 {
+// fileDone records the final stat for a line file if no batch still owns
+// its cursor. The last line can flush before the reader observes EOF.
+func (r *runner) fileDone(fs *fileState) error {
+	if fs.pending > 0 {
 		return nil
 	}
 	if r.opts.dryRun {
 		return nil
 	}
 	c := r.cursorFor(fs, fs.complete)
-	return r.st.tx(func(t *sql.Tx) error {
-		r.cursors[c.FileKey] = c
-		return putCursor(t, c)
-	})
+	if saved, ok := r.cursors[c.FileKey]; ok && saved == c {
+		return nil
+	}
+	if err := r.st.tx(func(t *sql.Tx) error { return putCursor(t, c) }); err != nil {
+		return err
+	}
+	r.cursors[c.FileKey] = c
+	return nil
 }
 
 // cursorFor is the cursor of fs at its acknowledged position. The stat (statOK) is recorded only once
 // the file was read to its end with every unit acknowledged, so a file cut off by --max-bytes or a
-// failed upload is read again next run (mtime 0 never matches).
+// failed upload is read again next run. matchesFile handles real epoch timestamps.
 func (r *runner) cursorFor(fs *fileState, statOK bool) Cursor {
 	f := fs.ref
-	mtime := int64(0)
-	if statOK {
-		mtime = f.MtimeNS
+	size, mtime := f.Size, f.MtimeNS
+	if !statOK {
+		mtime = 0
+		if f.Whole {
+			// Even an empty replacement can be missing its receipt.
+			size = -1
+		}
 	}
 	obx := fs.ackObx
 	if obx == "" {
@@ -618,7 +658,7 @@ func (r *runner) cursorFor(fs *fileState, statOK bool) Cursor {
 		fs.prefix = contentPrefix(f, headBytes)
 	}
 	return Cursor{
-		FileKey: f.Key, Inode: f.Inode, Size: f.Size, MtimeNS: mtime, EndOffset: fs.ackEnd, LineOrdinal: fs.ackOrd,
+		FileKey: f.Key, Inode: f.Inode, Size: size, MtimeNS: mtime, EndOffset: fs.ackEnd, LineOrdinal: fs.ackOrd,
 		HeadSHA: headOf(fs.prefix, fs.ackEnd), ScanGen: fs.scanGen, LastSeq: fs.ackSeq, OutboxID: obx,
 	}
 }
@@ -642,15 +682,26 @@ func headOf(prefix []byte, end int64) string {
 	return hex.EncodeToString(sum[:])
 }
 
+var errRolloutRead = errors.New("cannot read rollout")
+
+// Keep disappearance distinct for a sweep without printing paths or decoder details.
+func rolloutReadError(err error) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return os.ErrNotExist
+	}
+	return errRolloutRead
+}
+
 // codexInfo reads a rollout's header and, for a session that went through CPA (model_provider
 // cliproxyapi) with responses CPA holds in full, the per-call grouping that decides which records go
-// metadata-only. Every other rollout uploads full, and so does every record of a dry run.
-func (r *runner) codexInfo(f fileRef) (*codexFile, error) {
+// metadata-only. A run preview skips coverage. Requeue needs it even for a preview because
+// stripping payloads can change the key it compares with the dead row.
+func (r *runner) codexInfo(f fileRef, checkCoverage bool) (*codexFile, error) {
 	cf, err := readCodexHeader(f)
 	if err != nil {
-		return nil, err
+		return nil, rolloutReadError(err)
 	}
-	if cf.provider != "cliproxyapi" || r.opts.dryRun || cf.sessionID == "" && cf.threadID == "" {
+	if cf.provider != "cliproxyapi" || !checkCoverage || cf.sessionID == "" && cf.threadID == "" {
 		return cf, nil
 	}
 	covered, err := r.coverageFor(cf)
@@ -662,7 +713,7 @@ func (r *runner) codexInfo(f fileRef) (*codexFile, error) {
 	}
 	cf.covered = covered
 	if cf.groups, err = codexGroups(f); err != nil {
-		return nil, err
+		return nil, rolloutReadError(err)
 	}
 	return cf, nil
 }
@@ -726,11 +777,12 @@ func (r *runner) add(bt *batch, u *unitRec) error {
 		bt.nEnv++
 		bt.bytes += int64(len(u.b.body)) + 1024 + wire.CAB1RecordOverhead
 		for _, p := range u.b.pieces {
+			// Units retain their own buffers even when the wire batch sends a hash once.
+			bt.held += int64(len(p.Bytes))
 			if bt.pieces[p.Hash] {
 				continue
 			}
 			bt.pieces[p.Hash] = true
-			bt.held += int64(len(p.Bytes))
 			if int64(len(p.Bytes)) <= r.limits.PieceInline {
 				bt.bytes += int64(len(p.Bytes)) + wire.CAB1RecordOverhead
 			}
@@ -742,29 +794,31 @@ func (r *runner) add(bt *batch, u *unitRec) error {
 			return err
 		}
 	}
-	r.beat()
-	return nil
+	return r.beat()
 }
 
 // beat sends a heartbeat with state partial once runHeartbeatEvery has passed since the run started
-// or since its last heartbeat, so a long run keeps the archive's dead-man quiet. A failed send never
-// stops the run; it only records the error class, as the run's last heartbeat does.
-func (r *runner) beat() {
+// or since its last heartbeat, so a long run keeps the archive's dead-man quiet. Only an authentication
+// refusal interrupts the run. Other failures just record the error class.
+func (r *runner) beat() error {
 	if r.opts.dryRun || r.b == nil || r.meta.OutboxID == "" {
-		return
+		return nil
 	}
 	if now := r.env.now(); now.Sub(r.lastHB) >= runHeartbeatEvery {
-		r.sendHeartbeat("partial", r.faultList())
+		return r.sendHeartbeat("partial", r.faultList())
 	}
+	return nil
 }
 
-// sendHeartbeat sends one heartbeat of this run.
-func (r *runner) sendHeartbeat(state string, faults []string) {
+func (r *runner) sendHeartbeat(state string, faults []string) error {
 	r.hbN++
 	r.lastHB = r.env.now()
 	if _, err := r.cl.Heartbeat(r.ctx, r.heartbeat(state, faults)); err != nil {
-		_ = r.requestError(err)
+		if errors.Is(r.requestError(err), errAuth) {
+			return errAuth
+		}
 	}
+	return nil
 }
 
 // faultList returns the run's fault names, sorted.
@@ -815,9 +869,6 @@ func (r *runner) flush(bt *batch) error {
 		r.stats.envelopes++
 	}
 	if r.opts.dryRun {
-		for _, u := range send {
-			u.done, u.status = true, "dry-run"
-		}
 		r.meta.NextSeq = next
 		return nil
 	}
@@ -888,7 +939,7 @@ func (r *runner) locator(u *unitRec) *wire.Locator {
 // localDead dead-letters u locally: it never reaches the server as an envelope, and a tombstone for its
 // seq goes in the next commit, so the archive's hw can pass it.
 func (r *runner) localDead(u *unitRec, deadReason, tombReason string, rules []string) {
-	u.done, u.deadReason, u.tombReason, u.rules = true, deadReason, tombReason, rules
+	u.done, u.deadReason, u.rules = true, deadReason, rules
 	r.addTomb(TombRow{Seq: u.seq, Key: u.b.key, Reason: tombReason})
 	r.stats.status("local:" + tombReason)
 }
@@ -898,7 +949,7 @@ func (r *runner) localDead(u *unitRec, deadReason, tombReason string, rules []st
 func (r *runner) addTomb(tb TombRow) {
 	for _, t := range r.tombs {
 		if t.Seq == tb.Seq {
-			t.TombRow, t.acked, t.isNew = tb, false, true
+			*t = tombState{TombRow: tb, isNew: true}
 			return
 		}
 	}
@@ -938,7 +989,6 @@ func (r *runner) send(units []*unitRec) ([]*unitRec, error) {
 	for {
 		retry, err := r.commitOnce(units)
 		if err == nil {
-			r.failures, r.lastErr, r.lastAck = 0, "none", r.env.now()
 			return retry, nil
 		}
 		var tooLarge bool
@@ -956,14 +1006,14 @@ func (r *runner) send(units []*unitRec) ([]*unitRec, error) {
 			}
 			fails++
 			r.failures++
-			if fails > maxTransient {
+			if fails >= maxTransient {
 				r.fault("upload_failed")
 				return nil, errTransient
 			}
 			wait := r.backoff(fails)
 			var ra *client.RetryAfterError
 			if errors.As(err, &ra) && ra.After > 0 {
-				wait = min(ra.After, maxBackoff)
+				wait = ra.After
 			}
 			if err := r.sleep(wait); err != nil {
 				return nil, err
@@ -975,10 +1025,12 @@ func (r *runner) send(units []*unitRec) ([]*unitRec, error) {
 		if tooLarge {
 			reason = wire.TombRejectedTooLarge
 		}
-		switch len(units) {
-		case 0:
+		// PUT refusals already gave those records a local dead reason.
+		// A refused tombstone must stay pending without replacing that reason.
+		if !slices.ContainsFunc(units, func(u *unitRec) bool { return !u.done }) {
 			return nil, fmt.Errorf("tombstone-only commit refused: %w", err)
-		case 1:
+		}
+		if len(units) == 1 {
 			r.localDead(units[0], reason, reason, nil)
 			return nil, nil
 		}
@@ -1016,8 +1068,6 @@ func (r *runner) requestError(err error) error {
 	case errors.As(err, &ec):
 		r.lastErr = "409"
 		return errEpoch
-	case errors.Is(err, errEpoch):
-		return err
 	case errors.As(err, &se):
 		r.lastErr = "5xx"
 		if se.StatusCode < 500 {
@@ -1066,14 +1116,7 @@ func (r *runner) commitOnce(units []*unitRec) ([]*unitRec, error) {
 		for _, h := range n {
 			need[h] = true
 		}
-		for _, h := range staged {
-			delete(r.have, h)
-		}
-		for _, h := range chunk {
-			if !need[h] && !containsHash(staged, h) {
-				r.addHave(h)
-			}
-		}
+		r.rememberAvailable(chunk, staged, need)
 	}
 	var envBytes int64
 	for _, u := range units {
@@ -1097,7 +1140,7 @@ func (r *runner) commitOnce(units []*unitRec) ([]*unitRec, error) {
 			var se *client.StatusError
 			if errors.As(err, &se) && se.StatusCode == 422 {
 				for _, u := range units {
-					if !u.done && containsHash(u.b.refs, h) {
+					if !u.done && slices.Contains(u.b.refs, h) {
 						r.localDead(u, string(wire.ReasonMaskViolation), wire.TombRejectedLocal, se.Rules)
 					}
 				}
@@ -1136,11 +1179,22 @@ func (r *runner) commitOnce(units []*unitRec) ([]*unitRec, error) {
 	}
 	if len(envs) == 0 {
 		inline = nil
+	} else if len(sent) < len(units) && len(inline) > 0 {
+		// A PUT refusal can remove an envelope after its inline pieces
+		// were selected. Send only those still referenced by a survivor.
+		clear(need)
+		for _, u := range sent {
+			for _, h := range u.b.refs {
+				need[h] = true
+			}
+		}
+		inline = slices.DeleteFunc(inline, func(p wire.BatchPiece) bool { return !need[p.Hash] })
 	}
 	resp, err := r.cl.Commit(r.ctx, r.meta.EpochSeen, r.meta.ArchiveID, inline, envs, tombs)
 	if err != nil {
 		return nil, err
 	}
+	r.failures, r.lastErr, r.lastAck = 0, "none", r.env.now()
 	res := make(map[uint64]wire.CommitResult, len(resp.Results))
 	for _, x := range resp.Results {
 		res[x.Seq] = x
@@ -1164,7 +1218,7 @@ func (r *runner) commitOnce(units []*unitRec) ([]*unitRec, error) {
 		if !ok {
 			x = wire.CommitResult{Seq: u.seq, Status: wire.StatusRetry, Reason: wire.ReasonBusy}
 		}
-		u.status, u.reason = x.Status, x.Reason
+		u.reason = x.Reason
 		r.stats.status(string(x.Status))
 		switch x.Status {
 		case wire.StatusOK, wire.StatusDuplicate, wire.StatusConflict:
@@ -1189,6 +1243,8 @@ func (r *runner) commitOnce(units []*unitRec) ([]*unitRec, error) {
 					r.localDead(u, wire.TombMissingRef, wire.TombMissingRef, nil)
 					continue
 				}
+			} else {
+				u.missing = 0
 			}
 			retry = append(retry, u)
 		}
@@ -1209,6 +1265,21 @@ func (r *runner) localRules(u *unitRec) []string {
 		return nil
 	}
 	return rules
+}
+
+// A staged hash may still disappear before commit. Exclude it from have
+// with one lookup per hash, even when a whole need response is staged.
+func (r *runner) rememberAvailable(chunk, staged []wire.Hash, need map[wire.Hash]bool) {
+	stagedSet := make(map[wire.Hash]bool, len(staged))
+	for _, h := range staged {
+		stagedSet[h] = true
+		delete(r.have, h)
+	}
+	for _, h := range chunk {
+		if !need[h] && !stagedSet[h] {
+			r.addHave(h)
+		}
+	}
 }
 
 func (r *runner) addHave(h wire.Hash) {
@@ -1272,14 +1343,14 @@ func (r *runner) persist(units []*unitRec) error {
 			}
 		}
 	}
+	cursors := make([]Cursor, 0, len(order))
+	for _, fs := range order {
+		cursors = append(cursors, r.cursorFor(fs, fs.complete && !blocked[fs]))
+	}
 	now := r.env.now().Unix()
 	err := r.st.tx(func(t *sql.Tx) error {
-		for _, fs := range order {
-			c := r.cursorFor(fs, fs.complete && !blocked[fs])
-			r.cursors[c.FileKey] = c
-			if err := putCursor(t, c); err != nil {
-				return err
-			}
+		if err := putCursors(t, cursors); err != nil {
+			return err
 		}
 		for _, u := range units {
 			if !u.done || u.seq == 0 {
@@ -1311,7 +1382,11 @@ func (r *runner) persist(units []*unitRec) error {
 		return putMeta(t, m)
 	})
 	if err == nil {
+		for _, c := range cursors {
+			r.cursors[c.FileKey] = c
+		}
 		r.meta.NextSeq = nextSeq // in memory only once the transaction committed
+		markTombsSaved(tombs)
 		r.tombs = tombs
 	}
 	return err
@@ -1324,15 +1399,23 @@ func persistTombs(t *sql.Tx, tombs []*tombState) error {
 			if err := addTombstone(t, tb.TombRow); err != nil {
 				return err
 			}
-			tb.isNew = false
 		}
-		if tb.acked {
+		if tb.acked && !tb.ackSaved {
 			if err := ackTombstone(t, tb.Seq); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// Keep the same receipts and commit budget, but avoid repeating an ack
+// UPDATE in every later batch. A rollback must leave both writes retryable.
+func markTombsSaved(tombs []*tombState) {
+	for _, tb := range tombs {
+		tb.isNew = false
+		tb.ackSaved = tb.acked
+	}
 }
 
 func (r *runner) deadRow(u *unitRec, now int64) Dead {
@@ -1363,6 +1446,7 @@ func (r *runner) flushTombstones() error {
 	if perr := r.st.tx(func(t *sql.Tx) error { return persistTombs(t, r.tombs) }); perr != nil {
 		return perr
 	}
+	markTombsSaved(r.tombs)
 	return err
 }
 
@@ -1377,14 +1461,8 @@ func (r *runner) sleep(d time.Duration) error {
 	if r.env.Sleep != nil {
 		return r.env.Sleep(r.ctx, d)
 	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return nil
-	case <-r.ctx.Done():
-		return r.ctx.Err()
-	}
+	time.Sleep(d)
+	return nil
 }
 
 // finish records the run in meta and sends the run's last heartbeat, as every importer run does at its
@@ -1410,7 +1488,7 @@ func (r *runner) finish(runErr error) {
 	if errors.Is(runErr, errAuth) || r.b == nil {
 		return
 	}
-	r.sendHeartbeat(state, faults)
+	_ = r.sendHeartbeat(state, faults)
 }
 
 func (r *runner) heartbeat(state string, faults []string) wire.Heartbeat {
@@ -1425,17 +1503,12 @@ func (r *runner) heartbeat(state string, faults []string) wire.Heartbeat {
 	runtime.ReadMemStats(&ms)
 	p50, p99 := r.stats.percentiles()
 	r.stats.mu.Lock()
-	matches := make(map[string]uint64, len(r.stats.matches))
-	for k, v := range r.stats.matches {
-		matches[k] = v
-	}
-	dropped := make(map[string]uint64, len(r.stats.dropped))
-	for k, v := range r.stats.dropped {
-		dropped[k] = v
-	}
+	matches := maps.Clone(r.stats.matches)
+	dropped := maps.Clone(r.stats.dropped)
 	calls := map[string]uint64{"files": uint64(r.stats.files), "records": uint64(r.stats.records), "envelopes": uint64(r.stats.envelopes)}
 	maskBytes := r.stats.maskBytes
 	r.stats.mu.Unlock()
+	backlogBytes, _ := backlog(r.files, r.cursors)
 	now := r.env.now().UTC()
 	return wire.Heartbeat{
 		V: wire.ProtocolV1, OutboxID: r.meta.OutboxID, BootID: r.bootID, N: r.hbN, SentAt: now, StartedAt: r.started.UTC(),
@@ -1452,7 +1525,7 @@ func (r *runner) heartbeat(state string, faults []string) wire.Heartbeat {
 			Bodies: uint64(r.stats.records), Bytes: uint64(maskBytes), MemoHits: r.b.memo.hits, MemoMisses: r.b.memo.misses,
 			P50MS: p50, P99MS: p99, MatchesByRule: matches,
 		},
-		Importer: &wire.ImporterStats{LastScanAt: r.started.UTC(), FilesTracked: uint64(len(r.cursors)), BacklogBytes: r.backlog()},
+		Importer: &wire.ImporterStats{LastScanAt: r.started.UTC(), FilesTracked: uint64(len(r.cursors)), BacklogBytes: uint64(max(backlogBytes, 0))},
 		Faults:   append([]string{}, faults...),
 	}
 }
@@ -1464,42 +1537,37 @@ func (r *runner) lastErrClass() string {
 	return r.lastErr
 }
 
-// backlog is the bytes of discovered files not yet behind a cursor.
-func (r *runner) backlog() uint64 {
-	var n int64
-	for _, f := range r.files {
-		c, ok := r.cursors[f.Key]
+// backlog counts pending files even when they are empty. For compressed
+// rollouts the compressed size is an estimate until the cursor catches up.
+func backlog(files []fileRef, cursors map[string]Cursor) (size, pending int64) {
+	for _, f := range files {
+		c, ok := cursors[f.Key]
 		switch {
 		case !ok:
-			n += f.Size
-		case f.Whole, f.Zstd: // a compressed rollout counts its compressed size until read (an estimate)
-			if c.Size != f.Size || c.MtimeNS != f.MtimeNS || f.Zstd && c.Inode != f.Inode {
-				n += f.Size
+			size += f.Size
+		case f.Whole, f.Zstd:
+			if c.matchesFile(f) {
+				continue
 			}
-		case c.Inode != f.Inode && f.Role != RoleCodexRollout: // rescanned from 0 (processFile)
-			n += f.Size
+			size += f.Size
+		case c.Inode != f.Inode && f.Role != RoleCodexRollout:
+			size += f.Size // rescan from 0 (processFile)
 		case f.Size > c.EndOffset:
-			n += f.Size - c.EndOffset
+			size += f.Size - c.EndOffset
+		default:
+			continue
 		}
+		pending++
 	}
-	return uint64(max(n, 0))
+	return size, pending
 }
 
 // summary prints the run's counts (never content).
 func (r *runner) summary(w io.Writer, runErr error) {
 	r.stats.mu.Lock()
 	defer r.stats.mu.Unlock()
-	keys := make([]string, 0, len(r.stats.statuses))
-	for k := range r.stats.statuses {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var parts []string
-	for _, k := range keys {
-		parts = append(parts, fmt.Sprintf("%s=%d", k, r.stats.statuses[k]))
-	}
 	fmt.Fprintf(w, "files=%d lines=%d records=%d envelopes=%d bytes=%d %s\n",
-		r.stats.files, r.stats.lines, r.stats.records, r.stats.envelopes, r.stats.bytesRead, strings.Join(parts, " "))
+		r.stats.files, r.stats.lines, r.stats.records, r.stats.envelopes, r.stats.bytesRead, formatCounts(r.stats.statuses))
 	if r.limitHit {
 		fmt.Fprintln(w, "stopped at --max-bytes; the next run continues")
 	}
@@ -1518,13 +1586,4 @@ func uniqHashes(in []wire.Hash) []wire.Hash {
 		}
 	}
 	return out
-}
-
-func containsHash(hs []wire.Hash, h wire.Hash) bool {
-	for _, x := range hs {
-		if x == h {
-			return true
-		}
-	}
-	return false
 }

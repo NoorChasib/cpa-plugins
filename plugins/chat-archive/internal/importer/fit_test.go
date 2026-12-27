@@ -261,7 +261,9 @@ func TestFitOversizedToolCallSent(t *testing.T) {
 			if !strings.Contains(x.out.String(), " fitted=1") {
 				t.Errorf("run output %q, want fitted=1", x.out.String())
 			}
-			if dead, _ := x.state().deadRows("", "", 0); len(dead) != 0 {
+			if dead, err := x.state().deadRows("", "", 0); err != nil {
+				t.Fatal(err)
+			} else if len(dead) != 0 {
 				t.Fatalf("dead rows %+v", dead)
 			}
 			if tombs := x.srv.Tombstones(x.sourceID); len(tombs) != 0 {
@@ -282,8 +284,7 @@ func TestFitOversizedToolCallSent(t *testing.T) {
 			if got := itemPaths(r); !reflect.DeepEqual(got, tc.want) || len(r.Items) != len(tc.want) {
 				t.Fatalf("path items %q (%d items), want %q", got, len(r.Items), tc.want)
 			}
-			fromServer := func(h wire.Hash) (wire.PieceKind, []byte, bool) { return x.srv.Piece(h) }
-			if !bytes.Equal(reassemble(t, r, fromServer), maskedLine(t, call)) {
+			if !bytes.Equal(reassemble(t, r, x.srv.Piece), maskedLine(t, call)) {
 				t.Fatal("frame plus path items in reverse order is not the masked line")
 			}
 			direct := buildCodexLine(t, testBuilder(t), call, 2)
@@ -437,8 +438,7 @@ func TestFitNeedHeadroom(t *testing.T) {
 // which /c's cells cover. A Claude record takes the fit too.
 func TestFitRootSpread(t *testing.T) {
 	x := newH(t)
-	x.tooLargeServer(smallEnvelope())
-	x.enroll()
+	x.enrollWithLimits(smallEnvelope())
 	c := x.claude(gSession)
 	fields := M{"totalCostUSD": 0.5}
 	for i, k := range []string{"a", "b", "c", "d"} {
@@ -460,8 +460,7 @@ func TestFitRootSpread(t *testing.T) {
 	}
 	data, _ := os.ReadFile(path)
 	line := strings.Split(string(data), "\n")[1]
-	fromServer := func(h wire.Hash) (wire.PieceKind, []byte, bool) { return x.srv.Piece(h) }
-	if !bytes.Equal(reassemble(t, r, fromServer), maskedLine(t, line)) {
+	if !bytes.Equal(reassemble(t, r, x.srv.Piece), maskedLine(t, line)) {
 		t.Fatal("frame plus path items in reverse order is not the masked line")
 	}
 	x.checkHW()
@@ -494,30 +493,48 @@ func TestFitLeavesRecordsUnderTheLimit(t *testing.T) {
 	}
 }
 
+func (x *h) checkUnfitted(want string) {
+	x.t.Helper()
+	dead, err := x.state().deadRows("rejected_too_large", "dead", 0)
+	if err != nil || len(dead) != 1 || dead[0].Key != want {
+		x.t.Fatalf("dead rows %+v, err=%v, want one under pre-fit key %s", dead, err, want)
+	}
+	if strings.Contains(x.out.String(), "fitted=") {
+		x.t.Errorf("run output %q counts a fit", x.out.String())
+	}
+}
+
+func oversizedToolCall(t *testing.T) (*h, string) {
+	t.Helper()
+	x := newH(t)
+	lim := smallEnvelope()
+	lim.TextPiece = 16 << 10
+	x.enrollWithLimits(lim)
+	meta, call, after := toolCallLines(x.g, M{"target": "doc-4", "requests": []any{smallRequest("t0"), gridRequest("t1", 12, 60)}})
+	x.write(x.rollout(), meta, call, after)
+	x.mustRun()
+	pre := buildCodexLine(t, limitBuilder(t, noFitLimits()), call, 2).key
+	x.checkUnfitted(pre)
+	return x, pre
+}
+
 // TestFitUnfittableKeepsTodaysKey: a record the fit cannot bring under the limits is dead-lettered
 // under the key it had before the fit: bulk in one root-level string (no object or array to move),
 // and a subtree whose piece would be over limits.text_piece.
 func TestFitUnfittableKeepsTodaysKey(t *testing.T) {
 	t.Run("root-level string", func(t *testing.T) {
 		x := newH(t)
-		x.tooLargeServer(smallEnvelope())
-		x.enroll()
+		x.enrollWithLimits(smallEnvelope())
 		c := x.claude(gSession)
 		path := x.mainFile(gProject, gSession)
 		x.write(path, c.UserText("one"), c.System("local_command", synth.Text(64<<10, 3)))
 		x.mustRun()
 		want := keyOfLine(t, x, path, 2)
-		if dead, _ := x.state().deadRows("rejected_too_large", "dead", 0); len(dead) != 1 || dead[0].Key != want {
-			t.Fatalf("dead rows %+v, want one under today's key", dead)
-		}
-		if strings.Contains(x.out.String(), "fitted=") {
-			t.Errorf("run output %q counts a fit", x.out.String())
-		}
+		x.checkUnfitted(want)
 	})
 	t.Run("objects under 1 KiB", func(t *testing.T) {
 		x := newH(t)
-		x.tooLargeServer(smallEnvelope())
-		x.enroll()
+		x.enrollWithLimits(smallEnvelope())
 		c := x.claude(gSession)
 		fields := M{}
 		for i := range 60 {
@@ -530,29 +547,10 @@ func TestFitUnfittableKeepsTodaysKey(t *testing.T) {
 		x.write(path, c.UserText("one"), c.State("cost-state", fields))
 		x.mustRun()
 		want := keyOfLine(t, x, path, 2)
-		if dead, _ := x.state().deadRows("rejected_too_large", "dead", 0); len(dead) != 1 || dead[0].Key != want {
-			t.Fatalf("dead rows %+v, want one under today's key", dead)
-		}
-		if strings.Contains(x.out.String(), "fitted=") {
-			t.Errorf("run output %q counts a fit", x.out.String())
-		}
+		x.checkUnfitted(want)
 	})
 	t.Run("piece over text_piece", func(t *testing.T) {
-		x := newH(t)
-		lim := smallEnvelope()
-		lim.TextPiece = 16 << 10
-		x.tooLargeServer(lim)
-		x.enroll()
-		meta, call, after := toolCallLines(x.g, M{"target": "doc-4", "requests": []any{smallRequest("t0"), gridRequest("t1", 12, 60)}})
-		x.write(x.rollout(), meta, call, after)
-		x.mustRun()
-		want := buildCodexLine(t, limitBuilder(t, noFitLimits()), call, 2).key
-		if dead, _ := x.state().deadRows("rejected_too_large", "dead", 0); len(dead) != 1 || dead[0].Key != want {
-			t.Fatalf("dead rows %+v, want one under today's key", dead)
-		}
-		if strings.Contains(x.out.String(), "fitted=") {
-			t.Errorf("run output %q counts a fit", x.out.String())
-		}
+		oversizedToolCall(t)
 	})
 }
 
@@ -560,8 +558,7 @@ func TestFitUnfittableKeepsTodaysKey(t *testing.T) {
 // frame holds a subtree that would make it fit; it stays a dead letter under today's key.
 func TestFitNeverOnResponseItem(t *testing.T) {
 	x := newH(t)
-	x.tooLargeServer(smallEnvelope())
-	x.enroll()
+	x.enrollWithLimits(smallEnvelope())
 	cx := &synth.Codex{G: x.g, ThreadID: gThread, Session: gThread}
 	meta := cx.SessionMeta("openai", "", 0)
 	var m map[string]any
@@ -577,12 +574,7 @@ func TestFitNeverOnResponseItem(t *testing.T) {
 	}
 	x.mustRun()
 	want := buildCodexLine(t, limitBuilder(t, noFitLimits()), item, 2).key
-	if dead, _ := x.state().deadRows("rejected_too_large", "dead", 0); len(dead) != 1 || dead[0].Key != want {
-		t.Fatalf("dead rows %+v, want the response_item under today's key", dead)
-	}
-	if strings.Contains(x.out.String(), "fitted=") {
-		t.Errorf("run output %q counts a fit", x.out.String())
-	}
+	x.checkUnfitted(want)
 }
 
 // TestFitRequeuePreFitKey: a dead row keyed before the fit (as importer 0.1.0 wrote it; here the fit
@@ -590,22 +582,10 @@ func TestFitNeverOnResponseItem(t *testing.T) {
 // run finds it with gone=0 and counts the fit, and the real requeue sends it under the fitted key and
 // marks the old row requeued. A row whose bytes changed since is still gone.
 func TestFitRequeuePreFitKey(t *testing.T) {
-	args := M{"target": "doc-4", "requests": []any{smallRequest("t0"), gridRequest("t1", 12, 60)}}
 	setup := func(t *testing.T) (*h, wire.Limits, string) {
-		x := newH(t)
+		t.Helper()
+		x, pre := oversizedToolCall(t)
 		lim := smallEnvelope()
-		lim.TextPiece = 16 << 10
-		x.tooLargeServer(lim)
-		x.enroll()
-		meta, call, after := toolCallLines(x.g, args)
-		x.write(x.rollout(), meta, call, after)
-		x.mustRun()
-		pre := buildCodexLine(t, limitBuilder(t, noFitLimits()), call, 2).key
-		dead, _ := x.state().deadRows("rejected_too_large", "dead", 0)
-		if len(dead) != 1 || dead[0].Key != pre {
-			t.Fatalf("dead rows %+v, want one under the pre-fit key", dead)
-		}
-		lim.TextPiece = wire.DefaultLimits.TextPiece
 		x.srv.SetLimits(lim)
 		return x, lim, pre
 	}
@@ -628,8 +608,8 @@ func TestFitRequeuePreFitKey(t *testing.T) {
 		if n := len(x.envelopes()); n != sent {
 			t.Fatalf("the dry run sent %d envelopes", n-sent)
 		}
-		if dead, _ := x.state().deadRows("rejected_too_large", "", 0); len(dead) != 1 || dead[0].State != "dead" {
-			t.Fatalf("dead rows after the dry run %+v", dead)
+		if dead, err := x.state().deadRows("rejected_too_large", "", 0); err != nil || len(dead) != 1 || dead[0].State != "dead" {
+			t.Fatalf("dead rows after the dry run %+v, err=%v", dead, err)
 		}
 		out = requeue(t, x)
 		if !strings.Contains(out, "found=1 gone=0") || !strings.Contains(out, " fitted=1") {
@@ -646,8 +626,8 @@ func TestFitRequeuePreFitKey(t *testing.T) {
 		if got := itemPaths(decodeRecord(t, last.Envelope)); len(got) != 1 || got[0] != "/payload/item/arguments/requests/1/update/rows" {
 			t.Fatalf("path items %q", got)
 		}
-		if dead, _ := x.state().deadRows("rejected_too_large", "", 0); len(dead) != 1 || dead[0].Key != pre || dead[0].State != "requeued" {
-			t.Fatalf("dead rows after requeue %+v", dead)
+		if dead, err := x.state().deadRows("rejected_too_large", "", 0); err != nil || len(dead) != 1 || dead[0].Key != pre || dead[0].State != "requeued" {
+			t.Fatalf("dead rows after requeue %+v, err=%v", dead, err)
 		}
 		x.checkHW()
 	})
@@ -673,8 +653,8 @@ func TestFitRequeuePreFitKey(t *testing.T) {
 		if n := len(x.envelopes()); n != sent {
 			t.Fatalf("requeue sent %d envelopes for changed bytes", n-sent)
 		}
-		if dead, _ := x.state().deadRows("rejected_too_large", "", 0); len(dead) != 1 || dead[0].State != "gone" {
-			t.Fatalf("dead rows %+v, want one gone", dead)
+		if dead, err := x.state().deadRows("rejected_too_large", "", 0); err != nil || len(dead) != 1 || dead[0].State != "gone" {
+			t.Fatalf("dead rows %+v, want one gone, err=%v", dead, err)
 		}
 	})
 }
@@ -684,8 +664,7 @@ func TestFitRequeuePreFitKey(t *testing.T) {
 // frame-only record that gains a path item becomes a system turn, as `requeue --split` does today.
 func TestFitFrameOnlyClaudeRecord(t *testing.T) {
 	x := newH(t)
-	x.tooLargeServer(smallEnvelope())
-	x.enroll()
+	x.enrollWithLimits(smallEnvelope())
 	c := x.claude(gSession)
 	backups := M{}
 	for i := range 400 {
@@ -710,8 +689,7 @@ func TestFitFrameOnlyClaudeRecord(t *testing.T) {
 	if !strings.Contains(x.out.String(), " fitted=1") {
 		t.Errorf("run output %q, want fitted=1", x.out.String())
 	}
-	fromServer := func(h wire.Hash) (wire.PieceKind, []byte, bool) { return x.srv.Piece(h) }
-	if !bytes.Equal(reassemble(t, r, fromServer), maskedLine(t, snap)) {
+	if !bytes.Equal(reassemble(t, r, x.srv.Piece), maskedLine(t, snap)) {
 		t.Fatal("frame plus path items in reverse order is not the masked line")
 	}
 	x.checkHW()
@@ -723,8 +701,7 @@ func TestFitFrameOnlyClaudeRecord(t *testing.T) {
 // rather than a tool result, as with `requeue --split`.
 func TestFitClaudeToolResultRecord(t *testing.T) {
 	x := newH(t)
-	x.tooLargeServer(smallEnvelope())
-	x.enroll()
+	x.enrollWithLimits(smallEnvelope())
 	c := x.claude(gSession)
 	var m map[string]any
 	if err := json.Unmarshal([]byte(c.ToolResult("toolu_"+x.g.Alnum(12), "updated", nil)), &m); err != nil {
@@ -755,8 +732,7 @@ func TestFitClaudeToolResultRecord(t *testing.T) {
 	if p, ok := itemPath(r.Items[len(items)]); !ok || p != "/mcpMeta/structuredContent/rows" {
 		t.Fatalf("last item %+v, want the path item /mcpMeta/structuredContent/rows", r.Items[len(items)])
 	}
-	fromServer := func(h wire.Hash) (wire.PieceKind, []byte, bool) { return x.srv.Piece(h) }
-	if !bytes.Equal(reassemble(t, r, fromServer), pre.Frame) {
+	if !bytes.Equal(reassemble(t, r, x.srv.Piece), pre.Frame) {
 		t.Fatal("frame plus path items in reverse order is not the frame as built")
 	}
 }

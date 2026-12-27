@@ -8,6 +8,7 @@ package plugin_test
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -122,9 +123,16 @@ func TestStallHarnessHeartbeatWritePath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var raw map[string]map[string]any
-	_ = json.Unmarshal(b, &raw)
-	wpKeys, _ := raw["runtime"]["write_path"].(map[string]any)
+	var raw struct {
+		Runtime struct {
+			WritePath map[string]json.RawMessage `json:"write_path"`
+		}
+		Outbox, Uploader map[string]json.RawMessage
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatal(err)
+	}
+	wpKeys := raw.Runtime.WritePath
 	for _, k := range []string{"queue", "queue_peak", "head_age_ms", "head_age_peak_ms", "metadata_bytes", "metadata_peak_bytes",
 		"pool_bytes", "pool_peak_bytes", "shedding", "write_unavailable", "commits", "envelopes_per_s", "commit_p50_ms",
 		"commit_p99_ms", "maintain_deferred_s"} {
@@ -132,8 +140,9 @@ func TestStallHarnessHeartbeatWritePath(t *testing.T) {
 			t.Fatalf("runtime.write_path.%s missing: %s", k, b)
 		}
 	}
+	blocks := map[string]map[string]json.RawMessage{"outbox": raw.Outbox, "uploader": raw.Uploader}
 	for _, k := range [][2]string{{"outbox", "free_bytes"}, {"outbox", "pressure"}, {"uploader", "last_error_class"}} {
-		if _, ok := raw[k[0]][k[1]]; !ok {
+		if _, ok := blocks[k[0]][k[1]]; !ok {
 			t.Fatalf("%s.%s missing: %s", k[0], k[1], b)
 		}
 	}
@@ -145,7 +154,7 @@ func TestStallHarnessHeartbeatWritePath(t *testing.T) {
 		return wp != nil && wp.Queue > 0 && wp.QueuePeak >= wp.Queue && wp.HeadAgeMS >= 100 && wp.HeadAgePeakMS >= wp.HeadAgeMS &&
 			wp.WriteUnavailable && wp.MetadataPeakBytes >= wp.MetadataBytes && wp.MetadataBytes > 0
 	})
-	if hb := last(); !hasFault(hb.Faults, "write_unavailable") {
+	if hb := last(); !slices.Contains(hb.Faults, "write_unavailable") {
 		t.Fatalf("faults %v", hb.Faults)
 	}
 	release()
@@ -168,13 +177,4 @@ func TestStallHarnessHeartbeatWritePath(t *testing.T) {
 	if c, _ := wp["commits"].(float64); c < 1 {
 		t.Fatalf("status commits %v", wp["commits"])
 	}
-}
-
-func hasFault(faults []string, name string) bool {
-	for _, f := range faults {
-		if f == name {
-			return true
-		}
-	}
-	return false
 }

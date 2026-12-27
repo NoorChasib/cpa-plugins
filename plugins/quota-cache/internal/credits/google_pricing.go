@@ -3,7 +3,6 @@ package credits
 import (
 	"errors"
 	"fmt"
-	"math/big"
 	"sort"
 	"strings"
 	"time"
@@ -183,10 +182,10 @@ func parseGooglePrices(table []googlePriceRow) (map[googlePriceKey]rates, map[go
 			sized[row.model] = true
 		}
 		from, okFrom := pricedFrom(row.from)
-		input, okInput := openAIRateOf(row.input, "")
-		out, okOut := openAIRateOf(row.output, "")
-		read, okRead := openAIRateOf(row.cached, "")
-		write, okWrite := openAIRateOf(row.write, row.input)
+		input, okInput := ratePerToken(row.input, "")
+		out, okOut := ratePerToken(row.output, "")
+		read, okRead := ratePerToken(row.cached, "")
+		write, okWrite := ratePerToken(row.write, row.input)
 		if (row.from != "" && !okFrom) || !okInput || !okOut || !okRead || !okWrite {
 			failed = append(failed, name)
 			continue
@@ -243,13 +242,10 @@ func googleRowOn(day time.Time, key googlePriceKey) (rates, bool) {
 // to Standard. ok is false when unpriced.
 func googleRatesOf(day time.Time, model, tier, prompt string) (rates, bool) {
 	canonical := googleCanonicalModel(model)
-	if r, ok := googleRowOn(day, googlePriceKey{canonical, tier, prompt}); ok {
-		return r, true
-	}
 	if prompt == over200K && !googlePromptSizedModels[canonical] {
-		return googleRowOn(day, googlePriceKey{canonical, tier, ""})
+		prompt = ""
 	}
-	return rates{}, false
+	return googleRowOn(day, googlePriceKey{canonical, tier, prompt})
 }
 
 // googlePriceDay prices one day of usage as openAIPriceDay does, with
@@ -271,7 +267,7 @@ func googlePriceDay(day time.Time, usage []client.MeterUsage) costs {
 		c.at5m.Add(c.at5m, tokenCost(u.CacheRead, r.read))
 		c.at5m.Add(c.at5m, tokenCost(u.CacheWrite, r.write5m))
 	}
-	c.at1h = new(big.Rat).Set(c.at5m)
+	c.at1h.Set(c.at5m)
 	return c
 }
 

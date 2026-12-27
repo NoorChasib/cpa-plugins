@@ -61,4 +61,6 @@ The snapshot initially contains regular weekly quota observations. CPA v7.2.155'
 
 ## Roll back
 
-Keep the stopped backup of config, auth and plugin volumes, and prior libraries before installing. Follow [rollback guidance](migration.md#rollback) to restore a coherent configuration/library set. Removing `quota-cache-path` re-enables standalone quota polling, so do not use that as an automatic fallback during rate limiting.
+Keep the stopped backup of config, auth and plugin volumes, and prior libraries before installing. Follow the [recovery steps](migration.md#recovery) to restore a coherent configuration and library set.
+
+To resume standalone quota polling in preview 2, set `use-quota-cache: false` in **both** Account Health and Reset Priority. Removing only `quota-cache-path` with the switch still on selects the default snapshot and leaves the consumers waiting if the writer stops. For preview 1's path-only consumers, remove `quota-cache-path` from each configuration to resume standalone polling. Avoid automatic fallback during rate limiting.

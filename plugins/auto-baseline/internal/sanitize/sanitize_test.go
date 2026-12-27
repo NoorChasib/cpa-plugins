@@ -51,9 +51,12 @@ func TestMessageRedactsLongTokenRuns(t *testing.T) {
 }
 
 func TestMessageTruncates(t *testing.T) {
-	got := Message(strings.Repeat("x ", 400))
-	if len(got) > 250 {
-		t.Errorf("message not truncated: %d chars", len(got))
+	exact := strings.Repeat("x.", 120)
+	if got := Message(exact); got != exact {
+		t.Errorf("exact limit = %q", got)
+	}
+	if got := Message(strings.Repeat("x ", 400)); got != strings.Repeat("x ", 120)+"..." {
+		t.Errorf("ASCII prefix = %q", got)
 	}
 }
 
@@ -73,39 +76,20 @@ func TestErrorNil(t *testing.T) {
 	}
 }
 
-func TestMessageTruncationIsUTF8Safe(t *testing.T) {
-	// The length cap is a byte budget, so a naive s[:max] slice can cut a
-	// multi-byte rune in half and emit invalid UTF-8 into status pages,
-	// management JSON responses, and host logs. The single leading ASCII
-	// byte offsets the 3-byte runes so the cap lands inside a rune rather
-	// than on a boundary.
-	got := Message("x" + strings.Repeat("日", 200))
-	if !utf8.ValidString(got) {
-		t.Errorf("truncation produced invalid UTF-8: %q", got)
-	}
-	if !strings.HasSuffix(got, "...") {
-		t.Errorf("truncation marker missing: %q", got)
-	}
-	if len(got) > maxMessageLength+len("...") {
-		t.Errorf("truncated message is %d bytes, want at most %d", len(got), maxMessageLength+len("..."))
-	}
-}
-
 func TestMessageTruncationKeepsWholeRunes(t *testing.T) {
-	// Every rune that survives truncation must be intact: decoding the
-	// result must never yield the replacement character.
-	for name, input := range map[string]string{
-		"two-byte runes":   strings.Repeat("é", 400),
-		"three-byte runes": "x" + strings.Repeat("日", 200),
-		"four-byte runes":  "xy" + strings.Repeat("\U0001d11e", 200),
+	// A leading ASCII offset places the byte cap inside the next rune.
+	for name, tc := range map[string]struct{ input, prefix string }{
+		"two-byte runes":   {strings.Repeat("é", 400), strings.Repeat("é", 120)},
+		"three-byte runes": {"x" + strings.Repeat("日", 200), "x" + strings.Repeat("日", 79)},
+		"four-byte runes":  {"xy" + strings.Repeat("𝄞", 200), "xy" + strings.Repeat("𝄞", 59)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := Message(input)
-			if strings.ContainsRune(got, utf8.RuneError) {
-				t.Errorf("truncation split a rune: %q", got)
+			got := Message(tc.input)
+			if got != tc.prefix+"..." {
+				t.Errorf("truncation = %q, want %q", got, tc.prefix+"...")
 			}
-			if !utf8.ValidString(got) {
-				t.Errorf("truncation produced invalid UTF-8: %q", got)
+			if !utf8.ValidString(got) || strings.ContainsRune(got, utf8.RuneError) {
+				t.Errorf("truncation split a rune: %q", got)
 			}
 		})
 	}

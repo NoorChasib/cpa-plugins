@@ -1,41 +1,25 @@
-// Command packager builds and verifies CPA Plugin Store release assets for
-// auto-baseline. It is invoked by the Makefile and the GitHub release
-// workflow and works identically on Linux, macOS, and Windows runners.
+// Command packager builds and checks local Auto Baseline ZIPs and sidecars.
+// Use the native platform and compiled version. On Linux, run from the module:
 //
-// Build mode (default): package one natively built shared library into a
-// deterministic <id>_<version>_<goos>_<goarch>.zip (library + LICENSE at the
-// ZIP root) plus a bare-filename .sha256 sidecar:
+//	make build
+//	go run ./tools/packager -lib auto-baseline.so -out dist
+//	go run ./tools/packager -verify -out dist -require "$(go env GOOS)_$(go env GOARCH)"
 //
-//	go run ./tools/packager -lib auto-baseline.so -version 0.1.0 -goos linux -goarch amd64 -out dist
-//
-// Verify mode: validate every release ZIP in -out against the store layout
-// rules and its sidecar, enforce required platforms, and optionally write the
-// combined bare-filename checksums.txt:
-//
-//	go run ./tools/packager -verify -version 0.1.0 -out dist \
-//	    -require linux_amd64,linux_arm64,darwin_amd64,darwin_arm64,windows_amd64 \
-//	    -combine dist/checksums.txt
-//
-// Published-release verify mode: downloaded GitHub release assets are the
-// five ZIPs plus checksums.txt with no per-ZIP .sha256 sidecars, so pass
-// -checksums to verify archive digests against the combined file instead of
-// sidecars:
-//
-//	go run ./tools/packager -verify -version 0.1.0 -out dist/release-v0.1.0 \
-//	    -require linux_amd64,linux_arm64,darwin_amd64,darwin_arm64,windows_amd64 \
-//	    -checksums dist/release-v0.1.0/checksums.txt
-//
-// The tool refuses versions that do not match the compiled-in plugin version
-// so a mistagged release cannot ship mismatched metadata.
+// The historical five-platform workflow used -combine and -checksums with a
+// ZIP-only manifest. Those modes still validate matching-version fixtures.
+// Current Linux amd64 releases also checksum catalog-entry.json and
+// verification.json. See verify_bundle in the root scripts/publish_plugin.py
+// for the complete bundle contract.
 package main
 
 import (
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/packaging"
 	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/plugin"
@@ -111,12 +95,7 @@ func runVerify(version, out, require, combine, checksums string) error {
 	if err != nil {
 		return err
 	}
-	names := make([]string, 0, len(sums))
-	for name := range sums {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
+	for _, name := range slices.Sorted(maps.Keys(sums)) {
 		fmt.Printf("verified %s  %s\n", sums[name], name)
 	}
 	if combine != "" {

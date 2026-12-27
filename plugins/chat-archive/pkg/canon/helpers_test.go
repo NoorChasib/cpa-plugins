@@ -6,14 +6,12 @@ package canon
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"math/big"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -31,22 +29,15 @@ var update = flag.Bool("update", false, "rewrite golden files under testdata/")
 
 const canaryPlaceholder = "[masked:test-canary]"
 
-// testMasker masks exact registered strings only, so goldens are deterministic and independent of
-// pkg/mask's rule set. It is idempotent like mask/v1.
-type testMasker struct{ secrets []string }
+// testMasker masks just the generated canary, keeping goldens independent of mask rules.
+type testMasker struct{ secret string }
 
 func (t testMasker) String(s string) (string, mask.Hits) {
-	n := 0
-	for _, sec := range t.secrets {
-		if c := strings.Count(s, sec); c > 0 {
-			s = strings.ReplaceAll(s, sec, canaryPlaceholder)
-			n += c
-		}
-	}
+	n := strings.Count(s, t.secret)
 	if n == 0 {
 		return s, nil
 	}
-	return s, mask.Hits{"test-canary": uint32(n)}
+	return strings.ReplaceAll(s, t.secret, canaryPlaceholder), mask.Hits{"test-canary": uint32(n)}
 }
 
 // fakeStripURL mirrors headers.StripURL without masking: scheme://host/path.
@@ -61,17 +52,8 @@ func fakeStripURL(raw string) string {
 // newCanary returns a fresh secret-shaped value that mask/v1's ca-archive-token rule masks. It is
 // random per run and never a real token.
 func newCanary(t testing.TB) string {
-	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-	var sb strings.Builder
-	sb.WriteString("cha_src_")
-	for range 43 {
-		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(alphabet))))
-		if err != nil {
-			t.Fatal(err)
-		}
-		sb.WriteByte(alphabet[n.Int64()])
-	}
-	return sb.String()
+	t.Helper()
+	return "cha_src_" + randString(t, alnum62, 43)
 }
 
 // env is one test run's synthetic environment.
@@ -83,7 +65,7 @@ type env struct {
 
 func newEnv(t testing.TB) *env {
 	c := newCanary(t)
-	return &env{t: t, canary: c, m: testMasker{secrets: []string{c}}}
+	return &env{t: t, canary: c, m: testMasker{secret: c}}
 }
 
 func (e *env) splitter(opts Options) *splitter {
@@ -154,8 +136,7 @@ func (e *env) synth(kind string, n int) []byte {
 
 var placeholderRE = regexp.MustCompile(`\{\{([a-z0-9:/.+_-]+)\}\}`)
 
-// expand replaces {{canary}}, {{b64:KIND:N}}, {{dataurl:MIME:KIND:N}} and {{text:KIND:N}} (the raw
-// synthetic text, for JSON-string embedding of plain text) in a test input.
+// expand replaces {{canary}}, {{b64:KIND:N}} and {{dataurl:MIME:KIND:N}} in a test input.
 func (e *env) expand(in []byte) []byte {
 	return placeholderRE.ReplaceAllFunc(in, func(m []byte) []byte {
 		parts := strings.Split(string(m[2:len(m)-2]), ":")
@@ -244,18 +225,6 @@ func dumpItems(items []wire.Item) []goldenItem {
 	return out
 }
 
-func kindName(k wire.PieceKind) string {
-	switch k {
-	case wire.PieceJSON:
-		return "json"
-	case wire.PieceText:
-		return "text"
-	case wire.PieceAttachment:
-		return "attachment"
-	}
-	return "?"
-}
-
 func dumpSplit(sp *Split) []byte {
 	g := goldenSplit{Format: sp.Format, RawLen: sp.RawLen, Skeleton: hp(sp.Skeleton), Tools: hp(sp.Tools),
 		ToolsV: sp.ToolsV, System: dumpItems(sp.System), Items: dumpItems(sp.Items), N: len(sp.Items),
@@ -264,7 +233,7 @@ func dumpSplit(sp *Split) []byte {
 		g.Refs = append(g.Refs, hx(h))
 	}
 	for _, p := range sp.Pieces {
-		gp := goldenPiece{Hash: hx(p.Hash), Kind: kindName(p.Kind), ContentType: p.ContentType, Len: len(p.Bytes)}
+		gp := goldenPiece{Hash: hx(p.Hash), Kind: p.Kind.String(), ContentType: p.ContentType, Len: len(p.Bytes)}
 		switch {
 		case p.Kind == wire.PieceJSON:
 			gp.JSON = p.Bytes
@@ -287,7 +256,14 @@ func dumpSplit(sp *Split) []byte {
 	return buf.Bytes()
 }
 
-func readTestdata(path string) ([]byte, error) { return os.ReadFile(filepath.Join("testdata", path)) }
+func readGolden(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
 
 // checkGolden compares got with testdata/<path>, or rewrites it with -update.
 func checkGolden(t *testing.T, path string, got []byte) {
@@ -314,6 +290,11 @@ func checkGolden(t *testing.T, path string, got []byte) {
 // checkInvariants verifies what every Split must satisfy: piece hashes, refs equal pieces, every $att
 // and $opaque stub well formed, and every stub's attachment present unless dropped.
 func checkInvariants(t testing.TB, sp *Split) {
+	t.Helper()
+	checkSplit(t, sp, nil)
+}
+
+func checkSplit(t testing.TB, sp *Split, supplied map[string]bool) {
 	t.Helper()
 	have := make(map[wire.Hash]Piece)
 	for _, p := range sp.Pieces {
@@ -355,67 +336,94 @@ func checkInvariants(t testing.TB, sp *Split) {
 				if out, _, err := Canonicalize(raw); err != nil || !bytes.Equal(out, raw) {
 					t.Errorf("frame is not canon/v1: %s", raw)
 				}
-				checkStubs(t, raw, have)
+				checkStubs(t, raw, have, supplied)
 			}
 		}
 		if it.P != nil {
 			if p := have[*it.P]; p.Kind == wire.PieceJSON {
-				checkStubs(t, p.Bytes, have)
+				checkStubs(t, p.Bytes, have, supplied)
 			}
 		}
 	}
 	if sp.Skeleton != nil {
-		checkStubs(t, have[*sp.Skeleton].Bytes, have)
+		checkStubs(t, have[*sp.Skeleton].Bytes, have, supplied)
 	}
 }
 
-func checkStubs(t testing.TB, raw []byte, have map[wire.Hash]Piece) {
+// Arbitrary input may itself contain objects named $att or $opaque.
+// Exempt only the exact objects supplied by a fuzz caller. Generated
+// stubs and ordinary regression fixtures still require the full shape.
+func stubIdentity(t testing.TB, key string, v map[string]any) string {
 	t.Helper()
-	// UseNumber: canon/v1 keeps number literals verbatim, so a valid literal such as 1e400 must not
-	// fail a float64 decode here.
-	var v any
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key + string(data)
+}
+
+func visitStubs(raw []byte, fn func(string, map[string]any)) error {
+	var root any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	if err := dec.Decode(&v); err != nil {
-		t.Errorf("unmarshal: %v", err)
-		return
+	if err := dec.Decode(&root); err != nil {
+		return err
 	}
 	var visit func(any)
-	visit = func(x any) {
-		switch x := x.(type) {
+	visit = func(value any) {
+		switch obj := value.(type) {
 		case map[string]any:
-			if a, ok := x[AttKey].(map[string]any); ok {
-				h, err := wire.ParseHash(a["sha256"].(string))
-				if err != nil {
-					t.Errorf("$att sha256: %v", err)
-					return
+			for k, v := range obj {
+				if m, ok := v.(map[string]any); ok && (k == AttKey || k == OpaqueKey) {
+					fn(k, m)
 				}
-				p, present := have[h]
-				if a["dropped"] == nil {
-					if !present || p.Kind != wire.PieceAttachment {
-						t.Errorf("$att %s has no attachment piece", hx(h))
-					} else if n, err := a["len"].(json.Number).Int64(); err != nil || n != int64(len(p.Bytes)) || a["mime"] != p.ContentType {
-						t.Errorf("$att %s len/mime differ from the piece", hx(h))
-					}
-				} else if present {
-					t.Errorf("dropped $att %s has a piece", hx(h))
-				}
-			}
-			if o, ok := x[OpaqueKey].(map[string]any); ok {
-				if _, err := wire.ParseHash(o["sha256"].(string)); err != nil {
-					t.Errorf("$opaque sha256: %v", err)
-				}
-			}
-			for _, v := range x {
 				visit(v)
 			}
 		case []any:
-			for _, v := range x {
+			for _, v := range obj {
 				visit(v)
 			}
 		}
 	}
-	visit(v)
+	visit(root)
+	return nil
+}
+
+func checkStubs(t testing.TB, raw []byte, have map[wire.Hash]Piece, supplied map[string]bool) {
+	t.Helper()
+	err := visitStubs(raw, func(key string, stub map[string]any) {
+		if len(supplied) > 0 && supplied[stubIdentity(t, key, stub)] {
+			return
+		}
+		digest, ok := stub["sha256"].(string)
+		h, err := wire.ParseHash(digest)
+		if !ok || err != nil {
+			t.Errorf("%s invalid sha256", key)
+			return
+		}
+		size, ok := stub["len"].(json.Number)
+		n, err := size.Int64()
+		if !ok || err != nil || n < 0 {
+			t.Errorf("%s invalid length", key)
+			return
+		}
+		if key == OpaqueKey {
+			return
+		}
+		p, present := have[h]
+		if stub["dropped"] == nil {
+			if !present || p.Kind != wire.PieceAttachment {
+				t.Errorf("$att %s has no attachment piece", hx(h))
+			} else if n != int64(len(p.Bytes)) || stub["mime"] != p.ContentType {
+				t.Errorf("$att %s len/mime differ from the piece", hx(h))
+			}
+		} else if present || stub["dropped"] != wire.DroppedOversize {
+			t.Errorf("invalid dropped $att %s", hx(h))
+		}
+	})
+	if err != nil {
+		t.Errorf("unmarshal: %v", err)
+	}
 }
 
 // allOutput returns every byte a Split would send: frames, V, ToolsV and all pieces.

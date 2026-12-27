@@ -99,7 +99,6 @@ func TestHeldSyncIgnoresTheWriteContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	done := make(chan error, 1)
-	start := time.Now()
 	go func() {
 		_, err := ob.Write(ctx, []outbox.NewEnvelope{env(t, "ds-hold")})
 		done <- err
@@ -107,19 +106,15 @@ func TestHeldSyncIgnoresTheWriteContext(t *testing.T) {
 	if !h.WaitFor(5*time.Second, func(s diskstall.Stats) bool { return s.Waiting == 1 }) {
 		t.Fatal("the commit never reached the held sync")
 	}
-	time.Sleep(300 * time.Millisecond)
 	select {
 	case err := <-done:
 		t.Fatalf("write returned during the stall: %v", err)
-	default:
+	case <-time.After(300 * time.Millisecond):
 	}
 	close(hold)
 	err := <-done
 	if err != nil {
 		t.Fatalf("write after the stall: %v", err)
-	}
-	if d := time.Since(start); d < 300*time.Millisecond {
-		t.Fatalf("write took %v", d)
 	}
 	if n := pending(t, ob); n != 1 {
 		t.Fatalf("pending = %d, want the envelope committed after the stall", n)
@@ -162,11 +157,9 @@ func TestDelayAndSkip(t *testing.T) {
 	}
 }
 
-// TestProbeWriteTouchesNoFile pins what the capture writer's write probe (used while
-// write_unavailable is raised) does at the disk: its UPDATE sets a value to itself, SQLite skips
-// the unchanged cell, and the commit writes and syncs nothing. The probe therefore proves the write
-// connection and lock are free, not that the disk takes writes: a WAL that still fails its fsync
-// passes the probe.
+// TestProbeWriteTouchesNoFile keeps the former capture probe as a SQLite
+// control. Its unchanged UPDATE needs no WAL sync, so it can succeed while
+// the real write below fails. Capture retries the actual group.
 func TestProbeWriteTouchesNoFile(t *testing.T) {
 	ob, dir := openOutbox(t)
 	h := diskstall.Arm(diskstall.Rule{Dir: dir, Ops: diskstall.Write | diskstall.Sync, Fail: diskstall.IOErr})

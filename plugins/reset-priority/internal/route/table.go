@@ -41,10 +41,25 @@ type Table struct {
 	rechecks []int16
 }
 
-// routes reports whether the table would route at now.
-func (t *Table) routes(now time.Time) bool {
-	return t.Reason == ReasonNone && now.Sub(t.BuiltAt) <= MaxTableAge && now.Sub(t.MeterFlushedAt) <= MaxMeterAge &&
-		(t.ValidUntil == nil || now.Before(*t.ValidUntil))
+// reasonAt reports the first reason a publication cannot route. Credit
+// state age is checked at build time, separately from these live cutoffs.
+func (t *publishedTable) reasonAt(now time.Time) Reason {
+	switch {
+	case t == nil:
+		return ReasonNoTable
+	case t.Reason != ReasonNone:
+		return t.Reason
+	case now.Sub(t.BuiltAt) > MaxTableAge:
+		// If the loop stops rebuilding, its last table ages out.
+		return ReasonTableStale
+	case now.Sub(t.MeterFlushedAt) > MaxMeterAge:
+		return ReasonMeterStale
+	case t.ValidUntil != nil && !now.Before(*t.ValidUntil):
+		// A refill or expired reading can change the ranking at valid_until.
+		// Leave the attempt to CPA until a rebuild reads the new state.
+		return ReasonCreditsStale
+	}
+	return ReasonNone
 }
 
 type keyClass uint8
@@ -192,20 +207,15 @@ func (t *Table) orgs(accounts []qc.CreditAccount) map[string]int16 {
 	// organization once; a second account naming one would make two Orgs
 	// for one organization.
 	seen := map[string]bool{}
-	kept := []int{}
+	var eligible, rest []linkedOrg
 	for i := range accounts {
-		org := strings.ToLower(accounts[i].OrganizationID)
-		if org == "" || seen[org] || len(kept) == maxOrgs {
+		a := &accounts[i]
+		orgID := strings.ToLower(a.OrganizationID)
+		if orgID == "" || seen[orgID] || len(seen) == maxOrgs {
 			continue
 		}
-		seen[org] = true
-		kept = append(kept, i)
-	}
-
-	var eligible, rest []linkedOrg
-	for _, i := range kept {
-		a := &accounts[i]
-		org := linkedOrg{Org: orgOf(a), org: strings.ToLower(a.OrganizationID), order: a.Order}
+		seen[orgID] = true
+		org := linkedOrg{Org: orgOf(a), org: orgID, order: a.Order}
 		if org.Eligible {
 			eligible = append(eligible, org)
 		} else {
@@ -321,10 +331,8 @@ func orgOf(a *qc.CreditAccount) Org {
 // order, or "".
 func refusalOf(issues []string) string {
 	for _, issue := range issues {
-		for _, refusal := range refusals {
-			if issue == refusal {
-				return issue
-			}
+		if hasIssue(refusals[:], issue) {
+			return issue
 		}
 	}
 	return ""

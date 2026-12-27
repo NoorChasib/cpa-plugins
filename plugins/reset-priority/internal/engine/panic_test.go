@@ -70,16 +70,16 @@ func (p *panicProvider) FetchWeeklyReset(ctx context.Context, creds providers.Cr
 	return p.fakeProvider.FetchWeeklyReset(ctx, creds)
 }
 
-// panicClock panics in its next Now once armed. A test arms it just before
+// panicClock panics on the selected Now call. A test arms it just before
 // the engine reads the clock inside a locked section, which stands for a bug
 // that panics there.
 type panicClock struct {
 	*clock.Fake
-	armed atomic.Bool
+	countdown atomic.Int32
 }
 
 func (c *panicClock) Now() time.Time {
-	if c.armed.CompareAndSwap(true, false) {
+	if c.countdown.Load() > 0 && c.countdown.Add(-1) == 0 {
 		panic(panicValue)
 	}
 	return c.Fake.Now()
@@ -247,12 +247,25 @@ func TestTimerCallbackPanicIsRecovered(t *testing.T) {
 	assertShutdownReturns(t, eng)
 }
 
-// TestFetchGoroutinePanicIsRecovered: a reconciliation fetches each account
-// on a goroutine of its own, as the first-confirmation wave does, so a panic
-// in one fetch ends CPA even when the reconciliation itself runs under a
-// recover, as a management refresh does. Without the recover this test ends
-// the test binary. The panicking fetch must leave the rest of the pass alone:
-// the other account is still read and ranked.
+// A panic outside guardFetch has no caller on the same goroutine to catch it.
+func TestFetchConcurrentlyRecoversOuterPanic(t *testing.T) {
+	eng, _, logs := newPanicEngine(t, newFakeHost(), clock.NewFake(baseTime), func(f func()) { f() })
+	var finished atomic.Bool
+	eng.fetchConcurrently(2, func(i int) {
+		if i == 0 {
+			panic(panicValue)
+		}
+		finished.Store(true)
+	})
+	if !finished.Load() {
+		t.Fatal("fan-out returned before its sibling completed")
+	}
+	logs.assertRecovered(t, 1)
+	assertShutdownReturns(t, eng)
+}
+
+// A credential-read panic is converted into the affected account's error
+// inside guardFetch. The other account is still read and ranked.
 func TestFetchGoroutinePanicIsRecovered(t *testing.T) {
 	clk := clock.NewFake(baseTime)
 	host := &panicHost{fakeHost: newFakeHost(), fetch: "idx-a"}
@@ -373,7 +386,7 @@ func TestRosterPanicReleasesEngineLocks(t *testing.T) {
 	armed.Store(true)
 	host.beforeGet = func(string) {
 		if armed.CompareAndSwap(true, false) {
-			clk.armed.Store(true)
+			clk.countdown.Store(1)
 		}
 	}
 
@@ -392,6 +405,31 @@ func TestRosterPanicReleasesEngineLocks(t *testing.T) {
 		t.Errorf("a.json reset_state = %q after the next pass, want confirmed", got)
 	}
 	assertShutdownReturns(t, eng)
+}
+
+func TestFlushPanicReleasesEngineLocks(t *testing.T) {
+	for _, read := range []int32{1, 2} {
+		clk := &panicClock{Fake: clock.NewFake(baseTime)}
+		eng := New(defaultConfig(), Deps{Clock: clk, Host: newFakeHost()})
+		// With no accounts, Now is read once before writeback and again
+		// when checking for a deadline that passed during the writes.
+		clk.countdown.Store(read)
+		func() {
+			defer func() {
+				if got := recover(); got != panicValue {
+					t.Fatalf("clock read %d: unexpected panic %v", read, got)
+				}
+			}()
+			eng.flush(t.Context())
+		}()
+		if !eng.mu.TryLock() {
+			t.Errorf("clock read %d left the state lock held", read)
+			continue
+		}
+		eng.mu.Unlock()
+		assertReturns(t, "next flush", func() { eng.flush(t.Context()) })
+		assertShutdownReturns(t, eng)
+	}
 }
 
 // TestPanickingPassStillArmsTheNextPass: a pass arms the next one at its

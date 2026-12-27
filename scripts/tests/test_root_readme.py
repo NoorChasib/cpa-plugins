@@ -36,7 +36,16 @@ def quota_cache_switches():
     return found
 
 
+def names_switch(text, name):
+    return re.search(rf'`{re.escape(name)}(?:`|:\s+)', text)
+
+
 class RootReadmeTests(unittest.TestCase):
+    def test_requires_the_whole_switch_name(self):
+        self.assertTrue(names_switch('`route-api-credits`', 'route-api-credits'))
+        self.assertTrue(names_switch('`route-api-credits: true`', 'route-api-credits'))
+        self.assertFalse(names_switch('`route-api-credits-old: true`', 'route-api-credits'))
+
     # The root README is where operators decide which plugins can stay
     # standalone. A setting that makes a plugin read Quota Cache but goes
     # unnamed there lets someone who never installed Quota Cache turn it on
@@ -45,7 +54,7 @@ class RootReadmeTests(unittest.TestCase):
         switches = quota_cache_switches()
         self.assertTrue(switches, 'the patterns no longer match how the plugins declare their settings')
         readme = README.read_text(encoding='utf-8')
-        missing = sorted(f'{plugin}: {name}' for plugin, name in switches if f'`{name}' not in readme)
+        missing = sorted(f'{plugin}: {name}' for plugin, name in switches if not names_switch(readme, name))
         self.assertEqual(missing, [])
 
 

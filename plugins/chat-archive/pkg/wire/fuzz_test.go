@@ -72,14 +72,24 @@ func FuzzReadCAB1(f *testing.F) {
 		if filepath.Ext(e.Name()) != ".cab1" {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(goldenDir, "cab1", e.Name()))
-		if err != nil {
-			f.Fatal(err)
-		}
+		b := readGolden(f, "cab1", e.Name())
 		f.Add(b, false)
 		f.Add(zstdCompress(f, b), true)
 	}
+	// Exercise empty lists and empty payloads through both decoders.
+	for _, empty := range []wire.Batch{
+		{},
+		{Pieces: []wire.BatchPiece{newPiece(wire.PieceText, "", nil)}, Envelopes: [][]byte{{}}, Tombstones: [][]byte{{}}},
+	} {
+		seed := writeBatch(f, empty)
+		f.Add(seed, false)
+		f.Add(zstdCompress(f, seed), true)
+	}
 	f.Add(zstdCompress(f, bombStream(4000)), true)
+	// Framing allows empty tombstone records. The metadata charge alone
+	// takes this otherwise small, complete stream past the fuzz cap.
+	small := append([]byte(wire.CAB1Magic), bytes.Repeat(cab1Rec(wire.RecTombstone, nil), 8000)...)
+	f.Add(append(small, cab1Rec(wire.RecEnd, nil)...), false)
 	f.Add([]byte{}, false)
 	f.Add([]byte{}, true)
 
@@ -88,8 +98,7 @@ func FuzzReadCAB1(f *testing.F) {
 		if compressed {
 			dec := fuzzDecoders.Get().(*zstd.Decoder)
 			if err := dec.Reset(r); err != nil {
-				fuzzDecoders.Put(dec)
-				return // not a zstd stream
+				t.Fatalf("zstd decoder setup: %v", err)
 			}
 			defer fuzzDecoders.Put(dec)
 			r = dec
@@ -120,8 +129,9 @@ func FuzzReadCAB1(f *testing.F) {
 			}
 			size += 5 + len(tb)
 		}
-		if size > fuzzCap {
-			t.Fatalf("decoded %d bytes past the %d cap", size, fuzzCap)
+		charged := size + wire.CAB1RecordOverhead*(len(b.Pieces)+len(b.Envelopes)+len(b.Tombstones))
+		if charged > fuzzCap {
+			t.Fatalf("decoded charge %d exceeds cap %d", charged, fuzzCap)
 		}
 		var buf bytes.Buffer
 		if err := wire.WriteCAB1(&buf, b); err != nil {
@@ -137,32 +147,10 @@ func FuzzReadCAB1(f *testing.F) {
 		if err != nil {
 			t.Fatalf("re-decode: %v", err)
 		}
-		if !reflect.DeepEqual(normalize(again), normalize(b)) {
+		if !reflect.DeepEqual(again, b) {
 			t.Fatalf("round trip changed the batch")
 		}
 	})
-}
-
-// normalize maps empty slices to nil so a decoded empty record equals a re-decoded one.
-func normalize(b wire.Batch) wire.Batch {
-	fix := func(x []byte) []byte {
-		if len(x) == 0 {
-			return nil
-		}
-		return x
-	}
-	out := wire.Batch{}
-	for _, p := range b.Pieces {
-		p.Raw = fix(p.Raw)
-		out.Pieces = append(out.Pieces, p)
-	}
-	for _, e := range b.Envelopes {
-		out.Envelopes = append(out.Envelopes, fix(e))
-	}
-	for _, tb := range b.Tombstones {
-		out.Tombstones = append(out.Tombstones, fix(tb))
-	}
-	return out
 }
 
 // A zstd bomb (16 MB of records in a few KiB) stops at the cap with ErrCAB1TooLarge, having read at
@@ -193,7 +181,8 @@ func TestCAB1ZstdWindowLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload := append([]byte(wire.CAB1Magic), bytes.Repeat([]byte{1}, 20<<20)...)
+	data := bytes.Repeat([]byte{1}, 20<<20)
+	payload := writeBatch(t, wire.Batch{Envelopes: [][]byte{data}})
 	frame := enc.EncodeAll(payload, nil)
 	enc.Close()
 	dec, err := serverDecoder(bytes.NewReader(frame))
@@ -201,8 +190,17 @@ func TestCAB1ZstdWindowLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dec.Close()
-	if _, err := wire.ReadCAB1(dec, 64<<20); err == nil || errors.Is(err, wire.ErrCAB1TooLarge) {
+	if _, err := wire.ReadCAB1(dec, 64<<20); !errors.Is(err, zstd.ErrWindowSizeExceeded) {
 		t.Fatalf("err = %v, want the decoder's window error", err)
+	}
+	large, err := zstd.NewReader(bytes.NewReader(frame), zstd.WithDecoderMaxWindow(32<<20), zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer large.Close()
+	got, err := wire.ReadCAB1(large, 64<<20)
+	if err != nil || len(got.Envelopes) != 1 || !bytes.Equal(got.Envelopes[0], data) {
+		t.Fatalf("valid CAB1 with a larger window: %v", err)
 	}
 }
 

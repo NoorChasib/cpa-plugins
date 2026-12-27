@@ -27,6 +27,12 @@ final class ProviderLogos {
         return mark
     }
 
+    func marks(for providers: Set<String>) -> [String: LogoMark] {
+        var marks: [String: LogoMark] = [:]
+        for provider in providers { marks[provider] = mark(for: provider) }
+        return marks
+    }
+
     /// A template image of the logo, for Settings rows and menus.
     func image(for providerID: String, size: CGFloat) -> NSImage? {
         guard let mark = mark(for: providerID) else { return nil }
@@ -41,7 +47,7 @@ final class ProviderLogos {
 
     /// Draws the mark fitted into `rect` (square), in opaque black, in a
     /// non-flipped context. Template rendering supplies the real ink.
-    nonisolated static func draw(_ mark: LogoMark, in rect: CGRect, context: CGContext, alpha: CGFloat = 1) {
+    nonisolated static func draw(_ mark: LogoMark, in rect: CGRect, context: CGContext) {
         let box = mark.viewBox
         let side = max(box.width, box.height)
         let scale = rect.width / CGFloat(side)
@@ -52,7 +58,7 @@ final class ProviderLogos {
         }
         context.saveGState()
         defer { context.restoreGState() }
-        let ink = CGColor(gray: 0, alpha: alpha)
+        let ink = CGColor(gray: 0, alpha: 1)
         context.setFillColor(ink)
         context.setStrokeColor(ink)
         for shape in mark.shapes {

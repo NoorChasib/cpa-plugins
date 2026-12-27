@@ -1,8 +1,7 @@
 package capture
 
-// The write queue's order, grouping and budget return (plugin 0.1.7). The outbox write is replaced
-// by one that records each group (Runtime.obWrite), so these tests need no disk. Every value is
-// synthetic.
+// A real temporary outbox supplies pressure data. A recording writer
+// substitutes for the SQLite writes to observe group order and budget return.
 
 import (
 	"context"
@@ -73,16 +72,13 @@ func recordingRuntime(t *testing.T, rec *groupRecorder) (*Runtime, *hooks.Engine
 	rt, e := queueRuntime(t, 1)
 	rt.obWrite = rec.write
 	safego.Loop(rt.writerCtx, &rt.writerWG, "writer", e.Stats.Panic, rt.writer)
-	var once sync.Once
 	t.Cleanup(func() {
-		once.Do(func() {
-			select {
-			case <-rec.gate:
-			default:
-				close(rec.gate)
-			}
-			rt.StopBy(time.Now().Add(2 * time.Second))
-		})
+		select {
+		case <-rec.gate:
+		default:
+			close(rec.gate)
+		}
+		rt.StopBy(time.Now().Add(2 * time.Second))
 	})
 	return rt, e
 }
@@ -150,33 +146,40 @@ func TestWriteQueueOrderAndGroups(t *testing.T) {
 		t.Fatal("the envelopes were not written in enqueue order")
 	}
 	sizes := make([]int, len(groups))
-	full500, byBytes := 0, 0
+	const maxMeta, maxMixed, maxBytes = 500, 50, 32 << 20
+	full500, full50, byBytes := 0, 0, 0
 	for gi, g := range groups {
 		sizes[gi] = len(g)
 		var bytes int64
 		pieces := false
 		for k, env := range g {
-			if k == len(g)-1 && bytes >= groupBytes {
+			if k == len(g)-1 && bytes >= maxBytes {
 				t.Fatalf("group %d took an envelope after reaching %d bytes", gi, bytes)
 			}
-			bytes += reqBytes(writeReq{env: env})
+			bytes += int64(len(env.Body))
+			for _, p := range env.Pieces {
+				bytes += int64(len(p.Bytes))
+			}
 			pieces = pieces || len(env.Pieces) > 0
 		}
-		if limit := map[bool]int{true: groupEnvelopes, false: groupMetaEnvelopes}[pieces]; len(g) > limit {
+		if limit := map[bool]int{true: maxMixed, false: maxMeta}[pieces]; len(g) > limit {
 			t.Fatalf("group %d of %d envelopes (pieces %v), over its limit %d", gi, len(g), pieces, limit)
 		}
-		if bytes > groupBytes+4<<20+64 {
+		if bytes > maxBytes+4<<20+64 {
 			t.Fatalf("group %d holds %d bytes", gi, bytes)
 		}
-		if len(g) == groupMetaEnvelopes {
+		if len(g) == maxMeta {
 			full500++
 		}
-		if bytes >= groupBytes {
+		if pieces && len(g) == maxMixed {
+			full50++
+		}
+		if bytes >= maxBytes {
 			byBytes++
 		}
 	}
-	if full500 < 2 || byBytes < 2 {
-		t.Fatalf("group sizes %v: want metadata groups of %d and groups closed at %d bytes", sizes, groupMetaEnvelopes, groupBytes)
+	if full500 < 2 || full50 == 0 || byBytes < 2 {
+		t.Fatalf("group sizes %v: want metadata groups of %d, mixed groups of %d and groups closed at %d bytes", sizes, maxMeta, maxMixed, maxBytes)
 	}
 	t.Logf("%d envelopes in %d groups: %v", len(keys), len(groups), sizes)
 	if d := nonZero(e.Stats.Dropped()); len(d) != 0 {
@@ -185,6 +188,31 @@ func TestWriteQueueOrderAndGroups(t *testing.T) {
 	waitUntil(t, "the metadata budget returned", 2*time.Second, func() bool { return e.Metadata.Used() == 0 })
 	if q, _ := rt.WriteQueue(); q != 0 {
 		t.Fatalf("queue %d after every write", q)
+	}
+}
+
+// Eight equal envelopes reach exactly 32 MiB only when their JSON is
+// counted. At one byte below it the next envelope may cross the limit.
+func TestWriteGroupCountsJSON(t *testing.T) {
+	const size = 4 << 20
+	pad := make([]byte, size)
+	for _, short := range []int{0, 1} {
+		q := newWriteQueue()
+		for i := range 8 {
+			env := metaEnv(i)
+			n := size - len(env.Body)
+			if i == 7 {
+				n -= short
+			}
+			env.Pieces = []canon.Piece{{Bytes: pad[:n]}}
+			q.push(writeReq{env: env})
+		}
+		q.push(writeReq{env: metaEnv(8)})
+		q.push(writeReq{env: metaEnv(9)})
+		var g writeGroup
+		if !q.popShed(&g, nil) || len(g.reqs) != 8+short {
+			t.Fatalf("%d bytes below limit: took %d envelopes, want %d", short, len(g.reqs), 8+short)
+		}
 	}
 }
 
@@ -349,8 +377,7 @@ func TestWriteQueueBudgetsReturned(t *testing.T) {
 }
 
 // TestMetadataChargeFollowsItem: a Control item's hook charge becomes its envelope's charge, adjusted
-// to the envelope's retained size, while it is queued; the writer returns it. A completion's hook
-// charge is returned when the sequencer takes it, and its envelope is charged when it is queued.
+// to the envelope's retained size while queued. The writer returns it.
 func TestMetadataChargeFollowsItem(t *testing.T) {
 	rt, e := queueRuntime(t, 1)
 	e.SetConfig(&hooks.Config{Configured: true, Capture: "metadata", MaxRPC: 8 << 20})

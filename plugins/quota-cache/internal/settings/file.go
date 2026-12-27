@@ -1,7 +1,6 @@
 package settings
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"regexp"
@@ -84,9 +83,6 @@ type fileRenewal struct {
 // the same.
 var errShape = errors.New("settings file fails a shape rule")
 
-// decode reads the Claude settings file: decodeFor(Claude, raw).
-func decode(raw []byte) (Values, error) { return decodeFor(Claude, raw) }
-
 // decodeFor reads p's settings file and applies the load-time shape rules,
 // with p's account ids, organizations, prompt classes and service tiers. An
 // entry with no value at all is dropped, as a save would have deleted it. A
@@ -96,10 +92,8 @@ func decodeFor(p *Provider, raw []byte) (Values, error) {
 	if len(raw) > MaxBytes {
 		return Values{}, errShape
 	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
 	var doc fileDoc
-	if decoder.Decode(&doc) != nil || decoder.More() {
+	if strictDecode(raw, &doc) != nil {
 		return Values{}, errShape
 	}
 	if doc.Schema == nil || *doc.Schema != Schema || doc.Revision == nil ||

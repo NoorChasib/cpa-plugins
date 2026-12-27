@@ -80,9 +80,9 @@ type Server struct {
 	codes    map[string]bool // unused enrollment codes
 	coverage map[string]wire.Coverage
 	rejects  map[string]wire.Reason
-	rules    map[string][]string      // RejectKeyRules: rule ids a rejected commit of the key carries
-	fails    map[string][]failure     // by route, FIFO
-	holds    map[string]chan struct{} // by route: closed on release
+	rules    map[string][]string  // RejectKeyRules: rule ids a rejected commit of the key carries
+	fails    map[string][]failure // by route, FIFO
+	holds    map[string]*routeHold
 	pieces   map[wire.Hash]piece
 	staged   map[wire.Hash]bool
 	receipts map[nsKey]receipt
@@ -110,9 +110,8 @@ type failure struct {
 }
 
 type piece struct {
-	kind        wire.PieceKind
-	contentType string
-	raw         []byte
+	kind wire.PieceKind
+	raw  []byte
 }
 
 type nsKey struct{ ns, key string }
@@ -142,7 +141,7 @@ func NewServer(opts Options) *Server {
 		rejects:   map[string]wire.Reason{},
 		rules:     map[string][]string{},
 		fails:     map[string][]failure{},
-		holds:     map[string]chan struct{}{},
+		holds:     map[string]*routeHold{},
 		pieces:    map[wire.Hash]piece{},
 		staged:    map[wire.Hash]bool{},
 		receipts:  map[nsKey]receipt{},
@@ -169,8 +168,8 @@ func NewServer(opts Options) *Server {
 // Close releases every Hold and stops the server.
 func (s *Server) Close() {
 	s.mu.Lock()
-	for route, ch := range s.holds {
-		close(ch)
+	for route, hold := range s.holds {
+		close(hold.release)
 		delete(s.holds, route)
 	}
 	s.mu.Unlock()
@@ -314,6 +313,20 @@ func (s *Server) FailNext(route string, status int, retryAfter time.Duration) {
 	s.fails[route] = append(s.fails[route], failure{status: status, retryAfter: retryAfter})
 }
 
+type routeHold struct {
+	release chan struct{}
+	waiting int
+}
+
+// Holding reports whether a handler has reached the current hold on route
+// and is waiting for release. Installing the hold alone does not count.
+func (s *Server) Holding(route string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h := s.holds[route]
+	return h != nil && h.waiting > 0
+}
+
 // Hold makes every request to route (named as for FailNext) wait, before it is read or answered,
 // until release is called, the request's context ends (the client gave up or disconnected) or the
 // server is closed; then it is served normally. It models a stalled archive for shutdown and
@@ -322,16 +335,16 @@ func (s *Server) FailNext(route string, status int, retryAfter time.Duration) {
 func (s *Server) Hold(route string) (release func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ch, ok := s.holds[route]
-	if !ok {
-		ch = make(chan struct{})
-		s.holds[route] = ch
+	h := s.holds[route]
+	if h == nil {
+		h = &routeHold{release: make(chan struct{})}
+		s.holds[route] = h
 	}
 	return func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if cur, ok := s.holds[route]; ok && cur == ch {
-			close(ch)
+		if s.holds[route] == h {
+			close(h.release)
 			delete(s.holds, route)
 		}
 	}
@@ -461,14 +474,14 @@ func routeOf(r *http.Request) string {
 }
 
 // bodyCap is the largest decoded request body each route accepts.
-func (s *Server) bodyCap(route string) int64 {
+func bodyCap(route string, limits wire.Limits) int64 {
 	switch route {
 	case "POST " + wire.PathCommit:
-		return s.limits.CommitRaw
+		return limits.CommitRaw
 	case "PUT " + wire.PathPiecePrefix:
-		return max(s.limits.TextPiece, s.limits.Attachment)
+		return max(limits.TextPiece, limits.Attachment)
 	case "POST " + wire.PathHeartbeat:
-		return s.limits.Heartbeat
+		return limits.Heartbeat
 	case "POST " + wire.PathMediaFetch:
 		return wire.MaxMediaFetchJSON
 	}
@@ -509,16 +522,24 @@ func readBody(r *http.Request, limit int64) (raw, decoded []byte, err error) {
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	route := routeOf(r)
 	s.mu.Lock()
-	hold := s.holds[route]
+	hold, limits := s.holds[route], s.limits
+	if hold != nil {
+		hold.waiting++
+	}
 	s.mu.Unlock()
 	if hold != nil {
 		select {
-		case <-hold:
+		case <-hold.release:
 		case <-r.Context().Done():
+		}
+		s.mu.Lock()
+		hold.waiting--
+		s.mu.Unlock()
+		if r.Context().Err() != nil {
 			return
 		}
 	}
-	raw, body, berr := readBody(r, s.bodyCap(route))
+	raw, body, berr := readBody(r, bodyCap(route, limits))
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -566,13 +587,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch route {
 	case "GET " + wire.PathSourcesSelf:
-		s.sourcesSelf(w, src)
+		s.sourcesSelf(w, src, limits)
 	case "POST " + wire.PathNeed:
-		s.need(w, body)
+		s.need(w, body, limits)
 	case "PUT " + wire.PathPiecePrefix:
-		s.putPiece(w, r, body)
+		s.putPiece(w, r, body, limits)
 	case "POST " + wire.PathCommit:
-		s.commit(w, r, src, body)
+		s.commit(w, r, src, body, limits)
 	case "POST " + wire.PathHeartbeat:
 		s.heartbeat(w, src, body)
 	case "POST " + wire.PathMediaFetch:
@@ -634,16 +655,12 @@ func (s *Server) enroll(w http.ResponseWriter, body []byte, berr error) {
 	writeJSON(w, http.StatusOK, wire.EnrollResponse{SourceID: id, Token: token, ArchiveID: s.archiveID, Epoch: s.epoch})
 }
 
-func (s *Server) sourcesSelf(w http.ResponseWriter, src *source) {
+func (s *Server) sourcesSelf(w http.ResponseWriter, src *source, limits wire.Limits) {
 	outboxes := map[string]uint64{}
-	for k, v := range s.hw {
-		if k.source == src.id {
-			outboxes[k.outbox] = v
-		}
-	}
+	// seqs also includes outboxes with a gap before their first receipt.
 	for k := range s.seqs {
-		if _, ok := outboxes[k.outbox]; !ok && k.source == src.id {
-			outboxes[k.outbox] = 0
+		if k.source == src.id {
+			outboxes[k.outbox] = s.hw[k]
 		}
 	}
 	writeJSON(w, http.StatusOK, wire.SourcesSelf{
@@ -661,18 +678,18 @@ func (s *Server) sourcesSelf(w http.ResponseWriter, src *source) {
 			PriorKeySHA256: s.prior,
 		},
 		Exact:      s.exact,
-		Limits:     s.limits,
+		Limits:     limits,
 		ServerTime: time.Now().UTC(),
 	})
 }
 
-func (s *Server) need(w http.ResponseWriter, body []byte) {
+func (s *Server) need(w http.ResponseWriter, body []byte, limits wire.Limits) {
 	var req wire.NeedRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		badRequest(w, "bad_json")
 		return
 	}
-	if len(req.Pieces) > s.limits.NeedHashes {
+	if len(req.Pieces) > limits.NeedHashes {
 		writeJSON(w, http.StatusRequestEntityTooLarge, wire.ErrorBody{Error: "too_large"})
 		return
 	}
@@ -693,7 +710,7 @@ func (s *Server) need(w http.ResponseWriter, body []byte) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) putPiece(w http.ResponseWriter, r *http.Request, body []byte) {
+func (s *Server) putPiece(w http.ResponseWriter, r *http.Request, body []byte, limits wire.Limits) {
 	h, err := wire.ParseHash(strings.TrimPrefix(r.URL.Path, wire.PathPiecePrefix))
 	if err != nil {
 		badRequest(w, "bad_hash")
@@ -704,9 +721,9 @@ func (s *Server) putPiece(w http.ResponseWriter, r *http.Request, body []byte) {
 		badRequest(w, "bad_piece_kind")
 		return
 	}
-	limit := s.limits.TextPiece
+	limit := limits.TextPiece
 	if kind == wire.PieceAttachment {
-		limit = s.limits.Attachment
+		limit = limits.Attachment
 	}
 	if int64(len(body)) > limit {
 		writeJSON(w, http.StatusRequestEntityTooLarge, wire.ErrorBody{Error: "too_large"})
@@ -720,11 +737,7 @@ func (s *Server) putPiece(w http.ResponseWriter, r *http.Request, body []byte) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	ct := ""
-	if kind == wire.PieceAttachment {
-		ct = r.Header.Get("Content-Type")
-	}
-	s.pieces[h] = piece{kind: kind, contentType: ct, raw: append([]byte(nil), body...)}
+	s.pieces[h] = piece{kind: kind, raw: append([]byte(nil), body...)}
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -739,13 +752,13 @@ type commitItem struct {
 	obx  string // best-effort outbox_id likewise
 }
 
-func (s *Server) commit(w http.ResponseWriter, r *http.Request, src *source, body []byte) {
+func (s *Server) commit(w http.ResponseWriter, r *http.Request, src *source, body []byte, limits wire.Limits) {
 	seen, _ := strconv.ParseUint(r.Header.Get(wire.HeaderEpochSeen), 10, 64)
 	if seen != s.epoch || r.Header.Get(wire.HeaderArchiveID) != s.archiveID {
 		writeJSON(w, http.StatusConflict, wire.ErrorBody{Error: wire.ErrCodeEpochChanged, Epoch: s.epoch, ArchiveID: s.archiveID})
 		return
 	}
-	batch, err := wire.ReadCAB1(bytes.NewReader(body), s.limits.CommitRaw)
+	batch, err := wire.ReadCAB1(bytes.NewReader(body), limits.CommitRaw)
 	switch {
 	case errors.Is(err, wire.ErrCAB1TooLarge):
 		writeJSON(w, http.StatusRequestEntityTooLarge, wire.ErrorBody{Error: "too_large"})
@@ -754,12 +767,12 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request, src *source, bod
 		badRequest(w, "bad_cab1")
 		return
 	}
-	if len(batch.Envelopes) > s.limits.CommitEnvelopes {
+	if len(batch.Envelopes) > limits.CommitEnvelopes {
 		writeJSON(w, http.StatusRequestEntityTooLarge, wire.ErrorBody{Error: "too_large"})
 		return
 	}
 	for _, p := range batch.Pieces {
-		if int64(len(p.Raw)) > s.limits.PieceInline {
+		if int64(len(p.Raw)) > limits.PieceInline {
 			writeJSON(w, http.StatusRequestEntityTooLarge, wire.ErrorBody{Error: "too_large"})
 			return
 		}
@@ -781,7 +794,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request, src *source, bod
 		items = append(items, it)
 	}
 	for _, raw := range batch.Tombstones {
-		it := commitItem{raw: raw, tomb: true}
+		it := commitItem{tomb: true}
 		it.ts, it.err = wire.DecodeTombstone(raw)
 		if errors.Is(it.err, wire.ErrUnsupportedProtocol) {
 			badRequest(w, wire.ErrCodeUnsupportedProtocol)
@@ -819,7 +832,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request, src *source, bod
 			resp.Results = append(resp.Results, res)
 			continue
 		}
-		res.Status, res.Reason, res.Missing = s.judge(src, it, inBatch)
+		res.Status, res.Reason, res.Missing = s.judge(src, it, inBatch, limits)
 		if res.Status == wire.StatusRejected && it.err == nil {
 			res.Rules = s.rules[it.env.Key]
 		}
@@ -844,7 +857,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request, src *source, bod
 	// (the server stores them too; mask detection is not modelled).
 	for _, p := range batch.Pieces {
 		if _, ok := s.pieces[p.Hash]; !ok {
-			s.pieces[p.Hash] = piece{kind: p.Kind, contentType: p.ContentType, raw: p.Raw}
+			s.pieces[p.Hash] = piece{kind: p.Kind, raw: p.Raw}
 		}
 	}
 	for obx := range touched {
@@ -854,12 +867,12 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request, src *source, bod
 }
 
 // judge decides one decoded-or-not envelope's status (package doc order).
-func (s *Server) judge(src *source, it commitItem, inBatch map[wire.Hash]bool) (wire.Status, wire.Reason, []wire.Hash) {
+func (s *Server) judge(src *source, it commitItem, inBatch map[wire.Hash]bool, limits wire.Limits) (wire.Status, wire.Reason, []wire.Hash) {
 	e := it.env
 	switch {
 	case it.err != nil:
 		return wire.StatusRejected, wire.ReasonSchema, nil
-	case int64(len(it.raw)) > s.limits.EnvelopeJSON:
+	case int64(len(it.raw)) > limits.EnvelopeJSON:
 		return wire.StatusRejected, wire.ReasonTooLarge, nil
 	case e.MaskVersion != wire.MaskV1:
 		return wire.StatusRejected, wire.ReasonMaskVersionMissing, nil
@@ -897,6 +910,16 @@ func (s *Server) judge(src *source, it commitItem, inBatch map[wire.Hash]bool) (
 	if !ok && s.prior {
 		prev, ok = s.reconcile(ns, e)
 	}
+	// A newer producer can arrive before its predecessor. Remember its
+	// aliases even if there was no receipt to move when it arrived.
+	if s.prior {
+		for _, digest := range e.PriorKeySHA256 {
+			alias := nsHash{ns, digest}
+			if digest != wire.KeySHA256(e.Key) && s.byDigest[alias] == "" && s.moved[alias] == "" {
+				s.moved[alias] = e.Key
+			}
+		}
+	}
 	switch {
 	case !ok:
 		s.receipts[k] = receipt{bodySHA: sum}
@@ -908,25 +931,43 @@ func (s *Server) judge(src *source, it commitItem, inBatch map[wire.Hash]bool) (
 	return wire.StatusConflict, "", nil
 }
 
+// resolveKey follows at most four migrations, matching the archive's
+// alias bound. Both direct receipts and aliases are namespace-scoped.
+func (s *Server) resolveKey(ns string, digest wire.Hash) (string, bool) {
+	for hops := 0; hops <= 4; hops++ {
+		d := nsHash{ns, digest}
+		if key, ok := s.byDigest[d]; ok {
+			return key, true
+		}
+		key, ok := s.moved[d]
+		if !ok {
+			break
+		}
+		digest = wire.KeySHA256(key)
+	}
+	return "", false
+}
+
 // reconcile finds the receipt of the record stored under an earlier key of e: a key e lists in
 // PriorKeySHA256, which then moves to e.Key, or a key the record was moved off, when e is still sent
 // under it (an older producer). ok is false when there is none.
 func (s *Server) reconcile(ns string, e wire.Envelope) (receipt, bool) {
-	if cur, ok := s.moved[nsHash{ns, wire.KeySHA256(e.Key)}]; ok {
+	if cur, ok := s.resolveKey(ns, wire.KeySHA256(e.Key)); ok {
 		r, ok := s.receipts[nsKey{ns, cur}]
 		return r, ok
 	}
 	for _, d := range e.PriorKeySHA256 {
-		old, ok := s.byDigest[nsHash{ns, d}]
+		old, ok := s.resolveKey(ns, d)
 		if !ok || old == e.Key {
 			continue
 		}
 		r := s.receipts[nsKey{ns, old}]
 		delete(s.receipts, nsKey{ns, old})
-		delete(s.byDigest, nsHash{ns, d})
+		oldDigest := nsHash{ns, wire.KeySHA256(old)}
+		delete(s.byDigest, oldDigest)
 		s.receipts[nsKey{ns, e.Key}] = r
 		s.byDigest[nsHash{ns, wire.KeySHA256(e.Key)}] = e.Key
-		s.moved[nsHash{ns, d}] = e.Key
+		s.moved[oldDigest] = e.Key
 		return r, true
 	}
 	return receipt{}, false

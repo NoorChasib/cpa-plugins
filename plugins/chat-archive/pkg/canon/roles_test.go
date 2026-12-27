@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,6 +37,16 @@ func beginBody(t testing.TB, body wire.Body) json.RawMessage {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// The golden fixtures combine independent projections in order. Later
+// sets replace earlier entries when their piece hashes overlap.
+func mergeRoleSets(sets ...map[wire.Hash]Role) map[wire.Hash]Role {
+	all := map[wire.Hash]Role{}
+	for _, set := range sets {
+		maps.Copy(all, set)
+	}
+	return all
 }
 
 // rolesDump lists "role idx_policy <quoted piece head>" lines, sorted, for goldens.
@@ -119,7 +130,13 @@ func TestPieceRolesClaude(t *testing.T) {
 	}
 	checkGolden(t, "roles/claude-begin.golden.txt", rolesDump(roles, ps))
 	// Custom prefixes replace the default.
-	roles, _ = PieceRoles(wire.KindExchangeBegin, beginBody(t, sp.Body()), []string{"mcp__other__"}, ps.head)
+	roles, err = PieceRoles(wire.KindExchangeBegin, beginBody(t, sp.Body()), []string{"mcp__other__", "Bas"}, ps.head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if roleOf(t, roles, ps, "ordinary bash output") != RoleArchiveMCP {
+		t.Error("custom prefix did not match Bash")
+	}
 	if roleOf(t, roles, ps, "paired archive result") != RoleToolResult {
 		t.Error("custom prefixes should replace the default")
 	}
@@ -128,7 +145,13 @@ func TestPieceRolesClaude(t *testing.T) {
 		t.Errorf("nil head: roles %v err %v, want an error", roles, err)
 	}
 	// Pieces the head does not know skip only the two content rules; pairing still applies.
-	roles, _ = PieceRoles(wire.KindExchangeBegin, beginBody(t, sp.Body()), nil, noHead)
+	roles, err = PieceRoles(wire.KindExchangeBegin, beginBody(t, sp.Body()), nil, noHead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if roleOf(t, roles, ps, "paired archive result") != RoleArchiveMCP {
+		t.Error("lost tool pairing without a piece head")
+	}
 	if len(roles) != len(sp.Pieces)-countAttachments(sp) {
 		t.Errorf("%d roles for %d json/text pieces", len(roles), len(sp.Pieces)-countAttachments(sp))
 	}
@@ -312,12 +335,7 @@ func TestPieceRolesOtherFormats(t *testing.T) {
 			t.Errorf("%q: %s, want %s", w.content, got, w.role)
 		}
 	}
-	all := map[wire.Hash]Role{}
-	for _, m := range []map[wire.Hash]Role{chat, resp, gem} {
-		for h, r := range m {
-			all[h] = r
-		}
-	}
+	all := mergeRoleSets(chat, resp, gem)
 	checkGolden(t, "roles/other-formats.golden.txt", rolesDump(all, ps))
 }
 
@@ -371,12 +389,7 @@ func TestPieceRolesSystemAndDeveloperMessages(t *testing.T) {
 			t.Errorf("%q: %s, want %s", w.content, got, w.role)
 		}
 	}
-	all := map[wire.Hash]Role{}
-	for _, m := range []map[wire.Hash]Role{chat, resp} {
-		for h, r := range m {
-			all[h] = r
-		}
-	}
+	all := mergeRoleSets(chat, resp)
 	checkGolden(t, "roles/system-developer.golden.txt", rolesDump(all, ps))
 }
 
@@ -439,12 +452,7 @@ func TestPieceRolesImportRecordSystemAndTools(t *testing.T) {
 		})),
 		roles(record("claude-code", "last-prompt", []wire.Item{path("/lastPrompt", wire.PieceText, "last prompt text")})),
 	}
-	all := map[wire.Hash]Role{}
-	for _, m := range sets {
-		for h, r := range m {
-			all[h] = r
-		}
-	}
+	all := mergeRoleSets(sets...)
 	for content, role := range map[string]Role{
 		"blob system prompt":                                        RoleSystem,
 		"blob path item after the system message":                   RoleText,
@@ -525,12 +533,7 @@ func TestPieceRolesCodexToolsAndBaseInstructions(t *testing.T) {
 		record("session_meta", []wire.Item{path("/payload/base_instructions/text", "codex base instructions")}),
 		record("world_state", []wire.Item{path("/payload/state/agents_md", "codex agents file")}),
 	}
-	all := map[wire.Hash]Role{}
-	for _, m := range sets {
-		for h, r := range m {
-			all[h] = r
-		}
-	}
+	all := mergeRoleSets(sets...)
 	// toolsPayload is the json piece the Responses split makes of an additional_tools item.
 	toolsPayload := func(name, desc string) string {
 		return `{"role":"developer","tools":[{"description":"` + desc + `","name":"` + name + `","type":"function"}]}`

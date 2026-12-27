@@ -64,12 +64,6 @@ func (c *Cache) entriesNow() map[string]client.Entry {
 	return maps.Clone(c.data.Entries)
 }
 
-func (c *Cache) nextRequest() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.data.NextRequest
-}
-
 var creditKey = client.Key(client.ProviderAnthropicAPI, client.APICreditOrgAccount(fakeOrg))
 
 // The credential a reset was spent on goes first, then every other one in the
@@ -78,12 +72,12 @@ var creditKey = client.Key(client.ProviderAnthropicAPI, client.APICreditOrgAccou
 func TestRequestRoundPollsTheTargetFirstThenTheRest(t *testing.T) {
 	c, f, path := roundCache(t, nil)
 	now := roundStart.Add(5 * time.Minute)
-	before := c.nextRequest()
+	before := c.NextRequest()
 	if !c.RequestRound(client.Key("codex", "c"), now) {
 		t.Fatal("the round did not start")
 	}
-	if c.RoundRemaining() != 4 || !c.nextRequest().Equal(before) {
-		t.Fatalf("remaining %d, next request %v (was %v)", c.RoundRemaining(), c.nextRequest(), before)
+	if c.RoundRemaining() != 4 || !c.NextRequest().Equal(before) {
+		t.Fatalf("remaining %d, next request %v (was %v)", c.RoundRemaining(), c.NextRequest(), before)
 	}
 	entries := c.entriesNow()
 	if target := entries[client.Key("codex", "c")]; !target.NextAttempt.Equal(now.Add(-15 * time.Minute)) {

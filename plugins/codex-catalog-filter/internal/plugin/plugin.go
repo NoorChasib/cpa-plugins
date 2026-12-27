@@ -30,7 +30,7 @@ const ID = "codex-catalog-filter"
 // Name is the human-facing plugin name and sidebar label.
 const Name = "Model Picker"
 
-var Version = "0.2.0"
+var Version = "0.3.0"
 
 const (
 	// CatalogPath is where CPA serves the filtered Codex catalog. Point Codex's
@@ -55,7 +55,7 @@ const (
 type Plugin struct {
 	lifecycle sync.Mutex
 	settings  atomic.Pointer[config.Settings]
-	terminal  atomic.Bool
+	terminal  bool // guarded by lifecycle
 	client    *http.Client
 	now       func() time.Time
 	// Immutable after construction: plugins/data/<id> beneath the working
@@ -130,7 +130,7 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 	if err != nil {
 		return protocol.Registration{}, err
 	}
-	if p.terminal.Load() {
+	if p.terminal {
 		return protocol.Registration{}, errors.New("plugin is shut down")
 	}
 	if settings.DataDir == "" {
@@ -164,7 +164,7 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 func (p *Plugin) Shutdown() {
 	p.lifecycle.Lock()
 	defer p.lifecycle.Unlock()
-	p.terminal.Store(true)
+	p.terminal = true
 	p.settings.Store(nil)
 	p.client.CloseIdleConnections()
 }
@@ -213,11 +213,12 @@ func (p *Plugin) serveCatalog(req protocol.ManagementRequest) protocol.Managemen
 	switch {
 	case status == http.StatusOK:
 		// The settings page lists what Codex was last offered, before switches.
-		if entries, ok := catalog.Summarize(body); ok {
+		entries, filtered := settings.Rules.SummarizeAndRewrite(body)
+		if entries != nil {
 			p.seen.remember(settings.DataDir, entries, p.now())
 		}
 		// Rewrite fails open: anything it will not change is served as CPA sent it.
-		if filtered := settings.Rules.Rewrite(body); filtered != nil {
+		if filtered != nil {
 			body = filtered
 		}
 		return jsonResponse(http.StatusOK, body)
@@ -337,7 +338,7 @@ func (p *Plugin) intercept(raw []byte) (result any) {
 	if !ok {
 		return struct{}{}
 	}
-	summary, body, ok := claudelist.Rewrite(list.Body, settings.ClaudeCode.Rules.Allows)
+	summary, body, ok := claudelist.Rewrite(list, settings.ClaudeCode.Rules.Allows)
 	if !ok {
 		return struct{}{}
 	}
@@ -398,5 +399,5 @@ func registration(settings *config.Settings) protocol.Registration {
 		{Name: "data-dir", Type: "string", Description: "Optional absolute directory for the last model lists clients were offered. Defaults to plugins/data/codex-catalog-filter beneath CPA's working directory."},
 		{Name: config.AntigravityKey, Type: "object", Description: "Antigravity (agy): models (id to true or false), new-models (default disabled), default-model, and title-model for the list at /agy/models."},
 		{Name: config.ClaudeCodeKey, Type: "object", Description: "Claude Code: filter (default true) rewrites CPA's model list for Claude Code; models (real id to true or false) and new-models (default enabled)."},
-	}}, Capabilities: protocol.RegistrationCapabilities{ManagementAPI: true, ResponseInterceptor: settings != nil && settings.ClaudeCode.Filter}}
+	}}, Capabilities: protocol.RegistrationCapabilities{ManagementAPI: true, ResponseInterceptor: settings.ClaudeCode.Filter}}
 }

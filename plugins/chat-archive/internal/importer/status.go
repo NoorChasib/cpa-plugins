@@ -3,11 +3,28 @@ package importer
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
+
+// An absent state file is normal before the first run. Other failures
+// must not become empty reports or expose a local path.
+func reportingState(path string) (*State, error) {
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, errors.New("cannot inspect importer state")
+	}
+	st, err := openState(path)
+	if err != nil {
+		return nil, errors.New("cannot open importer state")
+	}
+	return st, nil
+}
 
 // status prints cursors, backlog bytes, the last run, faults and dead letters by reason: counts, ids
 // and times only. It does not take the lock: SQLite WAL lets it read beside a run.
@@ -23,13 +40,13 @@ func (e *Env) status() error {
 	} else {
 		fmt.Fprintf(e.Stdout, "enrolled: %s machine=%s label=%s\n", cfg.SourceID, cfg.MachineID, cfg.Label)
 	}
-	if _, err := os.Stat(p.StateDB); err != nil {
-		fmt.Fprintln(e.Stdout, "state: none yet")
-		return nil
-	}
-	st, err := openState(p.StateDB)
+	st, err := reportingState(p.StateDB)
 	if err != nil {
 		return err
+	}
+	if st == nil {
+		fmt.Fprintln(e.Stdout, "state: none yet")
+		return nil
 	}
 	defer st.Close()
 	m, err := st.meta()
@@ -54,29 +71,16 @@ func (e *Env) status() error {
 	if err != nil {
 		return err
 	}
-	files, _ := discover(cfg.Roots)
-	var backlog, pending int64
-	for _, f := range files {
-		c, ok := curs[f.Key]
-		switch {
-		case !ok:
-			backlog += f.Size
-			pending++
-		case f.Whole && (c.Size != f.Size || c.MtimeNS != f.MtimeNS),
-			f.Zstd && (c.Size != f.Size || c.MtimeNS != f.MtimeNS || c.Inode != f.Inode): // compressed size, an estimate
-			backlog += f.Size
-			pending++
-		case f.Zstd:
-		case !f.Whole && c.Inode != f.Inode && f.Role != RoleCodexRollout: // rescanned from 0 (processFile)
-			backlog += f.Size
-			pending++
-		case !f.Whole && f.Size > c.EndOffset:
-			backlog += f.Size - c.EndOffset
-			pending++
-		}
+	files, err := discover(cfg.Roots)
+	if err != nil {
+		return err
 	}
-	fmt.Fprintf(e.Stdout, "cursors: %d files tracked, %d of %d discovered files with new bytes, backlog %d bytes\n", len(curs), pending, len(files), backlog)
-	tombs, _ := st.count(`SELECT count(*) FROM tombstones WHERE state='pending'`)
+	backlogBytes, pending := backlog(files, curs)
+	fmt.Fprintf(e.Stdout, "cursors: %d files tracked, %d of %d discovered files with new bytes, backlog %d bytes\n", len(curs), pending, len(files), backlogBytes)
+	tombs, err := st.count(`SELECT count(*) FROM tombstones WHERE state='pending'`)
+	if err != nil {
+		return fmt.Errorf("count pending tombstones: %w", err)
+	}
 	fmt.Fprintf(e.Stdout, "tombstones pending: %d\n", tombs)
 	by, err := st.deadByReason()
 	if err != nil {
@@ -85,36 +89,30 @@ func (e *Env) status() error {
 	if len(by) == 0 {
 		fmt.Fprintln(e.Stdout, "dead letters: none")
 	}
-	states := make([]string, 0, len(by))
-	for s := range by {
-		states = append(states, s)
-	}
-	sort.Strings(states)
-	for _, s := range states {
-		reasons := make([]string, 0, len(by[s]))
-		for r := range by[s] {
-			reasons = append(reasons, r)
-		}
-		sort.Strings(reasons)
-		var parts []string
-		for _, r := range reasons {
-			parts = append(parts, fmt.Sprintf("%s=%d", r, by[s][r]))
-		}
-		fmt.Fprintf(e.Stdout, "dead letters (%s): %s\n", s, strings.Join(parts, " "))
+	for _, state := range slices.Sorted(maps.Keys(by)) {
+		fmt.Fprintf(e.Stdout, "dead letters (%s): %s\n", state, formatCounts(by[state]))
 	}
 	return nil
+}
+
+func formatCounts(counts map[string]int64) string {
+	parts := make([]string, 0, len(counts))
+	for _, k := range slices.Sorted(maps.Keys(counts)) {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, counts[k]))
+	}
+	return strings.Join(parts, " ")
 }
 
 // deadList prints dead letters: key, reason, rule ids, file key shape and time; never content.
 func (e *Env) deadList(reason string) error {
 	p := pathsFor(e.Home)
-	if _, err := os.Stat(p.StateDB); err != nil {
-		fmt.Fprintln(e.Stdout, "no dead letters")
-		return nil
-	}
-	st, err := openState(p.StateDB)
+	st, err := reportingState(p.StateDB)
 	if err != nil {
 		return err
+	}
+	if st == nil {
+		fmt.Fprintln(e.Stdout, "no dead letters")
+		return nil
 	}
 	defer st.Close()
 	rows, err := st.deadRows(reason, "", 0)

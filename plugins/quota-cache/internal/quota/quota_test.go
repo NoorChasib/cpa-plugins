@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,17 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/internal/protocol"
 )
+
+const expectedClaudeOAuthBeta = "oauth-2025-04-20"
+
+func mustJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
 
 type fakeDoer struct {
 	request  protocol.HostHTTPRequest
@@ -43,7 +55,7 @@ func TestClaudeKeepsRegularSevenDayProjection(t *testing.T) {
 	if want := time.Date(2026, time.September, 9, 10, 0, 0, 438310000, time.UTC); !observation.ResetAt.Equal(want) {
 		t.Fatalf("reset=%s want %s", observation.ResetAt, want)
 	}
-	if doer.request.URL != claudeUsageURL || doer.request.Headers["Authorization"][0] != "Bearer tok-secret" || doer.request.Headers["anthropic-beta"][0] != claudeOAuthBeta {
+	if doer.request.URL != claudeUsageURL || doer.request.Headers["Authorization"][0] != "Bearer tok-secret" || doer.request.Headers["anthropic-beta"][0] != expectedClaudeOAuthBeta {
 		t.Fatalf("request=%+v", doer.request)
 	}
 }
@@ -98,22 +110,19 @@ func TestXAIReadsUnifiedCreditsAndPeriodEnd(t *testing.T) {
 	if observation.Percent != 28 || !observation.ResetAt.Equal(time.Date(2026, time.September, 8, 19, 33, 46, 436099000, time.UTC)) {
 		t.Fatalf("observation=%+v", observation)
 	}
-	if doer.request.URL != xaiBillingURL || doer.request.Headers["X-XAI-Token-Auth"][0] != xaiTokenAuthHeader || doer.request.Headers["x-userid"][0] != "user-123" {
+	if doer.request.URL != "https://cli-chat-proxy.grok.com/v1/billing?format=credits" || doer.request.Headers["X-XAI-Token-Auth"][0] != xaiTokenAuthHeader || doer.request.Headers["x-userid"][0] != "user-123" {
 		t.Fatalf("request=%+v", doer.request)
 	}
 }
 
-func TestXAIOmittedPercentIsZeroAndFallsBackToBillingPeriodEnd(t *testing.T) {
-	// proto3 JSON omits zero-valued scalars: an absent creditUsagePercent in a
-	// current period is reported by the CLI as 0% used. We require the field to
-	// exist so an unrelated response shape cannot be mistaken for 0%.
+func TestXAIExplicitZeroFallsBackToBillingPeriodEnd(t *testing.T) {
 	body := `{"config":{"credit_usage_percent":0,"billingPeriodEnd":"2026-09-08T00:00:00Z"}}`
 	doer := &fakeDoer{response: protocol.HostHTTPResponse{StatusCode: 200, Body: []byte(body)}}
 	observation, err := Fetch(context.Background(), doer, "xai", []byte(`{"access_token":"tok"}`), now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if observation.Percent != 0 || !observation.ResetAt.Equal(time.Date(2026, time.September, 8, 0, 0, 0, 0, time.UTC)) {
+	if !observation.ObservedAt.Equal(now) || observation.Percent != 0 || !observation.ResetAt.Equal(time.Date(2026, time.September, 8, 0, 0, 0, 0, time.UTC)) {
 		t.Fatalf("observation=%+v", observation)
 	}
 	if _, ok := doer.request.Headers["x-userid"]; ok {
@@ -192,12 +201,7 @@ func (r *routingDoer) HTTPDo(_ context.Context, request protocol.HostHTTPRequest
 }
 
 func (r *routingDoer) asked(url string) bool {
-	for _, seen := range r.urls {
-		if seen == url {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(r.urls, url)
 }
 
 const codexUsageWithBankedResets = `{"plan_type":"pro","rate_limit":{"primary_window":{"used_percent":40,"limit_window_seconds":604800}},"rate_limit_reset_credits":{"available_count":2}}`
@@ -242,22 +246,11 @@ func expiryStrings(expiries []time.Time) []string {
 // that has already lapsed both carry dates, and neither may be listed or set
 // the headline.
 func TestCodexBanksResetCountAndDatesEverySpendableCredit(t *testing.T) {
-	doer := &routingDoer{bodies: map[string]string{
-		codexUsageURL: codexUsageWithBankedResets,
-		codexResetCreditsURL: `{"available_count":2,"credits":[` +
-			`{"id":"c1","status":"redeemed","expires_at":"2026-09-05T00:00:00Z"},` +
-			`{"id":"c2","status":"available","expires_at":"2026-09-20T00:00:00Z"},` +
-			`{"id":"c3","status":"available","expires_at":"2026-09-01T00:00:00Z"},` +
-			`{"id":"c4","status":"available","expires_at":"2026-09-11T00:00:00Z"}]}`,
-	}}
-	observation, err := Fetch(context.Background(), doer, "codex", []byte(`{"access_token":"tok","account_id":"acct-1"}`), now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	credits := observation.Quota.ResetCredits
-	if credits == nil || credits.AvailableCount != 2 {
-		t.Fatalf("reset credits = %+v", credits)
-	}
+	credits := codexInventory(t, `{"available_count":2,"credits":[`+
+		`{"id":"c1","status":"redeemed","expires_at":"2026-09-05T00:00:00Z"},`+
+		`{"id":"c2","status":"available","expires_at":"2026-09-20T00:00:00Z"},`+
+		`{"id":"c3","status":"available","expires_at":"2026-09-01T00:00:00Z"},`+
+		`{"id":"c4","status":"available","expires_at":"2026-09-11T00:00:00Z"}]}`)
 	// c3 is available but already expired at the poll instant, and c1 is not
 	// spendable at all, so c4 is the soonest deadline that means anything.
 	want := time.Date(2026, time.September, 11, 0, 0, 0, 0, time.UTC)
@@ -414,7 +407,7 @@ func TestCodexKeepsTheResetCountWhenTheInventoryCannotBeRead(t *testing.T) {
 		if credits == nil || credits.AvailableCount != 2 || credits.SoonestExpiry != nil || credits.Expiries != nil {
 			t.Fatalf("%s: reset credits = %+v", name, credits)
 		}
-		if raw, _ := json.Marshal(credits); strings.Contains(string(raw), `"expiries"`) {
+		if raw := mustJSON(t, credits); strings.Contains(string(raw), `"expiries"`) {
 			t.Fatalf("%s: an unread inventory still wrote expiries: %s", name, raw)
 		}
 		if observation.Percent != 40 {
@@ -452,16 +445,38 @@ func TestCodexAsksForTheInventoryOnlyWhenSomethingIsBanked(t *testing.T) {
 // The inventory request is account-scoped like every other Codex call here. A
 // missing account header reads another account's credits or none at all.
 func TestCodexInventoryRequestCarriesTheAccountContext(t *testing.T) {
-	doer := &routingDoer{bodies: map[string]string{
-		codexUsageURL:        codexUsageWithBankedResets,
-		codexResetCreditsURL: `{"credits":[{"id":"c1","status":"available","expires_at":"2026-09-20T00:00:00Z"}]}`,
-	}}
-	if _, err := Fetch(context.Background(), doer, "codex", []byte(`{"access_token":"tok","account_id":"acct-1"}`), now); err != nil {
-		t.Fatal(err)
+	claim := "h." + base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_account_id":" acct-claim "}}`)) + ".s"
+	for _, tc := range []struct{ name, auth, want string }{
+		{"root account", `{"access_token":"tok","account_id":" acct-root "}`, "acct-root"},
+		{"root chatgpt", `{"access_token":"tok","chatgpt_account_id":" acct-root "}`, "acct-root"},
+		{"nested account", `{"tokens":{"access_token":"tok","account_id":" acct-nested "}}`, "acct-nested"},
+		{"nested chatgpt", `{"tokens":{"access_token":"tok","chatgpt_account_id":" acct-nested "}}`, "acct-nested"},
+		{"empty root", `{"account_id":" ","tokens":{"access_token":"tok","chatgpt_account_id":" acct-nested "}}`, "acct-nested"},
+		{"root before nested", `{"access_token":"tok","chatgpt_account_id":"acct-root","tokens":{"account_id":"acct-nested"}}`, "acct-root"},
+		{"first root before aliases", `{"access_token":"tok","account_id":"acct-root","chatgpt_account_id":"alias","tokens":{"account_id":"acct-nested"}}`, "acct-root"},
+		{"claim fallback", `{"access_token":"tok","account_id":" ","tokens":{"id_token":"` + claim + `"}}`, "acct-claim"},
+		{"explicit before claim", `{"access_token":"tok","id_token":"` + claim + `","tokens":{"account_id":"acct-nested"}}`, "acct-nested"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subscription := codexSubscriptionsURL + "?account_id=" + tc.want
+			doer := &recordingDoer{routingDoer: routingDoer{bodies: map[string]string{
+				codexUsageURL:        codexUsageWithBankedResets,
+				codexResetCreditsURL: `{"credits":[{"id":"c1","status":"available","expires_at":"2026-09-20T00:00:00Z"}]}`,
+				subscription:         `{}`,
+			}}}
+			if _, err := Fetch(t.Context(), doer, "codex", []byte(tc.auth), now); err != nil {
+				t.Fatal(err)
+			}
+			RefreshDetails(t.Context(), doer, "codex", []byte(tc.auth), nil, now)
+			for _, url := range []string{codexUsageURL, codexResetCreditsURL, subscription} {
+				req, ok := doer.sent(url)
+				if !ok || header(req, "Chatgpt-Account-Id") != tc.want {
+					t.Fatalf("wrong or missing account on %s", url)
+				}
+			}
+		})
 	}
-	if !doer.asked(codexResetCreditsURL) {
-		t.Fatal("the inventory was never requested")
-	}
+
 }
 
 // Nothing from the inventory response may reach the snapshot except the
@@ -483,7 +498,7 @@ func TestCodexInventoryLeaksNothingIntoTheSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(observation.Quota)
+	raw := mustJSON(t, observation.Quota)
 	for _, secret := range []string{"synthetic-id", "synthetic-label", "synthetic-twin", "synthetic-description", "synthetic-spent",
 		"RateLimitResetCredit", "redeemed", "2026-09-03", "2026-09-05"} {
 		if strings.Contains(string(raw), secret) {
@@ -542,5 +557,13 @@ func TestCodexResetExpiriesSurviveTheSnapshot(t *testing.T) {
 	}
 	if older.AvailableCount != 2 || older.SoonestExpiry == nil || older.Expiries != nil {
 		t.Fatalf("an older snapshot's reset credits read back as %+v, want no expiries", older)
+	}
+}
+
+func TestXAIOmittedPercentKeepsOnlyTheReset(t *testing.T) {
+	o := fetchDetails(t, "xai", `{"config":{"billingPeriodEnd":"2026-09-08T00:00:00Z"}}`)
+	w := o.Quota.Windows["shared"]
+	if !o.ObservedAt.IsZero() || len(o.Windows) != 0 || w.UsedPercent != nil || w.ResetsAt == nil || !w.ResetsAt.Equal(time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("fabricated a primary credit observation or lost the reset: %+v", o)
 	}
 }

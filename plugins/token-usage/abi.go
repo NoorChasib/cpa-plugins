@@ -52,6 +52,10 @@ type nativePlugin interface {
 	Shutdown()
 }
 
+// Go tests can call the native entry point but cannot import C directly.
+type nativeChar = C.char
+type nativeBuffer = C.cliproxy_buffer
+
 //export cliproxy_plugin_init
 func cliproxy_plugin_init(host *C.cliproxy_host_api, api *C.cliproxy_plugin_api) C.int {
 	if host == nil || api == nil || uint32(host.abi_version) != protocol.ABIVersion {
@@ -139,11 +143,11 @@ func cliproxyPluginShutdown() {
 }
 
 func okEnvelope(result any) ([]byte, error) {
-	raw, err := json.Marshal(result)
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(protocol.Envelope{OK: true, Result: raw})
+	// Encode the response once. Even a nil success has an explicit result.
+	return json.Marshal(struct {
+		OK     bool `json:"ok"`
+		Result any  `json:"result"`
+	}{OK: true, Result: result})
 }
 
 func errorEnvelope(code, message string) []byte {
@@ -152,13 +156,9 @@ func errorEnvelope(code, message string) []byte {
 }
 
 func writeResponse(response *C.cliproxy_buffer, raw []byte) bool {
-	if response == nil || len(raw) == 0 {
+	if len(raw) == 0 {
 		return false
 	}
-	ptr := C.CBytes(raw)
-	if ptr == nil {
-		return false
-	}
-	response.ptr, response.len = ptr, C.size_t(len(raw))
+	response.ptr, response.len = C.CBytes(raw), C.size_t(len(raw))
 	return true
 }

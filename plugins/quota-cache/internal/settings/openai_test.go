@@ -64,14 +64,6 @@ func marshal(t *testing.T, value any) []byte {
 	return raw
 }
 
-// openAIMeterFor is an OpenAI meter flushed at flushed holding one slug's
-// hours.
-func openAIMeterFor(t *testing.T, slug, flushed string, hours ...client.MeterBucket) *client.APIMeter {
-	return &client.APIMeter{Schema: 1, FlushedAt: at(t, flushed), Organizations: map[string]client.MeterOrganization{
-		slug: {Since: at(t, "2026-09-01T00:00:00Z"), Days: []client.MeterBucket{}, Hours: hours},
-	}}
-}
-
 // The OpenAI settings file has the settings file's schema with OpenAI's
 // rules: "oai-" account ids, slug organizations kept exactly, OpenAI's prompt
 // classes and service tiers, and never a renewal date. Each file loads under
@@ -106,7 +98,7 @@ func TestOpenAISettingsFileLoadRules(t *testing.T) {
 		t.Fatalf("round trip: %+v, %v", again, err)
 	}
 	// Each provider's rules refuse the other's file.
-	if _, err := decode(raw); err == nil {
+	if _, err := decodeFor(Claude, raw); err == nil {
 		t.Error("the Claude rules loaded the OpenAI file")
 	}
 	if !Load(path).Unreadable {
@@ -282,12 +274,8 @@ func TestOpenAIOrganizationsFile(t *testing.T) {
 	}
 
 	// What the rules refuse, each with its code; nothing is written.
-	before := readFile(t, s.Path())
 	base := RevisionText(orgFirst)
-	for name, tc := range map[string]struct {
-		op          OrganizationOp
-		code, field string
-	}{
+	checkRejectedOperations(t, s, base, map[string]rejectedOperation{
 		"the same slug":           {addOp("Again", openAIPro), CodeDuplicateOrganization, "organizationId"},
 		"the same slug, padded":   {addOp("Again", " "+openAIBusiness), CodeDuplicateOrganization, "organizationId"},
 		"a space inside":          {addOp("Again", "acme corp"), CodeInvalidOrganizationID, "organizationId"},
@@ -297,16 +285,7 @@ func TestOpenAIOrganizationsFile(t *testing.T) {
 		"not ASCII":               {addOp("Again", "acmé-x1wegt"), CodeInvalidOrganizationID, "organizationId"},
 		"a rename by Claude's id": {OrganizationOp{Op: OpRename, ID: items[0].ID(), Label: "x"}, CodeUnknownID, "id"},
 		"a remove by Claude's id": {OrganizationOp{Op: OpRemove, ID: items[0].ID()}, CodeUnknownID, "id"},
-	} {
-		_, err := s.Apply(OrganizationsBatch{BaseRevision: base, Ops: []OrganizationOp{tc.op}}, orgNow.Add(time.Second))
-		var fail *OpError
-		if !errors.As(err, &fail) || *fail != (OpError{Code: tc.code, Op: 0, Field: tc.field}) {
-			t.Errorf("%s: %v", name, err)
-		}
-	}
-	if after := readFile(t, s.Path()); !bytes.Equal(after, before) {
-		t.Fatal("a refused batch wrote the file")
-	}
+	})
 	// A rename and a remove name the entry by its OpenAI account id.
 	result, err = s.Apply(OrganizationsBatch{BaseRevision: base, Ops: []OrganizationOp{
 		{Op: OpRename, ID: client.OpenAICreditOrgAccount(openAIPro), Label: "Personal"},
@@ -363,8 +342,8 @@ func TestOpenAIOrganizationsFile(t *testing.T) {
 }
 
 // A Claude baseline entry with a service tier fails the Claude settings file,
-// as Quota Glance 0.7 and quota-cache 0.5.0 refused the key: only the OpenAI
-// meter writes one. So does OpenAI's long-context class. An empty tier,
+// as Quota Glance 0.7 and quota-cache 0.5.0 refused the key. Claude also
+// rejects OpenAI's long-context prompt class. An empty tier,
 // which encodes as no key, loads.
 func TestClaudeSettingsRefuseATier(t *testing.T) {
 	for name, tc := range map[string]struct {
@@ -583,7 +562,7 @@ func TestOpenAIBaselineKeepsTiers(t *testing.T) {
 	// Through a save: the baseline from an OpenAI meter, keyed by the slug,
 	// keeps its tiers, and the file it is saved in loads again.
 	s := OpenFor(OpenAI, snapshotIn(t.TempDir()))
-	meter := openAIMeterFor(t, openAIPro, "2026-10-09T13:59:00Z",
+	meter := meterFor(t, openAIPro, "2026-10-09T13:59:00Z",
 		client.MeterBucket{Start: at(t, "2026-10-09T09:00:00Z"), Usage: usage},
 		client.MeterBucket{Start: at(t, "2026-10-09T13:00:00Z"), Usage: []client.MeterUsage{{Model: "gpt-6-sol", Input: 50}}},
 	)

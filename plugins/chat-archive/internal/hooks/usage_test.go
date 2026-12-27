@@ -234,7 +234,7 @@ func TestUsageMetaBytesCountsEveryString(t *testing.T) {
 	}
 }
 
-// TestUsageQueueBudgetLargeMetadata (review 2 of the round-4 fixes): with the writer held, records whose metadata
+// TestUsageQueueBudgetLargeMetadata checks that, with the writer held, records whose metadata
 // fields are large (a base URL, response model and session id of 1 MiB each) stay inside the 32 MiB usage budget by
 // what they hold, not by a flat 512 bytes: after the failure body and headers are shed, each queued record's charge
 // covers its metadata, the queue holds at most the budget, and the records that do not fit are dropped whole
@@ -290,7 +290,7 @@ func retainedHeaders(h map[string][]string) int64 {
 	return n
 }
 
-// TestUsageQueueBudgetHeaderContainers (review 3 of the round-4 fixes): decoded response headers hold string headers
+// TestUsageQueueBudgetHeaderContainers checks the cost of decoded response header strings
 // and slots for every value, however short. With the writer held, records with 70,000 empty header values each (one
 // RPC well under MaxUsage) are charged for that storage, so the queue never holds more than its 32 MiB budget: each
 // queued record's charge covers what it holds, and records whose headers no longer fit shed them. Before, empty values
@@ -298,22 +298,21 @@ func retainedHeaders(h map[string][]string) int64 {
 func TestUsageQueueBudgetHeaderContainers(t *testing.T) {
 	e := running(t, "full")
 	vals := make([]string, 70000)
-	for n := 0; n < 2; n++ {
-		h := map[string][]string{"X-Synthetic": vals}
-		for i := 0; i < 20; i++ {
-			h[fmt.Sprintf("X-Short-%02d", i)] = []string{"", ""}
-		}
-		raw := rpc(map[string]any{"RequestID": "u-hdr", "Provider": "claude", "Model": "model-x", "ResponseHeaders": h})
-		if len(raw) > protocol.MaxUsage {
-			t.Fatalf("RPC of %d bytes past MaxUsage", len(raw))
-		}
-		for i := 0; i < 32; i++ {
-			e.UsageHook(raw)
-			if b := e.usageBytes.Load(); b > UsageQueueBytes {
-				t.Fatalf("usage queue reservation %d past the %d budget", b, UsageQueueBytes)
-			}
+	h := map[string][]string{"X-Synthetic": vals}
+	for i := 0; i < 20; i++ {
+		h[fmt.Sprintf("X-Short-%02d", i)] = []string{"", ""}
+	}
+	raw := rpc(map[string]any{"RequestID": "u-hdr", "Provider": "claude", "Model": "model-x", "ResponseHeaders": h})
+	if len(raw) > protocol.MaxUsage {
+		t.Fatalf("RPC of %d bytes past MaxUsage", len(raw))
+	}
+	for range 64 {
+		e.UsageHook(raw)
+		if b := e.usageBytes.Load(); b > UsageQueueBytes {
+			t.Fatalf("usage queue reservation %d past the %d budget", b, UsageQueueBytes)
 		}
 	}
+
 	var held, withHeaders int64
 	for len(e.Usage) > 0 {
 		u := <-e.Usage

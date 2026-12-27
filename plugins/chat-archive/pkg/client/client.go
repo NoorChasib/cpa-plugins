@@ -84,12 +84,17 @@ type Options struct {
 // defaultHTTPClient is shared by every Client built without Options.HTTPClient and by Enroll, so
 // keep-alive connections are pooled once per process. It never uses a proxy.
 var defaultHTTPClient = sync.OnceValue(func() *http.Client {
+	return &http.Client{Transport: defaultTransport(net.Dialer{})}
+})
+
+func defaultTransport(d net.Dialer) *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = nil
-	t.DialContext = (&net.Dialer{Timeout: ConnectTimeout, KeepAlive: 30 * time.Second}).DialContext
+	d.Timeout, d.KeepAlive = ConnectTimeout, 30*time.Second
+	t.DialContext = d.DialContext
 	t.ResponseHeaderTimeout = responseHeaderTimeout
-	return &http.Client{Transport: t}
-})
+	return t
+}
 
 // zstdEncoder is the producer encoder: level 3, window 8 MiB, concurrency 1. EncodeAll is safe for
 // concurrent use; calls share the one encoder.
@@ -129,7 +134,6 @@ type request struct {
 
 // response is a completed call with a 2xx status.
 type response struct {
-	status int
 	header http.Header
 	body   []byte
 }
@@ -176,6 +180,11 @@ func do(ctx context.Context, hc *http.Client, base, token, ua string, onState fu
 			onState(st)
 		}
 	}
+	// Authentication refusal is final even when the body is cut short,
+	// oversized or stalled. The status alone determines the error.
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return response{}, fmt.Errorf("client: %s %s: %w", req.method, req.path, statusError(resp.StatusCode, resp.Header, nil))
+	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return response{}, fmt.Errorf("client: %s %s: read response: %w", req.method, req.path, err)
@@ -186,7 +195,7 @@ func do(ctx context.Context, hc *http.Client, base, token, ua string, onState fu
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return response{}, fmt.Errorf("client: %s %s: %w", req.method, req.path, statusError(resp.StatusCode, resp.Header, b))
 	}
-	return response{status: resp.StatusCode, header: resp.Header, body: b}, nil
+	return response{header: resp.Header, body: b}, nil
 }
 
 func (c *Client) do(ctx context.Context, req request) (response, error) {
@@ -222,7 +231,8 @@ func Enroll(ctx context.Context, baseURL string, req wire.EnrollRequest) (wire.E
 		return wire.EnrollResponse{}, err
 	}
 	var out wire.EnrollResponse
-	return out, decode(r, resp, &out)
+	err = decode(r, resp, &out)
+	return out, err
 }
 
 // SourcesSelf calls GET /v1/sources/self.
@@ -233,7 +243,16 @@ func (c *Client) SourcesSelf(ctx context.Context) (wire.SourcesSelf, error) {
 		return wire.SourcesSelf{}, err
 	}
 	var out wire.SourcesSelf
-	return out, decode(r, resp, &out)
+	if err = decode(r, resp, &out); err != nil {
+		return out, err
+	}
+	// Both producers advance by these batch sizes. A peer omitting all
+	// limits uses the existing defaults. Never publish a partial set that
+	// would make a need loop or pending page stop advancing.
+	if l := out.Limits; l != (wire.Limits{}) && (l.NeedHashes <= 0 || l.CommitEnvelopes <= 0 || l.CommitRaw <= 0) {
+		return wire.SourcesSelf{}, fmt.Errorf("client: %s %s: invalid batch limits", r.method, r.path)
+	}
+	return out, nil
 }
 
 // Need calls POST /v1/ingest/need with at most limits.need_hashes hashes and returns the hashes the
@@ -267,7 +286,7 @@ func (c *Client) PutPiece(ctx context.Context, h wire.Hash, kind wire.PieceKind,
 	if err != nil {
 		return fmt.Errorf("client: zstd encoder: %w", err)
 	}
-	return c.putPiece(ctx, h, kind, contentType, enc.EncodeAll(raw, make([]byte, 0, len(raw)/2+64)))
+	return c.PutPieceZstd(ctx, h, kind, contentType, enc.EncodeAll(raw, make([]byte, 0, len(raw)/2+64)))
 }
 
 // PutPieceZstd is PutPiece for a piece the caller already holds zstd-compressed (for example the
@@ -277,15 +296,10 @@ func (c *Client) PutPiece(ctx context.Context, h wire.Hash, kind wire.PieceKind,
 // body and checks its sha256 against h, so a body that decodes to other bytes is a 400
 // piece_hash_mismatch (ErrMalformed).
 func (c *Client) PutPieceZstd(ctx context.Context, h wire.Hash, kind wire.PieceKind, contentType string, zstdBody []byte) error {
-	return c.putPiece(ctx, h, kind, contentType, zstdBody)
-}
-
-// putPiece sends one zstd-encoded piece body to PUT /v1/pieces/{sha256}.
-func (c *Client) putPiece(ctx context.Context, h wire.Hash, kind wire.PieceKind, contentType string, body []byte) error {
 	r := request{
 		method:  http.MethodPut,
 		path:    wire.PathPiecePrefix + h.String(),
-		body:    body,
+		body:    zstdBody,
 		header:  http.Header{"Content-Encoding": {"zstd"}, wire.HeaderPieceKind: {kind.String()}},
 		timeout: PutPieceTimeout,
 	}
@@ -334,7 +348,8 @@ func (c *Client) Commit(ctx context.Context, epochSeen uint64, archiveID string,
 		return wire.CommitResponse{}, err
 	}
 	var out wire.CommitResponse
-	return out, decode(r, resp, &out)
+	err = decode(r, resp, &out)
+	return out, err
 }
 
 // Heartbeat calls POST /v1/heartbeat.
@@ -348,7 +363,8 @@ func (c *Client) Heartbeat(ctx context.Context, hb wire.Heartbeat) (wire.Heartbe
 		return wire.HeartbeatResponse{}, err
 	}
 	var out wire.HeartbeatResponse
-	return out, decode(r, resp, &out)
+	err = decode(r, resp, &out)
+	return out, err
 }
 
 // MediaFetch calls POST /v1/media-fetch; 202 returns nil.
@@ -376,7 +392,8 @@ func (c *Client) SessionCoverage(ctx context.Context, ids []string) (map[string]
 		return nil, err
 	}
 	var out wire.CoverageResponse
-	return out.Sessions, decode(r, resp, &out)
+	err = decode(r, resp, &out)
+	return out.Sessions, err
 }
 
 // PutCaller calls PUT /v1/callers/{caller_fp} once (the importer's register-caller). A 409 (already

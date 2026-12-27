@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-glance/internal/protocol"
@@ -211,6 +212,42 @@ func TestAFailedClearIsAPartialSuccessAndNeverAnotherSpend(t *testing.T) {
 			t.Fatalf("%s: the press after a failed clear repeated the settled claim: %v", name, bodies)
 		}
 	}
+}
+
+func TestCooldownWaitFitsRemainingPressBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		host := claudeHost(spendableStatus(), `{"result":"reset"}`)
+		host.onRequest = func(req protocol.HostHTTPRequest) {
+			if req.Method == "POST" {
+				time.Sleep(24 * time.Second)
+			} else {
+				time.Sleep(11 * time.Second)
+			}
+		}
+		// The host may continue clearing after we have returned the paid result.
+		release := make(chan struct{})
+		host.onCooldown = func() { <-release }
+		r := redeemerOn(host, newClock())
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), Timeout)
+		defer cancel()
+		time.Sleep(5 * time.Second) // time already spent fetching the credential
+		result, err := r.Redeem(ctx, "claude", "c", "full")
+		close(release)
+		if err != nil || result.Outcome != OutcomeReset || !result.MayHaveSpent || result.Cooldown != CooldownFailed {
+			t.Fatalf("result=%+v err=%v", result, err)
+		}
+		if elapsed := time.Since(start); elapsed != 55*time.Second {
+			t.Errorf("answered at %v, want the 55s exchange deadline", elapsed)
+		}
+		synctest.Wait()
+		if len(host.cleared()) != 1 || host.postCount() != 1 {
+			t.Fatal("expected one spend and one detached clear")
+		}
+		if _, ok := r.unresolved("c", "claude"); ok {
+			t.Fatal("timeout left the settled claim on the journal")
+		}
+	})
 }
 
 // The clear is owed once the provider has confirmed the reset, even if the

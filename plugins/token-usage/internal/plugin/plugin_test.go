@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -19,9 +20,19 @@ const validUsage = `{"Provider":"test","Model":"model","ExecutorType":"CustomExe
 
 var testNow = time.Date(2026, 9, 9, 12, 0, 0, 0, time.UTC)
 
+func newFixedPlugin(t *testing.T) *Plugin {
+	t.Helper()
+	p := New()
+	p.now = func() time.Time { return testNow }
+	t.Cleanup(p.Shutdown)
+	return p
+}
+
 func registrationRequest(path string) []byte {
-	raw, _ := json.Marshal(protocol.LifecycleRequest{SchemaVersion: 6, ConfigYAML: []byte(fmt.Sprintf("database-path: %q\nqueue-capacity: 1024\nbatch-size: 32\nflush-interval: 10ms\n", path))})
-	return raw
+	return configurationRequest(registrationYAML(path))
+}
+func registrationYAML(path string) string {
+	return fmt.Sprintf("database-path: %q\nqueue-capacity: 1024\nbatch-size: 32\nflush-interval: 10ms\n", path)
 }
 func newRegistered(t *testing.T) *Plugin {
 	t.Helper()
@@ -35,12 +46,47 @@ func newRegistered(t *testing.T) *Plugin {
 }
 func manage(t *testing.T, p *Plugin, path string, q url.Values) protocol.ManagementResponse {
 	t.Helper()
-	raw, _ := json.Marshal(protocol.ManagementRequest{Method: http.MethodGet, Path: path, Query: q, Headers: http.Header{"Authorization": {"secret-canary"}}})
-	value, err := p.Handle(protocol.MethodManagementHandle, raw)
+	response, err := managementResponse(p, path, q)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return value.(protocol.ManagementResponse)
+	return response
+}
+func managementResponse(p *Plugin, path string, q url.Values) (protocol.ManagementResponse, error) {
+	raw, _ := json.Marshal(protocol.ManagementRequest{Method: http.MethodGet, Path: path, Query: q, Headers: http.Header{"Authorization": {"secret-canary"}}})
+	value, err := p.Handle(protocol.MethodManagementHandle, raw)
+	if err != nil {
+		return protocol.ManagementResponse{}, err
+	}
+	return value.(protocol.ManagementResponse), nil
+}
+func summaryCount(p *Plugin) (int, error) {
+	r, err := managementResponse(p, "/v0/management/plugins/token-usage/summary", query())
+	if err != nil {
+		return 0, err
+	}
+	if r.StatusCode != 200 {
+		return 0, fmt.Errorf("summary returned %d", r.StatusCode)
+	}
+	var result struct {
+		Totals struct {
+			Observed string `json:"observed_events"`
+		}
+	}
+	if err := json.Unmarshal(r.Body, &result); err != nil {
+		return 0, err
+	}
+	count, err := strconv.Atoi(result.Totals.Observed)
+	if err != nil || strconv.Itoa(count) != result.Totals.Observed {
+		return 0, fmt.Errorf("invalid interval observed_events %q", result.Totals.Observed)
+	}
+	return count, nil
+}
+func assertSummaryCount(t *testing.T, p *Plugin, want int) {
+	t.Helper()
+	if got, err := summaryCount(p); err != nil || got != want {
+		t.Fatalf("interval observed_events = %d, want %d: %v", got, want, err)
+	}
 }
 func waitCommitted(t *testing.T, p *Plugin, want string) {
 	t.Helper()
@@ -95,16 +141,11 @@ func TestPersistentExactTotalsPrivacyFailureAndRestart(t *testing.T) {
 	}
 	cfg := p.cfg
 	p.Shutdown()
-	reopened := New()
-	reopened.now = p.now
-	t.Cleanup(reopened.Shutdown)
+	reopened := newFixedPlugin(t)
 	if _, err := reopened.Handle(protocol.MethodPluginRegister, registrationRequest(cfg.DatabasePath)); err != nil {
 		t.Fatal(err)
 	}
-	r := manage(t, reopened, "/v0/management/plugins/token-usage/summary", query())
-	if r.StatusCode != 200 || !strings.Contains(string(r.Body), `"observed_events":"3"`) {
-		t.Fatalf("restart %s", r.Body)
-	}
+	assertSummaryCount(t, reopened, 3)
 	if _, err := reopened.Handle(protocol.MethodUsageHandle, []byte(validUsage)); err != nil {
 		t.Fatal(err)
 	}
@@ -141,11 +182,6 @@ func TestPrivateRoutesQueryValidationAndExactFilters(t *testing.T) {
 			t.Fatal("public Menu")
 		}
 	}
-	for _, path := range []string{"summary", "models"} {
-		if manage(t, p, "/v0/resource/plugins/token-usage/"+path, nil).StatusCode != 404 {
-			t.Fatal("private statistics acquired a public route")
-		}
-	}
 	for _, q := range []url.Values{nil, {"from": {"x"}, "to": {"y"}}, {"from": {"2026-09-09T00:00:00Z", "2026-09-09T01:00:00Z"}, "to": {"2026-09-09T12:00:00Z"}}, {"from": {"2026-09-09T00:00:00Z"}, "to": {"2026-09-10T12:00:00Z"}}, {"from": {"2026-09-09T00:00:00Z"}, "to": {"2026-09-09T12:00:00Z"}, "account": {"x"}}} {
 		if r := manage(t, p, "/v0/management/plugins/token-usage/summary", q); r.StatusCode != 400 {
 			t.Fatalf("query accepted %v: %d", q, r.StatusCode)
@@ -164,9 +200,7 @@ func TestPrivateRoutesQueryValidationAndExactFilters(t *testing.T) {
 	}
 }
 func TestConfigurationHistoryTracksOnlySuccessfulInitialization(t *testing.T) {
-	p := New()
-	p.now = func() time.Time { return testNow }
-	t.Cleanup(p.Shutdown)
+	p := newFixedPlugin(t)
 	badPath := filepath.Join(t.TempDir(), "usage.sqlite")
 	if err := os.WriteFile(badPath, []byte("not a SQLite database"), 0600); err != nil {
 		t.Fatal(err)
@@ -193,8 +227,87 @@ func TestConfigurationHistoryTracksOnlySuccessfulInitialization(t *testing.T) {
 	}
 }
 
+func TestBlockedManagementQueryAllowsAdmissionAndReconfigure(t *testing.T) {
+	seed := newRegistered(t)
+	if _, err := seed.Handle(protocol.MethodUsageHandle, []byte(validUsage)); err != nil {
+		t.Fatal(err)
+	}
+	seed.Shutdown()
+
+	// Start with a covered interval and an idle worker. The collector captures
+	// its clock at registration. Pause its next call inside Collector.Query,
+	// after Plugin.Handle has validated the interval with its own clock.
+	p := New()
+	t.Cleanup(p.Shutdown)
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	pause := make(chan struct{}, 1)
+	p.now = func() time.Time {
+		select {
+		case <-pause:
+			close(entered)
+			<-release
+		default:
+		}
+		return testNow
+	}
+	request := configurationRequest(fmt.Sprintf("database-path: %q\nbatch-size: 1\nflush-interval: 10s\nmaintenance-interval: 1h\n", seed.cfg.DatabasePath))
+	if _, err := p.Handle(protocol.MethodPluginRegister, request); err != nil {
+		t.Fatal(err)
+	}
+	p.now = seed.now
+	pause <- struct{}{}
+	read := make(chan error, 1)
+	go func() {
+		n, err := summaryCount(p)
+		if err == nil && n != 1 && n != 2 {
+			err = fmt.Errorf("unexpected interval count %d", n)
+		}
+		read <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-read:
+		t.Fatalf("query returned before reaching the collector: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("query did not reach the collector")
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Handle(protocol.MethodUsageHandle, []byte(validUsage))
+		if err == nil {
+			_, err = p.Handle(protocol.MethodPluginReconfigure, request)
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Error("blocked management query serialized admission or lifecycle")
+	}
+	unblock()
+	select {
+	case err := <-read:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("released management query did not finish")
+	}
+	waitCommitted(t, p, "2")
+}
+
 func TestConcurrentQueriesDoNotSerializeAdmissionAndLifecycle(t *testing.T) {
 	p := newRegistered(t)
+	// Establish coverage first so all 80 queries must return usable data.
+	if _, err := p.Handle(protocol.MethodUsageHandle, []byte(validUsage)); err != nil {
+		t.Fatal(err)
+	}
+	waitCommitted(t, p, "1")
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Add(1)
@@ -212,13 +325,15 @@ func TestConcurrentQueriesDoNotSerializeAdmissionAndLifecycle(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 20 {
-				raw, _ := json.Marshal(protocol.ManagementRequest{Method: "GET", Path: "/v0/management/plugins/token-usage/summary", Query: query()})
-				p.Handle(protocol.MethodManagementHandle, raw)
+				if got, err := summaryCount(p); err != nil || got < 1 || got > 401 {
+					t.Errorf("concurrent summary count = %d: %v", got, err)
+				}
 			}
 		}()
 	}
 	wg.Wait()
-	waitCommitted(t, p, "400")
+	waitCommitted(t, p, "401")
+	assertSummaryCount(t, p, 401)
 	same := registrationRequest(p.cfg.DatabasePath)
 	if _, err := p.Handle(protocol.MethodPluginReconfigure, same); err != nil {
 		t.Fatal(err)

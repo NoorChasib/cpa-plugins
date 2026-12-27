@@ -115,26 +115,24 @@ describe("kindsOf: reading the document defensively", () => {
   })
 
   test("kinds newer than the page merge into one unknown entry, counts summed", () => {
-    const got = kindsOf(
-      credits([kind("monthly", { availableCount: 2, expiresAtEpoch: 5000 }), kind("unknown", { expiresAtEpoch: 3000 })]),
-    )
-    assert.equal(got.length, 1)
-    assert.equal(got[0]!.kind, "unknown")
-    assert.equal(got[0]!.availableCount, 3)
-    assert.equal(got[0]!.expiresAtEpoch, 3000)
-    assert.equal(got[0]!.redeemable, false)
+    const future = kind("monthly", { availableCount: 2, expiresAtEpoch: 5000, expiresInSeconds: 4000 })
+    const unknown = kind("unknown", { expiresAtEpoch: 3000, expiresInSeconds: 2000 })
+    for (const entries of [[future, unknown], [unknown, future]]) {
+      assert.deepEqual(kindsOf(credits(entries)), [{ ...unknown, availableCount: 3, redeemable: false }])
+    }
   })
 
   test("a kind listed twice is one entry: summed, sooner deadline, held only if both are", () => {
-    const got = kindsOf(
-      credits([
-        kind("full", { expiresAtEpoch: 4000, hold: "cooldown", holdUntilEpoch: 1500 }),
-        kind("full", { availableCount: 2, expiresAtEpoch: 3000, hold: "" }),
-      ]),
-    )
-    assert.deepEqual(got, [
-      { ...kind("full"), availableCount: 3, expiresAtEpoch: 3000, hold: "", holdUntilEpoch: null },
+    const later = kind("full", { expiresAtEpoch: 4000, expiresInSeconds: 3000, hold: "cooldown", holdUntilEpoch: 1500 })
+    const sooner = kind("full", { availableCount: 2, expiresAtEpoch: 3000, expiresInSeconds: 2000 })
+    for (const entries of [[later, sooner], [sooner, later]]) {
+      assert.deepEqual(kindsOf(credits(entries)), [{ ...sooner, availableCount: 3 }])
+    }
+    const held = { ...sooner, hold: "paused" }
+    assert.deepEqual(kindsOf(credits([later, held])), [
+      { ...sooner, availableCount: 3, hold: "cooldown", holdUntilEpoch: 1500 },
     ])
+    assert.deepEqual(kindsOf(credits([held, later])), [{ ...held, availableCount: 3 }])
   })
 })
 

@@ -164,14 +164,7 @@ func TestOpenRouterKeyIsLiveAndNeverPersisted(t *testing.T) {
 }
 
 func TestOpenRouterKeyIsAConfigField(t *testing.T) {
-	p := New(&testHost{})
-	defer p.Shutdown()
-	raw, _ := json.Marshal(protocol.LifecycleRequest{SchemaVersion: 6, ConfigYAML: []byte("enabled: false\n")})
-	result, err := p.Handle(protocol.MethodPluginRegister, raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, field := range result.(protocol.Registration).Metadata.ConfigFields {
+	for _, field := range disabledFields(t) {
 		if field.Name == "openrouter-management-key" && field.Type == "string" {
 			return
 		}

@@ -10,16 +10,48 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/reset-priority/internal/providers"
 )
 
+func newClaudeDeadlineEnv(t *testing.T, names ...string) (*testEnv, time.Time) {
+	t.Helper()
+	env := newTestEnv(t, defaultConfig())
+	deadline := baseTime.Add(30 * time.Minute)
+	for i, name := range names {
+		env.addAccount("claude", name, deadline.Add(time.Duration(i)*24*time.Hour))
+	}
+	env.reconcile()
+	return env, deadline
+}
+
+func TestDeadlineInlineRetryCompletes(t *testing.T) {
+	env := newTestEnv(t, defaultConfig())
+	deadline := baseTime.Add(30 * time.Minute)
+	env.addAccount("claude", "a", deadline)
+	env.eng = New(defaultConfig(), Deps{
+		Clock: env.clk, Host: env.host, Providers: map[string]providers.Provider{"claude": env.claude},
+		RunAsync: func(f func()) { f() },
+	})
+	env.reconcile()
+	env.claude.setReset(token("a"), day(3))
+	done := make(chan struct{})
+	go func() {
+		env.clk.AdvanceTo(deadline)
+		env.eng.Shutdown()
+		close(done)
+	}()
+	waitForSignal(t, done, "inline retry or shutdown blocked on the deadline callback")
+	if got := env.claude.callCount(token("a")); got != 2 {
+		t.Fatalf("calls including first reconcile = %d, want 2", got)
+	}
+	if row, _ := env.statusRow("a"); row.ResetAtUTC != day(3).Format(time.RFC3339Nano) {
+		t.Fatalf("inline retry did not publish the new reset: %s", row.ResetAtUTC)
+	}
+}
+
 // TestDeadlineRolloverDemotesBeforeAnyFetch is the core rollover test from
 // spec section 21: A resets at T, B at T+24h. At T-1ms A is highest; at T,
 // before any successful provider fetch, A is awaiting_new_window and B is
 // higher priority, with the change already written back.
 func TestDeadlineRolloverDemotesBeforeAnyFetch(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.addAccount("claude", "b", deadline.Add(24*time.Hour))
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a", "b")
 	env.assertDesired(map[string]int{"a": 200, "b": 100})
 	env.assertPhysical(map[string]int{"a": 200, "b": 100})
 
@@ -47,11 +79,7 @@ func TestDeadlineRolloverDemotesBeforeAnyFetch(t *testing.T) {
 }
 
 func TestReconcileDemotesExpiredKnownDeadlineBeforeProviderFetch(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.addAccount("claude", "b", deadline.Add(24*time.Hour))
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a", "b")
 	env.assertPhysical(map[string]int{"a": 200, "b": 100})
 
 	// Advance the wall clock without firing the deadline timer. This models an
@@ -65,11 +93,10 @@ func TestReconcileDemotesExpiredKnownDeadlineBeforeProviderFetch(t *testing.T) {
 	env.reconcile()
 
 	checker.mu.Lock()
-	calls := checker.calls
 	observed := append([]int(nil), checker.observed...)
 	checker.mu.Unlock()
-	if calls != 2 {
-		t.Fatalf("provider calls = %d, want 2", calls)
+	if len(observed) != 2 {
+		t.Fatalf("provider calls = %d, want 2", len(observed))
 	}
 	if pending := env.async.pending(); pending != 0 {
 		t.Fatalf("reconcile left %d duplicate immediate retry task(s), want 0", pending)
@@ -82,11 +109,7 @@ func TestReconcileDemotesExpiredKnownDeadlineBeforeProviderFetch(t *testing.T) {
 }
 
 func TestReconcileDemotesDeadlineCrossedDuringCredentialReadBeforeProviderFetch(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.addAccount("claude", "b", deadline.Add(24*time.Hour))
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a", "b")
 	env.assertPhysical(map[string]int{"a": 200, "b": 100})
 
 	// Begin just before the known deadline. The first A read validates the
@@ -121,10 +144,7 @@ func TestReconcileDemotesDeadlineCrossedDuringCredentialReadBeforeProviderFetch(
 }
 
 func TestReconcileReservesDeadlineFetchBeforeRosterValidation(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a")
 	env.clk.Set(deadline.Add(-time.Nanosecond))
 	before := env.claude.callCount(token("a"))
 
@@ -147,19 +167,11 @@ func TestReconcileReservesDeadlineFetchBeforeRosterValidation(t *testing.T) {
 		<-releaseRead
 	}
 
-	done := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseValidation := func() { releaseOnce.Do(func() { close(releaseRead) }) }
 	defer releaseValidation()
-	go func() {
-		env.eng.Reconcile(context.Background())
-		close(done)
-	}()
-	select {
-	case <-readStarted:
-	case <-time.After(time.Second):
-		t.Fatal("reconcile did not reach roster credential validation")
-	}
+	done := env.startReconcile()
+	waitForSignal(t, readStarted, "reconcile did not reach roster credential validation")
 
 	// The exact deadline fires while roster validation is blocked. The active full
 	// pass must already own the post-demotion fetch, so the timer cannot queue a
@@ -170,22 +182,14 @@ func TestReconcileReservesDeadlineFetchBeforeRosterValidation(t *testing.T) {
 	}
 
 	releaseValidation()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("reconcile did not finish after roster validation release")
-	}
+	waitForSignal(t, done, "reconcile did not finish after roster validation release")
 	if got := env.claude.callCount(token("a")); got != before+1 {
 		t.Fatalf("provider calls = %d, want exactly one full-pass post-demotion fetch", got-before)
 	}
 }
 
 func TestRecoverySentinelFlushDoesNotConsumeAnotherAccountsReconcileFetch(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.addAccount("claude", "b", deadline.Add(24*time.Hour))
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a", "b")
 
 	// Quarantine B, then provide genuine post-sentinel recovery evidence without
 	// reconciling yet. The next pass must both persist/verify B's sentinel and
@@ -195,11 +199,17 @@ func TestRecoverySentinelFlushDoesNotConsumeAnotherAccountsReconcileFetch(t *tes
 		entry.Status = "disabled"
 	})
 	env.reconcile()
+	env.assertPhysical(map[string]int{"b": 0})
+	if b, _ := env.statusRow("b"); b.Health != string(HealthQuarantined) {
+		t.Fatalf("b health before recovery = %s, want quarantined", b.Health)
+	}
+	bCalls := env.claude.callCount(token("b"))
 	recoverAccount(env, "idx-b")
 
 	env.clk.Set(deadline.Add(time.Nanosecond))
 	env.claude.setReset(token("a"), deadline.Add(7*24*time.Hour))
-	env.claude.setReset(token("b"), deadline.Add(6*24*time.Hour))
+	bReset := deadline.Add(6 * 24 * time.Hour)
+	env.claude.setReset(token("b"), bReset)
 	before := env.claude.callCount(token("a"))
 
 	env.reconcile()
@@ -207,16 +217,19 @@ func TestRecoverySentinelFlushDoesNotConsumeAnotherAccountsReconcileFetch(t *tes
 	if got := env.claude.callCount(token("a")); got != before+1 {
 		t.Fatalf("A provider calls = %d, want exactly one full-pass fetch", got-before)
 	}
+	if got := env.claude.callCount(token("b")); got != bCalls+1 {
+		t.Fatalf("B recovery calls = %d, want 1", got-bCalls)
+	}
+	if b, _ := env.statusRow("b"); b.Health != string(HealthHealthy) || b.ResetState != string(ResetConfirmed) || b.ResetAtUTC != rfc(bReset) {
+		t.Fatalf("B recovery = %s/%s at %s, want healthy/confirmed at %s", b.Health, b.ResetState, b.ResetAtUTC, bReset)
+	}
 	if pending := env.async.pending(); pending != 0 {
 		t.Fatalf("recovery sentinel flush queued %d duplicate immediate fetch(es)", pending)
 	}
 }
 
 func TestRosterFailureAfterMissedDeadlineKeepsImmediateRetryStep(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a")
 
 	env.clk.Set(deadline.Add(time.Nanosecond))
 	env.host.mu.Lock()
@@ -238,10 +251,7 @@ func TestRosterFailureAfterMissedDeadlineKeepsImmediateRetryStep(t *testing.T) {
 }
 
 func TestReconcileFailureAfterMissedDeadlineDoesNotLaunchDuplicateImmediateRetry(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a")
 
 	before := env.claude.callCount(token("a"))
 	env.clk.Set(deadline.Add(time.Nanosecond))
@@ -268,11 +278,7 @@ func TestReconcileFailureAfterMissedDeadlineDoesNotLaunchDuplicateImmediateRetry
 }
 
 func TestProviderOptOutPrunesBeforeMissedDeadlineFlush(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.addAccount("claude", "b", deadline.Add(24*time.Hour))
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a", "b")
 	env.assertPhysical(map[string]int{"a": 200, "b": 100})
 
 	// Move past A's deadline without firing timers, then opt out of Claude. The
@@ -293,10 +299,7 @@ func TestProviderOptOutPrunesBeforeMissedDeadlineFlush(t *testing.T) {
 }
 
 func TestFullReconcileFailureRearmsExistingAwaitingRetryLadder(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a")
 
 	env.claude.setErr(token("a"), errFake("provider unavailable"))
 	env.clk.AdvanceTo(deadline)
@@ -305,56 +308,40 @@ func TestFullReconcileFailureRearmsExistingAwaitingRetryLadder(t *testing.T) {
 	// A full pass replaces that ladder with its own immediate attempt. If that
 	// attempt also fails, it must arm a fresh +5s... ladder rather than canceling
 	// all retries until the hourly reconciliation.
+	env.clk.Advance(time.Second)
+	before := env.claude.callCount(token("a"))
 	env.reconcile()
-	want := env.clk.Now().Add(5 * time.Second)
-	for _, at := range env.clk.PendingAt() {
-		if at.Equal(want) {
-			return
-		}
+	if got := env.claude.callCount(token("a")); got != before+1 {
+		t.Fatalf("full pass made %d calls, want one", got-before)
 	}
-	t.Fatalf("failed full reconcile did not rearm +5s retry; pending: %v", env.clk.PendingAt())
+	pending := env.timersBeforeNextReconcile()
+	if len(pending) != len(resetRetryDelays) {
+		t.Fatalf("expected only one replacement ladder, pending %v", pending)
+	}
+	assertLadderArmedOnce(t, pending, env.clk.Now())
 }
 
 func TestPreDeadlineReconcileResultDoesNotCountAsPostDemotionImmediateAttempt(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a")
 	env.clk.Set(deadline.Add(-time.Nanosecond))
 
-	call := &controlledFetch{
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-		obs: providers.Observation{
-			HasWeekly:  true,
-			ResetAt:    deadline.Add(7 * 24 * time.Hour),
-			ObservedAt: deadline.Add(time.Nanosecond),
-		},
-	}
+	call := newControlledFetch(providers.Observation{
+		HasWeekly:  true,
+		ResetAt:    deadline.Add(7 * 24 * time.Hour),
+		ObservedAt: deadline.Add(time.Nanosecond),
+	})
 	env.eng.providers = map[string]providers.Provider{
 		"claude": &controlledProvider{id: "claude", calls: []*controlledFetch{call}},
 	}
 
-	done := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseProvider := func() { releaseOnce.Do(func() { close(call.release) }) }
 	defer releaseProvider()
-	go func() {
-		env.eng.Reconcile(context.Background())
-		close(done)
-	}()
-	select {
-	case <-call.started:
-	case <-time.After(time.Second):
-		t.Fatal("reconcile provider call did not start before deadline")
-	}
+	done := env.startReconcile()
+	waitForSignal(t, call.started, "reconcile provider call did not start before deadline")
 	env.clk.Set(deadline.Add(time.Nanosecond))
 	releaseProvider()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("reconcile did not finish after provider release")
-	}
+	waitForSignal(t, done, "reconcile did not finish after provider release")
 
 	if pending := env.async.pending(); pending != 1 {
 		t.Fatalf("discarded pre-deadline result queued %d immediate retry tasks, want 1", pending)
@@ -392,21 +379,13 @@ func TestRetryInvalidatedByReconcileReservationCannotReachProvider(t *testing.T)
 		env.eng.retryFetch("idx-a", seq)
 		close(done)
 	}()
-	select {
-	case <-readStarted:
-	case <-time.After(time.Second):
-		t.Fatal("retry did not reach credential read")
-	}
+	waitForSignal(t, readStarted, "retry did not reach credential read")
 
 	env.eng.mu.Lock()
 	env.eng.reserveReconcileFetchesLocked([]string{"idx-a"})
 	env.eng.mu.Unlock()
 	releaseCredentialRead()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("invalidated retry did not finish")
-	}
+	waitForSignal(t, done, "invalidated retry did not finish")
 	if got := env.claude.callCount(token("a")); got != before {
 		t.Fatalf("invalidated retry issued %d provider call(s), want 0", got-before)
 	}
@@ -437,27 +416,24 @@ func TestDeadlineTimerUsesExactTimestamp(t *testing.T) {
 }
 
 func TestDeadlineFreshFutureResetReinsertsAtNewPosition(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.addAccount("claude", "b", deadline.Add(24*time.Hour))
-	env.addAccount("claude", "c", deadline.Add(48*time.Hour))
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a", "b", "c")
 	env.assertDesired(map[string]int{"a": 300, "b": 200, "c": 100})
 
-	// A's provider will report the next weekly window (latest of all).
-	env.claude.setReset(token("a"), deadline.Add(7*24*time.Hour))
+	// The fresh window must move A between B and C.
+	fresh := deadline.Add(36 * time.Hour)
+	env.claude.setReset(token("a"), fresh)
 	env.clk.AdvanceTo(deadline)
 	// Before the fetch: A demoted below confirmed accounts.
 	env.assertDesired(map[string]int{"b": 300, "c": 200, "a": 100})
+	env.assertPhysical(map[string]int{"b": 300, "c": 200, "a": 100})
 
 	env.async.drain() // run the queued fresh fetch
-	env.assertDesired(map[string]int{"b": 300, "c": 200, "a": 100})
+	env.assertDesired(map[string]int{"b": 300, "a": 200, "c": 100})
 	row, _ := env.statusRow("a")
-	if row.ResetState != "confirmed" {
-		t.Errorf("account a reset state = %s, want confirmed after fresh fetch", row.ResetState)
+	if row.ResetState != "confirmed" || row.ResetAtUTC != rfc(fresh) {
+		t.Errorf("account a reset = %s/%s, want confirmed at %s", row.ResetState, row.ResetAtUTC, fresh)
 	}
-	env.assertPhysical(map[string]int{"b": 300, "c": 200, "a": 100})
+	env.assertPhysical(map[string]int{"b": 300, "a": 200, "c": 100})
 
 	// The next deadline is B's reset now.
 	snap := env.eng.Status()
@@ -510,11 +486,7 @@ func TestDeadlineStaleProviderResponseCannotRepromote(t *testing.T) {
 }
 
 func TestDeadlineNetworkFailureKeepsDemotedAndRetries(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.addAccount("claude", "b", deadline.Add(24*time.Hour))
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a", "b")
 
 	env.claude.setErr(token("a"), errFake("network unreachable"))
 	env.clk.AdvanceTo(deadline)
@@ -590,10 +562,7 @@ func TestObsoleteTimerCannotOverwriteNewerObservation(t *testing.T) {
 // TestObsoleteRetryCancelledAfterConfirmation: pending bounded retries are
 // invalidated once a fresh confirmation lands through another path.
 func TestObsoleteRetryCancelledAfterConfirmation(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	deadline := baseTime.Add(30 * time.Minute)
-	env.addAccount("claude", "a", deadline)
-	env.reconcile()
+	env, deadline := newClaudeDeadlineEnv(t, "a")
 
 	env.claude.setErr(token("a"), errFake("network unreachable"))
 	env.clk.AdvanceTo(deadline)

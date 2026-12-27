@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -141,44 +142,47 @@ func TestStuckCallbackRetainsAdmissionAfterContextCancellation(t *testing.T) {
 // request-timeout into a permanently stuck native call. Repeated timeouts must
 // not keep entering the host; past the bound they must fail fast instead.
 func TestStuckCallbacksCannotAccumulateUnboundedly(t *testing.T) {
-	const bound = 2
-	const attempts = 25
+	// Virtual time cannot advance to the deadline until the callback has entered and blocked.
+	synctest.Test(t, func(t *testing.T) {
+		const bound = 2
+		const attempts = 25
 
-	limiter := newCallbackLimiter(bound)
-	caller := newBlockingCaller(envelopeWith(t, HTTPResponse{StatusCode: 200}), attempts)
-	bridge := newBridgeWithLimiter(caller, limiter)
-	t.Cleanup(func() {
-		caller.releaseAll()
-		bridge.Drain()
-	})
+		limiter := newCallbackLimiter(bound)
+		caller := newBlockingCaller(envelopeWith(t, HTTPResponse{StatusCode: 200}), attempts)
+		bridge := newBridgeWithLimiter(caller, limiter)
+		t.Cleanup(func() {
+			caller.releaseAll()
+			bridge.Drain()
+		})
 
-	var timedOut, refused int
-	for i := 0; i < attempts; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-		_, err := bridge.HTTPDo(ctx, httpProbe())
-		cancel()
-		switch {
-		case errors.Is(err, context.DeadlineExceeded):
-			timedOut++
-		case errors.Is(err, ErrHostCallbackLimit):
-			refused++
-		default:
-			t.Fatalf("attempt %d err = %v, want DeadlineExceeded or ErrHostCallbackLimit", i, err)
+		var timedOut, refused int
+		for i := 0; i < attempts; i++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			_, err := bridge.HTTPDo(ctx, httpProbe())
+			cancel()
+			switch {
+			case errors.Is(err, context.DeadlineExceeded):
+				timedOut++
+			case errors.Is(err, ErrHostCallbackLimit):
+				refused++
+			default:
+				t.Fatalf("attempt %d err = %v, want DeadlineExceeded or ErrHostCallbackLimit", i, err)
+			}
 		}
-	}
 
-	if timedOut != bound {
-		t.Errorf("timed-out attempts = %d, want %d", timedOut, bound)
-	}
-	if refused != attempts-bound {
-		t.Errorf("refused attempts = %d, want %d", refused, attempts-bound)
-	}
-	if got := caller.enteredCount(); got != bound {
-		t.Errorf("host callbacks entered = %d, want %d: stuck callbacks accumulated past the bound", got, bound)
-	}
-	if got := limiter.inFlight(); got != bound {
-		t.Errorf("in-flight admissions = %d, want %d", got, bound)
-	}
+		if timedOut != bound {
+			t.Errorf("timed-out attempts = %d, want %d", timedOut, bound)
+		}
+		if refused != attempts-bound {
+			t.Errorf("refused attempts = %d, want %d", refused, attempts-bound)
+		}
+		if got := caller.enteredCount(); got != bound {
+			t.Errorf("host callbacks entered = %d, want %d: stuck callbacks accumulated past the bound", got, bound)
+		}
+		if got := limiter.inFlight(); got != bound {
+			t.Errorf("in-flight admissions = %d, want %d", got, bound)
+		}
+	})
 }
 
 // TestDrainWaitsForStuckCallbacksAndReturnsAdmissions: bounding admission must
@@ -186,59 +190,58 @@ func TestStuckCallbacksCannotAccumulateUnboundedly(t *testing.T) {
 // the host, and every admission is handed back so the bound does not erode
 // across a plugin lifecycle.
 func TestDrainWaitsForStuckCallbacksAndReturnsAdmissions(t *testing.T) {
-	const bound = 2
+	synctest.Test(t, func(t *testing.T) {
+		const bound = 2
 
-	limiter := newCallbackLimiter(bound)
-	caller := newBlockingCaller(envelopeWith(t, HTTPResponse{StatusCode: 200}), bound)
-	bridge := newBridgeWithLimiter(caller, limiter)
-	released := false
-	defer func() {
-		if !released {
-			caller.releaseAll()
+		limiter := newCallbackLimiter(bound)
+		caller := newBlockingCaller(envelopeWith(t, HTTPResponse{StatusCode: 200}), bound)
+		bridge := newBridgeWithLimiter(caller, limiter)
+		defer caller.releaseAll()
+
+		for i := 0; i < bound; i++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			_, err := bridge.HTTPDo(ctx, httpProbe())
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("attempt %d err = %v, want context.DeadlineExceeded", i, err)
+			}
 		}
-	}()
-
-	for i := 0; i < bound; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-		_, err := bridge.HTTPDo(ctx, httpProbe())
-		cancel()
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("attempt %d err = %v, want context.DeadlineExceeded", i, err)
+		if got := limiter.inFlight(); got != bound {
+			t.Fatalf("in-flight admissions = %d, want %d", got, bound)
 		}
-	}
-	if got := limiter.inFlight(); got != bound {
-		t.Fatalf("in-flight admissions = %d, want %d", got, bound)
-	}
+		if got := caller.enteredCount(); got != bound {
+			t.Fatalf("entered callbacks = %d, want %d", got, bound)
+		}
 
-	bridge.Quiesce()
-	// Shutdown outranks the bound: a caller arriving during shutdown learns the
-	// bridge is closing, not that it is momentarily saturated.
-	if _, err := bridge.AuthList(context.Background()); !errors.Is(err, ErrBridgeShuttingDown) {
-		t.Fatalf("callback during shutdown err = %v, want ErrBridgeShuttingDown", err)
-	}
+		bridge.Quiesce()
+		// Shutdown outranks the bound: a caller arriving during shutdown learns the
+		// bridge is closing, not that it is momentarily saturated.
+		if _, err := bridge.AuthList(context.Background()); !errors.Is(err, ErrBridgeShuttingDown) {
+			t.Fatalf("callback during shutdown err = %v, want ErrBridgeShuttingDown", err)
+		}
 
-	drained := make(chan struct{})
-	go func() {
-		bridge.Drain()
-		close(drained)
-	}()
-	select {
-	case <-drained:
-		t.Fatalf("Drain returned while stuck native callbacks were still in flight")
-	case <-time.After(20 * time.Millisecond):
-	}
+		drained := make(chan struct{})
+		go func() {
+			bridge.Drain()
+			close(drained)
+		}()
+		select {
+		case <-drained:
+			t.Fatalf("Drain returned while stuck native callbacks were still in flight")
+		case <-time.After(20 * time.Millisecond):
+		}
 
-	caller.releaseAll()
-	released = true
-	select {
-	case <-drained:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("Drain did not return after the native callbacks completed")
-	}
+		caller.releaseAll()
+		select {
+		case <-drained:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Drain did not return after the native callbacks completed")
+		}
 
-	if got := limiter.inFlight(); got != 0 {
-		t.Errorf("in-flight admissions after Drain = %d, want 0: admissions leaked", got)
-	}
+		if got := limiter.inFlight(); got != 0 {
+			t.Errorf("in-flight admissions after Drain = %d, want 0: admissions leaked", got)
+		}
+	})
 }
 
 // TestHostCallbackBoundIsProcessWide: the resource being protected (OS threads
@@ -253,6 +256,9 @@ func TestHostCallbackBoundIsProcessWide(t *testing.T) {
 	if first.limiter != globalCallbackLimiter {
 		t.Errorf("NewBridge did not bind the process-wide limiter")
 	}
+	if newBridgeWithLimiter(&scriptedCaller{}, nil).limiter != globalCallbackLimiter {
+		t.Error("an omitted limiter must still enforce the process-wide cap")
+	}
 	if got := globalCallbackLimiter.capacity; got != MaxInFlightHostCallbacks {
 		t.Errorf("global limiter capacity = %d, want %d", got, MaxInFlightHostCallbacks)
 	}
@@ -262,24 +268,29 @@ func TestHostCallbackBoundIsProcessWide(t *testing.T) {
 // one bridge consumes shared capacity, and the bound applies to the synchronous
 // callbacks too, not just to HTTPDo's worker.
 func TestHostCallbackBoundSharedAcrossBridges(t *testing.T) {
-	limiter := newCallbackLimiter(1)
-	stuck := newBlockingCaller(envelopeWith(t, HTTPResponse{StatusCode: 200}), 2)
-	occupying := newBridgeWithLimiter(stuck, limiter)
-	t.Cleanup(func() {
-		stuck.releaseAll()
-		occupying.Drain()
+	synctest.Test(t, func(t *testing.T) {
+		limiter := newCallbackLimiter(1)
+		stuck := newBlockingCaller(envelopeWith(t, HTTPResponse{StatusCode: 200}), 2)
+		occupying := newBridgeWithLimiter(stuck, limiter)
+		t.Cleanup(func() {
+			stuck.releaseAll()
+			occupying.Drain()
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if _, err := occupying.HTTPDo(ctx, httpProbe()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("HTTPDo err = %v, want context.DeadlineExceeded", err)
+		}
+		if got := stuck.enteredCount(); got != 1 {
+			t.Fatalf("entered callbacks = %d, want 1", got)
+		}
+
+		other := newBridgeWithLimiter(&scriptedCaller{
+			response: envelopeWith(t, AuthListResponse{Files: []AuthEntry{{Name: "a.json"}}}),
+		}, limiter)
+		if _, err := other.AuthList(context.Background()); !errors.Is(err, ErrHostCallbackLimit) {
+			t.Fatalf("AuthList on a second bridge err = %v, want ErrHostCallbackLimit", err)
+		}
 	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	if _, err := occupying.HTTPDo(ctx, httpProbe()); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("HTTPDo err = %v, want context.DeadlineExceeded", err)
-	}
-
-	other := newBridgeWithLimiter(&scriptedCaller{
-		response: envelopeWith(t, AuthListResponse{Files: []AuthEntry{{Name: "a.json"}}}),
-	}, limiter)
-	if _, err := other.AuthList(context.Background()); !errors.Is(err, ErrHostCallbackLimit) {
-		t.Fatalf("AuthList on a second bridge err = %v, want ErrHostCallbackLimit", err)
-	}
 }

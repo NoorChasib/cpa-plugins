@@ -139,9 +139,8 @@ func assertLadderArmedOnce(t *testing.T, pending []time.Time, armedAt time.Time)
 }
 
 func TestCacheOnlyRankingAndMissingCacheNeverPollProvider(t *testing.T) {
-	cfg := defaultConfig()
+	cfg := cacheConfig(t)
 	cfg.DryRun = true
-	cfg.QuotaCachePath = filepath.Join(t.TempDir(), "snapshot.json")
 	env := newTestEnv(t, cfg)
 	env.addAccount("claude", "a", day(2))
 	writeQuotaFixture(t, cfg.QuotaCachePath, baseTime.Add(-time.Minute))
@@ -165,9 +164,8 @@ func TestCacheOnlyRankingAndMissingCacheNeverPollProvider(t *testing.T) {
 }
 
 func TestCacheObservationBeforeRecoveryCannotPromoteAccount(t *testing.T) {
-	cfg := defaultConfig()
+	cfg := cacheConfig(t)
 	cfg.DryRun = true
-	cfg.QuotaCachePath = filepath.Join(t.TempDir(), "snapshot.json")
 	env := newTestEnv(t, cfg)
 	env.addAccount("claude", "a", day(2))
 	writeQuotaFixture(t, cfg.QuotaCachePath, baseTime)
@@ -385,7 +383,7 @@ func awaitingReconcile(t *testing.T, cacheMode bool) (*testEnv, int) {
 }
 
 // TestCacheAwaitingLadderIsNotRearmed: the first-confirmation wave is
-// scheduled after flushAfterFetch has armed an awaiting_new_window ladder. It
+// scheduled after the post-fetch flush has armed an awaiting_new_window ladder. It
 // must leave that ladder alone, so the retry generation moves exactly as in
 // standalone mode and the ladder's next step still confirms the new window.
 func TestCacheAwaitingLadderIsNotRearmed(t *testing.T) {
@@ -648,5 +646,14 @@ func TestCacheHeldStepAtDeadlineInstantDemotes(t *testing.T) {
 	}
 	if _, timers := env.retryState("idx-b"); timers != len(resetRetryDelays) {
 		t.Fatalf("b retry timers at its deadline = %d, want %d", timers, len(resetRetryDelays))
+	}
+	if pending := env.async.pending(); pending != 1 {
+		t.Fatalf("immediate retries when the wave runs first = %d, want 1", pending)
+	}
+	entries["b"] = cacheEntry{resetAt: day(3), observedAt: env.clk.Now()}
+	writeCacheEntries(t, path, entries)
+	env.async.drain()
+	if row, _ := env.statusRow("b"); row.ResetState != string(ResetConfirmed) || row.ResetAtUTC != day(3).Format(time.RFC3339Nano) {
+		t.Fatalf("immediate cache read left b at %s/%s", row.ResetState, row.ResetAtUTC)
 	}
 }

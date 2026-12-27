@@ -37,11 +37,15 @@ func TestIngressQueuesChargeMetadata(t *testing.T) {
 			"ChunkIndex": i, "Body": []byte("abcd"), "Metadata": meta}))
 	}
 	var items []hooks.StreamItem
-	var held int64
+	var held, sessions int64
 	for len(e.Stream) > 0 {
 		it := <-e.Stream
 		items = append(items, it)
 		held += it.Reserved + hooks.StreamItemCharge(&it)
+		sessions += int64(len(it.Meta.ExecutionSessionID))
+	}
+	if sessions != int64(len(items))*(64<<10) || sessions > e.Pool.StreamUsed() {
+		t.Fatalf("retained %d session bytes for %d items, charged %d", sessions, len(items), e.Pool.StreamUsed())
 	}
 	if held > streamCap || e.Pool.StreamUsed() != held {
 		t.Fatalf("%d stream items hold %d bytes, stream sub-budget %d of %d", len(items), held, e.Pool.StreamUsed(), streamCap)

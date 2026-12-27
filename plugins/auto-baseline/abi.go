@@ -152,10 +152,6 @@ func consumeHostResponse(ptr unsafe.Pointer, length C.size_t, release func()) ([
 	return copyNativeBytes(ptr, length)
 }
 
-func readPluginRequest(ptr unsafe.Pointer, length C.size_t) ([]byte, error) {
-	return copyNativeBytes(ptr, length)
-}
-
 // Call implements hostapi.Caller.
 func (cgoHostCaller) Call(method string, request []byte) ([]byte, error) {
 	cMethod := C.CString(method)
@@ -217,23 +213,18 @@ func cliproxy_plugin_init(host *C.cliproxy_host_api, pluginAPI *C.cliproxy_plugi
 
 //export autoBaselinePluginCall
 func autoBaselinePluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t, response *C.cliproxy_buffer) C.int {
-	if !beginNativeCall() {
-		if response != nil {
-			response.ptr = nil
-			response.len = 0
-		}
-		return 1
+	admitted := beginNativeCall()
+	if admitted {
+		defer nativeCallWG.Done()
 	}
-	defer nativeCallWG.Done()
-
 	if response != nil {
 		response.ptr = nil
 		response.len = 0
 	}
-	if method == nil {
+	if !admitted || method == nil {
 		return 1
 	}
-	requestBytes, err := readPluginRequest(unsafe.Pointer(request), requestLen)
+	requestBytes, err := copyNativeBytes(unsafe.Pointer(request), requestLen)
 	if err != nil {
 		return 1
 	}
@@ -256,13 +247,13 @@ func autoBaselinePluginFree(ptr unsafe.Pointer, length C.size_t) {
 	// begun, and refusing the free would leak the C allocation. This path
 	// touches only the C heap, never Go plugin runtime state, so it needs no
 	// lifecycle bookkeeping.
-	_ = length
 	freeNativeBuffer(ptr)
 }
 
 // freeNativeBuffer releases a C-heap allocation produced by cBytes. A nil
-// pointer is a no-op.
-func freeNativeBuffer(ptr unsafe.Pointer) {
+// pointer is a no-op. The native lifecycle test wraps the real release to
+// verify the registered callback frees the host-held allocation exactly once.
+var freeNativeBuffer = func(ptr unsafe.Pointer) {
 	if ptr != nil {
 		C.free(ptr)
 	}
@@ -290,10 +281,6 @@ func writePluginResponse(response *C.cliproxy_buffer, payload []byte) {
 	if response == nil || len(payload) == 0 {
 		return
 	}
-	ptr := cBytes(payload)
-	if ptr == nil {
-		return
-	}
-	response.ptr = ptr
+	response.ptr = cBytes(payload)
 	response.len = C.size_t(len(payload))
 }

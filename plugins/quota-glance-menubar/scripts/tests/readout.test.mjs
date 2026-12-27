@@ -12,6 +12,7 @@ const config = {
 };
 const route = config.summaryPaths[1];
 const authorization = 'Bearer test-only-credential';
+const unknownSchema = JSON.stringify({ ...fixture, schemaVersion: 2 });
 function harness(settings = config) {
   const messages = [], requests = [], keyListeners = [], dialogs = [];
   let responder = () => new Response(JSON.stringify(fixture), { headers: { ETag: 'v1' } });
@@ -82,12 +83,14 @@ test('native refresh updates while the page is idle and does not reuse an expire
   });
   await h.window.__quotaGlanceReadout.refresh();
   assert.equal(h.messages.at(-1).snapshot.windows[0].remainingPercent, 17);
-  h.respond(request => {
-    assert.equal(request.headers.get('If-None-Match'), 'v2');
-    return new Response(null, { status: 304 });
-  });
+  const requested = h.requests.length, reported = h.messages.length;
+  h.respond(() => new Response(null, { status: 304 }));
   await h.window.__quotaGlanceReadout.refresh();
-  assert.equal(h.messages.at(-1).snapshot.windows[0].remainingPercent, 17);
+  assert.equal(h.requests.length, requested + 1);
+  assert.equal(h.requests[requested].headers.get('If-None-Match'), 'v2');
+  assert.equal(h.messages.length, reported + 1);
+  assert.equal(h.messages[reported].kind, 'snapshot');
+  assert.equal(h.messages[reported].snapshot.windows[0].remainingPercent, 17);
 });
 
 test('management rejection can recover via resource fallback; background rejection stops credential retries', async () => {
@@ -113,10 +116,11 @@ test('network failure and unknown schema report unavailable and recover on the n
   const h = harness();
   await h.fetchPage();
   await h.settle();
-  for (const responder of [() => { throw new Error('offline'); }, () => new Response('{"schemaVersion":2}')]) {
+  for (const responder of [() => { throw new Error('offline'); }, () => new Response(unknownSchema)]) {
+    const before = h.messages.length;
     h.respond(responder);
     await h.window.__quotaGlanceReadout.refresh();
-    assert.equal(h.messages.at(-1).kind, 'unavailable');
+    assert.deepEqual(h.messages.slice(before).map(m => m.kind), ['unavailable']);
   }
   h.respond(() => new Response(JSON.stringify(fixture)));
   await h.window.__quotaGlanceReadout.refresh();
@@ -148,10 +152,7 @@ const serverUp = request => request.method === 'HEAD'
   : new Response(JSON.stringify(fixture));
 const noAnswer = {
   'a network error': () => { throw new TypeError('Load failed'); },
-  'a redirect': request => {
-    assert.equal(request.redirect, 'error');
-    throw new TypeError('Load failed');
-  },
+  'a redirect': request => request.redirect === 'error' ? Promise.reject(new TypeError('Redirect')) : serverUp(request),
   'a deadline': () => { throw new DOMException('The operation was aborted.', 'AbortError'); },
 };
 for (const [name, failure] of Object.entries(noAnswer)) {
@@ -165,6 +166,7 @@ for (const [name, failure] of Object.entries(noAnswer)) {
     await h.window.__quotaGlanceReadout.refresh();
     assert.deepEqual(h.requests.slice(before).map(r => [r.method, new URL(r.url).pathname]),
       [['HEAD', config.path], ['GET', consoleRoute]]);
+    assert.equal(h.requests[before + 1].redirect, 'error');
     assert.deepEqual([h.messages.at(-1).kind, h.messages.at(-1).reason], ['unavailable', 'unanswered']);
     const count = h.requests.length;
     h.respond(() => new Response(JSON.stringify(fixture)));
@@ -230,6 +232,67 @@ const pageRead = {
   'gets no answer': [() => { throw new TypeError('Load failed'); }, 'unanswered'],
   'is refused': [() => new Response(null, { status: 401 }), null],
 };
+for (const [name, [read, reason]] of Object.entries(pageRead)) {
+  test(`an older page response cannot restore a console request after another ${name}`, async () => {
+    const h = harness();
+    await h.fetchPage(consoleRoute);
+    await h.settle();
+    let finish;
+    h.respond(() => new Promise(resolve => { finish = resolve; }));
+    const earlier = h.fetchPage(consoleRoute);
+    h.respond(read);
+    await h.fetchPage(consoleRoute).catch(() => {});
+    await h.settle();
+    assert.deepEqual([h.messages.at(-1).kind, h.messages.at(-1).reason], ['unavailable', reason]);
+    const reported = h.messages.length, count = h.requests.length;
+    finish(new Response(reading(43)));
+    assert.equal((await earlier).ok, true, 'The dashboard still receives its own response');
+    await h.settle();
+    assert.equal(h.messages.length, reported);
+    h.respond(serverUp);
+    await h.window.__quotaGlanceReadout.refresh();
+    assert.equal(h.requests.length, count);
+  });
+}
+
+test('an unanswered page read retires the console request while an older page body is still decoding', async () => {
+  const h = harness();
+  await h.fetchPage(consoleRoute);
+  await h.settle();
+  let body;
+  h.respond(() => new Response(new ReadableStream({ start(controller) { body = controller; } })));
+  await h.fetchPage(consoleRoute);
+  await h.settle();
+  h.respond(() => { throw new TypeError('Load failed'); });
+  await assert.rejects(h.fetchPage(consoleRoute), TypeError);
+  assert.equal(h.messages.at(-1).reason, 'unanswered');
+  const count = h.requests.length;
+  body.enqueue(new TextEncoder().encode(reading(43)));
+  body.close();
+  await h.settle();
+  assert.equal(h.messages.at(-1).reason, 'unanswered');
+  h.respond(serverUp);
+  await h.window.__quotaGlanceReadout.refresh();
+  assert.equal(h.requests.length, count);
+});
+
+test('page reads completing in reverse order keep the newer reading and validator', async () => {
+  const h = harness();
+  let finish;
+  h.respond(() => new Promise(resolve => { finish = resolve; }));
+  const earlier = h.fetchPage();
+  h.respond(() => new Response(reading(18), { headers: { ETag: 'new' } }));
+  await h.fetchPage();
+  await h.settle();
+  finish(new Response(reading(43), { headers: { ETag: 'old' } }));
+  await earlier;
+  await h.settle();
+  assert.deepEqual(h.messages.map(m => m.snapshot.windows[0].remainingPercent), [18]);
+  h.respond(() => new Response(null, { status: 304 }));
+  await h.window.__quotaGlanceReadout.refresh();
+  assert.equal(h.requests.at(-1).headers.get('If-None-Match'), 'new');
+});
+
 for (const [name, [read, reason]] of Object.entries(pageRead)) {
   test(`a console replay waiting on the check is not sent once the page's own read ${name}`, async () => {
     const h = harness();
@@ -305,7 +368,7 @@ test('a page read refused while an earlier one is still being read is observed b
   await h.settle();
   await h.fetchPage(consoleRoute);
   const count = h.requests.length;
-  body.enqueue(new TextEncoder().encode('{"schemaVersion":2}'));
+  body.enqueue(new TextEncoder().encode(unknownSchema));
   body.close();
   await refreshing;
   assert.equal(h.requests.length, count, 'The key was not presented again');
@@ -442,18 +505,24 @@ test('passes a token-door spend through once and never repeats it', async () => 
   assert.equal(after.messages.at(-1).kind, 'snapshot');
 });
 
-test('304 cannot reuse a snapshot from another route or credential', async () => {
-  const h = harness();
-  await h.fetchPage();
-  await h.settle();
-  h.respond(() => new Response(null, { status: 304 }));
-  await h.fetchPage(config.summaryPaths[0]);
-  await h.settle();
-  assert.equal(h.messages.at(-1).kind, 'unavailable');
-  await h.fetchPage(route, { headers: { Authorization: 'Bearer different', 'If-None-Match': 'v1' } });
-  await h.settle();
-  assert.equal(h.messages.at(-1).kind, 'unavailable');
-});
+for (const [name, path, key, credentials, etag] of [
+  ['route', consoleRoute, authorization, 'same-origin', 'v1'],
+  ['authorization', route, 'Bearer different', 'same-origin', 'v1'],
+  ['credentials mode', route, authorization, 'omit', 'v1'],
+  ['validator', route, authorization, 'same-origin', 'v2'],
+]) {
+  test(`304 cannot reuse a snapshot after a change of ${name}`, async () => {
+    const h = harness();
+    await h.fetchPage();
+    await h.settle();
+    assert.equal(h.messages.at(-1).kind, 'snapshot');
+    const before = h.messages.length;
+    h.respond(() => new Response(null, { status: 304 }));
+    await h.fetchPage(path, { credentials, headers: { Authorization: key, 'If-None-Match': etag } });
+    await h.settle();
+    assert.deepEqual(h.messages.slice(before).map(m => m.kind), ['unavailable']);
+  });
+}
 
 test('coalesces simultaneous native refreshes', async () => {
   const h = harness();
@@ -468,6 +537,164 @@ test('coalesces simultaneous native refreshes', async () => {
   complete(new Response(JSON.stringify(fixture)));
   await Promise.all([a, b]);
 });
+
+function reading(percent) {
+  const changed = structuredClone(fixture);
+  changed.providers[0].rows[0].aggregate.remainingPercent = percent;
+  return JSON.stringify(changed);
+}
+
+async function holdPoll(h, path, method = 'GET') {
+  await h.fetchPage(path);
+  await h.settle();
+  let answer, fail;
+  const held = new Promise((resolve, reject) => { answer = resolve; fail = reject; });
+  h.respond(request => request.method === method ? held : serverUp(request));
+  const poll = h.window.__quotaGlanceReadout.refresh();
+  await h.settle();
+  assert.equal(h.requests.length, path === consoleRoute && method === 'GET' ? 3 : 2);
+  assert.equal(h.requests.at(-1).method, method);
+  return { poll, answer, fail };
+}
+
+// The page's own clock can read while a native poll is waiting for headers
+// or decoding its body. An older completion must not change either the
+// visible reading or the validator used to renew it on the next tick.
+for (const late of ['headers', 'body', 'broken body', 'network error', 'refusal', '304']) {
+  test(`a late poll (${late}) cannot replace a newer page reading`, async () => {
+    const h = harness();
+    const { poll, answer, fail } = await holdPoll(h, route);
+    const options = { headers: { ETag: 'old' } };
+    let body;
+    if (late.endsWith('body')) {
+      answer(new Response(new ReadableStream({ start(controller) { body = controller; } }), options));
+      await h.settle();
+    }
+    h.respond(() => new Response(reading(18), { headers: { ETag: 'new' } }));
+    await h.fetchPage();
+    await h.settle();
+    assert.equal(h.messages.length, 2);
+    assert.equal(h.messages[1].snapshot.windows[0].remainingPercent, 18);
+    if (body) {
+      body.enqueue(new TextEncoder().encode(late === 'body' ? reading(43) : '{'));
+      body.close();
+    } else if (late === 'network error') fail(new TypeError('Load failed'));
+    else if (late === 'refusal') answer(new Response(null, { status: 403 }));
+    else if (late === '304') answer(new Response(null, { status: 304 }));
+    else answer(new Response(reading(43), options));
+    await poll;
+    assert.equal(h.messages.length, 2, 'Only the page reported');
+    h.respond(() => new Response(null, { status: 304 }));
+    await h.window.__quotaGlanceReadout.refresh();
+    assert.equal(h.requests.length, 4);
+    assert.equal(h.requests[3].headers.get('If-None-Match'), 'new');
+    assert.equal(h.messages.length, 3);
+    assert.equal(h.messages[2].snapshot.windows[0].remainingPercent, 18);
+  });
+}
+
+test('a late failed reachability check cannot hide a newer page reading', async () => {
+  const h = harness();
+  const { poll, fail } = await holdPoll(h, consoleRoute, 'HEAD');
+  h.respond(() => new Response(reading(18)));
+  await h.fetchPage(consoleRoute);
+  await h.settle();
+  fail(new TypeError('Load failed'));
+  await poll;
+  assert.equal(h.messages.length, 2);
+  assert.equal(h.messages[1].snapshot.windows[0].remainingPercent, 18);
+  assert.equal(h.requests.length, 3);
+});
+
+test('a page refusal queued as the reachability check finishes prevents replay', async () => {
+  const h = harness();
+  const { poll, answer } = await holdPoll(h, consoleRoute, 'HEAD');
+  h.respond(() => new Response(null, { status: 401 }));
+  answer(new Response(null, { status: 404 }));
+  // The page finishes its GET between draining earlier observations and
+  // the continuation that an extra await would use to decide on replay.
+  await Promise.resolve();
+  const page = await h.fetchPage(consoleRoute);
+  assert.equal(page.status, 401);
+  await poll;
+  await h.settle();
+  assert.deepEqual(h.requests.map(r => r.method), ['GET', 'HEAD', 'GET']);
+  assert.equal(h.messages.at(-1).kind, 'unavailable');
+});
+
+test('a late console poll cannot undo a refusal by the page', async () => {
+  const h = harness();
+  const { poll, answer } = await holdPoll(h, consoleRoute);
+  h.respond(() => new Response(null, { status: 401 }));
+  await h.fetchPage(consoleRoute);
+  await h.settle();
+  assert.equal(h.messages.at(-1).kind, 'unavailable');
+  answer(new Response(reading(43)));
+  await poll;
+  assert.equal(h.messages.length, 2);
+  const count = h.requests.length;
+  await h.window.__quotaGlanceReadout.refresh();
+  assert.equal(h.requests.length, count, 'The refused credential was not restored');
+});
+
+test('a page 304 supersedes an unanswered console poll even with the same validator', async () => {
+  const h = harness();
+  const { poll, fail } = await holdPoll(h, consoleRoute);
+  h.respond(() => new Response(null, { status: 304 }));
+  await h.fetchPage(consoleRoute, { headers: { Authorization: authorization, 'If-None-Match': 'v1' } });
+  await h.settle();
+  assert.deepEqual(h.messages.map(m => m.kind), ['snapshot', 'snapshot']);
+  fail();
+  await poll;
+  assert.equal(h.messages.length, 2);
+  const count = h.requests.length;
+  h.respond(serverUp);
+  await h.window.__quotaGlanceReadout.refresh();
+  assert.deepEqual(h.requests.slice(count).map(r => r.method), ['HEAD', 'GET']);
+});
+
+for (const prior of ['initial load', 'prior resource reading']) {
+  test(`a late unanswered console request still holds reload after a 503 (${prior})`, async () => {
+    const h = harness();
+    if (prior === 'prior resource reading') {
+      await h.fetchPage(route);
+      await h.settle();
+    }
+    let fail;
+    h.respond(() => new Promise((_, reject) => { fail = reject; }));
+    const earlier = h.fetchPage(consoleRoute);
+    h.respond(() => new Response(null, { status: 503 }));
+    await h.fetchPage(route);
+    await h.settle();
+    assert.equal(h.messages.at(-1).reason, null);
+    fail(new TypeError('Load failed'));
+    await assert.rejects(earlier, /Load failed/);
+    await h.settle();
+    assert.equal(h.messages.at(-1).reason, 'unanswered');
+    const count = h.requests.length;
+    await h.window.__quotaGlanceReadout.refresh();
+    assert.deepEqual(h.requests.slice(count).map(r => new URL(r.url).pathname),
+      prior === 'initial load' ? [] : [route]);
+  });
+}
+
+for (const outcome of ['refused', 'unanswered']) {
+  test(`a transient page failure does not authorize another ${outcome} console request`, async () => {
+    const h = harness();
+    const { poll, answer, fail } = await holdPoll(h, consoleRoute);
+    h.respond(() => new Response(null, { status: 503 }));
+    await h.fetchPage(consoleRoute);
+    await h.settle();
+    assert.equal(h.messages.at(-1).kind, 'unavailable');
+    if (outcome === 'refused') answer(new Response(null, { status: 403 }));
+    else fail(new TypeError('Load failed'));
+    await poll;
+    if (outcome === 'unanswered') assert.equal(h.messages.at(-1).reason, 'unanswered');
+    const count = h.requests.length;
+    await h.window.__quotaGlanceReadout.refresh();
+    assert.equal(h.requests.length, count);
+  });
+}
 
 test('zero, absent data and stale snapshots stay distinct', async () => {
   const h = harness(), changed = structuredClone(fixture);

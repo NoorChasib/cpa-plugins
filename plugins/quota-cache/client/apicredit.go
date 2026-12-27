@@ -366,10 +366,9 @@ func cycleOn(day int, t time.Time) CreditCycle {
 // renewalIn is 00:00 UTC on day of the given month, clamped to the month's last
 // day. month may be 0 or 13; time.Date normalizes the year.
 func renewalIn(year int, month time.Month, day int) time.Time {
-	first := time.Date(year, month, 1, 0, 0, 0, 0, time.UTC)
 	// Day zero of the following month is the last day of this one.
-	if last := time.Date(first.Year(), first.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day(); day > last {
+	if last := time.Date(year, month+1, 0, 0, 0, 0, 0, time.UTC).Day(); day > last {
 		day = last
 	}
-	return time.Date(first.Year(), first.Month(), day, 0, 0, 0, 0, time.UTC)
+	return time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
 }

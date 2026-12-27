@@ -9,42 +9,28 @@ package capture
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
-	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/safego"
-	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/mask"
 )
 
 // svcRig runs the hooks, two workers and the stream goroutine against a sink in place of the writer.
 type svcRig struct {
 	e    *hooks.Engine
-	rt   *Runtime
 	mu   sync.Mutex
 	outs []time.Time // when each envelope reached the sink
 	stop chan struct{}
-	done sync.WaitGroup
 }
 
 func newSvcRig(t *testing.T, workers int) *svcRig {
 	t.Helper()
-	e := hooks.NewEngine()
-	ob, err := outbox.Open(outbox.Options{Dir: filepath.Join(t.TempDir(), "data"), CapBytes: 1 << 40, Retention: time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ob.Close() })
-	m, _ := mask.New(mask.Config{})
-	rt := &Runtime{opts: Options{Engine: e, Outbox: ob, Workers: workers, Masker: NewMaskerHolder(m, 0, 1<<20)}, prefix: NewPrefixMap()}
-	rt.initContexts()
-	s := &svcRig{e: e, rt: rt, stop: make(chan struct{})}
-	s.done.Add(1)
+	rt, e := queueRuntime(t, workers)
+	s := &svcRig{e: e, stop: make(chan struct{})}
 	pumped := pumpWrites(rt, s.stop, func(w writeReq) {
 		s.mu.Lock()
 		s.outs = append(s.outs, time.Now())
@@ -54,7 +40,6 @@ func newSvcRig(t *testing.T, workers int) *svcRig {
 			w.commit(true)
 		}
 	})
-	go func() { defer s.done.Done(); <-pumped }()
 	for i := 0; i < workers; i++ {
 		safego.Loop(rt.runCtx, &rt.wg, "worker", e.Stats.Panic, rt.worker)
 	}
@@ -66,7 +51,7 @@ func newSvcRig(t *testing.T, workers int) *svcRig {
 		rt.wg.Wait()
 		rt.drainStop()
 		close(s.stop)
-		s.done.Wait()
+		<-pumped
 	})
 	e.SetConfig(&hooks.Config{Configured: true, Capture: "full", MaxRPC: protocol.MaxRPCDefault})
 	e.Start()
@@ -129,7 +114,7 @@ func (r svcReport) String() string {
 }
 
 // svcMeasure compares the offer times in (ascending) with the output times out (ascending, same
-// length): FIFO order is assumed for the lag, which two workers can bend by one item at most.
+// length). Lag compares ranks. Concurrent workers can finish requests out of order.
 func svcMeasure(in, out []time.Time) svcReport {
 	r := svcReport{n: len(out)}
 	t0 := in[0]
@@ -229,12 +214,57 @@ func TestServiceMeasureWorkersSteady(t *testing.T) {
 	t.Logf("workers steady 20/s x 25 KiB: %v", svcMeasure(in, out))
 }
 
+type queueSample struct {
+	at time.Time
+	q  int
+}
+
+// queueDrain requires a busy observation and a later empty queue after the
+// producers have finished. An earlier gap can be followed by more offers.
+func queueDrain(samples []queueSample, start, offered time.Time) (peak int, elapsed time.Duration) {
+	for _, sm := range samples {
+		peak = max(peak, sm.q)
+		if sm.q > 0 {
+			elapsed = 0
+			continue
+		}
+		if peak > 0 && elapsed == 0 && !sm.at.Before(offered) {
+			elapsed = sm.at.Sub(start)
+		}
+	}
+	return peak, elapsed
+}
+
+func TestQueueDrainMeasurement(t *testing.T) {
+	start := time.Unix(1000, 0)
+	offered := start.Add(3 * time.Second)
+	for _, tc := range []struct {
+		name   string
+		depths []int
+		want   time.Duration
+	}{
+		{"never busy", []int{0, 0, 0, 0}, 0},
+		{"last busy", []int{1, 1, 0, 2}, 0},
+		{"early gap", []int{1, 0}, 0},
+		{"after offers", []int{1, 0, 0, 0}, 3 * time.Second},
+		{"second burst", []int{1, 0, 2, 1, 0, 0}, 4 * time.Second},
+	} {
+		var samples []queueSample
+		for i, q := range tc.depths {
+			samples = append(samples, queueSample{start.Add(time.Duration(i) * time.Second), q})
+		}
+		if _, got := queueDrain(samples, start, offered); got != tc.want {
+			t.Errorf("%s: elapsed %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestServiceMeasureStreamGoroutineBurst(t *testing.T) {
 	if os.Getenv("CA_SERVICE_MEASURE") != "1" {
 		t.Skip("set CA_SERVICE_MEASURE=1")
 	}
 	// W's stream and control bursts at one instant: 1,000 stream events (50 streams: a header-init,
-	// 18 one-KiB item events and a terminal event) and 400 control items (after-auths), from 16
+	// a creation event, 17 one-KiB items and a terminal) and 400 control items (after-auths), from 16
 	// goroutines. The stream goroutine is a single consumer, so the length of its two queues over
 	// time is its service.
 	s := newSvcRig(t, 2)
@@ -266,18 +296,14 @@ func TestServiceMeasureStreamGoroutineBurst(t *testing.T) {
 		calls = append(calls, call{false, rawJSON(map[string]any{"RequestID": fmt.Sprintf("svc-c-%d", i), "ToFormat": "codex", "Model": "model-x",
 			"Metadata": rigMeta})})
 	}
-	type sample struct {
-		at time.Time
-		q  int
-	}
-	var samples []sample
+	var samples []queueSample
 	stopS := make(chan struct{})
 	var sw sync.WaitGroup
 	sw.Add(1)
 	go func() {
 		defer sw.Done()
 		for {
-			samples = append(samples, sample{time.Now(), len(s.e.Stream) + len(s.e.Control)})
+			samples = append(samples, queueSample{time.Now(), len(s.e.Stream) + len(s.e.Control)})
 			select {
 			case <-stopS:
 				return
@@ -286,6 +312,11 @@ func TestServiceMeasureStreamGoroutineBurst(t *testing.T) {
 			}
 		}
 	}()
+	stopSampler := sync.OnceFunc(func() {
+		close(stopS)
+		sw.Wait()
+	})
+	t.Cleanup(stopSampler)
 	var wg sync.WaitGroup
 	start := time.Now()
 	// Stream chunks of one RequestID are offered in order by one goroutine (CPA's order); the
@@ -314,31 +345,22 @@ func TestServiceMeasureStreamGoroutineBurst(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	offered := time.Since(start)
+	offered := time.Now()
 	// 400 attempts plus 50 reassembled responses reach the sink.
 	out := s.waitOut(t, 450, time.Minute)
 	end := time.Now()
 	for len(s.e.Stream)+len(s.e.Control) > 0 && time.Since(end) < 10*time.Second {
 		time.Sleep(time.Millisecond)
 	}
-	close(stopS)
-	sw.Wait()
+	stopSampler()
 	if d := s.e.Stats.DroppedTotal(); d != 0 {
 		t.Fatalf("dropped %d during the burst", d)
 	}
-	peak, emptyAt := 0, time.Duration(0)
-	for _, sm := range samples {
-		peak = max(peak, sm.q)
+	peak, emptyAt := queueDrain(samples, start, offered)
+	drain := "unavailable"
+	if emptyAt > 0 {
+		drain = fmt.Sprintf("%v (%.0f items/s)", emptyAt.Round(time.Microsecond), float64(len(calls))/emptyAt.Seconds())
 	}
-	for i := len(samples) - 1; i >= 0; i-- {
-		if samples[i].q != 0 {
-			if i+1 < len(samples) {
-				emptyAt = samples[i+1].at.Sub(start)
-			}
-			break
-		}
-	}
-	t.Logf("stream goroutine burst 1000 events + 400 control: offered in %v; queue peak %d, empty at %v (%.0f items/s); last envelope at %v",
-		offered.Round(time.Millisecond), peak, emptyAt.Round(time.Millisecond), 1400/max(emptyAt.Seconds(), 1e-9),
-		out[len(out)-1].Sub(start).Round(time.Millisecond))
+	t.Logf("stream goroutine burst 1000 events + 400 control: offered in %v; queue peak %d, empty at %s; last envelope at %v",
+		offered.Sub(start).Round(time.Millisecond), peak, drain, out[len(out)-1].Sub(start).Round(time.Millisecond))
 }

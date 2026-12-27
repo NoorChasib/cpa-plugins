@@ -275,14 +275,9 @@ func claudePlanToken(organization, account map[string]any) string {
 // that is still ahead.
 func codexSubscriptionEnd(ctx context.Context, doer Doer, creds credentials, now time.Time) (at time.Time, answered bool) {
 	root, ok := readAccount(ctx, doer, protocol.HostHTTPRequest{
-		Method: "GET",
-		URL:    codexSubscriptionsURL + "?account_id=" + url.QueryEscape(creds.accountID),
-		Headers: map[string][]string{
-			"Authorization":      {"Bearer " + creds.accessToken},
-			"Accept":             {"application/json"},
-			"User-Agent":         {codexUserAgent},
-			"Chatgpt-Account-Id": {creds.accountID},
-		},
+		Method:  "GET",
+		URL:     codexSubscriptionsURL + "?account_id=" + url.QueryEscape(creds.accountID),
+		Headers: codexHeaders(creds),
 	})
 	if !ok {
 		return time.Time{}, false

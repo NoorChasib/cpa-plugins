@@ -118,7 +118,6 @@ type Observation struct {
 	State        State
 	ReasonCode   ReasonCode
 	Detail       string
-	ObservedAt   time.Time
 	Confirmation ConfirmationClass
 	ConfirmAs    State
 }

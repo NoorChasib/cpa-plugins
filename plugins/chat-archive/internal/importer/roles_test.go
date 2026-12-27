@@ -87,7 +87,11 @@ func TestSystemPromptAndToolSchemaRoles(t *testing.T) {
 					continue
 				}
 				found[i] = true
-				if role != w.role || role.IdxPolicy() != w.role.IdxPolicy() {
+				policy := canon.IdxNone
+				if w.role == canon.RoleText {
+					policy = canon.IdxFull
+				}
+				if role != w.role || role.IdxPolicy() != policy {
 					t.Errorf("%s piece with %q: role %s (%s), want %s", w.recordType, w.content, role, role.IdxPolicy(), w.role)
 				}
 			}

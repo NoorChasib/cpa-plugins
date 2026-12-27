@@ -28,8 +28,8 @@ func TestRulesetCounts(t *testing.T) {
 		t.Errorf("compiled rules = %d, want 235", len(rs.rules))
 	}
 	for i, r := range rs.rules[:18] {
-		if !strings.HasPrefix(r.id, "ca-") || r.order != i {
-			t.Errorf("rule %d is %s (order %d); explicit rules must come first", i, r.id, r.order)
+		if !strings.HasPrefix(r.id, "ca-") || r.id != caRules[i].ID {
+			t.Errorf("rule %d is %s, want %s", i, r.id, caRules[i].ID)
 		}
 	}
 	ids := map[string]bool{}

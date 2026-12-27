@@ -198,6 +198,47 @@ func (h *pagedHost) HTTPDo(context.Context, protocol.HostHTTPRequest) (protocol.
 	return h.responses[h.n-1], nil
 }
 
+func checkCostsLog(t *testing.T, lines []logLine) {
+	t.Helper()
+	for _, line := range lines {
+		raw, err := json.Marshal(line.fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := line.message + string(raw)
+		if strings.Contains(text, costsAdminKey) || strings.Contains(text, proSlug) {
+			t.Fatal("log contains private cost information")
+		}
+	}
+}
+
+func checkCostsFiles(t *testing.T, path string) {
+	t.Helper()
+	dir := filepath.Dir(path)
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, file := range files {
+		name := filepath.Join(dir, file.Name())
+		raw, err := os.ReadFile(name)
+		if name != path && os.IsNotExist(err) {
+			continue // A temporary file may already have been renamed.
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), costsAdminKey) {
+			t.Fatalf("admin key reached %s", file.Name())
+		}
+		found = found || name == path
+	}
+	if !found {
+		t.Fatal("no snapshot to inspect")
+	}
+}
+
 // End to end through configure and the real writer: adding the key starts
 // polling on the running cache, changing the filter retires the entry for a
 // new one, and removing the key retires it. The key never reaches the
@@ -230,6 +271,7 @@ func TestOpenAICostsKeyIsLiveAndNeverPersisted(t *testing.T) {
 		return ok && entry.OpenAICosts != nil && entry.LastError == ""
 	})
 	entry := snapshot.Entries[key]
+	checkCostsFiles(t, path)
 	if r := entry.OpenAICosts; r.Organization != proSlug || !reflect.DeepEqual(r.Projects, []string{"proj_a", "proj_b"}) || len(r.Days) != 1 ||
 		entry.Quota == nil || entry.Quota.Schema != 1 || !entry.ObservedAt.IsZero() {
 		t.Fatalf("entry = %+v", entry)
@@ -247,6 +289,7 @@ func TestOpenAICostsKeyIsLiveAndNeverPersisted(t *testing.T) {
 		entry, ok := s.Entries[whole]
 		return !old && ok && entry.OpenAICosts != nil
 	})
+	checkCostsFiles(t, path)
 
 	if err := configure(protocol.MethodPluginReconfigure, "openai-admin-key: "+costsAdminKey+"\nopenai-admin-projects: proj_a,\n"); err == nil ||
 		err.Error() != "openai-admin-projects must list at most 16 OpenAI project IDs, separated by commas" {
@@ -259,19 +302,10 @@ func TestOpenAICostsKeyIsLiveAndNeverPersisted(t *testing.T) {
 		_, ok := s.Entries[whole]
 		return !ok
 	})
-	files, _ := filepath.Glob(filepath.Join(filepath.Dir(path), "*"))
-	for _, file := range files {
-		if raw, err := os.ReadFile(file); err == nil && strings.Contains(string(raw), costsAdminKey) {
-			t.Fatalf("the admin key reached %s", filepath.Base(file))
-		}
-	}
+	checkCostsFiles(t, path)
 	host.mu.Lock()
 	defer host.mu.Unlock()
-	for _, line := range host.lines {
-		if raw, _ := json.Marshal(line.fields); strings.Contains(line.message+string(raw), costsAdminKey) || strings.Contains(string(raw), proSlug) {
-			t.Fatalf("a log line carries the key or the organization: %+v", line)
-		}
-	}
+	checkCostsLog(t, host.lines)
 }
 
 // A failed poll of the report is logged as any failed poll is: the provider
@@ -284,13 +318,10 @@ func TestOpenAICostsFailureIsLoggedWithoutTheKey(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	f.ReportFailure(context.Background(), cache.Failure{Provider: accounts[0].Provider, AuthIndex: accounts[0].AuthIndex, HTTPStatus: 403, NextAttempt: time.Now()})
-	if len(host.lines) != 1 || host.lines[0].fields["provider"] != "openai-costs" || host.lines[0].fields["auth_index"] != accounts[0].AuthIndex {
+	if len(host.lines) != 1 || host.lines[0].fields["provider"] != "openai-costs" || host.lines[0].fields["auth_index"] != accounts[0].AuthIndex || host.lines[0].fields["http_status"] != 403 {
 		t.Fatalf("lines = %+v", host.lines)
 	}
-	raw, _ := json.Marshal(host.lines)
-	if strings.Contains(string(raw), costsAdminKey) {
-		t.Fatalf("the log carries the key: %s", raw)
-	}
+	checkCostsLog(t, host.lines)
 }
 
 // The OpenAI lane's publisher reads the report from the snapshot's
@@ -365,15 +396,14 @@ func epochPointer(t time.Time) *int64 {
 	return &epoch
 }
 
-// The status page names the cost report's entry, dates it by its nested
-// observation as it does OpenRouter's, offers it in the provider filter, and
+// The browser checks nested observation freshness in cost_report_checks.
+// The status page names the entry, offers it in the provider filter, and
 // says in its footnote that only openai-admin-key makes Quota Cache ask
 // OpenAI anything.
 func TestStatusPageNamesTheCostReport(t *testing.T) {
 	for _, rule := range []string{
 		"'openai-costs': 'OpenAI cost report'",
 		"'openai-costs': 'api.openai.com/v1/organization/costs'",
-		"const noWeekly = ['openrouter', 'openai-costs', 'anthropic-api'];",
 	} {
 		if !strings.Contains(sidebarApp, rule) {
 			t.Fatalf("page script lost %q", rule)
@@ -386,5 +416,48 @@ func TestStatusPageNamesTheCostReport(t *testing.T) {
 		if !strings.Contains(sidebarHTML, rule) {
 			t.Fatalf("the page lost %q", rule)
 		}
+	}
+}
+
+func TestInvalidCostDayCannotBlockAnotherPoll(t *testing.T) {
+	host := &pagedHost{responses: []protocol.HostHTTPResponse{
+		{StatusCode: 200, Body: []byte(`{"data":[]}`)},
+		{StatusCode: 200, Body: []byte(`{"data":[{"start_time":253402300800,"end_time":253402387200,"results":[]}]}`)},
+		{StatusCode: 200, Body: []byte(`{"data":{"total_credits":20,"total_usage":7.5}}`)},
+	}}
+	f := costsFetcher(host, costsAdminKey, nil)
+	f.openRouterKey = &atomic.Pointer[string]{}
+	path := filepath.Join(t.TempDir(), "cache", "snapshot.json")
+	c, err := cache.Open(cache.Options{Path: path, Interval: time.Minute, Spacing: time.Second}, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	poll := func(at time.Time) client.Snapshot {
+		t.Helper()
+		if err := c.Step(t.Context(), at); err != nil {
+			t.Fatal(err)
+		}
+		s, err := client.Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	now := time.Now().UTC()
+	key := client.Key(client.ProviderOpenAICosts, openAICostsAccount(costsAdminKey, nil))
+	first := poll(now).Entries[key]
+	if first.OpenAICosts == nil {
+		t.Fatal("no initial report")
+	}
+	failed := poll(now.Add(time.Minute)).Entries[key]
+	if failed.LastError == "" || !reflect.DeepEqual(failed.OpenAICosts, first.OpenAICosts) {
+		t.Fatal("lost last good report")
+	}
+	router := "synthetic-router-key"
+	f.openRouterKey.Store(&router)
+	next := poll(now.Add(time.Minute + time.Second))
+	if host.n != 3 || next.Entries[client.Key(quota.OpenRouterProvider, openRouterAccount(router))].Quota == nil || next.Totals.Successes != 2 {
+		t.Fatal("unrelated poll blocked")
 	}
 }

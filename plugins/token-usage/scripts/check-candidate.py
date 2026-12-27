@@ -24,7 +24,9 @@ PATTERNS = {
     "scripts/verify-cpa-package.py": [r'/releases/download/token-usage/v' + SEMVER, r'const archiveName = "token-usage_' + SEMVER,
         r'TagName: "v' + SEMVER, r'plugin.Version != "' + SEMVER, r'installed.Version != "' + SEMVER,
         r'case apiBase \+ "latest", apiBase \+ "tags/v' + SEMVER,
-        r'client.InstallVersion\(ctx, plugin, "v' + SEMVER, r'release.verify\(args.dist, "' + SEMVER],
+        r'client.InstallVersion\(ctx, plugin, "v' + SEMVER,
+        r'fixed, err := client\.InstallVersion\(ctx, plugin, "v[^"]+", "' + SEMVER + '"',
+        r'release.verify\(args.dist, "' + SEMVER],
     ".github/workflows/ci.yml": [r'VERSION=' + SEMVER],
     ".github/workflows/release.yml": [r'^name: Publish verified Token Usage ' + SEMVER,
         r'tags: \[v' + SEMVER, r'group: token-usage-release-v' + SEMVER,
@@ -38,18 +40,23 @@ JSON_FILES = ("registry.json", "scripts/browser/package.json", "scripts/browser/
 
 def validate(root=ROOT):
     registry = json.loads((root / "registry.json").read_text())
-    assert len(registry["plugins"]) == 1 and registry["plugins"][0]["id"] == "token-usage"
+    if len(registry["plugins"]) != 1 or registry["plugins"][0]["id"] != "token-usage":
+        raise AssertionError("expected one token-usage registry entry")
     version = registry["plugins"][0]["version"]
-    assert re.fullmatch(SEMVER, version), "invalid canonical candidate version"
+    if not re.fullmatch(SEMVER, version):
+        raise AssertionError("invalid canonical candidate version")
     for path, patterns in PATTERNS.items():
         text = (root / path).read_text()
         for pattern in patterns:
             values = re.findall(pattern, text, re.M)
-            assert values, f"candidate version binding missing in {path}: {pattern}"
-            assert set(values) == {version}, f"candidate version mismatch in {path}: {values} != {version}"
+            if not values:
+                raise AssertionError(f"candidate version binding missing in {path}: {pattern}")
+            if set(values) != {version}:
+                raise AssertionError(f"candidate version mismatch in {path}: {values} != {version}")
     package = json.loads((root / "scripts/browser/package.json").read_text())
     lock = json.loads((root / "scripts/browser/package-lock.json").read_text())
-    assert package["version"] == lock["version"] == lock["packages"][""]["version"] == version, "browser manifest candidate version mismatch"
+    if not (package["version"] == lock["version"] == lock["packages"][""]["version"] == version):
+        raise AssertionError("browser manifest candidate version mismatch")
     return version
 
 

@@ -23,6 +23,8 @@ package plugin
 //
 // The recovered key is only ever sent to same-origin CPA management routes;
 // nothing is persisted or exported anywhere else.
+// A current console record supersedes a legacy entry, including on logout,
+// opt-out or an unreadable record.
 const browserAuthScript = `
 (function (global) {
 	"use strict";
@@ -77,10 +79,17 @@ const browserAuthScript = `
 
 	function managementKey() {
 		try {
-			var persisted = parseLoose(deobfuscate(global.localStorage.getItem("cli-proxy-auth")));
-			if (persisted && typeof persisted === "object" && persisted.state &&
-				typeof persisted.state.managementKey === "string" && persisted.state.managementKey !== "") {
-				return persisted.state.managementKey;
+			if (global.localStorage.getItem("isLoggedIn") === "false") {
+				return null;
+			}
+			var current = global.localStorage.getItem("cli-proxy-auth");
+			if (current !== null) {
+				var persisted = parseLoose(deobfuscate(current));
+				var state = persisted && persisted.state;
+				if (!state || state.rememberPassword !== true || state.isAuthenticated === false) {
+					return null;
+				}
+				return typeof state.managementKey === "string" && state.managementKey !== "" ? state.managementKey : null;
 			}
 			var legacy = parseLoose(deobfuscate(global.localStorage.getItem("managementKey")));
 			if (typeof legacy === "string" && legacy !== "") {
@@ -127,10 +136,8 @@ const browserAuthScript = `
 })(window);
 `
 
-// resourceBootstrapScript runs on the unauthenticated resource page. It tries
-// to fetch the authenticated management HTML view over the same origin using
-// only credentials the browser already holds, swaps it in on success, and
-// otherwise leaves the redacted view up with a short explanatory note.
+// resourceBootstrapScript automatically upgrades only with a remembered key.
+// A missing key counts as a failed CPA login. Proxy users explicitly opt in.
 const resourceBootstrapScript = `
 (function () {
 	"use strict";
@@ -144,36 +151,52 @@ const resourceBootstrapScript = `
 	if (!auth || typeof window.fetch !== "function") {
 		return;
 	}
-	showNote("Checking for a same-origin management session…");
-	fetch(auth.managementPath("/status/html") + location.search, {
-		credentials: "same-origin",
-		headers: auth.authHeaders({})
-	})
-		.then(function (resp) {
-			if (resp.status === 401 || resp.status === 403) {
-				throw new Error("unauthenticated");
-			}
-			if (!resp.ok) {
-				throw new Error("HTTP " + resp.status);
-			}
-			var type = resp.headers.get("Content-Type") || "";
-			if (type.indexOf("text/html") !== 0) {
-				throw new Error("unexpected content type");
-			}
-			return resp.text();
+	var headers = auth.authHeaders({});
+	if (headers.Authorization) {
+		upgrade();
+	} else {
+		showNote("Sign in to the management console on this origin with Remember password enabled, then reload. Use the proxy option only if your reverse proxy supplies management authentication.");
+		var proxy = document.getElementById("proxy-session");
+		if (proxy) {
+			proxy.hidden = false;
+			proxy.addEventListener("click", function () {
+				proxy.disabled = true;
+				upgrade();
+			}, { once: true });
+		}
+	}
+	function upgrade() {
+		showNote("Checking for a same-origin management session…");
+		fetch(auth.managementPath("/status/html") + location.search, {
+			credentials: "same-origin",
+			headers: headers
 		})
-		.then(function (html) {
-			document.open();
-			document.write(html);
-			document.close();
-		})
-		.catch(function (err) {
-			if (err && err.message === "unauthenticated") {
-				showNote("No same-origin management session was found, so this redacted view is shown. Sign in to the management console served from this origin with the management key remembered, then reload.");
-			} else {
-				showNote("Could not load the authenticated status view (" + (err && err.message ? err.message : "error") + "); showing the redacted view.");
-			}
-		});
+			.then(function (resp) {
+				if (resp.status === 401 || resp.status === 403) {
+					throw new Error("unauthenticated");
+				}
+				if (!resp.ok) {
+					throw new Error("HTTP " + resp.status);
+				}
+				var type = resp.headers.get("Content-Type") || "";
+				if (type.indexOf("text/html") !== 0) {
+					throw new Error("unexpected content type");
+				}
+				return resp.text();
+			})
+			.then(function (html) {
+				document.open();
+				document.write(html);
+				document.close();
+			})
+			.catch(function (err) {
+				if (err && err.message === "unauthenticated") {
+					showNote("No same-origin management session was found, so this redacted view is shown. Sign in to the management console served from this origin with the management key remembered, then reload.");
+				} else {
+					showNote("Could not load the authenticated status view (" + (err && err.message ? err.message : "error") + "); showing the redacted view.");
+				}
+			});
+	}
 })();
 `
 
@@ -182,6 +205,7 @@ const resourceBootstrapScript = `
 // action POSTs to a same-origin management route with the plugin action
 // header and any recoverable management key; the Promote now body is built
 // from the row's data-* attributes, which are rendered from the snapshot.
+// A 202 accepts the observation. Only queued=true confirms the force.
 const managementActionsScript = `
 (function () {
 	"use strict";
@@ -222,13 +246,30 @@ const managementActionsScript = `
 			headers["Content-Type"] = "application/json";
 			init.body = JSON.stringify(body);
 		}
+		function succeeded() {
+			result.className = "result ok";
+			result.textContent = okText + " Reloading…";
+			setTimeout(function () { location.reload(); }, 600);
+		}
 		fetch(auth.managementPath(route) + location.search, init)
 			.then(function (resp) {
 				if (resp.ok) {
-					result.className = "result ok";
-					result.textContent = okText + " Reloading…";
-					setTimeout(function () { location.reload(); }, 600);
-					return;
+					if (route !== "/observe") {
+						succeeded();
+						return;
+					}
+					return resp.json().then(function (outcome) {
+						if (outcome && outcome.queued === true) {
+							succeeded();
+							return;
+						}
+						result.textContent = (outcome && outcome.reason) || "Promotion was not queued.";
+						setBusy(false);
+					}, function () {
+						result.className = "result err";
+						result.textContent = "Could not confirm whether the promotion was queued. Refresh to check status.";
+						setBusy(false);
+					});
 				}
 				return describe(resp).then(function (detail) {
 					result.className = "result err";

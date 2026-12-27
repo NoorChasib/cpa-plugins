@@ -4,9 +4,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/clock"
@@ -430,13 +432,18 @@ func TestCooldownDefersSecondWriteUntilTimer(t *testing.T) {
 	if strings.Contains(h.readConfig(), "2.1.330") {
 		t.Fatal("second promotion ignored cooldown")
 	}
-	if h.claude().NextWriteAfter.IsZero() {
-		t.Error("status does not show the cooldown deadline")
+	deadline := t0.Add(time.Minute)
+	if got := h.claude().NextWriteAfter; !got.Equal(deadline) {
+		t.Errorf("next write = %v, want %v", got, deadline)
 	}
-	if len(h.clk.PendingAt()) == 0 {
-		t.Fatal("no retry timer armed")
+	if timers := h.clk.PendingAt(); !slices.Contains(timers, deadline) {
+		t.Fatalf("missing exact cooldown deadline in %v", timers)
 	}
-	h.clk.Advance(time.Minute)
+	h.clk.Advance(time.Minute - time.Nanosecond)
+	if strings.Contains(h.readConfig(), "2.1.330") {
+		t.Fatal("promoted before cooldown elapsed")
+	}
+	h.clk.Advance(time.Nanosecond)
 	if text := h.readConfig(); !strings.Contains(text, "2.1.330") || !strings.Contains(text, "0.120.0") {
 		t.Errorf("promotion did not fire after cooldown:\n%s", text)
 	}
@@ -446,9 +453,7 @@ func TestOnDiskRecheckSkipsWhenSomeoneElseRaisedBaseline(t *testing.T) {
 	h := newHarness(t)
 	h.eng.Start()
 	h.observeClaude("a", "b")
-	if err := os.WriteFile(h.config, []byte(baseConfig+"claude-header-defaults:\n  user-agent: \"claude-cli/2.1.360 (external, cli)\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h.writeConfig(baseConfig + "claude-header-defaults:\n  user-agent: \"claude-cli/2.1.360 (external, cli)\"\n")
 	h.observeClaude("c")
 	text := h.readConfig()
 	if strings.Contains(text, "2.1.318") || !strings.Contains(text, "2.1.360") {
@@ -468,9 +473,7 @@ func TestOnDiskRecheckSkipsWhenSomeoneElseRaisedBaseline(t *testing.T) {
 
 func TestExplicitOldBaselineOnDiskIsRaised(t *testing.T) {
 	h := newHarness(t)
-	if err := os.WriteFile(h.config, []byte(pluginsEnabledYAML+"claude-header-defaults:\n  user-agent: \"claude-cli/2.1.290 (external, cli)\"\n  package-version: \"0.95.0\"\n  runtime-version: \"v26.3.0\"\n  os: \"Linux\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h.writeConfig(pluginsEnabledYAML + "claude-header-defaults:\n  user-agent: \"claude-cli/2.1.290 (external, cli)\"\n  package-version: \"0.95.0\"\n  runtime-version: \"v26.3.0\"\n  os: \"Linux\"\n")
 	h.eng.Start()
 	if v := h.claude().Effective; v.Version.String() != "2.1.290" || !v.Explicit {
 		t.Fatalf("effective = %+v", v)
@@ -483,9 +486,7 @@ func TestExplicitOldBaselineOnDiskIsRaised(t *testing.T) {
 
 func TestMalformedExplicitBaselineRefusesPromotion(t *testing.T) {
 	h := newHarness(t)
-	if err := os.WriteFile(h.config, []byte(pluginsEnabledYAML+"claude-header-defaults:\n  user-agent: \"my-proxy/1.0\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h.writeConfig(pluginsEnabledYAML + "claude-header-defaults:\n  user-agent: \"my-proxy/1.0\"\n")
 	h.eng.Start()
 	claude := h.claude()
 	if !claude.Effective.Malformed || len(claude.Warnings) == 0 || !strings.Contains(claude.Warnings[0], learner.DecisionBaselineMalformed) {
@@ -502,20 +503,22 @@ func TestMalformedExplicitBaselineRefusesPromotion(t *testing.T) {
 	if p := h.claude().Pending; len(p) != 1 || p[0].Observations != 3 {
 		t.Fatalf("evidence pruned while blocked: %+v", p)
 	}
-	// ...and promotion resumes on it as soon as the file is repaired.
-	if err := os.WriteFile(h.config, []byte(baseConfig), 0o644); err != nil {
-		t.Fatal(err)
+	// Codex must still be writable while Claude remains malformed.
+	h.eng.Observe(codexHeaders(codexUA, "t1"))
+	h.eng.Observe(codexHeaders(codexUA, "t2"))
+	h.eng.Observe(codexHeaders(codexUA, "t1"))
+	text := h.readConfig()
+	if !strings.Contains(text, codexUA) || !strings.Contains(text, "my-proxy/1.0") || !h.claude().Effective.Malformed {
+		t.Fatalf("Codex write while Claude is malformed: %s", text)
 	}
+	// Repair only Claude so the same read also confirms the Codex write.
+	h.writeConfig(strings.Replace(text, "my-proxy/1.0", "claude-cli/2.1.290 (external, cli)", 1))
 	h.eng.Reconfigure(h.cfg)
 	if !strings.Contains(h.readConfig(), "2.1.318") {
 		t.Errorf("promotion did not resume on retained evidence after repair:\n%s", h.readConfig())
 	}
-	// Codex is independent.
-	h.eng.Observe(codexHeaders(codexUA, "t1"))
-	h.eng.Observe(codexHeaders(codexUA, "t2"))
-	h.eng.Observe(codexHeaders(codexUA, "t1"))
-	if !strings.Contains(h.readConfig(), codexUA) {
-		t.Error("codex blocked by the malformed claude baseline")
+	if c := h.codex(); c.Paused != nil || c.LastPromotion == nil || c.LastPromotion.ConfirmedAt.IsZero() {
+		t.Errorf("Codex reload = %+v", c)
 	}
 
 	// Malformed value appearing on disk between observation and promotion
@@ -523,9 +526,7 @@ func TestMalformedExplicitBaselineRefusesPromotion(t *testing.T) {
 	h2 := newHarness(t)
 	h2.eng.Start()
 	h2.observeClaude("a", "b")
-	if err := os.WriteFile(h2.config, []byte(pluginsEnabledYAML+"claude-header-defaults:\n  user-agent: \"garbage\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h2.writeConfig(pluginsEnabledYAML + "claude-header-defaults:\n  user-agent: \"garbage\"\n")
 	h2.observeClaude("c")
 	if strings.Contains(h2.readConfig(), "2.1.318") {
 		t.Error("pre-write check did not refuse the malformed baseline")
@@ -546,9 +547,7 @@ func TestDuplicateKeyAndCycleBlockProviderWithoutCrash(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
 			content := pluginsEnabledYAML + block
-			if err := os.WriteFile(h.config, []byte(content), 0o644); err != nil {
-				t.Fatal(err)
-			}
+			h.writeConfig(content)
 			h.eng.Start()
 			claude := h.claude()
 			if claude.Effective.Unsupported == "" || len(claude.Warnings) == 0 {
@@ -580,9 +579,7 @@ func TestPluginDisabledOnDiskRefusesWrite(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t)
-			if err := os.WriteFile(h.config, []byte(content), 0o644); err != nil {
-				t.Fatal(err)
-			}
+			h.writeConfig(content)
 			h.eng.Start()
 			h.observeClaude("a", "b", "c")
 			if h.readConfig() != content {
@@ -598,9 +595,7 @@ func TestPluginDisabledOnDiskRefusesWrite(t *testing.T) {
 				t.Error("evidence dropped")
 			}
 			// Re-enabling on disk lets the retained evidence through.
-			if err := os.WriteFile(h.config, []byte(baseConfig), 0o644); err != nil {
-				t.Fatal(err)
-			}
+			h.writeConfig(baseConfig)
 			h.eng.Reconfigure(h.cfg)
 			if !strings.Contains(h.readConfig(), "2.1.318") {
 				t.Error("promotion did not resume after re-enable")
@@ -609,9 +604,7 @@ func TestPluginDisabledOnDiskRefusesWrite(t *testing.T) {
 	}
 	// Dry-run still reports even when disabled on disk (nothing is written anyway).
 	dry := newHarness(t, withConfig(func(c *config.Config) { c.DryRun = true }))
-	if err := os.WriteFile(dry.config, []byte("port: 1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	dry.writeConfig("port: 1\n")
 	dry.eng.Start()
 	dry.observeClaude("a", "b", "c")
 	if lp := dry.claude().LastPromotion; lp == nil || !lp.DryRun {
@@ -636,9 +629,7 @@ func TestRequireExplicitBaseline(t *testing.T) {
 		t.Error("evidence dropped")
 	}
 	// An explicit (older) baseline on disk satisfies the requirement.
-	if err := os.WriteFile(h.config, []byte(baseConfig+"claude-header-defaults:\n  user-agent: \"claude-cli/2.1.290 (external, cli)\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h.writeConfig(baseConfig + "claude-header-defaults:\n  user-agent: \"claude-cli/2.1.290 (external, cli)\"\n")
 	h.eng.Reconfigure(h.cfg)
 	if !strings.Contains(h.readConfig(), "2.1.318") {
 		t.Errorf("explicit baseline not promoted:\n%s", h.readConfig())
@@ -806,6 +797,12 @@ func TestCorruptStateStartsFreshWithWarning(t *testing.T) {
 	if !h.logs.contains("state file unusable") {
 		t.Errorf("warning not logged: %v", h.logs.lines)
 	}
+	next := h.cfg
+	next.StateDir = t.TempDir()
+	h.eng.Reconfigure(next)
+	if st := h.status().State; !st.Loaded || st.Error != "" {
+		t.Errorf("stale load error after migration: %+v", st)
+	}
 }
 
 func TestPeriodicSaveTimer(t *testing.T) {
@@ -891,60 +888,75 @@ func TestStopAndReconfigure(t *testing.T) {
 	}
 }
 
-func TestStopIsAWriteBarrier(t *testing.T) {
-	gate := newGatedApply(func(string, string, fingerprint.Candidate, func(configfile.Snapshot) error) (configfile.Snapshot, error) {
-		// First attempt reports a concurrent change so the worker would
-		// normally retry; Stop must prevent the retry.
-		return configfile.Snapshot{}, configfile.ErrChanged
-	})
-	h := newHarness(t, withGoroutines(), withApply(gate.apply))
-	h.eng.Start()
-	h.observeClaude("a", "b", "c")
-	gate.awaitEntry(t)
-
-	stopped := make(chan struct{})
-	go func() {
-		h.eng.Stop()
-		close(stopped)
-	}()
+// Wait for the barrier itself before releasing an in-flight Apply. Starting
+// the lifecycle goroutine alone says nothing about when drain actually ran.
+func (h *harness) releaseDuringDrain(gate *gatedApply, done <-chan struct{}) {
+	h.t.Helper()
+	synctest.Wait()
 	select {
-	case <-stopped:
-		t.Fatal("Stop returned while a promotion worker was inside apply")
-	case <-time.After(50 * time.Millisecond):
+	case <-done:
+		close(gate.release)
+		h.t.Fatal("lifecycle call returned with a write still in flight")
+	default:
+	}
+	if !h.status().Stopped {
+		close(gate.release)
+		h.t.Fatal("lifecycle call did not enter drain")
 	}
 	close(gate.release)
 	select {
-	case <-stopped:
+	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("Stop did not return after the worker finished")
+		h.t.Fatal("lifecycle call did not return after the worker finished")
 	}
-	if gate.count() != 1 {
-		t.Errorf("apply called %d times; the retry after Stop must not happen", gate.count())
-	}
-	if !h.logs.contains("plugin stopped before the write") {
-		t.Errorf("abort not logged: %v", h.logs.lines)
-	}
-	if le := h.status().LastError; le != "" {
-		t.Errorf("a barrier abort is not an error: %q", le)
-	}
-	h.eng.mu.Lock()
-	inFlight := h.eng.promotionInFlight
-	h.eng.mu.Unlock()
-	if inFlight {
-		t.Error("promotionInFlight still set after Stop")
-	}
+}
+
+func TestStopIsAWriteBarrier(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		gate := newGatedApply(func(string, string, fingerprint.Candidate, func(configfile.Snapshot) error) (configfile.Snapshot, error) {
+			// First attempt reports a concurrent change so the worker would
+			// normally retry; Stop must prevent the retry.
+			return configfile.Snapshot{}, configfile.ErrChanged
+		})
+		h := newHarness(t, withGoroutines(), withApply(gate.apply))
+		h.eng.Start()
+		h.observeClaude("a", "b", "c")
+		gate.awaitEntry(t)
+
+		stopped := make(chan struct{})
+		go func() {
+			h.eng.Stop()
+			close(stopped)
+		}()
+		h.releaseDuringDrain(gate, stopped)
+		if gate.count() != 1 {
+			t.Errorf("apply called %d times; the retry after Stop must not happen", gate.count())
+		}
+		if !h.logs.contains("plugin stopped before the write") {
+			t.Errorf("abort not logged: %v", h.logs.lines)
+		}
+		if le := h.status().LastError; le != "" {
+			t.Errorf("a barrier abort is not an error: %q", le)
+		}
+		h.eng.mu.Lock()
+		inFlight := h.eng.promotionInFlight
+		h.eng.mu.Unlock()
+		if inFlight {
+			t.Error("promotionInFlight still set after Stop")
+		}
+	})
 }
 
 func TestReadyCandidateDuringWorkerTriggersRescan(t *testing.T) {
 	gate := newGatedApply(configfile.Apply)
 	h := newHarness(t, withGoroutines(), withApply(gate.apply))
 	h.eng.Start()
-	h.observeClaude("a", "b", "c")
-	gate.awaitEntry(t)
-	// Codex reaches quorum while the claude write is in flight.
 	h.eng.Observe(codexHeaders(codexUA, "t1"))
 	h.eng.Observe(codexHeaders(codexUA, "t2"))
 	h.eng.Observe(codexHeaders(codexUA, "t1"))
+	gate.awaitEntry(t)
+	// Codex runs last. Claude's turn has passed, so only a rescan can write it.
+	h.observeClaude("a", "b", "c")
 	h.eng.mu.Lock()
 	rescan := h.eng.rescan
 	h.eng.mu.Unlock()
@@ -955,7 +967,7 @@ func TestReadyCandidateDuringWorkerTriggersRescan(t *testing.T) {
 	h.waitWorkerIdle()
 	text := h.readConfig()
 	if !strings.Contains(text, "2.1.318") || !strings.Contains(text, codexUA) {
-		t.Errorf("rescan lost the codex promotion:\n%s", text)
+		t.Errorf("rescan lost a promotion:\n%s", text)
 	}
 	if gate.count() != 2 {
 		t.Errorf("apply calls = %d, want 2", gate.count())
@@ -1049,6 +1061,10 @@ func TestReconfigureWithChangedRulesClearsEvidence(t *testing.T) {
 	if got := h.status().Counters.RejectReasons[fingerprint.ReasonEntrypointDenied]; got != 1 {
 		t.Errorf("entrypoint rejections = %d", got)
 	}
+	out := h.eng.ReportObservation(Report{Provider: "claude", UserAgent: claudeHeaders("c")[fingerprint.HeaderUserAgent][0], PackageVersion: "0.112.1", RuntimeVersion: "v26.3.0", OS: "Linux", Arch: "x64"})
+	if out.Accepted || out.Reason != fingerprint.ReasonEntrypointDenied {
+		t.Errorf("management rules after reconfigure = %+v", out)
+	}
 }
 
 func TestPromotionAwaitsReloadConfirmation(t *testing.T) {
@@ -1083,10 +1099,21 @@ func TestPromotionAwaitsReloadConfirmation(t *testing.T) {
 	h2.eng.Shutdown()
 	eng2 := h2.newEngine(h2.cfg)
 	eng2.Start()
+	defer eng2.Stop()
+	want := fingerprint.Classify(claudeHeaders("a"), h2.cfg.Rules()).Candidate
+	found := 0
 	for _, ps := range eng2.Status("x", "y").Baselines {
-		if ps.Provider == fingerprint.ProviderClaude && (ps.AwaitingReload || ps.LastPromotion == nil || ps.LastPromotion.AwaitingReload) {
-			t.Errorf("fresh read did not confirm: %+v", ps)
+		if ps.Provider != fingerprint.ProviderClaude {
+			continue
 		}
+		found++
+		lp := ps.LastPromotion
+		if ps.AwaitingReload || lp == nil || lp.AwaitingReload || lp.ConfirmedAt.IsZero() || lp.Candidate != want {
+			t.Errorf("fresh read did not confirm expected Claude tuple: %+v", ps)
+		}
+	}
+	if found != 1 {
+		t.Fatalf("restarted Claude rows = %d", found)
 	}
 }
 
@@ -1100,6 +1127,32 @@ func TestReconfigureUnmanagedProviderStopsLearningIt(t *testing.T) {
 	if h.status().Counters.Decisions[learner.DecisionProviderUnmanaged] != 3 {
 		t.Error("unmanaged decisions not counted")
 	}
+
+	t.Run("managed to unmanaged", func(t *testing.T) {
+		h := newHarness(t)
+		h.eng.Start()
+		defer h.eng.Stop()
+		h.observeClaude("a", "b")
+		if p := h.claude().Pending; len(p) != 1 || p[0].Observations != 2 {
+			t.Fatalf("before reconfigure: %+v", p)
+		}
+		next := h.cfg
+		next.ManageClaude = false
+		h.eng.Reconfigure(next)
+		if c := h.claude(); c.Managed || len(c.Pending) != 0 {
+			t.Fatalf("Claude still active: %+v", c)
+		}
+		h.observeClaude("x", "y", "z")
+		if h.status().Counters.Decisions[learner.DecisionProviderUnmanaged] != 3 || len(h.claude().Pending) != 0 || h.readConfig() != baseConfig {
+			t.Error("Claude still learned after reconfiguration")
+		}
+		for _, s := range []string{"a", "b", "c"} {
+			h.eng.Observe(codexHeaders(codexUA, s))
+		}
+		if !strings.Contains(h.readConfig(), codexUA) {
+			t.Fatal("Codex stopped with Claude")
+		}
+	})
 }
 
 func TestResetClearsPending(t *testing.T) {
@@ -1213,6 +1266,7 @@ func TestObserveIsSafeConcurrently(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+	h.waitWorkerIdle()
 	h.eng.Shutdown()
 	if !strings.Contains(h.readConfig(), "2.1.318") {
 		t.Error("promotion missing after concurrent observations")
@@ -1294,51 +1348,56 @@ func TestPanicUnderLockIsRecovered(t *testing.T) {
 }
 
 func TestForcedQueueKeepsHighestAndReplaysAfterStop(t *testing.T) {
-	gate := newGatedApply(configfile.Apply)
-	h := newHarness(t, withGoroutines(), withApply(gate.apply))
-	h.eng.Start()
-	h.observeClaude("a", "b", "c") // occupies the worker
-	gate.awaitEntry(t)
-	lo := "codex-tui/0.158.0 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; 0.158.0)"
-	hi := "codex-tui/0.168.0 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; 0.168.0)"
-	hiTie := "codex-tui/0.168.0 (Ubuntu 24.4.0; x86_64) WezTerm/1 (codex-tui; 0.168.0)"
-	for _, ua := range []string{lo, hi, hiTie} {
-		if out := h.eng.ReportObservation(Report{Provider: "codex", UserAgent: ua, Force: true}); !out.Queued {
-			t.Fatalf("%s not queued: %+v", ua, out)
+	synctest.Test(t, func(t *testing.T) {
+		gate := newGatedApply(configfile.Apply)
+		h := newHarness(t, withGoroutines(), withApply(gate.apply))
+		h.eng.Start()
+		h.observeClaude("a", "b", "c") // occupies the worker
+		gate.awaitEntry(t)
+		lo := "codex-tui/0.158.0 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; 0.158.0)"
+		hi := "codex-tui/0.168.0 (Mac OS 26.5.0; arm64) iTerm.app/3.6.10 (codex-tui; 0.168.0)"
+		hiTie := "codex-tui/0.168.0 (Ubuntu 24.4.0; x86_64) WezTerm/1 (codex-tui; 0.168.0)"
+		for _, tc := range []struct {
+			ua     string
+			queued bool
+		}{{lo, true}, {hi, true}, {hiTie, false}, {lo, false}, {hi, true}} {
+			out := h.eng.ReportObservation(Report{Provider: "codex", UserAgent: tc.ua, Force: true})
+			if !out.Accepted || out.Queued != tc.queued || (!tc.queued && !strings.HasPrefix(out.Reason, "force ignored:")) {
+				t.Errorf("%s: want accepted observation, queued=%t, got %+v", tc.ua, tc.queued, out)
+			}
 		}
-	}
-	h.eng.mu.Lock()
-	queued := h.eng.forcedQueue[fingerprint.ProviderCodex].UserAgent
-	h.eng.mu.Unlock()
-	if queued != hi {
-		t.Fatalf("queued = %q, want highest version with first-wins tie (%q)", queued, hi)
-	}
-	// Stop while the claude write is in flight: the forced entry must survive.
-	stopped := make(chan struct{})
-	go func() { h.eng.Stop(); close(stopped) }()
-	close(gate.release)
-	<-stopped
-	h.eng.mu.Lock()
-	_, still := h.eng.forcedQueue[fingerprint.ProviderCodex]
-	h.eng.mu.Unlock()
-	if !still {
-		t.Fatal("forced entry dropped by Stop")
-	}
-	if strings.Contains(h.readConfig(), "codex-tui") {
-		t.Fatal("forced entry written after Stop")
-	}
-	// Re-enabling replays it.
-	h.eng.Reconfigure(h.cfg)
-	h.waitWorkerIdle()
-	if !strings.Contains(h.readConfig(), hi) {
-		t.Errorf("forced entry not replayed after reconfigure:\n%s", h.readConfig())
-	}
-	h.eng.mu.Lock()
-	_, still = h.eng.forcedQueue[fingerprint.ProviderCodex]
-	h.eng.mu.Unlock()
-	if still {
-		t.Error("forced entry not dequeued after a terminal outcome")
-	}
+		h.eng.mu.Lock()
+		queued := h.eng.forcedQueue[fingerprint.ProviderCodex].UserAgent
+		h.eng.mu.Unlock()
+		if queued != hi {
+			t.Fatalf("queued = %q, want highest version with first-wins tie (%q)", queued, hi)
+		}
+		// Stop while the claude write is in flight: the forced entry must survive.
+		stopped := make(chan struct{})
+		go func() { h.eng.Stop(); close(stopped) }()
+		h.releaseDuringDrain(gate, stopped)
+		h.eng.mu.Lock()
+		_, still := h.eng.forcedQueue[fingerprint.ProviderCodex]
+		h.eng.mu.Unlock()
+		if !still {
+			t.Fatal("forced entry dropped by Stop")
+		}
+		if strings.Contains(h.readConfig(), "codex-tui") {
+			t.Fatal("forced entry written after Stop")
+		}
+		// Re-enabling replays it.
+		h.eng.Reconfigure(h.cfg)
+		h.waitWorkerIdle()
+		if !strings.Contains(h.readConfig(), hi) {
+			t.Errorf("forced entry not replayed after reconfigure:\n%s", h.readConfig())
+		}
+		h.eng.mu.Lock()
+		_, still = h.eng.forcedQueue[fingerprint.ProviderCodex]
+		h.eng.mu.Unlock()
+		if still {
+			t.Error("forced entry not dequeued after a terminal outcome")
+		}
+	})
 }
 
 func TestReloadConfirmationIsValueCorrelated(t *testing.T) {
@@ -1352,9 +1411,7 @@ func TestReloadConfirmationIsValueCorrelated(t *testing.T) {
 	// reconfigure must not confirm our promotion. The read happens after the
 	// write, so the promotion is recorded as not effective and the provider
 	// pauses instead of being rewritten.
-	if err := os.WriteFile(h.config, []byte(baseConfig+"claude-header-defaults:\n  user-agent: \"claude-cli/2.1.318 (external, cli)\"\n  package-version: \"9.9.9\"\n  runtime-version: \"v26.3.0\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h.writeConfig(baseConfig + "claude-header-defaults:\n  user-agent: \"claude-cli/2.1.318 (external, cli)\"\n  package-version: \"9.9.9\"\n  runtime-version: \"v26.3.0\"\n")
 	h.eng.Reconfigure(h.cfg)
 	c := h.claude()
 	if c.AwaitingReload || !c.LastPromotion.ConfirmedAt.IsZero() || c.LastPromotion.NotEffectiveAt.IsZero() {
@@ -1364,9 +1421,7 @@ func TestReloadConfirmationIsValueCorrelated(t *testing.T) {
 		t.Errorf("provider not paused: %+v", c.Paused)
 	}
 	// Restoring the exact tuple lifts the pause on the next read.
-	if err := os.WriteFile(h.config, []byte(baseConfig+"claude-header-defaults:\n  user-agent: \"claude-cli/2.1.318 (external, cli)\"\n  package-version: \"0.112.1\"\n  runtime-version: \"v26.3.0\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h.writeConfig(baseConfig + "claude-header-defaults:\n  user-agent: \"claude-cli/2.1.318 (external, cli)\"\n  package-version: \"0.112.1\"\n  runtime-version: \"v26.3.0\"\n")
 	h.eng.Reconfigure(h.cfg)
 	if c := h.claude(); c.AwaitingReload || c.Paused != nil {
 		t.Errorf("exact tuple did not lift the pause: %+v %+v", c.LastPromotion, c.Paused)
@@ -1374,64 +1429,73 @@ func TestReloadConfirmationIsValueCorrelated(t *testing.T) {
 }
 
 func TestReconfigureWriteChangeDrainsAndGenerationAbortsStaleAttempt(t *testing.T) {
-	gate := newGatedApply(configfile.Apply)
-	h := newHarness(t, withGoroutines(), withApply(gate.apply))
-	h.eng.Start()
-	h.observeClaude("a", "b", "c")
-	gate.awaitEntry(t) // attempt planned under generation 0 is inside apply
-	done := make(chan struct{})
-	go func() {
-		dry := h.cfg
-		dry.DryRun = true // write-affecting change
-		h.eng.Reconfigure(dry)
-		close(done)
-	}()
-	select {
-	case <-done:
-		t.Fatal("Reconfigure returned while a write was in flight")
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(gate.release)
-	<-done
-	if !h.status().DryRun {
-		t.Fatal("new config not applied")
-	}
-	// The in-flight write completed (it was already past the barrier); no
-	// further attempt may write under the new dry-run config.
-	before := h.readConfig()
-	for _, s := range []string{"a", "b", "c"} {
-		h.eng.Observe(claudeHeadersVersion(s, "2.1.330", "0.120.0"))
-	}
-	h.waitWorkerIdle()
-	if h.readConfig() != before {
-		t.Error("write happened under dry-run after reconfigure")
-	}
-	if gate.count() != 1 {
-		t.Errorf("apply calls = %d, want 1", gate.count())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		gate := newGatedApply(configfile.Apply)
+		h := newHarness(t, withGoroutines(), withApply(gate.apply))
+		h.eng.Start()
+		h.observeClaude("a", "b", "c")
+		gate.awaitEntry(t) // attempt planned under generation 0 is inside apply
+		done := make(chan struct{})
+		go func() {
+			dry := h.cfg
+			dry.DryRun = true // write-affecting change
+			h.eng.Reconfigure(dry)
+			close(done)
+		}()
+		h.releaseDuringDrain(gate, done)
+		if !h.status().DryRun {
+			t.Fatal("new config not applied")
+		}
+		// The in-flight write completed (it was already past the barrier); no
+		// further attempt may write under the new dry-run config.
+		before := h.readConfig()
+		for _, s := range []string{"a", "b", "c"} {
+			h.eng.Observe(claudeHeadersVersion(s, "2.1.330", "0.120.0"))
+		}
+		h.waitWorkerIdle()
+		if h.readConfig() != before {
+			t.Error("write happened under dry-run after reconfigure")
+		}
+		if gate.count() != 1 {
+			t.Errorf("apply calls = %d, want 1", gate.count())
+		}
 
-	// Generation check in isolation: bump the generation between planning
-	// and apply and assert the attempt is abandoned, not written.
-	h2 := newHarness(t)
-	h2.eng.apply = func(path, backupDir string, c fingerprint.Candidate, check func(configfile.Snapshot) error) (configfile.Snapshot, error) {
-		t.Fatal("apply must not run for a stale generation")
-		return configfile.Snapshot{}, nil
-	}
-	h2.eng.Start()
-	h2.eng.mu.Lock()
-	h2.eng.configGen++ // simulates a reconfigure racing the planned attempt
-	gen := h2.eng.configGen - 1
-	h2.eng.mu.Unlock()
-	if err := h2.eng.preWriteAbort(gen, fingerprint.ProviderClaude, fingerprint.Candidate{}); !errors.Is(err, errGeneration) {
-		t.Errorf("preWriteAbort = %v, want errGeneration", err)
-	}
+		// Change the generation inside the first Apply. A retry of the stale
+		// plan still points at the original file. A rescan uses the new one.
+		h2 := newHarness(t)
+		nextPath := newHarness(t).config
+		calls := 0
+		h2.eng.apply = func(path, backupDir string, c fingerprint.Candidate, check func(configfile.Snapshot) error) (configfile.Snapshot, error) {
+			calls++
+			if calls == 1 {
+				h2.eng.mu.Lock()
+				h2.eng.configGen++
+				h2.eng.configPath = nextPath
+				h2.eng.mu.Unlock()
+				return configfile.Snapshot{}, configfile.ErrChanged
+			}
+			if path != nextPath || !h2.logs.contains(errGeneration.Error()) {
+				t.Errorf("stale write retried at %q", path)
+			}
+			return configfile.Apply(path, backupDir, c, check)
+		}
+		h2.eng.Start()
+		defer h2.eng.Stop()
+		gen := h2.eng.configGen
+		h2.observeClaude("a", "b", "c")
+		newFile, err := os.ReadFile(nextPath)
+		if err != nil || calls != 2 || h2.readConfig() != baseConfig || !strings.Contains(string(newFile), "2.1.318") || !h2.logs.contains(errGeneration.Error()) {
+			t.Errorf("generation handoff: calls=%d new file=%q err=%v", calls, newFile, err)
+		}
+		if err := h2.eng.preWriteAbort(gen, fingerprint.ProviderClaude, fingerprint.Candidate{}); !errors.Is(err, errGeneration) {
+			t.Errorf("preWriteAbort = %v, want errGeneration", err)
+		}
+	})
 }
 
 func TestSetDryRunTogglesConfigAndAwaitsReload(t *testing.T) {
 	h := newHarness(t, withConfig(func(c *config.Config) { c.DryRun = true }))
-	if err := os.WriteFile(h.config, []byte("port: 1\nplugins:\n  enabled: true\n  configs:\n    auto-baseline:\n      enabled: true\n      dry-run: true\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h.writeConfig("port: 1\nplugins:\n  enabled: true\n  configs:\n    auto-baseline:\n      enabled: true\n      dry-run: true\n")
 	h.eng.Start()
 	out := h.eng.SetDryRun(false)
 	if out.Status != 200 || out.Result != "ok" || !out.AwaitingReload || out.DryRun {
@@ -1498,9 +1562,7 @@ func TestSetDryRunRefusals(t *testing.T) {
 
 	// 422 when the plugin subtree is missing: never created.
 	h3 := newHarness(t)
-	if err := os.WriteFile(h3.config, []byte("port: 1\nplugins:\n  enabled: true\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h3.writeConfig("port: 1\nplugins:\n  enabled: true\n")
 	h3.eng.Start()
 	out := h3.eng.SetDryRun(true)
 	if out.Status != 422 || !strings.Contains(out.Detail, "plugin_subtree_missing") {
@@ -1523,9 +1585,7 @@ func TestSetDryRunRefusals(t *testing.T) {
 
 	// 409 when the plugin is disabled on disk (the same rule promotions use).
 	h5 := newHarness(t)
-	if err := os.WriteFile(h5.config, []byte("plugins:\n  enabled: false\n  configs:\n    auto-baseline:\n      enabled: true\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h5.writeConfig("plugins:\n  enabled: false\n  configs:\n    auto-baseline:\n      enabled: true\n")
 	h5.eng.Start()
 	if out := h5.eng.SetDryRun(true); out.Status != 409 || !strings.Contains(out.Detail, DecisionPluginDisabledOnDisk) {
 		t.Errorf("disabled-on-disk outcome = %+v", out)
@@ -1536,9 +1596,7 @@ func TestPendingDryRunSuspendsWritesImmediately(t *testing.T) {
 	// Runtime is live; the operator switches to dry-run. Before CPA reloads,
 	// a quorum must NOT write baselines.
 	h := newHarness(t)
-	if err := os.WriteFile(h.config, []byte(baseConfig+"      dry-run: false\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h.writeConfig(baseConfig + "      dry-run: false\n")
 	h.eng.Start()
 	if out := h.eng.SetDryRun(true); out.Status != 200 || !out.AwaitingReload || !out.DryRun {
 		t.Fatalf("outcome = %+v", out)
@@ -1559,9 +1617,7 @@ func TestPendingDryRunSuspendsWritesImmediately(t *testing.T) {
 	// The other direction waits for reconfigure: runtime dry-run, operator
 	// switches to live; quorum before the reload must still not write.
 	h2 := newHarness(t, withConfig(func(c *config.Config) { c.DryRun = true }))
-	if err := os.WriteFile(h2.config, []byte(baseConfig+"      dry-run: true\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h2.writeConfig(baseConfig + "      dry-run: true\n")
 	h2.eng.Start()
 	if out := h2.eng.SetDryRun(false); out.Status != 200 || !out.AwaitingReload {
 		t.Fatalf("outcome = %+v", out)
@@ -1584,8 +1640,8 @@ func TestSetDryRunHonoursWorkArrivingDuringToggle(t *testing.T) {
 	// releasing the slot must launch a real worker. The write itself is a
 	// dry-run record here (the reload has not applied live writes yet), which
 	// is exactly what proves the worker ran.
-	h := newHarness(t, withConfig(func(c *config.Config) { c.DryRun = true }))
-	h.dryRunApply = func(path, backupDir string, enabled bool, check func(configfile.Snapshot) error) (configfile.Snapshot, bool, error) {
+	var h *harness
+	h = newHarness(t, withConfig(func(c *config.Config) { c.DryRun = true }), withDryRunApply(func(path, backupDir string, enabled bool, check func(configfile.Snapshot) error) (configfile.Snapshot, bool, error) {
 		h.observeClaude("a", "b", "c")
 		h.eng.mu.Lock()
 		rescan := h.eng.rescan
@@ -1594,11 +1650,8 @@ func TestSetDryRunHonoursWorkArrivingDuringToggle(t *testing.T) {
 			t.Error("observations during the toggle did not set rescan")
 		}
 		return configfile.ApplyDryRun(path, backupDir, enabled, check)
-	}
-	h.eng = h.newEngine(h.cfg)
-	if err := os.WriteFile(h.config, []byte(baseConfig+"      dry-run: true\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	}))
+	h.writeConfig(baseConfig + "      dry-run: true\n")
 	h.eng.Start()
 	if out := h.eng.SetDryRun(false); out.Status != 200 {
 		t.Fatalf("outcome = %+v", out)
@@ -1612,9 +1665,7 @@ func TestSetDryRunHonoursWorkArrivingDuringToggle(t *testing.T) {
 		h3.eng.ReportObservation(Report{Provider: "codex", UserAgent: codexUA, Force: true})
 		return configfile.ApplyDryRun(path, backupDir, enabled, check)
 	}))
-	if err := os.WriteFile(h3.config, []byte(baseConfig+"      dry-run: true\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h3.writeConfig(baseConfig + "      dry-run: true\n")
 	h3.eng.Start()
 	h3.eng.SetDryRun(false)
 	if lp := h3.codex().LastPromotion; lp == nil || !lp.Forced || !lp.DryRun {
@@ -1623,13 +1674,11 @@ func TestSetDryRunHonoursWorkArrivingDuringToggle(t *testing.T) {
 }
 
 func TestSetDryRunNoopDoesNotArmReloadMarker(t *testing.T) {
-	// Disk already says dry-run: true while the runtime is still live (CPA
+	// Disk already says dry-run: TRUE while the runtime is still live (CPA
 	// has not reloaded yet, or the file was edited by hand): writing again
 	// would be a no-op CPA never reloads, so no marker may be armed.
 	h := newHarness(t)
-	if err := os.WriteFile(h.config, []byte(baseConfig+"      dry-run: true\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h.writeConfig(baseConfig + "      dry-run: TRUE\n")
 	h.eng.Start()
 	before := h.readConfig()
 	out := h.eng.SetDryRun(true)
@@ -1647,9 +1696,7 @@ func TestSetDryRunNoopDoesNotArmReloadMarker(t *testing.T) {
 	}
 	// A pending marker's clock is not reset by a repeated no-op request.
 	h2 := newHarness(t)
-	if err := os.WriteFile(h2.config, []byte(baseConfig+"      dry-run: false\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	h2.writeConfig(baseConfig + "      dry-run: false\n")
 	h2.eng.Start()
 	if out := h2.eng.SetDryRun(true); out.Result != "ok" {
 		t.Fatalf("first toggle = %+v", out)

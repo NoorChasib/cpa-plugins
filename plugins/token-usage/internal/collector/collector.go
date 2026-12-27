@@ -106,9 +106,7 @@ func New(cfg config.Config, now func() time.Time) (*Collector, error) {
 		now = time.Now
 	}
 	var random [16]byte
-	if _, err := rand.Read(random[:]); err != nil {
-		return nil, errors.New("event identity unavailable")
-	}
+	rand.Read(random[:])
 	run := hex.EncodeToString(random[:])
 	db, initial, err := store.Open(cfg, now())
 	if err != nil {
@@ -214,26 +212,24 @@ func (c *Collector) updateFault(mask, value uint32) {
 		}
 	}
 }
-func (c *Collector) checkDisk() bool {
+func (c *Collector) checkDisk() {
 	size, err := c.db.DiskBytes()
 	if err != nil {
 		increment(&c.counts.storageErrors, 1)
 		c.updateFault(faultDisk, faultDiskUnavailable)
-		return false
+		return
 	}
 	c.diskBytes.Store(size)
 	if size > c.cfg.MaxDiskBytes {
 		c.updateFault(faultDisk, faultDiskBudget)
-		return false
+		return
 	}
 	c.updateFault(faultDisk, 0)
-	return true
 }
 func (c *Collector) retry(fn func(context.Context) error) error {
-	var err error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; ; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err = fn(ctx)
+		err := fn(ctx)
 		cancel()
 		if err == nil {
 			return nil
@@ -245,7 +241,6 @@ func (c *Collector) retry(fn func(context.Context) error) error {
 		increment(&c.counts.retries, 1)
 		time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
 	}
-	return err
 }
 func (c *Collector) flush(batch []usage.Event) {
 	if len(batch) == 0 {
@@ -277,7 +272,6 @@ func (c *Collector) flush(batch []usage.Event) {
 	c.committed.Store(result.Committed)
 	c.lastPersisted.Store(c.now().UTC().Format(time.RFC3339Nano))
 	c.coverageStart.Store(result.CoverageStart)
-	c.updateFault(faultWrite, 0)
 	c.checkDisk()
 }
 
@@ -341,6 +335,11 @@ func (c *Collector) work() {
 	maintenance := time.NewTimer(c.cfg.MaintenanceInterval)
 	defer maintenance.Stop()
 	batch := make([]usage.Event, 0, c.cfg.BatchSize)
+	flushAndReset := func() {
+		c.flush(batch)
+		clear(batch)
+		batch = batch[:0]
+	}
 	for {
 		select {
 		case e, ok := <-c.queue:
@@ -351,24 +350,18 @@ func (c *Collector) work() {
 			}
 			batch = append(batch, e)
 			if len(batch) >= c.cfg.BatchSize {
-				c.flush(batch)
-				clear(batch)
-				batch = batch[:0]
+				flushAndReset()
 				c.save(false)
 			}
 		case <-ticker.C:
 			c.checkDisk()
 			c.recoverWrite(time.Now())
-			c.flush(batch)
-			clear(batch)
-			batch = batch[:0]
+			flushAndReset()
 			c.save(false)
 		case <-maintenance.C:
 			// Each step is one bounded chunk, then yields to fresh events, flushes,
 			// shutdown and independent readers before any prompt continuation.
-			c.flush(batch)
-			clear(batch)
-			batch = batch[:0]
+			flushAndReset()
 			maintenance.Reset(c.maintain())
 			c.save(false)
 		}

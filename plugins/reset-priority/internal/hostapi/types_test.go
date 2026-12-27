@@ -42,17 +42,25 @@ func TestAuthEntryDecodesHostAuthListWireKeys(t *testing.T) {
 	        "last_refresh": "2026-03-04T04:00:00Z",
 	        "email": "a@example.com",
 	        "priority": 200
-	      }
+	      },
+	      {"auth_index":"i2","name":"b.json","provider":"claude","priority":100}
 	    ]
 	  }
 	}`)
 
-	entries, err := NewBridge(fixture.caller()).AuthList(context.Background())
+	caller := fixture.caller()
+	entries, err := NewBridge(caller).AuthList(context.Background())
 	if err != nil {
 		t.Fatalf("AuthList: %v", err)
 	}
-	if len(entries) != 1 {
-		t.Fatalf("entries = %d, want 1", len(entries))
+	if len(caller.calls) != 1 || caller.calls[0].Method != "host.auth.list" {
+		t.Fatalf("expected one host.auth.list call, got %v", caller.calls)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(entries))
+	}
+	if sparse := entries[1]; sparse.AuthIndex != "i2" || sparse.Name != "b.json" || sparse.Provider != "claude" || sparse.Priority != 100 {
+		t.Errorf("sparse entry = %+v", sparse)
 	}
 	entry := entries[0]
 

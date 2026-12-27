@@ -16,6 +16,7 @@ type Filter struct {
 	Provider, Model string
 	Limit, Offset   int
 	Models          bool
+	SkipTotals      bool // The models endpoint returns only the per-model accumulators.
 }
 type Coverage struct {
 	From           time.Time `json:"from"`
@@ -54,7 +55,7 @@ type accumulator struct {
 
 var names = []string{"input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "cached_tokens", "cache_read_tokens", "cache_creation_tokens"}
 
-func (a *accumulator) add(d protocol.UsageDetail, failed bool, flags uint64, executor string) {
+func (a *accumulator) add(d protocol.UsageDetail, failed bool, flags uint64, executor string, scratch *big.Int) {
 	a.observed++
 	if failed {
 		a.failed++
@@ -63,10 +64,8 @@ func (a *accumulator) add(d protocol.UsageDetail, failed bool, flags uint64, exe
 		a.anomalous++
 	}
 	values := []int64{d.InputTokens, d.OutputTokens, d.TotalTokens, d.ReasoningTokens, d.CachedTokens, d.CacheReadTokens, d.CacheCreationTokens}
-	var n big.Int
 	for i, v := range values {
-		n.SetInt64(v)
-		a.tokens[i].Add(&a.tokens[i], &n)
+		a.tokens[i].Add(&a.tokens[i], scratch.SetInt64(v))
 	}
 	if a.executors == nil {
 		a.executors = make(map[string]struct{})
@@ -107,19 +106,28 @@ func (s *Store) Query(ctx context.Context, f Filter, now time.Time) (QueryResult
 		return result, err
 	}
 	defer tx.Rollback()
-	start, err := integer(ctx, tx, "coverage_start")
-	if err != nil {
-		return result, err
-	}
-	floor, err := integer(ctx, tx, "retention_floor")
-	if err != nil {
+	var start, floor int64
+	if err = tx.QueryRowContext(ctx, `SELECT s.value, f.value FROM metadata s, metadata f
+		WHERE s.key='coverage_start' AND f.key='retention_floor'`).Scan(&start, &floor); err != nil {
 		return result, err
 	}
 	result.Coverage = MakeCoverage(start, floor, now, s.cfg.RawRetention)
 	if f.From.Before(result.Coverage.From) {
 		return result, ErrCoverage
 	}
-	query := `SELECT provider,model,executor_type,failed,flags,input_tokens,output_tokens,total_tokens,reasoning_tokens,cached_tokens,cache_read_tokens,cache_creation_tokens FROM usage_events WHERE requested_at>=? AND requested_at<?`
+	// Bind scan destinations once for the entire cursor. The totals path can
+	// filter by provider and model without copying either string into Go.
+	var provider, model, executor string
+	var failed bool
+	var flags uint64
+	var d protocol.UsageDetail
+	columns := "executor_type,failed,flags,input_tokens,output_tokens,total_tokens,reasoning_tokens,cached_tokens,cache_read_tokens,cache_creation_tokens"
+	dest := []any{&executor, &failed, &flags, &d.InputTokens, &d.OutputTokens, &d.TotalTokens, &d.ReasoningTokens, &d.CachedTokens, &d.CacheReadTokens, &d.CacheCreationTokens}
+	if f.Models {
+		columns += ",provider,model"
+		dest = append(dest, &provider, &model)
+	}
+	query := "SELECT " + columns + " FROM usage_events WHERE requested_at>=? AND requested_at<?"
 	args := []any{f.From.UnixNano(), f.To.UnixNano()}
 	if f.Provider != "" {
 		query += " AND provider=?"
@@ -135,19 +143,18 @@ func (s *Store) Query(ctx context.Context, f Filter, now time.Time) (QueryResult
 	}
 	defer rows.Close()
 	var total accumulator
-	type key struct{ provider, model string }
-	groups := make(map[key]*accumulator)
+	var scratch big.Int
+	wantTotals := !f.Models || !f.SkipTotals
+	groups := make(map[modelKey]*accumulator)
 	for rows.Next() {
-		var provider, model, executor string
-		var failed bool
-		var flags uint64
-		var d protocol.UsageDetail
-		if err = rows.Scan(&provider, &model, &executor, &failed, &flags, &d.InputTokens, &d.OutputTokens, &d.TotalTokens, &d.ReasoningTokens, &d.CachedTokens, &d.CacheReadTokens, &d.CacheCreationTokens); err != nil {
+		if err = rows.Scan(dest...); err != nil {
 			return result, err
 		}
-		total.add(d, failed, flags, executor)
+		if wantTotals {
+			total.add(d, failed, flags, executor, &scratch)
+		}
 		if f.Models {
-			k := key{provider, model}
+			k := modelKey{provider, model}
 			a := groups[k]
 			if a == nil {
 				if len(groups) >= 100000 {
@@ -156,16 +163,18 @@ func (s *Store) Query(ctx context.Context, f Filter, now time.Time) (QueryResult
 				a = &accumulator{}
 				groups[k] = a
 			}
-			a.add(d, failed, flags, executor)
+			a.add(d, failed, flags, executor, &scratch)
 		}
 	}
 	if err = rows.Err(); err != nil {
 		return result, err
 	}
-	result.Totals = total.result()
+	if wantTotals {
+		result.Totals = total.result()
+	}
 	result.Models = []ModelRow{}
 	if f.Models {
-		keys := make([]key, 0, len(groups))
+		keys := make([]modelKey, 0, len(groups))
 		for k := range groups {
 			keys = append(keys, k)
 		}

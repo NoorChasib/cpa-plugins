@@ -87,25 +87,17 @@ func (h *fakeHost) HTTPDo(ctx context.Context, request protocol.HostHTTPRequest)
 		budget = time.Until(deadline)
 	}
 	h.budgets = append(h.budgets, budget)
+	next := reply{status: h.status[request.URL], body: h.bodies[request.URL], err: h.errs[request.URL]}
 	if queue := h.script[request.URL]; len(queue) > 0 {
-		next := queue[0]
-		h.script[request.URL] = queue[1:]
-		if next.err != nil {
-			return protocol.HostHTTPResponse{}, next.err
-		}
-		if next.status == 0 {
-			next.status = 200
-		}
-		return protocol.HostHTTPResponse{StatusCode: next.status, Body: []byte(next.body)}, nil
+		next, h.script[request.URL] = queue[0], queue[1:]
 	}
-	if err := h.errs[request.URL]; err != nil {
-		return protocol.HostHTTPResponse{}, err
+	if next.err != nil {
+		return protocol.HostHTTPResponse{}, next.err
 	}
-	status := h.status[request.URL]
-	if status == 0 {
-		status = 200
+	if next.status == 0 {
+		next.status = 200
 	}
-	return protocol.HostHTTPResponse{StatusCode: status, Body: []byte(h.bodies[request.URL])}, nil
+	return protocol.HostHTTPResponse{StatusCode: next.status, Body: []byte(next.body)}, nil
 }
 
 func (h *fakeHost) ResetCooldown(ctx context.Context, authIndex string) (protocol.HostRoutingResetCooldownResponse, error) {
@@ -128,6 +120,22 @@ func (h *fakeHost) ResetCooldown(ctx context.Context, authIndex string) (protoco
 		echo = h.cooldownEcho(authIndex)
 	}
 	return protocol.HostRoutingResetCooldownResponse{AuthIndex: echo, Models: []string{"synthetic-model"}}, nil
+}
+
+func TestScriptedResponsesReplaceTheEntireFallback(t *testing.T) {
+	h := hostWith(map[string]string{"endpoint": "fallback"})
+	h.status["endpoint"] = 201
+	h.queue("endpoint", reply{err: context.DeadlineExceeded}, reply{status: 502}, reply{})
+	for i, want := range []struct {
+		status int
+		body   string
+		err    error
+	}{{0, "", context.DeadlineExceeded}, {502, "", nil}, {200, "", nil}, {201, "fallback", nil}} {
+		got, err := h.HTTPDo(t.Context(), protocol.HostHTTPRequest{URL: "endpoint"})
+		if err != want.err || got.StatusCode != want.status || string(got.Body) != want.body {
+			t.Fatalf("response %d: %+v %v", i, got, err)
+		}
+	}
 }
 
 // cleared is every credential whose cooldown a clear was asked for.
@@ -199,8 +207,8 @@ func (h *fakeHost) postBodies(t *testing.T) []map[string]string {
 func (h *fakeHost) postBody(t *testing.T) map[string]string {
 	t.Helper()
 	bodies := h.postBodies(t)
-	if len(bodies) == 0 {
-		t.Fatal("no POST was made")
+	if len(bodies) != 1 {
+		t.Fatalf("made %d POSTs, want one", len(bodies))
 	}
 	return bodies[0]
 }

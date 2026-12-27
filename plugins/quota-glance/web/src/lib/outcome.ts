@@ -36,8 +36,8 @@ export interface RedeemResult {
   /** The card's count comes from quota-cache and lags until its next poll. */
   snapshotPending: boolean
   /**
-   * The plugin asked Quota Cache to poll this account now, then every other
-   * one, so the card catches up within a minute rather than at its next poll.
+   * The plugin asked Quota Cache to prioritize this account, which can
+   * usually be polled within a minute.
    * False when it could not ask, when no Quota Cache that acts on the request
    * is running, when Quota Cache cannot poll the account within about a
    * minute, after an outcome that spent nothing, and from a plugin too old to
@@ -192,9 +192,9 @@ export function pressName(kind: string | null | undefined): string {
 }
 
 /** "1 full reset", "2 Fable resets", "No Fable resets". */
-export function countOf(count: number, kind: string, none = "No"): string {
+export function countOf(count: number, kind: string): string {
   const words = kindWords(kind)
-  if (count === 0) return `${none} ${words.many}`
+  if (count === 0) return `No ${words.many}`
   return `${count} ${count === 1 ? words.one : words.many}`
 }
 
@@ -359,7 +359,7 @@ export function fromEarlier(replayed: boolean | undefined, text: string): string
 function outcomeSentence(result: RedeemResult, provider: string): string {
   const who = opening(nameOf(result.provider || provider))
   if (result.outcome === "reset" && result.cooldown === "unconfirmed") return unconfirmedSentence(result, who)
-  const text = providerSentence(result, provider)
+  const text = providerSentence(result, who)
   const after = cooldownSentence(result)
   return after === "" ? text : `${text} ${after}`
 }
@@ -427,13 +427,12 @@ function lagOf(result: RedeemResult): string {
 }
 
 /** What the page says while Quota Cache polls the account it was asked to. */
-const REFRESHING = "Quota Cache is checking this account now, then every other one. The card updates within a minute."
+const REFRESHING = "Quota Cache was asked to check this account first. The card usually updates within a minute."
 
 /** The same, for an answer to an earlier press. */
-const REFRESH_ASKED = "Quota Cache was asked then to check this account, then every other one."
+const REFRESH_ASKED = "Quota Cache was asked to check this account first."
 
-function providerSentence(result: RedeemResult, provider: string): string {
-  const who = opening(nameOf(result.provider || provider))
+function providerSentence(result: RedeemResult, who: string): string {
   const left = leftOf(result)
   const lag = lagOf(result)
   // On Claude every sentence names the kind the plugin says it spent or

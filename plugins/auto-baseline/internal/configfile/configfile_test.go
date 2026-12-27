@@ -194,7 +194,8 @@ func TestReadCyclesDoNotCrash(t *testing.T) {
 	}
 	for name, content := range cases {
 		t.Run(name, func(t *testing.T) {
-			snap, err := Read(newPaths(t, content).config)
+			p := newPaths(t, content)
+			snap, err := Read(p.config)
 			if err != nil {
 				t.Fatalf("Read returned an error instead of marking the block: %v", err)
 			}
@@ -204,7 +205,6 @@ func TestReadCyclesDoNotCrash(t *testing.T) {
 			if snap.Codex.Unsupported != "" {
 				t.Errorf("codex affected by claude cycle: %+v", snap.Codex)
 			}
-			p := newPaths(t, content)
 			// Apply refuses either because the block is an alias/merge shape
 			// (checked first) or because the cycle is detected; both are
 			// ErrUnsupportedShape-class refusals and neither touches the file.
@@ -231,14 +231,14 @@ func TestMergeKeyRecognizedByTagOnly(t *testing.T) {
 	// A quoted "<<" is an ordinary key: no merge happens and the plugin can
 	// edit the block. Escaped so the YAML parser sees the quoted form.
 	content := "d: &d\n  user-agent: \"claude-cli/2.1.240 (external, cli)\"\nclaude-header-defaults:\n  \"<<\": *d\n  package-version: \"0.1.0\"\n"
-	snap, err := Read(newPaths(t, content).config)
+	p := newPaths(t, content)
+	snap, err := Read(p.config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if snap.Claude.Explicit || snap.Claude.PackageVersion != "0.1.0" {
 		t.Errorf("quoted <<: treated as merge: %+v", snap.Claude)
 	}
-	p := newPaths(t, content)
 	if err := applyClaude(t, p); err != nil {
 		t.Fatalf("Apply refused an ordinary quoted key: %v", err)
 	}
@@ -254,44 +254,38 @@ func TestMergeKeyRecognizedByTagOnly(t *testing.T) {
 }
 
 func TestReadPluginEnabledFlags(t *testing.T) {
-	snap, err := Read(newPaths(t, "plugins:\n  enabled: true\n  configs:\n    auto-baseline:\n      enabled: true\n").config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !snap.PluginsEnabled || !snap.InstanceEnabled {
-		t.Errorf("flags = %t/%t", snap.PluginsEnabled, snap.InstanceEnabled)
-	}
-	for name, content := range map[string]string{
-		"plugins disabled":  "plugins:\n  enabled: false\n  configs:\n    auto-baseline:\n      enabled: true\n",
-		"instance disabled": "plugins:\n  enabled: true\n  configs:\n    auto-baseline:\n      enabled: false\n",
-		"instance missing":  "plugins:\n  enabled: true\n",
-		"no plugins block":  "port: 1\n",
+	for name, tc := range map[string]struct {
+		content           string
+		plugins, instance bool
+	}{
+		"enabled":           {layoutPlugins, true, true},
+		"plugins disabled":  {"plugins:\n  enabled: false\n  configs:\n    auto-baseline:\n      enabled: true\n", false, true},
+		"instance disabled": {"plugins:\n  enabled: true\n  configs:\n    auto-baseline:\n      enabled: false\n", true, false},
+		"instance missing":  {"plugins:\n  enabled: true\n", true, false},
+		"no plugins block":  {"port: 1\n", false, false},
 	} {
-		snap, err := Read(newPaths(t, content).config)
+		snap, err := Read(newPaths(t, tc.content).config)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if snap.PluginsEnabled && snap.InstanceEnabled {
-			t.Errorf("%s: both flags true", name)
+		if snap.PluginsEnabled != tc.plugins || snap.InstanceEnabled != tc.instance {
+			t.Errorf("%s: enabled = %t/%t, want %t/%t", name, snap.PluginsEnabled, snap.InstanceEnabled, tc.plugins, tc.instance)
 		}
 	}
 }
 
 func TestReadResolvesAliasesAndMergeKeys(t *testing.T) {
-	content := `defaults: &defaults
+	content := `codex-defaults: &codex
+  user-agent: "codex-tui/0.150.0 (x)"
+codex-header-defaults: *codex
+defaults: &defaults
   user-agent: "claude-cli/2.1.240 (external, cli)"
   package-version: "0.100.0"
   runtime-version: "v26.3.0"
 claude-header-defaults:
   <<: *defaults
   package-version: "0.101.0"
-codex-header-defaults: *codex
-codex-defaults: &codex
-  user-agent: "codex-tui/0.150.0 (x)"
 `
-	// yaml.v3 requires anchors before aliases; reorder codex-defaults first.
-	content = strings.Replace(content, "codex-header-defaults: *codex\ncodex-defaults: &codex\n  user-agent: \"codex-tui/0.150.0 (x)\"\n", "", 1)
-	content = "codex-defaults: &codex\n  user-agent: \"codex-tui/0.150.0 (x)\"\ncodex-header-defaults: *codex\n" + content
 	snap, err := Read(newPaths(t, content).config)
 	if err != nil {
 		t.Fatal(err)
@@ -359,7 +353,8 @@ func TestApplyClaudePreservesEverythingElse(t *testing.T) {
 	if strings.Contains(text, "2.1.220") {
 		t.Errorf("old version still present:\n%s", text)
 	}
-	if strings.Index(text, "host:") > strings.Index(text, "claude-header-defaults:") || strings.Index(text, "claude-header-defaults:") > strings.Index(text, "plugins:") {
+	host, claude, plugins := strings.Index(text, "host:"), strings.Index(text, "claude-header-defaults:"), strings.Index(text, "plugins:")
+	if host < 0 || claude <= host || plugins <= claude {
 		t.Errorf("key order changed:\n%s", text)
 	}
 	// Backup holds the previous bytes, in the backup dir, mode 0600.
@@ -376,6 +371,9 @@ func TestApplyClaudePreservesEverythingElse(t *testing.T) {
 	var m map[string]any
 	if err := yaml.Unmarshal([]byte(text), &m); err != nil {
 		t.Fatal(err)
+	}
+	if m["host"] != "0.0.0.0" {
+		t.Errorf("host = %#v", m["host"])
 	}
 	block, ok := m["claude-header-defaults"].(map[string]any)
 	if !ok || block["package-version"] != "0.112.1" {
@@ -624,9 +622,22 @@ func (f *faultyFile) Sync() error {
 	return f.configFile.Sync()
 }
 
+func wrapFirstDescriptor(t *testing.T, wrap func(configFile) configFile) {
+	t.Helper()
+	open := openConfigFile
+	t.Cleanup(func() { openConfigFile = open })
+	first := true
+	openConfigFile = func(path string) (configFile, error) {
+		f, err := open(path)
+		if err != nil || !first {
+			return f, err
+		}
+		first = false
+		return wrap(f), nil
+	}
+}
+
 func TestWriteInPlaceRestoresOnCloseAndSyncFailure(t *testing.T) {
-	prev := openConfigFile
-	defer func() { openConfigFile = prev }()
 	for _, tc := range []struct {
 		name string
 		fail func(*faultyFile)
@@ -637,19 +648,11 @@ func TestWriteInPlaceRestoresOnCloseAndSyncFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newPaths(t, sampleConfig)
-			calls := 0
-			openConfigFile = func(path string) (configFile, error) {
-				f, err := os.OpenFile(path, os.O_RDWR, 0o644)
-				if err != nil {
-					return nil, err
-				}
-				calls++
+			wrapFirstDescriptor(t, func(f configFile) configFile {
 				ff := &faultyFile{configFile: f}
-				if calls == 1 {
-					tc.fail(ff) // only the first descriptor fails; the restore descriptor works
-				}
-				return ff, nil
-			}
+				tc.fail(ff)
+				return ff
+			})
 			err := writeInPlace(p.config, []byte("port: 1\n"), []byte(sampleConfig))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want %s failure", err, tc.want)
@@ -662,21 +665,10 @@ func TestWriteInPlaceRestoresOnCloseAndSyncFailure(t *testing.T) {
 }
 
 func TestWriteInPlaceVerifiesBytes(t *testing.T) {
-	prev := openConfigFile
-	defer func() { openConfigFile = prev }()
 	p := newPaths(t, sampleConfig)
-	calls := 0
-	openConfigFile = func(path string) (configFile, error) {
-		f, err := os.OpenFile(path, os.O_RDWR, 0o644)
-		if err != nil {
-			return nil, err
-		}
-		calls++
-		if calls == 1 {
-			return &clobberOnClose{configFile: f, path: path}, nil
-		}
-		return f, nil
-	}
+	wrapFirstDescriptor(t, func(f configFile) configFile {
+		return &clobberOnClose{configFile: f, path: p.config}
+	})
 	err := writeInPlace(p.config, []byte("port: 1\n"), []byte(sampleConfig))
 	if err == nil || !strings.Contains(err.Error(), "do not match") {
 		t.Fatalf("err = %v, want verification failure", err)
@@ -716,13 +708,14 @@ func TestRenderQuotesVersionLikeScalars(t *testing.T) {
 func TestConfigFlagFromCmdline(t *testing.T) {
 	cases := map[string]string{
 		"./CLIProxyAPI\x00": "",
-		"./CLIProxyAPI\x00-config\x00/etc/cpa/config.yaml\x00": "/etc/cpa/config.yaml",
-		"./CLIProxyAPI\x00--config\x00/x.yaml\x00":             "/x.yaml",
-		"./CLIProxyAPI\x00-config=/y.yaml\x00":                 "/y.yaml",
-		"./CLIProxyAPI\x00--config=/z.yaml\x00-tui\x00":        "/z.yaml",
-		"./CLIProxyAPI\x00-config\x00":                         "",
-		"./CLIProxyAPI\x00---config\x00/no.yaml\x00":           "",
-		"./CLIProxyAPI\x00-configx\x00/no.yaml\x00":            "",
+		"./CLIProxyAPI\x00-config\x00/etc/cpa/config.yaml\x00":        "/etc/cpa/config.yaml",
+		"./CLIProxyAPI\x00--config\x00/x.yaml\x00":                    "/x.yaml",
+		"./CLIProxyAPI\x00-config=/y.yaml\x00":                        "/y.yaml",
+		"./CLIProxyAPI\x00--config=/z.yaml\x00-tui\x00":               "/z.yaml",
+		"./CLIProxyAPI\x00-config\x00  \x00--config=/second.yaml\x00": "",
+		"./CLIProxyAPI\x00-config\x00":                                "",
+		"./CLIProxyAPI\x00---config\x00/no.yaml\x00":                  "",
+		"./CLIProxyAPI\x00-configx\x00/no.yaml\x00":                   "",
 		"": "",
 	}
 	for raw, want := range cases {
@@ -905,5 +898,129 @@ func TestApplyDryRunRefusals(t *testing.T) {
 				t.Error("backup written on refusal")
 			}
 		})
+	}
+}
+
+func TestDryRunNoopPreservesOriginalBytes(t *testing.T) {
+	for name, content := range map[string]string{
+		"uppercase":   layoutPlugins + "      dry-run: TRUE\n",
+		"four spaces": "plugins:\n    enabled: true\n    configs:\n        auto-baseline:\n            enabled: true\n            dry-run: true\n",
+		"flow":        "plugins: {enabled: true, configs: {auto-baseline: {enabled: true, dry-run: true}}}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPaths(t, content)
+			if err := writeBackup(p.backup, []byte("earlier backup")); err != nil {
+				t.Fatal(err)
+			}
+			if _, changed, err := ApplyDryRun(p.config, p.backup, true, nil); err != nil || changed {
+				t.Errorf("toggle = %t, %v", changed, err)
+			}
+			if mustReadFile(t, p.config) != content || mustReadFile(t, BackupPath(p.backup)) != "earlier backup" {
+				t.Error("no-op replaced config or backup")
+			}
+		})
+	}
+	for _, content := range []string{layoutPlugins, layoutPlugins + "      dry-run: null\n"} {
+		p := newPaths(t, content)
+		if _, changed, err := ApplyDryRun(p.config, p.backup, false, nil); err != nil || !changed || !strings.Contains(mustReadFile(t, p.config), "dry-run: false") {
+			t.Errorf("missing/null false: changed=%v err=%v", changed, err)
+		}
+	}
+	p := newPaths(t, "flag: &flag true\n"+layoutPlugins+"      dry-run: *flag\n")
+	if _, changed, err := ApplyDryRun(p.config, p.backup, true, nil); !errors.Is(err, ErrUnsupportedShape) || changed {
+		t.Fatalf("equal alias bypassed refusal: %t %v", changed, err)
+	}
+}
+
+func TestDuplicateMergeKeysRefusedBeforeBackup(t *testing.T) {
+	const anchors = "a: &a {x: 1}\nb: &b {y: 2}\n"
+	content := anchors + "<<: *a\n<<: *b\n" + fixtureLegacyOnly
+	p := newPaths(t, content)
+	if _, err := Read(p.config); !errors.Is(err, ErrDuplicateKey) {
+		t.Errorf("Read = %v", err)
+	}
+	if err := applyClaude(t, p); !errors.Is(err, ErrDuplicateKey) {
+		t.Errorf("Apply = %v", err)
+	}
+	if _, changed, err := ApplyDryRun(p.config, p.backup, true, nil); changed || !errors.Is(err, ErrDuplicateKey) {
+		t.Errorf("toggle = %t, %v", changed, err)
+	}
+	if mustReadFile(t, p.config) != content {
+		t.Error("changed invalid file")
+	}
+	if _, err := os.Stat(BackupPath(p.backup)); !errors.Is(err, os.ErrNotExist) {
+		t.Error("created backup")
+	}
+	if err := applyClaude(t, newPaths(t, anchors+"<<: [*a, *b]\n"+fixtureLegacyOnly)); err != nil {
+		t.Fatalf("valid merge sequence: %v", err)
+	}
+}
+
+func TestEncodedSizeLimitBeforeBackup(t *testing.T) {
+	padded := func(size int) string {
+		return "#" + strings.Repeat("x", size-len(layoutPlugins)-2) + "\n" + layoutPlugins
+	}
+	content := padded(maxConfigBytes - 1)
+	p := newPaths(t, content)
+	if err := writeBackup(p.backup, []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	assertRefusal := func(name string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "8388608") {
+			t.Fatalf("%s did not report size limit: %v", name, err)
+		}
+		if mustReadFile(t, p.config) != content || mustReadFile(t, BackupPath(p.backup)) != "old" {
+			t.Fatalf("%s changed the file or backup", name)
+		}
+	}
+	_, err := Preview(p.config, c290, nil)
+	assertRefusal("preview", err)
+	_, err = Apply(p.config, p.backup, c290, nil)
+	assertRefusal("promotion", err)
+	_, _, err = ApplyDryRun(p.config, p.backup, true, nil)
+	assertRefusal("toggle", err)
+	p = newPaths(t, padded(maxConfigBytes-len("      dry-run: true\n")))
+	if _, changed, err := ApplyDryRun(p.config, p.backup, true, nil); err != nil || !changed {
+		t.Fatalf("exact size: %t %v", changed, err)
+	}
+	if n := len(mustReadFile(t, p.config)); n != maxConfigBytes {
+		t.Fatalf("exact size fixture: got %d", n)
+	}
+	if snap, err := Read(p.config); err != nil || !snap.DryRun {
+		t.Fatalf("exact size not readable: %+v, %v", snap, err)
+	}
+}
+
+func TestEditChecksSeeFreshPreEditSnapshots(t *testing.T) {
+	p := newPaths(t, sampleConfig)
+	stop := errors.New("refuse")
+	calls := 0
+	check := func(s Snapshot) error {
+		calls++
+		if s.Path != p.config || s.SHA256 != hash([]byte(sampleConfig)) {
+			t.Errorf("unexpected pre-edit snapshot: %+v", s)
+		}
+		return stop
+	}
+	for _, run := range []func() (Snapshot, error){
+		func() (Snapshot, error) { return Apply(p.config, p.backup, c258, check) },
+		func() (Snapshot, error) { return Preview(p.config, c258, check) },
+		func() (Snapshot, error) { s, _, err := ApplyDryRun(p.config, p.backup, true, check); return s, err },
+	} {
+		before := calls
+		snap, err := run()
+		if !errors.Is(err, stop) || calls != before+1 || snap.Path != p.config || snap.Claude.Version.String() != "2.1.220" {
+			t.Fatalf("failed check returned %+v %v calls=%d", snap, err, calls)
+		}
+	}
+	if err := os.WriteFile(p.config, []byte("invalid: ["), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Preview(p.config, c258, check); err == nil || errors.Is(err, stop) || calls != 3 {
+		t.Fatalf("parse failure reached check: %v calls=%d", err, calls)
+	}
+	if _, err := os.Stat(BackupPath(p.backup)); !errors.Is(err, os.ErrNotExist) {
+		t.Error("refusal wrote backup")
 	}
 }

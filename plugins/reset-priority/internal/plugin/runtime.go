@@ -24,7 +24,7 @@ import (
 const (
 	PluginID      = "reset-priority"
 	PluginName    = "Reset Priority"
-	PluginVersion = "0.2.2"
+	PluginVersion = "0.3.0"
 	PluginAuthor  = "NoorChasib"
 	PluginRepo    = "https://github.com/NoorChasib/cpa-plugins"
 )
@@ -103,7 +103,7 @@ func NewRuntime(caller hostapi.Caller, opts ...Option) *Runtime {
 	for _, opt := range opts {
 		opt(r)
 	}
-	r.loop = newRouterLoop(r.clk, r.router, func(level, message string) { r.bridge.Log(level, message) })
+	r.loop = newRouterLoop(r.clk, r.router, r.bridge.Log)
 	return r
 }
 
@@ -287,7 +287,6 @@ func (r *Runtime) handleLifecycle(request []byte) []byte {
 	if cfg.Enabled {
 		// The loop runs with routing on or off, so the status shows whether
 		// turning it on would route before anyone does.
-		r.router.SetEnabled(routing)
 		r.loop.start(cfg.RouterQuotaCachePath, routing)
 	} else {
 		r.router.SetEnabled(false)
@@ -346,7 +345,7 @@ func (r *Runtime) buildEngineLocked(cfg config.Config) *engine.Engine {
 			config.ProviderClaude: providers.NewClaude(r.bridge, now),
 			config.ProviderCodex:  providers.NewCodex(r.bridge, now),
 		},
-		Log:      func(level, message string) { r.bridge.Log(level, message) },
+		Log:      r.bridge.Log,
 		RunAsync: r.runAsync,
 	})
 }
@@ -405,7 +404,7 @@ func (r *Runtime) handleManagement(request []byte) []byte {
 		// The shell's embedded script may upgrade the view client-side by
 		// fetching the authenticated management HTML route, but only with
 		// credentials the browser itself already holds.
-		return okEnvelope(htmlResponse(200, renderStatusPage()))
+		return okEnvelope(htmlResponse(200, staticStatusPage))
 	}
 
 	r.mu.Lock()
@@ -546,7 +545,7 @@ func headerHasToken(headers map[string][]string, name, token string) bool {
 			continue
 		}
 		for _, value := range values {
-			for _, part := range strings.Split(value, ",") {
+			for part := range strings.SplitSeq(value, ",") {
 				if strings.EqualFold(strings.TrimSpace(part), token) {
 					return true
 				}
@@ -629,13 +628,13 @@ func htmlResponse(status int, body []byte) hostapi.ManagementResponse {
 }
 
 func okEnvelope(result any) []byte {
-	raw, err := json.Marshal(result)
+	// Encode the response once. Even a nil success has an explicit result.
+	env, err := json.Marshal(struct {
+		OK     bool `json:"ok"`
+		Result any  `json:"result"`
+	}{OK: true, Result: result})
 	if err != nil {
 		return errorEnvelope("encode_failed", "encode result failed")
-	}
-	env, errEnv := json.Marshal(hostapi.Envelope{OK: true, Result: raw})
-	if errEnv != nil {
-		return errorEnvelope("encode_failed", "encode envelope failed")
 	}
 	return env
 }

@@ -95,12 +95,30 @@ type Entry struct {
 // maxEntries bounds a summary; CPA's catalog has tens of entries.
 const maxEntries = 5000
 
-// Summarize lists a well-formed Codex catalog's entries in order. It accepts
-// exactly what Rewrite would, and reports false for anything else.
+// Summarize lists a well-formed Codex catalog's entries in order, up to maxEntries.
 func Summarize(body []byte) ([]Entry, bool) {
 	doc, err := parse(body)
-	if err != nil || len(doc.entries) > maxEntries {
+	if err != nil {
 		return nil, false
+	}
+	entries := doc.summary(body)
+	return entries, entries != nil
+}
+
+// SummarizeAndRewrite parses a response once for both the settings page and
+// the filtered catalog. A nil summary leaves the last observation alone.
+// The summary size limit must never turn off filtering.
+func (r *Rules) SummarizeAndRewrite(body []byte) ([]Entry, []byte) {
+	doc, err := parse(body)
+	if err != nil {
+		return nil, nil
+	}
+	return doc.summary(body), r.rewrite(body, doc)
+}
+
+func (doc document) summary(body []byte) []Entry {
+	if len(doc.entries) > maxEntries {
+		return nil
 	}
 	out := make([]Entry, 0, len(doc.entries))
 	for _, e := range doc.entries {
@@ -109,22 +127,21 @@ func Summarize(body []byte) ([]Entry, bool) {
 			Visibility  json.RawMessage `json:"visibility"`
 		}
 		if json.Unmarshal(body[e.start:e.end], &fields) != nil {
-			return nil, false
+			return nil
 		}
 		entry := Entry{Slug: e.slug}
 		_ = json.Unmarshal(fields.DisplayName, &entry.DisplayName)
 		_ = json.Unmarshal(fields.Visibility, &entry.Visibility)
 		out = append(out, entry)
 	}
-	return out, true
+	return out
 }
 
 // Rewrite returns the filtered catalog, or nil when body must pass through
 // unchanged. It fails open: anything that is not a well-formed Codex catalog,
 // a rewrite that would change nothing, and a rewrite that would leave no entry
-// with visibility "list" all return nil. Codex treats a catalog without a listed
-// model as non-authoritative and merges it into its bundled list, so emitting
-// one would be worse than not filtering at all.
+// with visibility "list" all return nil. Codex 0.170 uses this catalog
+// exclusively, so a catalog without a listed model would empty its picker.
 func (r *Rules) Rewrite(body []byte) []byte {
 	if r.Idle() {
 		return nil
@@ -133,35 +150,65 @@ func (r *Rules) Rewrite(body []byte) []byte {
 	if err != nil {
 		return nil
 	}
+	return r.rewrite(body, doc)
+}
+
+func (r *Rules) rewrite(body []byte, doc document) []byte {
+	if r.Idle() {
+		return nil
+	}
+	// Decide whether a rewrite is usable before copying a potentially large
+	// catalog. Removed models can include many KiB of instructions each.
+	size := len(body)
+	changed, listed := false, false
+	for i := range doc.entries {
+		e := &doc.entries[i]
+		e.disabled = !r.Allows(e.slug)
+		if !e.disabled {
+			listed = listed || e.listed
+		} else if r.action == Remove {
+			changed = true
+			size -= e.end - e.start
+		} else if !e.hidden {
+			changed = true
+			if e.vStart < 0 {
+				size += len(`,"visibility":"hide"`)
+			} else {
+				size += len(`"hide"`) - (e.vEnd - e.vStart)
+			}
+		}
+	}
+	if !changed || !listed {
+		return nil
+	}
 	var out bytes.Buffer
-	out.Grow(len(body))
-	out.Write(body[:doc.open])
-	out.Write(body[doc.open:doc.entries[0].start])
-	changed, listed, written := false, 0, 0
+	out.Grow(size)
+	out.Write(body[:doc.entries[0].start])
+	written := 0
 	for i, e := range doc.entries {
 		raw := body[e.start:e.end]
-		if !r.Allows(e.slug) {
-			if r.action == Remove {
-				changed = true
-				continue
-			}
-			if hidden := e.hide(raw); hidden != nil {
-				raw, changed = hidden, true
-			}
-		} else if e.listed {
-			listed++
+		if e.disabled && r.action == Remove {
+			continue
 		}
 		if written > 0 {
 			// The original separator before this entry: whitespace and one comma.
 			out.Write(body[doc.entries[i-1].end:e.start])
 		}
-		out.Write(raw)
+		switch {
+		case !e.disabled || e.hidden:
+			out.Write(raw)
+		case e.vStart >= 0:
+			out.Write(raw[:e.vStart])
+			out.WriteString(`"hide"`)
+			out.Write(raw[e.vEnd:])
+		default:
+			// The slug guarantees an existing member before the closing brace.
+			out.Write(raw[:len(raw)-1])
+			out.WriteString(`,"visibility":"hide"}`)
+		}
 		written++
 	}
 	out.Write(body[doc.entries[len(doc.entries)-1].end:])
-	if !changed || listed == 0 {
-		return nil
-	}
 	result := out.Bytes()
 	if !json.Valid(result) {
 		return nil
@@ -169,9 +216,8 @@ func (r *Rules) Rewrite(body []byte) []byte {
 	return result
 }
 
-// document locates the models array and its entries as byte offsets into body.
+// document locates the model entries as byte offsets into body.
 type document struct {
-	open    int // offset of the models array's '['
 	entries []entry
 }
 
@@ -180,25 +226,18 @@ type entry struct {
 	slug       string
 	listed     bool // visibility is the string "list"
 	hidden     bool // visibility is the string "hide"
+	disabled   bool // set by the sizing pass for this response only
 	// visibility value offsets relative to start; vStart < 0 when absent.
 	vStart, vEnd int
 }
 
-// hide returns the entry with visibility "hide", or nil when it already is.
-func (e entry) hide(raw []byte) []byte {
-	if e.hidden {
-		return nil
-	}
-	out := make([]byte, 0, len(raw)+len(`,"visibility":"hide"`))
-	if e.vStart >= 0 {
-		out = append(out, raw[:e.vStart]...)
-		out = append(out, `"hide"`...)
-		return append(out, raw[e.vEnd:]...)
-	}
-	// raw ends with the object's closing brace, and slug guarantees a member.
-	out = append(out, raw[:len(raw)-1]...)
-	out = append(out, `,"visibility":"hide"}`...)
-	return out
+// valueSize lets the decoder validate an entire JSON value without making
+// a RawMessage copy of it. InputOffset gives the end in the original body.
+type valueSize int
+
+func (n *valueSize) UnmarshalJSON(value []byte) error {
+	*n = valueSize(len(value))
+	return nil
 }
 
 var errNotCatalog = errors.New("not a codex model catalog")
@@ -216,7 +255,7 @@ func parse(body []byte) (document, error) {
 			return doc, err
 		}
 		if key != "models" {
-			var skip json.RawMessage
+			var skip valueSize
 			if err := dec.Decode(&skip); err != nil {
 				return doc, err
 			}
@@ -226,21 +265,17 @@ func parse(body []byte) (document, error) {
 			return doc, errNotCatalog
 		}
 		found = true
-		doc.open = int(dec.InputOffset()) - 1
-		if doc.open < 0 || body[doc.open] != '[' {
-			return doc, errNotCatalog
-		}
 		for dec.More() {
-			var raw json.RawMessage
-			if err := dec.Decode(&raw); err != nil {
+			var size valueSize
+			if err := dec.Decode(&size); err != nil {
 				return doc, err
 			}
 			end := int(dec.InputOffset())
-			start := end - len(raw)
-			if start < 0 || !bytes.Equal(body[start:end], raw) {
+			start := end - int(size)
+			if start < 0 || end > len(body) || start >= end {
 				return doc, errNotCatalog
 			}
-			e, err := parseEntry(raw)
+			e, err := parseEntry(body[start:end])
 			if err != nil {
 				return doc, err
 			}
@@ -257,7 +292,7 @@ func parse(body []byte) (document, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return doc, errNotCatalog
 	}
-	if !found || len(doc.entries) == 0 {
+	if len(doc.entries) == 0 {
 		return doc, errNotCatalog
 	}
 	return doc, nil
@@ -271,11 +306,17 @@ func parseEntry(raw []byte) (entry, error) {
 	if !expectDelim(dec, '{') {
 		return e, errNotCatalog
 	}
-	seenSlug, seenVisibility := false, false
 	for dec.More() {
 		key, err := dec.Token()
 		if err != nil {
 			return e, err
+		}
+		if key != "slug" && key != "visibility" {
+			var skip valueSize
+			if err := dec.Decode(&skip); err != nil {
+				return e, err
+			}
+			continue
 		}
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
@@ -283,15 +324,13 @@ func parseEntry(raw []byte) (entry, error) {
 		}
 		switch key {
 		case "slug":
-			if seenSlug || json.Unmarshal(value, &e.slug) != nil || e.slug == "" {
+			if e.slug != "" || json.Unmarshal(value, &e.slug) != nil || e.slug == "" {
 				return e, errNotCatalog
 			}
-			seenSlug = true
 		case "visibility":
-			if seenVisibility {
+			if e.vStart >= 0 {
 				return e, errNotCatalog
 			}
-			seenVisibility = true
 			e.vEnd = int(dec.InputOffset())
 			e.vStart = e.vEnd - len(value)
 			if e.vStart < 0 || !bytes.Equal(raw[e.vStart:e.vEnd], value) {
@@ -303,7 +342,7 @@ func parseEntry(raw []byte) (entry, error) {
 			}
 		}
 	}
-	if !expectDelim(dec, '}') || !seenSlug {
+	if !expectDelim(dec, '}') || e.slug == "" {
 		return e, errNotCatalog
 	}
 	return e, nil

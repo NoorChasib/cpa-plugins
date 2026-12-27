@@ -53,7 +53,7 @@ func (s *seenState) load(dir string) {
 	if dir == s.dir {
 		return
 	}
-	s.dir, s.written, s.saveFails = dir, nil, false
+	s.dir, s.written, s.saveFails = dir, nil, s.latest != nil
 	if dir == "" {
 		return
 	}
@@ -62,6 +62,7 @@ func (s *seenState) load(dir string) {
 		if s.latest == nil || s.latest.SeenAt.Before(saved.SeenAt) {
 			s.latest = saved
 		}
+		s.saveFails = !slices.Equal(s.latest.Models, saved.Models)
 	}
 }
 
@@ -73,12 +74,13 @@ func (s *seenState) remember(dir string, models []catalog.Entry, at time.Time) {
 	next := &seenCatalog{SeenAt: at.UTC(), Models: models}
 	s.latest = next
 	if dir == "" || dir != s.dir {
+		s.saveFails = true
 		return
 	}
 	if s.written != nil && !s.saveFails && slices.Equal(s.written.Models, models) && at.Sub(s.written.SeenAt) < seenRewriteInterval {
 		return
 	}
-	if err := writeSeen(dir, next); err != nil {
+	if err := writeSnapshot(dir, seenFile, next, maxSeenFileBytes); err != nil {
 		s.saveFails = true
 		return
 	}
@@ -107,19 +109,18 @@ func readSeen(path string) (*seenCatalog, error) {
 	return &saved, nil
 }
 
-// writeSeen replaces the file atomically: a crash leaves the old list or the
-// new one, never a torn file.
-func writeSeen(dir string, seen *seenCatalog) error {
-	raw, err := json.MarshalIndent(seen, "", "  ")
+var errSnapshotTooLarge = errors.New("model list exceeds the snapshot size limit")
+
+// writeSnapshot checks the reader's limit, including the final newline,
+// before replacing a readable file via a synced 0600 temporary file.
+func writeSnapshot(dir, name string, data any, limit int) error {
+	raw, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(dir, seenFile, raw)
-}
-
-// writeFileAtomic writes raw and a newline to dir/name with mode 0600 through
-// a synced temporary file and a rename.
-func writeFileAtomic(dir, name string, raw []byte) error {
+	if len(raw) >= limit {
+		return errSnapshotTooLarge
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}

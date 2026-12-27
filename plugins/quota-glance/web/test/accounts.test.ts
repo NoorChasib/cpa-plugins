@@ -1,7 +1,5 @@
-// What the shut Accounts card names: "sierra 2 failed · 11m ago", and
-// any account CPA has parked. The ring counts per bucket, so the only instant
-// to go on is the server's lastRequestAtEpoch — the end of the newest busy
-// bucket — moved back by whole buckets.
+// The collapsed Accounts card names failing and parked accounts. Older
+// failures use completed bucket boundaries even when the newest bucket is live.
 //
 // Run: make -C plugins/quota-glance web-test
 
@@ -18,6 +16,7 @@ import {
   renewalMark,
   renewalTrouble,
 } from "../src/lib/accounts.ts"
+import { formatAgo } from "../src/lib/time.ts"
 import { editingTrouble } from "../src/lib/apicredits.ts"
 import type { Activity, ActivityBucket, Credential, Summary } from "../src/lib/types.ts"
 
@@ -54,6 +53,18 @@ describe("lastFailure", () => {
     })
   })
 
+  test("a live success leaves the preceding failure at the last completed boundary", () => {
+    const noon = Date.UTC(2026, 11, 1, 12) / 1000
+    for (const [offset, label] of [[0, "<1m"], [120, "2m"], [599, "9m"]] as const) {
+      const now = noon + offset
+      const activity = { ...ring([quiet, bad, ok], now), live: true }
+      assert.deepEqual(lastFailure(activity), { live: false, atEpoch: noon })
+      assert.deepEqual(lastFailure({ ...activity, buckets: [bad, quiet, ok] }), { live: false, atEpoch: noon - 600 })
+      const flags = accountFlags([{ id: "account", status: "ok", activity }], ["account"], (epoch) => formatAgo(epoch, now))
+      assert.equal(flags[0]?.word, `· ${label} ago`)
+    }
+  })
+
   test("a failure in the bucket in progress is now", () => {
     assert.deepEqual(lastFailure(ring([ok, quiet, bad], 2_000)), { live: true, atEpoch: 2_000 })
   })
@@ -64,11 +75,12 @@ describe("lastFailure", () => {
   })
 })
 
+const readSummary = (name: string) =>
+  JSON.parse(readFileSync(new URL(`../../testdata/golden/${name}.json`, import.meta.url), "utf8")) as Summary
+
 describe("accountFlags", () => {
   function held(name: string, provider: string): { now: number; credentials: Credential[] } {
-    const doc = JSON.parse(
-      readFileSync(new URL(`../../testdata/golden/${name}.json`, import.meta.url), "utf8"),
-    ) as Summary
+    const doc = readSummary(name)
     return {
       now: doc.generatedAtEpoch,
       credentials: doc.credentials.filter((credential) => credential.provider === provider),
@@ -101,10 +113,8 @@ describe("accountFlags", () => {
 })
 
 describe("renewal marks", () => {
-  const doc = (name: string) =>
-    JSON.parse(readFileSync(new URL(`../../testdata/golden/${name}.json`, import.meta.url), "utf8")) as Summary
-  const golden = doc("summary")
-  const degraded = doc("summary-degraded")
+  const golden = readSummary("summary")
+  const degraded = readSummary("summary-degraded")
   const credential = (id: string) => golden.credentials.find((one) => one.id === id)!
 
   test("a date entered on Quota Cache's page carries the dot and is read on the UTC calendar", () => {

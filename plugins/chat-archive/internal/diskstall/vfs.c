@@ -156,9 +156,6 @@ static int shim_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *f, int fl
 }
 
 int diskstall_register(void) {
-	if (real_vfs) {
-		return SQLITE_OK;
-	}
 	sqlite3_vfs *v = sqlite3_vfs_find(0);
 	if (v == 0) {
 		return SQLITE_ERROR;

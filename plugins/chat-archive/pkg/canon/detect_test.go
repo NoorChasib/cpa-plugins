@@ -123,7 +123,7 @@ func eachJSONString(t *testing.T, b []byte, f func(string)) {
 
 const alnum62 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
-func randString(t *testing.T, alphabet string, n int) string {
+func randString(t testing.TB, alphabet string, n int) string {
 	t.Helper()
 	var sb strings.Builder
 	for range n {

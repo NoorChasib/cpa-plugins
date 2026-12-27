@@ -10,13 +10,12 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = "https://github.com/NoorChasib/cpa-plugins"
-SOURCE_URL = "https://raw.githubusercontent.com/NoorChasib/cpa-plugins/main/registry.json"
 MEMBERS = {"token-usage.so", "LICENSE", "THIRD-PARTY-NOTICES.txt"}
 
 
 def archive_name(version):
-    if version != "0.1.4":
-        raise ValueError("only the scoped 0.1.4 release is currently supported")
+    if version != "0.2.0":
+        raise ValueError("only the scoped 0.2.0 release is currently supported")
     return f"token-usage_{version}_linux_amd64.zip"
 
 
@@ -128,11 +127,10 @@ def verify(dist, version, root=ROOT):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("package", "checksums", "verify"))
-    parser.add_argument("--version", default="0.1.4")
+    parser.add_argument("--version", default="0.2.0")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     try:
-        archive_name(args.version)
         if args.command == "package":
             package(args.dist, args.version)
         elif args.command == "checksums":

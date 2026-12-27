@@ -5,8 +5,7 @@ package plugin_test
 // internal/diskstall, which stalls or fails chosen reads, writes and syncs. A run drives synthetic
 // non-stream exchanges through the hooks and reports, as counts and durations only, how many
 // envelopes the outbox lost, what the dropped counters say, how long hooks and the stop took, and
-// the peak heap and content-pool use. The tests below pin plugin 0.1.5's behaviour; the opt-in
-// sweep (CA_STALL_SWEEP=1) measures stall lengths for the 0.1.6 design. Every value is synthetic.
+// the peak heap and content-pool use. The tests and opt-in sweep exercise the linked plugin. All data is synthetic.
 
 import (
 	"context"
@@ -18,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/metrics"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -26,7 +26,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/capture"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/diskstall"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/plugin"
@@ -37,22 +36,23 @@ import (
 
 // stallRun is one plugin under the harness.
 type stallRun struct {
-	t      *testing.T
-	h      *plugintest.Harness
-	ob     *outbox.Outbox
-	db     *sql.DB // read-only view of the outbox file, for counting
-	perEx  int     // envelopes one exchange stores (calibrated)
-	n      atomic.Int64
-	hookNs atomic.Int64 // longest single hook call
-	heap   atomic.Uint64
-	live   atomic.Uint64 // peak live heap after a GC (runtime/metrics /gc/heap/live:bytes)
-	pool   atomic.Int64  // peak content-pool reservation (Pool.Used, which includes the stream part)
-	stream atomic.Int64  // peak stream part of it (Pool.StreamUsed), a sub-limit, never added to pool
-	stop   chan struct{}
-	wg     sync.WaitGroup
-	prefix string
-	text   string // the request body's text (small unless a run sets withBody)
-	resp   string // the response's text (small unless a run sets withResponse)
+	t       *testing.T
+	h       *plugintest.Harness
+	ob      *outbox.Outbox
+	db      *sql.DB // read-only view of the outbox file, for counting
+	perEx   int     // envelopes one exchange stores (calibrated)
+	n       atomic.Int64
+	offerMu sync.Mutex   // serialize a sweep release with the paced exchange being offered
+	hookNs  atomic.Int64 // longest single hook call
+	heap    atomic.Uint64
+	live    atomic.Uint64 // peak live heap after a GC (runtime/metrics /gc/heap/live:bytes)
+	pool    atomic.Int64  // peak content-pool reservation (Pool.Used, which includes the stream part)
+	stream  atomic.Int64  // peak stream part of it (Pool.StreamUsed), a sub-limit, never added to pool
+	stop    chan struct{}
+	wg      sync.WaitGroup
+	prefix  string
+	text    string // the request body's text (small unless a run sets withBody)
+	resp    string // the response's text (small unless a run sets withResponse)
 	// suffixes are the key suffixes one exchange stores ("/begin/0", ...), from the calibration, so
 	// a run can tell which offered envelopes are stored, not only how many rows there are.
 	suffixes []string
@@ -147,17 +147,8 @@ func (r stallResult) String() string {
 		r.Rule.Matched, r.Rule.Affected, r.Rule.MaxWait.Round(time.Millisecond))
 }
 
-// setRetryWindow sets how long the capture writer retries a failing group (capture.RetryWindow).
-func setRetryWindow(t *testing.T, d time.Duration) {
-	old := capture.RetryWindow
-	capture.RetryWindow = d
-	t.Cleanup(func() { capture.RetryWindow = old })
-}
-
 func setStopTimeout(t *testing.T, d time.Duration) {
-	old := plugin.StopTimeout
-	plugin.StopTimeout = d
-	t.Cleanup(func() { plugin.StopTimeout = old })
+	setVar(t, &plugin.StopTimeout, d)
 }
 
 // newStallRun starts a plugin on a gated outbox and calibrates the envelopes per exchange.
@@ -181,28 +172,43 @@ func newStallRun(t *testing.T) *stallRun {
 	t.Cleanup(r.end)
 	r.exchange("cal-1")
 	r.exchange("cal-2")
-	// An exchange's completion is written after its begin and response (it waits for their work,
-	// and the writer is FIFO), so once the second one's completion is stored both are complete.
-	plugintest.WaitFor(t, "the calibration exchanges", func() bool { return r.has("ex/cal-2/completion") })
-	rows, err := r.db.Query(`SELECT key FROM envelopes WHERE key LIKE 'ex/cal-1/%'`)
-	if err != nil {
-		t.Fatal(err)
+	r.suffixes = r.calibrate("cal-1")
+	r.calibrate("cal-2")
+	r.perEx = len(r.suffixes)
+	if total := r.count(); total != 2*r.perEx {
+		t.Fatalf("calibration stored %d envelopes in all", total)
 	}
+	r.hookNs.Store(0)
+	return r
+}
+
+// calibrate checks a real exchange against the four keys implied by the
+// script. A hook missing in every run must still fail the calibration.
+func (r *stallRun) calibrate(rid string) []string {
+	r.t.Helper()
+	prefix := "ex/" + rid
+	plugintest.WaitFor(r.t, "calibration completion for "+rid, func() bool { return r.has(prefix + "/completion") })
+	rows, err := r.db.Query(`SELECT key FROM envelopes WHERE key LIKE ? ORDER BY key`, prefix+"/%")
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer rows.Close()
+	var suffixes []string
 	for rows.Next() {
 		var k string
 		if err := rows.Scan(&k); err != nil {
-			t.Fatal(err)
+			r.t.Fatal(err)
 		}
-		r.suffixes = append(r.suffixes, strings.TrimPrefix(k, "ex/cal-1"))
+		suffixes = append(suffixes, strings.TrimPrefix(k, prefix))
 	}
-	rows.Close()
-	r.perEx = len(r.suffixes)
-	if r.perEx < 3 || r.count() != 2*r.perEx {
-		t.Fatalf("calibration stored %d envelopes per exchange, %d in all", r.perEx, r.count())
+	if err := rows.Err(); err != nil {
+		r.t.Fatal(err)
 	}
-	r.n.Store(0)
-	r.hookNs.Store(0)
-	return r
+	want := []string{"/attempt/1", "/begin/0", "/completion", "/response/0"}
+	if !slices.Equal(suffixes, want) {
+		r.t.Fatalf("calibration %s stored %v, want %v", rid, suffixes, want)
+	}
+	return suffixes
 }
 
 func (r *stallRun) end() {
@@ -287,10 +293,16 @@ func (r *stallRun) exchange(rid string) {
 func (r *stallRun) load(n int, every time.Duration) {
 	next := time.Now()
 	for i := 0; i < n; i++ {
-		r.exchange(fmt.Sprintf("%s-%d", r.prefix, r.n.Add(1)))
+		r.offerExchange()
 		next = next.Add(every)
 		time.Sleep(time.Until(next))
 	}
+}
+
+func (r *stallRun) offerExchange() {
+	r.offerMu.Lock()
+	defer r.offerMu.Unlock()
+	r.exchange(fmt.Sprintf("%s-%d", r.prefix, r.n.Add(1)))
 }
 
 // withBody makes every later exchange's request text about kib KiB of synthetic filler, for the
@@ -342,19 +354,8 @@ func (r *stallRun) has(key string) bool {
 	return n > 0
 }
 
-// storedOf returns how many of the keys that load exchanges 1..upTo offer are stored. It names the
-// keys, so envelopes that later traffic stores cannot make up for lost older ones. Call it from the
-// test goroutine only; other goroutines use storedOfErr (t.Fatalf must not run off the test's own
-// goroutine).
-func (r *stallRun) storedOf(upTo int) int {
-	n, err := r.storedOfErr(upTo)
-	if err != nil {
-		r.t.Fatalf("storedOf: %v", err)
-	}
-	return n
-}
-
-// storedOfErr is storedOf returning its error, for the sweep's release and service goroutines.
+// storedOfErr counts only the named keys of exchanges 1..upTo. Both
+// sweep goroutines return errors to the test goroutine for reporting.
 func (r *stallRun) storedOfErr(upTo int) (int, error) {
 	want := make(map[string]bool, len(r.suffixes))
 	for _, s := range r.suffixes {
@@ -385,10 +386,11 @@ func (r *stallRun) storedOfErr(upTo int) (int, error) {
 }
 
 // wholeLoss sums the dropped counters that stand for a whole envelope not stored. A body shed at
-// admission (body_budget, handoff_full) keeps its envelope as metadata, so it is not one.
+// admission (body_budget, handoff_full) keeps its envelope as metadata. usage_queue can count a
+// partial loss of failure detail or an entire row, so S6 checks that budget separately.
 func (r *stallRun) wholeLoss() int {
 	d := r.h.Plugin.Engine().Stats.Dropped()
-	return int(d["disk_hard"] + d["stopped"] + d["control_full"] + d["duplicate_key"] + d["encode_error"])
+	return int(d["disk_hard"] + d["stopped"] + d["control_full"] + d["duplicate_key"] + d["encode_error"] + d["hold_oversize"] + d["metadata_budget"])
 }
 
 // shed sums the counters of bodies shed at admission whose envelope is kept (as metadata): they
@@ -428,7 +430,9 @@ func (r *stallRun) quiet() {
 	r.t.Helper()
 	plugintest.WaitFor(r.t, "the uploader to ack the stored envelopes", func() bool {
 		var n int
-		_ = r.db.QueryRow(`SELECT count(*) FROM envelopes WHERE state = 0`).Scan(&n)
+		if err := r.db.QueryRow(`SELECT count(*) FROM envelopes WHERE state = 0`).Scan(&n); err != nil {
+			r.t.Fatalf("read pending count: %v", err)
+		}
 		return n == 0
 	})
 }
@@ -441,12 +445,18 @@ func (r *stallRun) arm(rule diskstall.Rule) *diskstall.Handle {
 	return h
 }
 
+func releaseOnCleanup(t *testing.T, hold chan struct{}) func() {
+	release := sync.OnceFunc(func() { close(hold) })
+	t.Cleanup(release)
+	return release
+}
+
 // holdOther makes another user of the outbox's single write connection (the uploader's ack, a
 // maintenance pass, the dropped-counter save; here an open-requests save, which nothing in a run
-// reads back) the one whose commit stalls: every WAL sync waits until the returned release runs,
-// and that save takes the first. The capture writer then waits for the connection, not for the
-// disk. (The writer's ProbeWrite cannot stand in: its UPDATE leaves the value unchanged, SQLite
-// writes no page, and its commit never syncs; TestProbeWriteTouchesNoFile.)
+// reads back) the one whose commit stalls. Every WAL sync waits until release,
+// and that save takes the first. The capture writer waits for the connection.
+// The historical ProbeWrite control would never trigger the sync here
+// (TestProbeWriteTouchesNoFile).
 func (r *stallRun) holdOther() (*diskstall.Handle, func()) {
 	r.t.Helper()
 	r.quiet()
@@ -465,9 +475,7 @@ func (r *stallRun) holdOther() (*diskstall.Handle, func()) {
 	if !heldIn("(*Outbox).SaveOpenRequests") {
 		r.t.Fatal("the held sync is not the synthetic holder's commit")
 	}
-	var once sync.Once
-	release := func() { once.Do(func() { close(hold) }) }
-	r.t.Cleanup(release)
+	release := releaseOnCleanup(r.t, hold)
 	return h, release
 }
 
@@ -495,9 +503,7 @@ func (r *stallRun) holdCapture() (*diskstall.Handle, func()) {
 	if !heldIn("(*Runtime).flush", "(*Outbox).Write") {
 		r.t.Fatal("the held sync is not the capture writer's commit")
 	}
-	var once sync.Once
-	release := func() { once.Do(func() { close(hold) }) }
-	r.t.Cleanup(release)
+	release := releaseOnCleanup(r.t, hold)
 	return h, release
 }
 
@@ -508,30 +514,35 @@ func (r *stallRun) shutdown() time.Duration {
 	return time.Since(start)
 }
 
+func nonZero(m map[string]uint64) map[string]uint64 {
+	out := map[string]uint64{}
+	for k, v := range m {
+		if v != 0 {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 // result counts what the run lost; call it after the stop or once the outbox settled.
 func (r *stallRun) result(h *diskstall.Handle, stop time.Duration) stallResult {
 	r.end()
 	r.joinHolders()
-	res := stallResult{Exchanges: int(r.n.Load()), Dropped: map[string]uint64{}, HookMax: time.Duration(r.hookNs.Load()),
+	res := stallResult{Exchanges: int(r.n.Load()), HookMax: time.Duration(r.hookNs.Load()),
 		Stop: stop, PeakHeap: r.heap.Load(), PeakLive: r.live.Load(), PeakPool: r.pool.Load(), PeakStrm: r.stream.Load()}
 	res.Offered = (res.Exchanges + 2) * r.perEx // the two calibration exchanges are stored too
 	res.Stored = r.count()
 	res.Lost = res.Offered - res.Stored
 	res.Counted, res.Shed = r.wholeLoss(), r.shed()
-	for k, v := range r.h.Plugin.Engine().Stats.Dropped() {
-		if v != 0 {
-			res.Dropped[k] = v
-		}
-	}
+	res.Dropped = nonZero(r.h.Plugin.Engine().Stats.Dropped())
 	if h != nil {
 		res.Rule = h.Stats()
 	}
 	return res
 }
 
-// TestStallHarnessShortCommitStallLosesNothing: the capture writer's own commit stalled for 2 s, under
-// the write timeout, while exchanges keep arriving: the writer waits, the write queue absorbs the
-// backlog, nothing is lost or counted dropped, and no hook waits for the disk.
+// A two-second commit stall stays below the writer's alert threshold.
+// The queue absorbs the backlog without losing work or blocking hooks.
 func TestStallHarnessShortCommitStallLosesNothing(t *testing.T) {
 	r := newStallRun(t)
 	h, release := r.holdCapture()
@@ -591,9 +602,23 @@ func TestStallHarnessStallPastOldWriteTimeoutLosesNothing(t *testing.T) {
 func TestStallHarnessFailedSyncRetried(t *testing.T) {
 	r := newStallRun(t)
 	r.quiet() // else the uploader's ack commit may take the one failed sync
-	h := r.arm(diskstall.Rule{Ops: diskstall.Sync, Files: diskstall.WAL, Count: 1, Fail: diskstall.IOErrFsync})
+	fail, retry := make(chan struct{}), make(chan struct{})
+	h := r.arm(diskstall.Rule{Ops: diskstall.Sync, Files: diskstall.WAL, Count: 1, Fail: diskstall.IOErrFsync, Hold: fail})
+	next := r.arm(diskstall.Rule{Ops: diskstall.Sync, Files: diskstall.WAL, Skip: 1, Count: 1, Hold: retry})
 	r.exchange(fmt.Sprintf("%s-%d", r.prefix, r.n.Add(1)))
-	plugintest.WaitFor(t, "the failed sync", func() bool { return h.Stats().Affected == 1 })
+	for i, gate := range []*diskstall.Handle{h, next} {
+		if !gate.WaitFor(5*time.Second, func(s diskstall.Stats) bool { return s.Waiting == 1 }) || !heldIn("(*Runtime).flush", "(*Outbox).Write") {
+			t.Fatalf("capture writer did not reach held sync %d", i+1)
+		}
+		if i == 0 {
+			close(fail)
+		} else {
+			if !r.h.Plugin.Engine().Stats.HasFault("write_unavailable") {
+				t.Fatal("write_unavailable missing during the first retry")
+			}
+			close(retry)
+		}
+	}
 	r.loadFor(2*time.Second, 50*time.Millisecond)
 	r.settle()
 	res := r.result(h, 0)
@@ -606,8 +631,7 @@ func TestStallHarnessFailedSyncRetried(t *testing.T) {
 	}
 }
 
-// TestStallHarnessStopWaitsForStalledCommit pins a second 0.1.5 limit the 0.1.6 design must remove:
-// a stop waits for the capture writer, and SQLite's commit cannot be interrupted, so a commit
+// A stop waits for the capture writer, and SQLite's commit cannot be interrupted, so a commit
 // stalled in its WAL fsync holds the stop past its deadline for as long as the disk stalls. Here
 // the stop budget is 2 s (StopTimeout; production's is 25 s under CPA's 30 s) and the commit stalls
 // 5 s: the stop returns only when the stall ends. The stalled group itself is stored.
@@ -635,20 +659,12 @@ func TestStallHarnessStopWaitsForStalledCommit(t *testing.T) {
 // then waits for it without a bound (rs.wg.Wait), so it returns only when the checkpoint does.
 func TestStallHarnessStopWaitsForStalledMaintenance(t *testing.T) {
 	setStopTimeout(t, 2*time.Second)
-	for _, v := range []struct {
-		p *time.Duration
-		d time.Duration
-	}{{&plugin.SnapshotEvery, 20 * time.Millisecond}, {&plugin.GCEvery, 50 * time.Millisecond}} {
-		old := *v.p
-		*v.p = v.d
-		t.Cleanup(func() { *v.p = old })
-	}
+	setVar(t, &plugin.SnapshotEvery, 20*time.Millisecond)
+	setVar(t, &plugin.GCEvery, 50*time.Millisecond)
 	r := newStallRun(t)
 	hold := make(chan struct{})
 	h := r.arm(diskstall.Rule{Ops: diskstall.Sync, Files: diskstall.MainDB, Hold: hold})
-	var once sync.Once
-	release := func() { once.Do(func() { close(hold) }) }
-	t.Cleanup(release)
+	release := releaseOnCleanup(t, hold)
 	r.exchange(fmt.Sprintf("%s-%d", r.prefix, r.n.Add(1))) // WAL frames for the checkpoint to copy
 	if !h.WaitFor(10*time.Second, func(s diskstall.Stats) bool { return s.Waiting == 1 }) {
 		t.Fatal("maintenance's checkpoint never reached the held main-database sync")
@@ -672,7 +688,11 @@ func TestStallHarnessStopWaitsForStalledMaintenance(t *testing.T) {
 func stackHas(subs ...string) bool {
 	buf := make([]byte, 16<<20)
 	buf = buf[:runtime.Stack(buf, true)]
-	for _, g := range strings.Split(string(buf), "\n\n") {
+	return matchingStack(strings.Split(string(buf), "\n\n"), subs)
+}
+
+func matchingStack(stacks, subs []string) bool {
+	for _, g := range stacks {
 		all := true
 		for _, sub := range subs {
 			if !strings.Contains(g, sub) {
@@ -731,44 +751,14 @@ func heldStacks() []string {
 // shows every one of subs: the caller blocked inside the VFS, not merely a goroutine that exists
 // elsewhere with those frames (a writer waiting for the connection behind another holder also
 // shows flush and Write).
-func heldIn(subs ...string) bool {
-	for _, g := range heldStacks() {
-		all := true
-		for _, sub := range subs {
-			if !strings.Contains(g, sub) {
-				all = false
-				break
-			}
-		}
-		if all {
-			return true
-		}
-	}
-	return false
-}
+func heldIn(subs ...string) bool { return matchingStack(heldStacks(), subs) }
 
 // heldFuncs lists, for each goroutine held at a diskstall Hold gate, its function names innermost
 // first and then its go-sqlite3 creators' (no file paths or arguments), for failure messages.
 func heldFuncs() string {
 	var out []string
 	for _, g := range heldStacks() {
-		var fns []string
-		for _, l := range strings.Split(g, "\n") {
-			if strings.HasPrefix(l, "goroutine ") || strings.HasPrefix(l, "created by ") {
-				continue
-			}
-			if l == "" || strings.HasPrefix(l, "\t") {
-				continue
-			}
-			if i := strings.LastIndexByte(l, '('); i > 0 {
-				l = l[:i]
-			}
-			if j := strings.LastIndexByte(l, '/'); j >= 0 {
-				l = l[j+1:]
-			}
-			fns = append(fns, l)
-		}
-		out = append(out, strings.Join(fns, " < "))
+		out = append(out, funcsOf(g, false))
 	}
 	return strings.Join(out, "; ")
 }
@@ -812,9 +802,7 @@ func TestStallHarnessStopWaitsForStalledClose(t *testing.T) {
 	r.settle()
 	hold := make(chan struct{})
 	h := r.arm(diskstall.Rule{Ops: diskstall.Sync, Files: diskstall.MainDB, Hold: hold})
-	var once sync.Once
-	release := func() { once.Do(func() { close(hold) }) }
-	t.Cleanup(release)
+	release := releaseOnCleanup(t, hold)
 	done := r.stopAsync()
 	if !h.WaitFor(10*time.Second, func(s diskstall.Stats) bool { return s.Waiting == 1 }) {
 		t.Fatal("the close's checkpoint never reached the held main-database sync")
@@ -858,9 +846,7 @@ func TestStallHarnessStopWaitsForStalledSnapshot(t *testing.T) {
 	}
 	hold := make(chan struct{})
 	h := r.arm(diskstall.Rule{Ops: diskstall.Read, Files: diskstall.MainDB | diskstall.WAL, Hold: hold})
-	var once sync.Once
-	release := func() { once.Do(func() { close(hold) }) }
-	t.Cleanup(release)
+	release := releaseOnCleanup(t, hold)
 	unhold()
 	if !h.WaitFor(10*time.Second, func(s diskstall.Stats) bool { return s.Waiting >= 1 }) {
 		t.Fatal("no outbox read reached the hold")
@@ -889,22 +875,17 @@ func TestStallHarnessStopWaitsForStalledOpenRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := plugintest.New(t, nil, "")
-	p := h.Plugin
-	data := filepath.Join(h.Dir, "data")
-	p.Handle(protocol.MethodPluginQuiesce, nil)
-	if err := os.Chmod(data, 0o755); err != nil { // the hardened open refuses a group-readable directory
+	p, data := refuseOutboxOpen(t, h)
+	if _, err := p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML)); err != nil {
 		t.Fatal(err)
 	}
-	p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML))
 	if st, _ := p.State(); st != plugin.StateUnavailable {
 		t.Fatalf("state %s, want the open retry", st)
 	}
 	hold := make(chan struct{})
 	hd := diskstall.Arm(diskstall.Rule{Dir: h.Dir, Ops: diskstall.Sync, Files: diskstall.WAL, Hold: hold})
 	t.Cleanup(hd.Disarm)
-	var once sync.Once
-	release := func() { once.Do(func() { close(hold) }) }
-	t.Cleanup(release)
+	release := releaseOnCleanup(t, hold)
 	if err := os.Chmod(data, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -947,6 +928,9 @@ func (r *stallRun) savedDrops() map[string]uint64 {
 			out[k] += n
 		}
 	}
+	if err := rows.Err(); err != nil {
+		r.t.Fatal(err)
+	}
 	return out
 }
 
@@ -959,7 +943,7 @@ func (r *stallRun) lastRunClean() bool {
 	return clean == 1
 }
 
-// TestStallHarnessDropsPastDeadlineNotSaved pins what 0.1.5 loses from the record when a commit
+// TestStallHarnessDropsPastDeadlineNotSaved pins what the plugin loses from the record when a commit
 // stall spans the stop's deadline: the capture drain counts the queued work dropped.stopped after
 // the final heartbeat, the stop's counter save then runs with a context that already expired, and
 // the close skips the clean mark. The engine counted the drops, but the outbox (what the next boot
@@ -980,7 +964,7 @@ func TestStallHarnessDropsPastDeadlineNotSaved(t *testing.T) {
 		t.Fatalf("want the queued work lost and counted stopped: %v", res)
 	}
 	if saved["stopped"] >= res.Dropped["stopped"] {
-		t.Fatalf("the outbox saved %d of %d stopped drops; 0.1.5 saves none past the deadline", saved["stopped"], res.Dropped["stopped"])
+		t.Fatalf("the outbox saved %d of %d stopped drops; expected none past the deadline", saved["stopped"], res.Dropped["stopped"])
 	}
 	if r.lastRunClean() {
 		t.Fatal("the run was marked clean though the close ran past its deadline")
@@ -1030,7 +1014,27 @@ func TestStallHarnessCarryLostPastDeadline(t *testing.T) {
 	t.Logf("new instance dropped=%v", p2.Engine().Stats.Dropped())
 }
 
-// TestStallHarnessSweep measures 0.1.5 across stall lengths and holders, for the 0.1.6 design. It
+// A full metadata budget can refuse whole envelopes even when the
+// content pool has room. The sweep must count exactly the missing rows.
+func TestStallHarnessCountsMetadataRefusal(t *testing.T) {
+	r := newStallRun(t)
+	e := r.h.Plugin.Engine()
+	r.quiet()
+	plugintest.WaitFor(t, "calibration charges returned", func() bool { return e.Metadata.Used() == 0 })
+	held := e.Metadata.Cap()
+	e.Metadata.Adjust(held)
+	defer e.Metadata.Release(held)
+	r.offerExchange()
+	plugintest.WaitFor(t, "metadata refusals", func() bool { return e.Stats.Dropped()["metadata_budget"] == 4 })
+	if n := e.Stats.Dropped()["metadata_budget"]; r.wholeLoss() != int(n) {
+		t.Fatalf("whole losses %d, metadata refusals %d", r.wholeLoss(), n)
+	}
+	if got := r.settle() + r.wholeLoss(); got != 12 {
+		t.Fatalf("stored plus counted %d, want 12", got)
+	}
+}
+
+// TestStallHarnessSweep measures the linked plugin across stall lengths and holders. It
 // takes minutes, so it runs only with CA_STALL_SWEEP=1. CA_STALL_SWEEP_S (a comma list of stall
 // seconds) picks lengths, CA_STALL_SWEEP_HOLDERS (a comma list of capture, other, writemu, fail and stop)
 // picks holders, CA_STALL_SWEEP_BODY_KIB and CA_STALL_SWEEP_RESP_KIB set each exchange's request and
@@ -1118,15 +1122,21 @@ func TestStallHarnessSweep(t *testing.T) {
 				var backlog atomic.Int64
 				var samples []svcSample // written by the drain goroutine, read after drained
 				var sampleErr error
-				tm := time.AfterFunc(stall, func() {
-					for i := 0; i < burst; i++ { // a late burst, back to back
-						r.exchange(fmt.Sprintf("%s-%d", r.prefix, r.n.Add(1)))
+				released := make(chan struct{})
+				time.AfterFunc(stall, func() {
+					for i := 0; i < burst; i++ {
+						r.offerExchange()
 					}
-					upTo := int(r.n.Load()) - 1 // the exchange in flight may be partial
-					at := time.Now()
+					// Wait out any partial exchange and exclude new ones until the
+					// baseline read and release have a single, named cutoff.
+					r.offerMu.Lock()
+					upTo := int(r.n.Load())
 					before, err := r.storedOfErr(upTo)
 					backlog.Store(int64(upTo*r.perEx - before))
+					at := time.Now()
 					release()
+					r.offerMu.Unlock()
+					close(released)
 					if err != nil {
 						sampleErr = err
 						drained <- -1
@@ -1156,14 +1166,16 @@ func TestStallHarnessSweep(t *testing.T) {
 					}()
 				})
 				r.loadFor(stall+tail, 100*time.Millisecond)
-				if tm.Stop() { // the release never ran: run it, and there is no drain to measure
-					release()
-					drained <- -1
-				}
+				<-released
+				stopSampler := sync.OnceValue(func() time.Duration {
+					close(quit)
+					return <-drained
+				})
+				t.Cleanup(func() { stopSampler() })
 				r.settle()
-				close(quit)
+				drain := stopSampler()
 				res := r.result(h, 0)
-				res.Drain, res.Backlog = <-drained, int(backlog.Load())
+				res.Drain, res.Backlog = drain, int(backlog.Load())
 				if sampleErr != nil {
 					t.Fatalf("the sweep's release or service sampler failed: %v", sampleErr)
 				}

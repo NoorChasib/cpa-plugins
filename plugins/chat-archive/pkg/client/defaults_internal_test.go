@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -24,6 +25,22 @@ func TestDefaultTransport(t *testing.T) {
 	}
 	if tr.ResponseHeaderTimeout != CommitTimeout {
 		t.Errorf("ResponseHeaderTimeout = %v", tr.ResponseHeaderTimeout)
+	}
+	// Observe the installed dialer's deadline before it attempts a
+	// connection. A request or response-header timeout cannot satisfy it.
+	stop := errors.New("dial observed")
+	var deadline time.Time
+	probe := defaultTransport(net.Dialer{ControlContext: func(ctx context.Context, _, _ string, _ syscall.RawConn) error {
+		deadline, _ = ctx.Deadline()
+		return stop
+	}})
+	start := time.Now()
+	conn, err := probe.DialContext(context.Background(), "tcp4", "127.0.0.1:0")
+	if conn != nil {
+		conn.Close()
+	}
+	if !errors.Is(err, stop) || deadline.Before(start.Add(5*time.Second)) || deadline.After(time.Now().Add(5*time.Second)) {
+		t.Fatalf("default dial deadline=%v err=%v, want five seconds", deadline.Sub(start), err)
 	}
 }
 

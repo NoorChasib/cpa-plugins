@@ -69,7 +69,7 @@ func TestQuiesceRejectsNewCallbacks(t *testing.T) {
 	caller := &recordingCaller{}
 	b := NewBridge(caller)
 	b.Quiesce()
-	err := b.call(MethodHostLog, LogRequest{}, nil)
+	err := b.call(MethodHostLog, LogRequest{})
 	if !errors.Is(err, ErrBridgeShuttingDown) {
 		t.Fatalf("err = %v, want ErrBridgeShuttingDown", err)
 	}
@@ -113,7 +113,7 @@ func TestCallbackLimitFailsFast(t *testing.T) {
 	b := newBridgeWithLimiter(caller, limiter)
 	go b.Log("info", "occupies the only slot")
 	<-caller.entered
-	err := b.call(MethodHostLog, LogRequest{}, nil)
+	err := b.call(MethodHostLog, LogRequest{})
 	if !errors.Is(err, ErrHostCallbackLimit) {
 		t.Fatalf("err = %v, want ErrHostCallbackLimit", err)
 	}

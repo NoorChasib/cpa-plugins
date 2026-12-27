@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	quotaclient "github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +13,7 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/account-health-pushover/internal/protocol"
 	"github.com/NoorChasib/cpa-plugins/plugins/account-health-pushover/internal/quota"
 	"github.com/NoorChasib/cpa-plugins/plugins/account-health-pushover/internal/state"
+	quotaclient "github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
 )
 
 // QuotaHost is the optional host surface required for weekly-quota polling.
@@ -23,17 +22,143 @@ import (
 // unavailable rather than failing the plugin.
 type QuotaHost interface {
 	// GetAuth returns the raw physical credential JSON. The document contains
-	// OAuth tokens and is passed straight to the quota package, which decodes
-	// only the fields needed for one usage request.
+	// OAuth tokens. Standalone polling passes it straight to quota.Fetch for
+	// temporary decoding and selection of authentication and routing fields.
 	GetAuth(context.Context, string) ([]byte, error)
 	HTTPDo(context.Context, protocol.HostHTTPRequest) (protocol.HostHTTPResponse, error)
 }
 
 const (
-	quotaWarningKind   = "quota_warning"
-	quotaExhaustedKind = "quota_exhausted"
+	quotaWarningKind   = string(state.QuotaWarningSuppression)
+	quotaExhaustedKind = string(state.QuotaExhaustedSuppression)
 	quotaHostWarning   = "quota-alerts is enabled but the host does not expose host.auth.get/host.http.do; weekly quota polling is disabled"
+	quotaCacheMaxAge   = 30 * time.Minute
+	// Persisted in Quota.LastError until a new observation is accepted.
+	quotaCacheWaiting = "waiting for a fresh quota cache observation after account change"
 )
+
+// A source binds one reconciled roster entry to the runtime account. The
+// roster may supply a label or file name while get_runtime adds an email.
+// Replace the binding on a move so even a move back invalidates old reads.
+type quotaSource struct {
+	account             *state.Account
+	rosterID, runtimeID string
+	after               time.Time
+}
+
+func (s *quotaSource) matchesRoster(entry protocol.HostAuthFileEntry) bool {
+	if health.IdentityFingerprint(entry) != s.rosterID {
+		return false
+	}
+	if s.rosterID == s.runtimeID {
+		return true
+	}
+	// Only a stronger runtime identifier explains a mismatch. Two distinct
+	// emails, labels or file names still conflict even on a successful scan.
+	if strings.TrimSpace(entry.Email) != "" {
+		return false
+	}
+	return strings.HasPrefix(s.runtimeID, entry.Provider+"|email|") ||
+		(strings.TrimSpace(entry.Label) == "" && strings.HasPrefix(s.runtimeID, entry.Provider+"|label|"))
+}
+
+// Capture loaded identities before the first scan can move their rows.
+func (m *Monitor) initQuotaSourcesLocked() {
+	if !m.cfg.QuotaAlerts || m.quotaHost == nil {
+		return
+	}
+	m.quotaSources = make(map[string]*quotaSource, len(m.data.Accounts))
+	// The saved roster has no rows for indices vacated by a move. Keep
+	// the original save time fixed, even as new scans save newer state.
+	if m.cfg.QuotaCachePath != "" && len(m.data.Accounts) != 0 {
+		m.quotaSavedAt = m.data.UpdatedAt
+		if now := m.now().UTC(); m.quotaSavedAt.After(now) || m.quotaSavedAt.IsZero() {
+			m.quotaSavedAt = now
+		}
+	}
+	for key, account := range m.data.Accounts {
+		if account == nil {
+			continue
+		}
+		if account.Health == health.Removed {
+			m.quotaSources[key] = &quotaSource{after: account.RemovedAt}
+			continue
+		}
+		source := &quotaSource{account: account, runtimeID: account.Identity, rosterID: account.Identity}
+		// The last state save includes moves made on roster evidence alone,
+		// when a failed runtime read left LastObservedAt at the old index.
+		if account.Quota.LastError == quotaCacheWaiting {
+			source.after = m.quotaSavedAt
+		}
+		m.quotaSources[key] = source
+	}
+}
+
+func (m *Monitor) reconcileQuotaSourcesLocked(candidates []protocol.HostAuthFileEntry, runtimeIdentities map[string]string, now time.Time) {
+	if m.quotaSources == nil {
+		return
+	}
+	// A snapshot identifies the provider and index only. Invalidate both
+	// ends of a move and remember vacant indices until old readings expire.
+	for key, prior := range m.quotaSources {
+		if prior.account == nil {
+			// A retained Removed row is still evidence of prior ownership.
+			if m.data.Accounts[key] == nil && now.Sub(prior.after) > quotaCacheMaxAge {
+				delete(m.quotaSources, key)
+			}
+			continue
+		}
+		if m.data.Accounts[key] == prior.account && prior.account.Health != health.Removed {
+			continue
+		}
+		m.quotaSources[key] = &quotaSource{after: now}
+		if prior.account.AccountKey != key && m.cfg.QuotaCachePath != "" {
+			// Correlation can already have moved this account even if
+			// get_runtime failed. Mark the account here and bind its new
+			// index only after all expired slots have been removed.
+			prior.account.Quota.LastError = quotaCacheWaiting
+		}
+	}
+	for _, entry := range candidates {
+		key := health.AccountKey(entry.Provider, entry.AuthIndex)
+		account := m.data.Accounts[key]
+		id, ok := runtimeIdentities[key]
+		if account == nil || !ok || id != account.Identity || account.Health == health.Removed {
+			continue
+		}
+		source := quotaSource{account: account, runtimeID: id, rosterID: health.IdentityFingerprint(entry)}
+		if prior := m.quotaSources[key]; prior != nil {
+			if prior.account == account && prior.runtimeID == id && prior.rosterID == source.rosterID {
+				continue
+			}
+			source.after = prior.after
+			if prior.account != account || prior.runtimeID != id {
+				source.after = now
+				if m.cfg.QuotaCachePath != "" {
+					account.Quota.LastError = quotaCacheWaiting
+				}
+			}
+		} else if account.Quota.LastError == quotaCacheWaiting {
+			// A move onto an empty or expired slot is still a move.
+			source.after = now
+		} else if !m.quotaSavedAt.IsZero() && now.Sub(m.quotaSavedAt) <= quotaCacheMaxAge {
+			// A newly seen index may have been vacated before restart.
+			// A reading newer than the save is eligible immediately.
+			source.after = m.quotaSavedAt
+			account.Quota.LastError = quotaCacheWaiting
+		}
+		m.quotaSources[key] = &source
+	}
+}
+
+func (m *Monitor) quotaSourceLocked(key string) *quotaSource {
+	source := m.quotaSources[key]
+	if source == nil || source.account == nil || source.account != m.data.Accounts[key] ||
+		source.account.Health == health.Removed || source.runtimeID != source.account.Identity {
+		return nil
+	}
+	return source
+}
 
 // QuotaStatus is the account-level quota view in status JSON.
 type QuotaStatus struct {
@@ -67,8 +192,8 @@ func quotaStatusOf(account *state.Account) *QuotaStatus {
 }
 
 // quotaLoop polls provider usage endpoints on the configured interval. It
-// starts after the baseline health reconciliation so every account row
-// already exists, then wakes on the ticker or on an explicit request.
+// starts after the startup attempt or an earlier successful manual check.
+// PollQuota skips missing rows and can pick them up on subsequent polls.
 func (m *Monitor) quotaLoop() {
 	defer m.loopWG.Done()
 	select {
@@ -140,58 +265,57 @@ func (m *Monitor) PollQuota(ctx context.Context, trigger string) error {
 	}
 	candidates := health.Discover(roster, m.cfg)
 
+	// The same auth index can be reused while a provider call is in flight.
+	// Bind both successful and failed reads to the row selected under lock.
+	type result struct {
+		entry       protocol.HostAuthFileEntry
+		source      *quotaSource
+		observation quota.Observation
+		err         error
+	}
 	m.stateMu.RLock()
-	loaded := m.stateLoaded
-	targets := make([]protocol.HostAuthFileEntry, 0, len(candidates))
+	if !m.stateLoaded {
+		m.stateMu.RUnlock()
+		return nil
+	}
+	items := make([]result, 0, len(candidates))
 	for _, candidate := range candidates {
 		if !quota.Supported(candidate.Provider) {
 			continue
 		}
-		if _, ok := m.data.Accounts[health.AccountKey(candidate.Provider, candidate.AuthIndex)]; ok {
-			targets = append(targets, candidate)
+		key := health.AccountKey(candidate.Provider, candidate.AuthIndex)
+		source := m.quotaSourceLocked(key)
+		if source == nil || !source.matchesRoster(candidate) {
+			continue
 		}
+		items = append(items, result{entry: candidate, source: source})
 	}
 	m.stateMu.RUnlock()
-	if !loaded {
-		return nil
-	}
 
-	type result struct {
-		entry       protocol.HostAuthFileEntry
-		observation quota.Observation
-		err         error
-	}
-	results := make(chan result, len(targets))
+	// Filtering preserves discovery order. Each worker fills only its own
+	// result, so completion order cannot reorder account updates.
+	fetch := m.quotaReader()
 	semaphore := make(chan struct{}, m.cfg.MaxConcurrentChecks)
 	var wg sync.WaitGroup
-	for _, target := range targets {
-		target := target
+	for i := range items {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			target := &items[i]
 			select {
 			case semaphore <- struct{}{}:
 			case <-ctx.Done():
-				results <- result{entry: target, err: ctx.Err()}
+				target.err = ctx.Err()
 				return
 			}
 			defer func() { <-semaphore }()
-			observation, fetchErr := m.fetchQuota(ctx, target, now)
-			results <- result{entry: target, observation: observation, err: fetchErr}
+			target.observation, target.err = fetch(ctx, target.entry, now)
 		}()
 	}
 	wg.Wait()
-	close(results)
 	if m.isRetired() {
 		return ErrStopping
 	}
-	items := make([]result, 0, len(targets))
-	for item := range results {
-		items = append(items, item)
-	}
-	sort.Slice(items, func(i, j int) bool {
-		return health.AccountKey(items[i].entry.Provider, items[i].entry.AuthIndex) < health.AccountKey(items[j].entry.Provider, items[j].entry.AuthIndex)
-	})
 
 	m.stateMu.Lock()
 	if m.retiring.Load() || m.retired {
@@ -200,11 +324,22 @@ func (m *Monitor) PollQuota(ctx context.Context, trigger string) error {
 	}
 	failed := 0
 	for _, item := range items {
-		account := m.data.Accounts[health.AccountKey(item.entry.Provider, item.entry.AuthIndex)]
-		if account == nil {
+		key := health.AccountKey(item.entry.Provider, item.entry.AuthIndex)
+		if m.quotaSourceLocked(key) != item.source {
 			continue
 		}
+		account := item.source.account
 		account.Quota.LastPollAt = now
+		if m.cfg.QuotaCachePath != "" {
+			if account.Quota.LastError == quotaCacheWaiting && (item.source.after.IsZero() || !item.observation.ObservedAt.After(item.source.after)) {
+				failed++
+				continue
+			}
+			// A restored snapshot must not rewind an accepted reading.
+			if item.err == nil && item.observation.ObservedAt.Before(account.Quota.ObservedAt) {
+				item.err = quotaclient.ErrUnavailable
+			}
+		}
 		if item.err != nil {
 			failed++
 			account.Quota.LastError = sanitizeQuotaError(item.err)
@@ -231,18 +366,40 @@ func (m *Monitor) PollQuota(ctx context.Context, trigger string) error {
 	return persistErr
 }
 
-// fetchQuota reads one account's usage window, bounding the wait on the
-// synchronous host callbacks with the configured timeout. A callback that
-// outlives the timeout keeps its native admission and drains at shutdown.
-func (m *Monitor) fetchQuota(ctx context.Context, entry protocol.HostAuthFileEntry, now time.Time) (quota.Observation, error) {
-	if m.cfg.QuotaCachePath != "" {
-		cached, err := quotaclient.ReadFresh(m.cfg.QuotaCachePath, entry.Provider, entry.AuthIndex, now, 30*time.Minute)
+// quotaReader is scoped to one poll. Cache-only workers share one snapshot
+// (or one read error). An empty poll does no disk I/O, and the next poll
+// reopens the file even if the previous load failed.
+func (m *Monitor) quotaReader() func(context.Context, protocol.HostAuthFileEntry, time.Time) (quota.Observation, error) {
+	path := m.cfg.QuotaCachePath
+	if path == "" {
+		return m.fetchProviderQuota
+	}
+	// A reading can be published or expire while listing accounts or
+	// loading the file. Publish the check time with the snapshot so every
+	// worker uses the same instant, independent of the poll start time.
+	var readAt time.Time
+	load := sync.OnceValues(func() (quotaclient.Snapshot, error) {
+		snapshot, err := quotaclient.Load(path)
+		readAt = m.now().UTC()
+		return snapshot, err
+	})
+	return func(_ context.Context, entry protocol.HostAuthFileEntry, _ time.Time) (quota.Observation, error) {
+		snapshot, err := load()
+		if err != nil {
+			return quota.Observation{}, err
+		}
+		cached, err := snapshot.Fresh(entry.Provider, entry.AuthIndex, readAt, quotaCacheMaxAge)
 		if err != nil {
 			return quota.Observation{}, err
 		}
 		return quota.Observation{Provider: cached.Provider, Percent: cached.Percent, ResetAt: cached.ResetAt, ObservedAt: cached.ObservedAt}, nil
 	}
+}
 
+// fetchProviderQuota reads one account's usage window, bounding the wait on
+// the synchronous host callbacks with the configured timeout. A callback that
+// outlives the timeout keeps its native admission and drains at shutdown.
+func (m *Monitor) fetchProviderQuota(ctx context.Context, entry protocol.HostAuthFileEntry, now time.Time) (quota.Observation, error) {
 	timeoutCtx, cancel := context.WithTimeout(ctx, m.cfg.QuotaHTTPTimeout)
 	defer cancel()
 	type outcome struct {
@@ -276,36 +433,28 @@ func (m *Monitor) applyQuotaLocked(account *state.Account, observation quota.Obs
 	hadObservation := !q.ObservedAt.IsZero()
 	q.Percent = observation.Percent
 	q.ResetAt = observation.ResetAt
-	q.ObservedAt = now
-	if m.cfg.QuotaCachePath != "" {
-		q.ObservedAt = observation.ObservedAt
-	}
+	q.ObservedAt = observation.ObservedAt
 
-	// A new window (different reset instant, or a large drop in usage when the
-	// provider reports no reset instant) clears the latches so the next window
-	// alerts again.
+	// A reset change or a drop below warning after reaching the threshold
+	// rearms both alerts, even if the reset instant stayed the same.
 	newWindow := q.WindowKey != windowKey
 	if !newWindow && hadObservation && observation.Percent < m.cfg.QuotaWarningPercent && previousPercent >= m.cfg.QuotaWarningPercent {
 		newWindow = true
 	}
 	if newWindow {
-		q.WindowKey = windowKey
-		q.WarningSentAt = time.Time{}
-		q.ExhaustedSentAt = time.Time{}
-		q.WarningAttemptAt = time.Time{}
-		q.ExhaustedAttemptAt = time.Time{}
+		q.Rearm(windowKey)
 	}
 
 	switch {
 	case observation.Percent >= m.cfg.QuotaExhaustedPercent:
 		if q.ExhaustedSentAt.IsZero() && due(q.ExhaustedAttemptAt, notificationRetryAfter, now) {
-			if m.enqueueQuotaLocked(account, quotaExhaustedKind, windowKey, now) {
+			if m.enqueueQuotaLocked(account, quotaExhaustedKind, now) {
 				q.ExhaustedAttemptAt = now
 			}
 		}
 	case observation.Percent >= m.cfg.QuotaWarningPercent:
 		if q.WarningSentAt.IsZero() && q.ExhaustedSentAt.IsZero() && due(q.WarningAttemptAt, notificationRetryAfter, now) {
-			if m.enqueueQuotaLocked(account, quotaWarningKind, windowKey, now) {
+			if m.enqueueQuotaLocked(account, quotaWarningKind, now) {
 				q.WarningAttemptAt = now
 			}
 		}
@@ -319,17 +468,23 @@ func quotaWindowKey(observation quota.Observation) string {
 	return observation.ResetAt.UTC().Format(time.RFC3339)
 }
 
-func (m *Monitor) enqueueQuotaLocked(account *state.Account, kind, windowKey string, now time.Time) bool {
+func (m *Monitor) enqueueQuotaLocked(account *state.Account, kind string, now time.Time) bool {
 	if m.retiring.Load() || m.retired {
 		return false
 	}
-	message := m.quotaMessage(account, kind)
+	expired := account.Quota.WatchWindow()
+	abandon := m.deliveryAbandon(account, kind, 0, now)
 	job := notifier.Job{
-		Message: message,
+		Message: m.quotaMessage(account, kind),
+		Abandon: func() {
+			if !expired() && abandon != nil {
+				abandon()
+			}
+		},
 		Valid: func() bool {
 			m.stateMu.RLock()
 			defer m.stateMu.RUnlock()
-			if !m.accountCurrentLocked(account) || account.Quota.WindowKey != windowKey {
+			if expired() || !m.quotaAttemptCurrentLocked(account, kind, now) {
 				return false
 			}
 			if kind == quotaExhaustedKind {
@@ -337,7 +492,7 @@ func (m *Monitor) enqueueQuotaLocked(account *state.Account, kind, windowKey str
 			}
 			return account.Quota.WarningSentAt.IsZero() && account.Quota.ExhaustedSentAt.IsZero()
 		},
-		Callback: m.quotaDeliveryCallback(account, kind, windowKey, now),
+		Callback: m.quotaDeliveryCallback(account, kind, now, expired),
 	}
 	if !m.dispatcher.Enqueue(job) {
 		m.data.LastNotificationErr = "notification queue is unavailable"
@@ -346,23 +501,36 @@ func (m *Monitor) enqueueQuotaLocked(account *state.Account, kind, windowKey str
 	return true
 }
 
-func (m *Monitor) quotaDeliveryCallback(account *state.Account, kind, windowKey string, attemptAt time.Time) func(notifier.DeliveryResult) {
+// Rearming clears both attempts. A previously queued or in-flight message
+// must not deliver or latch the rearmed window, even with the same reset.
+func (m *Monitor) quotaAttemptCurrentLocked(account *state.Account, kind string, at time.Time) bool {
+	if !m.accountCurrentLocked(account) || account.Health == health.Removed {
+		return false
+	}
+	if kind == quotaExhaustedKind {
+		return account.Quota.ExhaustedAttemptAt.Equal(at)
+	}
+	return account.Quota.WarningAttemptAt.Equal(at)
+}
+
+func (m *Monitor) quotaDeliveryCallback(account *state.Account, kind string, attemptAt time.Time, expired func() bool) func(notifier.DeliveryResult) {
 	return func(result notifier.DeliveryResult) {
 		m.stateMu.Lock()
 		defer m.stateMu.Unlock()
 		if m.retiring.Load() || m.retired {
 			return
 		}
-		current := m.accountCurrentLocked(account) && account.Quota.WindowKey == windowKey
+		current := !expired() && m.quotaAttemptCurrentLocked(account, kind, attemptAt)
 		q := &account.Quota
 		switch {
 		case result.Unattempted:
 			if current {
-				if kind == quotaExhaustedKind && q.ExhaustedAttemptAt.Equal(attemptAt) {
+				if kind == quotaExhaustedKind {
 					q.ExhaustedAttemptAt = time.Time{}
-				} else if kind == quotaWarningKind && q.WarningAttemptAt.Equal(attemptAt) {
+				} else {
 					q.WarningAttemptAt = time.Time{}
 				}
+				m.rollbackPending.Store(true)
 			}
 			return
 		case result.Accepted:
@@ -387,13 +555,7 @@ func (m *Monitor) quotaMessage(account *state.Account, kind string) notifier.Mes
 	provider := titleProvider(account.Provider)
 	percent := account.Quota.Percent
 	remaining := 100 - percent
-	if remaining < 0 {
-		remaining = 0
-	}
-	reset := "unknown"
-	if !account.Quota.ResetAt.IsZero() {
-		reset = m.formatTime(account.Quota.ResetAt)
-	}
+	reset := m.formatTime(account.Quota.ResetAt)
 	var title, body string
 	if kind == quotaExhaustedKind {
 		title = fmt.Sprintf("CLIProxyAPI: %s weekly limit reached", provider)
@@ -406,14 +568,13 @@ func (m *Monitor) quotaMessage(account *state.Account, kind string) notifier.Mes
 		body += "\nManagement: " + m.cfg.ManagementURL
 	}
 	return notifier.Message{
-		Kind:       kind,
-		Title:      title,
-		Body:       body,
-		Priority:   m.cfg.QuotaNotificationPriority,
-		Provider:   provider,
-		AccountKey: account.AccountKey,
-		Label:      account.Label,
-		Reason:     kind,
+		Kind:     kind,
+		Title:    title,
+		Body:     body,
+		Priority: m.cfg.QuotaNotificationPriority,
+		Provider: provider,
+		Label:    account.Label,
+		Reason:   kind,
 	}
 }
 
@@ -433,9 +594,8 @@ func (m *Monitor) recordQuotaPollFailure(now time.Time, message string) {
 	m.stateMu.Unlock()
 }
 
-// sanitizeQuotaError maps provider/host errors to closed, static text. The
-// quota package already returns static errors; host callback and context
-// errors are reduced here so no upstream or filesystem detail reaches status.
+// sanitizeQuotaError converts provider, transport and host errors to safe
+// status text without exposing upstream bodies or filesystem details.
 func sanitizeQuotaError(err error) string {
 	var statusErr quota.HTTPStatusError
 	switch {

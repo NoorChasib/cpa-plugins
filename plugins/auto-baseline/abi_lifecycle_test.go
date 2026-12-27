@@ -1,8 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"sync"
 	"testing"
+	"unsafe"
+
+	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/abitest"
+	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/hostapi"
 )
 
 // terminalShutdownOnce guards the irreversible, process-global terminal
@@ -26,25 +31,51 @@ func TestTerminalNativeShutdownGatesInitAndCallsButNotBufferRelease(t *testing.T
 	if !ran {
 		t.Skip("terminal native shutdown is process-global and already ran in this process")
 	}
-	if !nativeInitAllowed() {
-		t.Fatal("cliproxy_plugin_init must be accepted before terminal native shutdown")
+	var api abitest.API
+	if code := api.Init(); code != 0 || !api.Valid() {
+		t.Fatalf("invalid native table, init=%d", code)
 	}
-	if !beginNativeCall() {
-		t.Fatal("native calls must be accepted before terminal native shutdown")
+	sentinel := cBytes([]byte{0})
+	defer freeNativeBuffer(sentinel)
+	assertRejected := func(method string, size uintptr) {
+		t.Helper()
+		code, ptr, n := api.Call(method, size, sentinel)
+		if code == 0 || ptr != nil || n != 0 {
+			t.Errorf("rejected call %q size %d returned code=%d ptr=%p len=%d", method, size, code, ptr, n)
+		}
 	}
-	nativeCallWG.Done()
+	assertRejected("", 0)
+	assertRejected(hostapi.MethodManagementRegister, maxCGoBytesLength+1)
+	code, ptr, n := api.Call(hostapi.MethodManagementRegister, 0, nil)
+	if code != 0 || ptr == nil || n == 0 || n > 1<<20 {
+		t.Fatalf("registered call: code=%d ptr=%p len=%d", code, ptr, n)
+	}
+	var env hostapi.Envelope
+	if err := json.Unmarshal(unsafe.Slice((*byte)(ptr), n), &env); err != nil || !env.OK || len(env.Result) == 0 {
+		t.Fatalf("invalid native response: %+v %v", env, err)
+	}
+	api.Shutdown()
+	var restarted abitest.API
+	if restarted.Init() == 0 {
+		t.Error("native init succeeded after shutdown")
+	}
+	assertRejected(hostapi.MethodManagementRegister, 0)
 
-	beginNativeShutdown()
-
-	if nativeInitAllowed() {
-		t.Fatal("cliproxy_plugin_init must return nonzero after terminal native shutdown")
+	realFree := freeNativeBuffer
+	defer func() { freeNativeBuffer = realFree }()
+	released := 0
+	freeNativeBuffer = func(p unsafe.Pointer) {
+		if p == ptr {
+			released++
+			if released > 1 {
+				return
+			}
+		}
+		realFree(p)
 	}
-	if beginNativeCall() {
-		t.Fatal("native calls must be rejected after terminal native shutdown")
+	api.Free(ptr, n)
+	api.Free(nil, 0)
+	if released != 1 {
+		t.Errorf("registered free callback released host-held buffer %d times", released)
 	}
-
-	// Ungated release path: freeing a live C allocation and a nil pointer
-	// must both work after terminal shutdown.
-	freeNativeBuffer(cBytes([]byte("host-held response buffer")))
-	freeNativeBuffer(nil)
 }

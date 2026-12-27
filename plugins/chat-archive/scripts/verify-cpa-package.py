@@ -31,10 +31,10 @@ import (
     store "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginstore"
 )
 const sourceURL = "https://raw.githubusercontent.com/NoorChasib/cpa-plugins/main/registry.json"
-const releaseBase = "https://github.com/NoorChasib/cpa-plugins/releases/download/chat-archive/v0.1.7"
+const releaseBase = "https://github.com/NoorChasib/cpa-plugins/releases/download/chat-archive/v0.2.0"
 const apiBase = "https://api.github.com/repos/NoorChasib/cpa-plugins/releases/"
-const archiveName = "chat-archive_0.1.7_linux_amd64.zip"
-type local struct { root, dist string; corrupt bool }
+const archiveName = "chat-archive_0.2.0_linux_amd64.zip"
+type local struct { root, dist string }
 func (l local) Do(r *http.Request) (*http.Response, error) {
     // No real transport exists. Only the canonical metadata/files below are served.
     var raw []byte
@@ -46,9 +46,8 @@ func (l local) Do(r *http.Request) (*http.Response, error) {
     case releaseBase + "/" + archiveName: name = filepath.Join(l.dist, archiveName)
     case releaseBase + "/checksums.txt":
         name = filepath.Join(l.dist, "checksums.txt")
-        if l.corrupt { raw = []byte(strings.Repeat("0", 64) + "  " + archiveName + "\n") }
-    case apiBase + "latest", apiBase + "tags/chat-archive/v0.1.7":
-        fixture := store.Release{TagName: "chat-archive/v0.1.7"}
+    case apiBase + "latest", apiBase + "tags/chat-archive%2Fv0.1.7":
+        fixture := store.Release{TagName: "chat-archive/v0.2.0"}
         for _, asset := range []string{archiveName, "checksums.txt", "registry.json"} {
             fixture.Assets = append(fixture.Assets, store.ReleaseAsset{Name: asset, BrowserDownloadURL: releaseBase + "/" + asset})
         }
@@ -62,11 +61,11 @@ func (l local) Do(r *http.Request) (*http.Response, error) {
 func main() {
     ctx := context.Background()
     for index, registryURL := range []string{sourceURL, releaseBase + "/registry.json"} {
-        client := store.NewClient(local{os.Args[1], os.Args[2], false}, registryURL)
+        client := store.NewClient(local{os.Args[1], os.Args[2]}, registryURL)
         registry, err := client.FetchRegistry(ctx); if err != nil { panic(err) }
         if registry.SchemaVersion != 2 || len(registry.Plugins) != 1 { panic("wrong registry") }
         plugin := registry.Plugins[0]
-        if plugin.ID != "chat-archive" || plugin.Version != "0.1.7" { panic("wrong identity") }
+        if plugin.ID != "chat-archive" || plugin.Version != "0.2.0" { panic("wrong identity") }
         expectedType := store.InstallTypeGitHubRelease
         if index == 1 { expectedType = store.InstallTypeDirect }
         if store.PluginInstallType(plugin) != expectedType { panic("wrong install type") }
@@ -79,28 +78,30 @@ func main() {
             // CPA's github-release discovery accepts only plain vX.Y.Z release tags. This repository
             // tags per plugin (chat-archive/vX.Y.Z), so the published catalog pins direct artifacts;
             // the source registry's github-release entry must be refused, never resolved elsewhere.
-            if _, err := client.Install(ctx, plugin, options); err == nil { panic("github-release install accepted a monorepo tag") }
-            fmt.Println("PASS: actual CPA schema 2 github-release registry parses; its per-plugin release tag is refused, so only the direct catalog installs; no network")
+            want := fmt.Sprintf("invalid release tag %q", "chat-archive/v" + plugin.Version)
+            if _, err := client.Install(ctx, plugin, options); err == nil || err.Error() != want {
+                panic(fmt.Sprintf("latest release: expected %s, got %v", want, err))
+            }
+            if _, err := client.InstallVersion(ctx, plugin, "chat-archive/v0.2.0", plugin.Version, options); err == nil || err.Error() != want {
+                panic(fmt.Sprintf("exact release: expected %s, got %v", want, err))
+            }
+            fmt.Println("PASS: actual CPA schema 2 github-release registry parses and refuses the per-plugin tag on latest and exact lookups; no network")
             continue
         }
         installed, err := client.Install(ctx, plugin, options); if err != nil { panic(err) }
-        if installed.Skipped || installed.Version != "0.1.7" || installed.InstallType != expectedType { panic("wrong initial install") }
+        if installed.Skipped || installed.Version != "0.2.0" || installed.InstallType != expectedType { panic("wrong initial install") }
         got, err := os.ReadFile(installed.Path); if err != nil { panic(err) }
         want, err := os.ReadFile(filepath.Join(os.Args[2], "chat-archive.so")); if err != nil { panic(err) }
         if !bytes.Equal(got, want) { panic("installed library changed") }
         again, err := client.Install(ctx, plugin, options); if err != nil { panic(err) }
         if !again.Skipped { panic("same-library install should be idempotent") }
         unsupported := options; unsupported.GOARCH = "arm64"
-        if _, err = client.Install(ctx, plugin, unsupported); err == nil { panic("unsupported platform accepted") }
-        if index == 0 {
-            fixed, err := client.InstallVersion(ctx, plugin, "chat-archive/v0.1.7", "0.1.7", options)
-            if err != nil || !fixed.Skipped { panic("exact-tag installation failed") }
-            if _, err = client.InstallVersion(ctx, plugin, "chat-archive/v0.1.7", "0.2.0", options); err == nil { panic("wrong release version accepted") }
-            bad := store.NewClient(local{os.Args[1], os.Args[2], true}, registryURL)
-            if _, err = bad.Install(ctx, plugin, options); err == nil { panic("bad release checksum accepted") }
-        } else {
-            plugin.Install.Artifacts[0].SHA256 = strings.Repeat("0", 64)
-            if _, err = client.Install(ctx, plugin, options); err == nil { panic("bad direct checksum accepted") }
+        if _, err = client.Install(ctx, plugin, unsupported); err == nil || err.Error() != "artifact not found for linux/arm64" {
+            panic(fmt.Sprintf("expected unsupported platform, got %v", err))
+        }
+        plugin.Install.Artifacts[0].SHA256 = strings.Repeat("0", 64)
+        if _, err = client.Install(ctx, plugin, options); err == nil || err.Error() != "artifact checksum mismatch" {
+            panic(fmt.Sprintf("expected direct checksum mismatch, got %v", err))
         }
         fmt.Printf("PASS: actual CPA schema 2 %s registry, linux/amd64 checksum/ZIP install, byte equality, idempotence, unsupported platform and corrupt checksum rejection; no network\n", expectedType)
     }

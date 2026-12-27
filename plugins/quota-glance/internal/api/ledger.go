@@ -3,7 +3,6 @@ package api
 import (
 	"bytes"
 	"errors"
-	"net/http"
 	"sync"
 	"time"
 
@@ -11,17 +10,9 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-glance/internal/redeem"
 )
 
-// The press ledger is what makes a repeated press harmless.
-//
-// A press on the token door arrives as a GET, and a GET is the request every
-// layer between the page and this plugin feels free to send twice: a browser
-// resending after a dropped connection, a proxy retrying an idempotent method
-// against another upstream, an edge replaying TLS early data. The spend itself
-// runs on its own context, so the first copy carries on whatever happened to
-// its connection, and without this the second copy would spend again. Every
-// press therefore carries an id the page drew at random, and the ledger
-// remembers how each id was answered: the first copy spends, and every later
-// copy is handed that same answer, byte for byte.
+// A browser or proxy can resend a GET after its connection drops. This
+// ledger lets the same running plugin replay its answer for ten minutes
+// after completion. The route separately refuses early data before lookup.
 //
 // It sits above the redeemer's journal and changes nothing in it. The journal
 // repeats a provider claim whose outcome is unknown, for a new press; the
@@ -34,10 +25,9 @@ import (
 // the answer it got. Nothing in it authenticates anything: no header, and
 // never the token.
 //
-// It is in memory, like the journal, so anything that ends this copy of the
-// plugin forgets every press. The next copy of an old press is then a fresh
-// one, which is no worse than before the ledger existed: the journal still
-// covers an outcome that was never learned.
+// A reconfigure keeps both maps. Restarting or replacing this instance
+// forgets both, and a different backend has its own maps. Either can treat
+// the same press ID as a new spend.
 type ledger struct {
 	mu      sync.Mutex
 	entries map[string]*pressEntry
@@ -155,13 +145,10 @@ func (l *ledger) replay(entry *pressEntry) (protocol.ManagementResponse, bool) {
 	case <-timer.C:
 		return protocol.ManagementResponse{}, false
 	}
-	l.mu.Lock()
+	// Closing done publishes this immutable jsonResponse, including its headers.
+	// Expiry removes the map entry without changing the answer held by waiters.
 	answer := entry.answer
-	l.mu.Unlock()
 	headers := answer.Headers.Clone()
-	if headers == nil {
-		headers = http.Header{}
-	}
 	headers.Set(replayedHeader, "1")
 	return protocol.ManagementResponse{StatusCode: answer.StatusCode, Headers: headers, Body: bytes.Clone(answer.Body)}, true
 }

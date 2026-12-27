@@ -196,6 +196,12 @@ final class DashboardViewController: NSViewController, WKNavigationDelegate, WKU
         onEscape?()
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        // WebKit can navigate within the dashboard without calling load().
+        // The old document could still report until this one replaced it.
+        if !failed { readout.pageLoadStarted() }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !failed else { return }
         hasDocument = true

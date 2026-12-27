@@ -127,6 +127,14 @@ func TestDeflateRealStreams(t *testing.T) {
 	}
 }
 
+func brOf(b []byte) []byte {
+	var buf bytes.Buffer
+	w := brotli.NewWriter(&buf)
+	w.Write(b)
+	w.Close()
+	return buf.Bytes()
+}
+
 // gzipLevel compresses b with one gzip member at level.
 func gzipLevel(b []byte, level int) []byte {
 	var buf bytes.Buffer
@@ -216,13 +224,6 @@ func (c *flipCtx) Err() error {
 // stops the worker), however far into a layer it got. A context that never ends decodes the body.
 func TestDecodeCancellation(t *testing.T) {
 	src := bytes.Repeat([]byte("synthetic decoded text, "), 200_000) // about 4.8 MB: many reads
-	br := func(b []byte) []byte {
-		var buf bytes.Buffer
-		w := brotli.NewWriter(&buf)
-		w.Write(b)
-		w.Close()
-		return buf.Bytes()
-	}
 	var raw bytes.Buffer
 	fw, _ := flate.NewWriter(&raw, flate.BestSpeed)
 	fw.Write(src)
@@ -232,7 +233,7 @@ func TestDecodeCancellation(t *testing.T) {
 		body     []byte
 	}{
 		{"gzip", "gzip", gzipBytes(src)},
-		{"gzip then br", "gzip, br", br(gzipBytes(src))},
+		{"gzip then br", "gzip, br", brOf(gzipBytes(src))},
 		{"deflate", "deflate", raw.Bytes()},
 	} {
 		full := newFlipCtx(1<<40, context.Canceled)

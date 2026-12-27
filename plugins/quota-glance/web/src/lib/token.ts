@@ -8,7 +8,7 @@
 // GET-only, so there is no login POST and no endpoint that can set a cookie:
 // the value is held here and sent as a bearer header.
 
-import { ACCESS_CHANGED, TOKEN_KEY } from "./access"
+import { ACCESS_CHANGED, TOKEN_KEY } from "./access.ts"
 
 /**
  * The value the plugin refused in this document, held back so no poll, retry
@@ -17,6 +17,14 @@ import { ACCESS_CHANGED, TOKEN_KEY } from "./access"
  * acting on the refusal.
  */
 let refusedToken: string | null = null
+
+// Undefined follows storage, null masks a removal that storage refused.
+// A failed write must take precedence over any older saved password.
+let localToken: string | null | undefined
+
+export function temporary(): boolean {
+  return typeof localToken === "string"
+}
 
 /**
  * Tells this document's listeners that a door may have opened or closed. A
@@ -48,6 +56,7 @@ export function captureTokenFromURL(): void {
 }
 
 export function read(): string | null {
+  if (localToken !== undefined) return localToken
   try {
     const value = window.localStorage.getItem(TOKEN_KEY)
     return value === "" ? null : value
@@ -63,8 +72,9 @@ export function write(token: string): void {
   refusedToken = null
   try {
     window.localStorage.setItem(TOKEN_KEY, token.trim())
+    localToken = undefined
   } catch {
-    /* see read() */
+    localToken = token.trim() || null
   }
   changed()
 }
@@ -73,8 +83,9 @@ export function clear(): void {
   refusedToken = null
   try {
     window.localStorage.removeItem(TOKEN_KEY)
+    localToken = undefined
   } catch {
-    /* see read() */
+    localToken = null
   }
   changed()
 }

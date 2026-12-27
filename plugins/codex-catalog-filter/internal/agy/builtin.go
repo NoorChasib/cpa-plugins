@@ -247,7 +247,7 @@ func BuiltinEnum(id string) (int, bool) {
 func HiddenAsImage(id string) bool {
 	s := strings.TrimSuffix(strings.TrimPrefix(strings.ToLower(id), "models/"), "-preview")
 	if strings.HasPrefix(s, "imagen") || strings.HasPrefix(s, "dall-e") || strings.HasSuffix(s, "-image") ||
-		strings.HasSuffix(s, "_image") || strings.Contains(s, "image-gen") || strings.Contains(s, "image-generation") {
+		strings.HasSuffix(s, "_image") || strings.Contains(s, "image-gen") {
 		return true
 	}
 	enum, ok := BuiltinEnum(id)
@@ -257,12 +257,4 @@ func HiddenAsImage(id string) bool {
 // slotHash is the placeholder slot agy tries first for id.
 func slotHash(id string) int {
 	return int(crc32.ChecksumIEEE([]byte(id)) & (PlaceholderSlots - 1))
-}
-
-// WireID is the model id agy sends to the gateway for id.
-func WireID(id string) string {
-	if alias, ok := wireAliases[id]; ok {
-		return alias
-	}
-	return id
 }

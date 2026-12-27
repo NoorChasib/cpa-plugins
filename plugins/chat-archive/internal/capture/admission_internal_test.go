@@ -99,7 +99,10 @@ func TestEscapedMetadataStaysInBudget(t *testing.T) {
 		}
 	}
 	refused := int(e.Stats.Other()["metadata_budget.attempt"])
-	if q := queued(rt); q+refused != 40 || q >= admitted {
+	if peak := e.Metadata.Peak(); peak > (64<<10)*3/4 {
+		t.Fatalf("attempt peak %d exceeded 75%% tier", peak)
+	}
+	if q := queued(rt); q == 0 || q+refused != 40 || q >= admitted {
 		t.Fatalf("queued %d, refused %d (at the hook and when built), admitted at the hook %d", q, refused, admitted)
 	}
 	finishQueued(rt)
@@ -136,7 +139,7 @@ func TestUsageExcessStaysInBudget(t *testing.T) {
 			t.Fatalf("usage budget %d past its %d capacity after %d records", b, c, queued(rt))
 		}
 	}
-	if q, lost := queued(rt), int(e.Stats.Dropped()["usage_queue"]); q >= admitted || q+lost != 40 {
+	if q, lost := queued(rt), int(e.Stats.Dropped()["usage_queue"]); q == 0 || q >= admitted || q+lost != 40 {
 		t.Fatalf("queued %d of %d admitted, usage_queue %d", q, admitted, lost)
 	}
 	finishQueued(rt)

@@ -24,7 +24,6 @@ import (
 
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/capture"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/diskstall"
-	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/plugin"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/plugin/plugintest"
@@ -72,13 +71,13 @@ func k10S1(t *testing.T) {
 	r.burst(hold - 3*time.Second)
 	r.prod = r.bodies(7, 2*prodPeakMinMiB, hold, nil)
 	time.Sleep(time.Until(start.Add(hold)))
-	at, env, body := time.Now(), r.steadyN.n.Load(), r.prod.bytes.Load()
+	at, env, body := time.Now(), r.steadyN.Load(), r.prod.bytes.Load()
 	release()
 	stored, offered := r.settleK10(5 * time.Minute)
 	r.inStall.Store(false)
 	checkOfferedRate(t, "envelopes", env, 90, start, at)
 	checkOfferedRate(t, "request-body bytes", body, 2*prodPeakMinMiB*(1<<20)/60, start, at)
-	r.finish(fmt.Sprintf("S1 hold=%v", hold), stored, offered, true)
+	r.finish(fmt.Sprintf("S1 hold=%v", hold), stored, offered)
 	t.Logf("S1 production-shaped load: %s", r.prod.summary())
 	if d := nonZero(r.h.Plugin.Engine().Stats.Dropped()); len(d) != 0 || stored != offered {
 		t.Fatalf("S1: stored %d of %d, dropped %v", stored, offered, d)
@@ -92,11 +91,10 @@ func k10S1(t *testing.T) {
 
 // k10Stall is one held-commit run of a session profile.
 type k10Stall struct {
-	p      k10Profile
-	scale  float64
-	hold   time.Duration // at this scale
-	holder string        // capture or other
-	tail   time.Duration
+	p     k10Profile
+	scale float64
+	hold  time.Duration // at this scale
+
 }
 
 // runStall warms the profile, holds the commit for s.hold while the profile runs, releases, settles
@@ -105,26 +103,20 @@ func runStall(t *testing.T, name string, s k10Stall) (*k10Run, int, int, map[str
 	r := newK10(t, k10Opts{scale: s.scale})
 	d := r.warm(s.p, 1000)
 	warmN := r.exOffered.Load()
-	var h *diskstall.Handle
-	var release func()
-	if s.holder == "other" {
-		h, release = r.holdOther()
-	} else {
-		h, release = r.holdCapture()
-	}
+	h, release := r.holdCapture()
 	r.startWindow()
 	start := time.Now()
-	r.drive(d, s.hold+s.tail)
+	r.drive(d, s.hold+2*time.Second)
 	time.Sleep(time.Until(start.Add(s.hold)))
 	at, n := time.Now(), r.exOffered.Load()-warmN
 	release()
 	stored, offered := r.settleK10(10 * time.Minute)
 	r.inStall.Store(false)
-	r.checkRate(s.p, n, start, at)
+	checkOfferedRate(t, s.p.name+" exchanges", n, s.p.rate, start, at)
 	if h.Stats().MaxWait < s.hold-100*time.Millisecond {
 		t.Fatalf("%s: the stall lasted %v, want %v", name, h.Stats().MaxWait, s.hold)
 	}
-	arch := r.finish(fmt.Sprintf("%s profile=%s scale=%g hold=%v", name, s.p.name, s.scale, s.hold), stored, offered, true)
+	arch := r.finish(fmt.Sprintf("%s profile=%s scale=%g hold=%v", name, s.p.name, s.scale, s.hold), stored, offered)
 	return r, stored, offered, arch
 }
 
@@ -148,7 +140,7 @@ func k10S2(t *testing.T) {
 			if k10Long() {
 				hold = scaled(c.long, k)
 			}
-			r, stored, offered, _ := runStall(t, "S2", k10Stall{p: c.p, scale: k, hold: hold, holder: "capture", tail: 2 * time.Second})
+			r, stored, offered, _ := runStall(t, "S2", k10Stall{p: c.p, scale: k, hold: hold})
 			if d := nonZero(r.h.Plugin.Engine().Stats.Dropped()); len(d) != 0 || stored != offered {
 				t.Fatalf("S2: stored %d of %d, dropped %v", stored, offered, d)
 			}
@@ -198,7 +190,7 @@ func k10S3(t *testing.T) {
 		for _, full := range holds {
 			t.Run(fmt.Sprintf("%s_%v", p.name, full), func(t *testing.T) {
 				k := k10Scale(t, 60)
-				r, stored, offered, arch := runStall(t, "S3", k10Stall{p: p, scale: k, hold: scaled(full, k), holder: "capture", tail: 2 * time.Second})
+				r, stored, offered, arch := runStall(t, "S3", k10Stall{p: p, scale: k, hold: scaled(full, k)})
 				checkMetadataKept(t, r, "S3", stored, offered, arch)
 			})
 		}
@@ -206,6 +198,46 @@ func k10S3(t *testing.T) {
 }
 
 // ---- S4: a slow writer ----
+
+type writerSample struct {
+	at, age time.Duration
+	written int64
+}
+
+// Compare equal late windows. Allow a burst or group to straddle the
+// boundary, but never an entire window of growth at wall-clock speed.
+func stableHeadAge(samples []writerSample) (middle, last time.Duration, stable bool) {
+	third := len(samples) / 3
+	if third == 0 {
+		return 0, 0, false
+	}
+	for _, s := range samples[third : 2*third] {
+		middle = max(middle, s.age)
+	}
+	for _, s := range samples[2*third:] {
+		last = max(last, s.age)
+	}
+	span := samples[len(samples)-1].at - samples[2*third-1].at
+	tolerance := min(30*time.Second, 2*time.Second+span/3)
+	return middle, last, last <= middle*3/2+2*time.Second && last-middle <= tolerance
+}
+
+func TestStableHeadAge(t *testing.T) {
+	for _, step := range []time.Duration{250 * time.Millisecond, 37500 * time.Millisecond} {
+		var stalled, draining []writerSample
+		for i := 1; i <= 96; i++ {
+			at := time.Duration(i) * step
+			stalled = append(stalled, writerSample{at: at, age: at})
+			draining = append(draining, writerSample{at: at, age: time.Duration(i%7) * step})
+		}
+		if _, _, ok := stableHeadAge(stalled); ok {
+			t.Fatal("accepted a queue aging throughout the run")
+		}
+		if _, _, ok := stableHeadAge(draining); !ok {
+			t.Fatal("rejected a stable sawtooth")
+		}
+	}
+}
 
 // k10S4: the writer throttled to 250 ms a commit and 0.3 MiB/s for 60 minutes (long; CI 24 s against
 // budgets scaled 60 times) under P-W2's metadata (session streams) and its request bodies
@@ -231,33 +263,23 @@ func k10S4(t *testing.T) {
 	r.prod = r.bodies(41, 20, run, stopBodies)
 	burst := r.bodiesBursts(42, 27, pW2.burstEvery, pW2.burstLen, run)
 	_, _, rt := r.h.Plugin.Runtime()
-	type sample struct {
-		at      time.Duration
-		age     time.Duration
-		written int64
-	}
-	var samples []sample
+	var samples []writerSample
 	for time.Since(start) < run {
 		time.Sleep(250 * time.Millisecond)
-		samples = append(samples, sample{time.Since(start), rt.HeadAge(time.Now()), th.written.Load()})
+		samples = append(samples, writerSample{time.Since(start), rt.HeadAge(time.Now()), th.written.Load()})
 	}
 	close(stopBodies)
 	r.loads.Wait()
 	th.on.Store(false)
 	stored, offered := r.settleK10(10 * time.Minute)
 	r.inStall.Store(false)
-	arch := r.finish(fmt.Sprintf("S4 scale=%g run=%v", k, run), stored, offered, true)
+	arch := r.finish(fmt.Sprintf("S4 scale=%g run=%v", k, run), stored, offered)
 	checkMetadataKept(t, r, "S4", stored, offered, arch)
 	_, metaPeak := rt.MetadataBytes()
 	third := len(samples) / 3
-	var midMax, lastMax time.Duration
-	for i, s := range samples {
-		switch {
-		case i >= 2*third:
-			lastMax = max(lastMax, s.age)
-		case i >= third:
-			midMax = max(midMax, s.age)
-		}
+	midMax, lastMax, stable := stableHeadAge(samples)
+	if third == 0 {
+		t.Fatalf("S4: only %d queue samples", len(samples))
 	}
 	w0, w1 := samples[third], samples[len(samples)-1]
 	capacity := th.bps * (w1.at - w0.at).Seconds()
@@ -268,7 +290,7 @@ func k10S4(t *testing.T) {
 	if metaPeak*2 >= e.Metadata.Cap() {
 		t.Fatalf("S4: the metadata budget reached %d of %d", metaPeak, e.Metadata.Cap())
 	}
-	if lastMax > midMax*3/2+2*time.Second {
+	if !stable {
 		t.Fatalf("S4: the queue head's age kept growing: %v in the middle third, %v in the last", midMax, lastMax)
 	}
 	if ratio < 0.8 || ratio > 1.2 {
@@ -361,14 +383,15 @@ func k10S5(t *testing.T) {
 					was = in
 				}
 			}()
+			stopWatch := sync.OnceFunc(func() { close(watch); <-watched })
+			t.Cleanup(stopWatch)
 			time.Sleep(time.Until(start.Add(hold)))
 			deferred := r.h.Plugin.Engine().Stats.Other()["maintain_deferred"]
 			release()
 			stored, offered := r.settleK10(5 * time.Minute)
-			close(watch)
-			<-watched
+			stopWatch()
 			r.inStall.Store(false)
-			r.finish(fmt.Sprintf("S5 holder=%s hold=%v", holder, hold), stored, offered, true)
+			r.finish(fmt.Sprintf("S5 holder=%s hold=%v", holder, hold), stored, offered)
 			t.Logf("S5: maintain_deferred during the hold=%d starts behind the queue=%d rule{max_wait=%v}", deferred, starts.Load(), h.Stats().MaxWait.Round(time.Millisecond))
 			if d := nonZero(r.h.Plugin.Engine().Stats.Dropped()); len(d) != 0 || stored != offered {
 				t.Fatalf("S5: stored %d of %d, dropped %v", stored, offered, d)
@@ -415,9 +438,7 @@ func (r *k10Run) holdApply() (*diskstall.Handle, func()) {
 		plugintest.WaitFor(r.t, "the holder exchange stored", func() bool { return r.has(wire.ExchangeCompletionKey(rid)) })
 		hold := make(chan struct{})
 		h := r.arm(diskstall.Rule{Ops: diskstall.Sync, Files: diskstall.WAL, Hold: hold})
-		var once sync.Once
-		release := func() { once.Do(func() { close(hold) }) }
-		r.t.Cleanup(release)
+		release := releaseOnCleanup(r.t, hold)
 		unhold()
 		if h.WaitFor(5*time.Second, func(s diskstall.Stats) bool { return s.Waiting == 1 }) && heldIn("(*Outbox).Apply") {
 			return h, release
@@ -438,9 +459,7 @@ func (r *k10Run) holdMaintenance() (*diskstall.Handle, func()) {
 		r.quiet()
 		hold := make(chan struct{})
 		h := r.arm(diskstall.Rule{Ops: diskstall.Sync, Files: diskstall.MainDB, Hold: hold})
-		var once sync.Once
-		release := func() { once.Do(func() { close(hold) }) }
-		r.t.Cleanup(release)
+		release := releaseOnCleanup(r.t, hold)
 		r.stallRun.exchange(fmt.Sprintf("%s-%d", r.prefix, r.n.Add(1))) // WAL frames for the checkpoint to copy
 		if h.WaitFor(10*time.Second, func(s diskstall.Stats) bool { return s.Waiting == 1 }) && heldIn("(*Outbox).Maintain") {
 			return h, release
@@ -493,7 +512,7 @@ func k10S6(t *testing.T) {
 	release()
 	stored, offered := r.settleK10(10 * time.Minute)
 	r.inStall.Store(false)
-	r.finish(fmt.Sprintf("S6 scale=%g", k), stored, offered, true)
+	r.finish(fmt.Sprintf("S6 scale=%g", k), stored, offered)
 	dropped, other := e.Stats.Dropped(), e.Stats.Other()
 	miss := r.missing()
 	t.Logf("S6: first refusal by kind %v at metadata peaks %v of %d; refused %v; missing %v", first, peakAt, e.Metadata.Cap(), refusedByKind(e), miss)
@@ -504,8 +523,7 @@ func k10S6(t *testing.T) {
 	// A refusal means the charge did not fit under the kind's tier, so the peak then was within one
 	// record's charge of it (32 KiB covers the largest metadata record the drivers offer).
 	for kind, peak := range peakAt {
-		tier := hooks.MetadataTiers[map[string]hooks.MetaKind{"attempt": hooks.MetaAttempt, "response": hooks.MetaResponse,
-			"begin": hooks.MetaBegin, "completion": hooks.MetaCompletion}[kind]]
+		tier := map[string]int64{"attempt": 750, "response": 750, "begin": 875, "completion": 1000}[kind]
 		if peak < e.Metadata.Cap()*tier/1000-32<<10 {
 			t.Fatalf("S6: %s first refused at a peak of %d, below its tier (%d per mille of %d)", kind, peak, tier, e.Metadata.Cap())
 		}
@@ -520,13 +538,13 @@ func k10S6(t *testing.T) {
 		}
 	}
 	b, hasBegin := first["begin"]
-	if low < 0 || low >= c || hasBegin && (low > b || b >= c) {
+	if low < 0 || !hasBegin || low > b || b >= c {
 		t.Fatalf("S6: tiers refused out of order: %v", first)
 	}
 	if dropped["usage_queue"] != 0 || miss["usage"] != 0 {
 		t.Fatalf("S6: usage lost %d records (usage_queue %d) with its budget at %d of %d", miss["usage"], dropped["usage_queue"], r.usagePeak.Load(), e.UsageCap())
 	}
-	if n := r.wholeLossR1() - int(dropped["metadata_budget"]); n != 0 {
+	if n := r.wholeLoss() - int(dropped["metadata_budget"]); n != 0 {
 		t.Fatalf("S6: %d whole envelopes lost other than by the metadata budget: %v", n, nonZero(dropped))
 	}
 	for _, kind := range kinds {
@@ -557,16 +575,23 @@ func k10S7(t *testing.T) {
 	p.streamShare = 1
 	d := r.warm(p, 7000)
 	r.startWindow()
-	r.drive(d, pause+full+3*time.Second)
+	before := e.Stats.Other()["stream_overflow_chunks"]
 	pz.held.Store(true)
+	r.drive(d, pause+full+3*time.Second)
 	time.Sleep(pause)
+	entries, depth, refusedWhilePaused := pz.in.Load(), len(e.Stream), e.Stats.Other()["stream_overflow_chunks"]-before
 	pz.held.Store(false)
+	if entries == 0 || depth != slots || refusedWhilePaused == 0 {
+		d.end()
+		r.loads.Wait()
+		t.Fatalf("S7: before pool fill: pauses %d, queue %d of %d, refused chunks %d", entries, depth, slots, refusedWhilePaused)
+	}
 	freePool := fillPool(e)
 	time.Sleep(full)
 	freePool()
 	stored, offered := r.settleK10(5 * time.Minute)
 	r.inStall.Store(false)
-	arch := r.finish(fmt.Sprintf("S7 slots=%d pause=%v pool_full=%v", slots, pause, full), stored, offered, true)
+	arch := r.finish(fmt.Sprintf("S7 slots=%d pause=%v pool_full=%v", slots, pause, full), stored, offered)
 	if stored != offered {
 		t.Fatalf("S7: stored %d of %d (missing %v)", stored, offered, r.missing())
 	}
@@ -575,9 +600,6 @@ func k10S7(t *testing.T) {
 	var bad []string
 	r.chunks.Range(func(k, v any) bool {
 		rid := k.(string)
-		if !strings.HasPrefix(rid, "r1-") {
-			return true
-		}
 		streams++
 		resp, ok := arch[wire.ExchangeResponseKey(rid, 0)]
 		if !ok {
@@ -624,6 +646,61 @@ func k10S7(t *testing.T) {
 
 // ---- S8: a stop during a stall ----
 
+// A held writer cannot publish Shedding until it gets to its next pop.
+// Wait for the schedule set by the retiring runtime, including any delay
+// from draining open requests, and always unblock the disk by the cut.
+func releaseDuringShed(rt *capture.Runtime, cut time.Time, release func()) <-chan bool {
+	done := make(chan bool, 1)
+	go func() {
+		var at time.Time
+		for at = rt.StopShedAt(); at.IsZero() && time.Now().Before(cut); at = rt.StopShedAt() {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !at.IsZero() && at.Before(cut) {
+			time.Sleep(time.Until(at))
+		}
+		now := time.Now()
+		release()
+		done <- !at.IsZero() && !now.Before(at) && now.Before(cut)
+	}()
+	return done
+}
+
+// The two probe bodies were offered after the held commit entered SQLite,
+// before the load could exhaust the pool. Neither can belong to the popped
+// group or already be a metadata fallback at admission.
+func (r *k10Run) checkStopFallbacks(probe string, before uint64, dropped map[string]uint64) {
+	r.t.Helper()
+	swaps := dropped["write_shed"]
+	if swaps <= before {
+		r.t.Fatal("S8: stop did not swap a queued body")
+	}
+	probes := map[string]bool{wire.ExchangeBeginKey(probe, 0): true, wire.ExchangeResponseKey(probe, 0): true}
+	var marked uint64
+	r.visitStored(func(_ uint64, key string, _ int, raw []byte) {
+		if kind := keyKind(key); kind != "begin" && kind != "response" {
+			return
+		}
+		env, err := wire.DecodeEnvelope(raw)
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		b := decode[archivedBody](r.t, env.Body)
+		if b.Body.Dropped != wire.DroppedBodyBudget {
+			return
+		}
+		if len(env.Refs) > 0 || b.Body.Base != nil || b.Body.N != 0 {
+			r.t.Fatalf("S8: %s kept content after fallback", key)
+		}
+		marked++
+		delete(probes, key)
+	})
+	if len(probes) > 0 || marked != swaps+dropped["body_budget"]+dropped["handoff_full"] {
+		r.t.Fatalf("S8: %d markers, %d swaps, admission drops %d, missing probe fallbacks %v", marked, swaps, dropped["body_budget"]+dropped["handoff_full"], probes)
+	}
+	r.t.Logf("S8: %d stop swaps, %d committed body_budget markers", swaps-before, marked)
+}
+
 // k10S8: a stop and a reconfigure 30 s (CI 4 s) into S3 (the capture commit held, released after the
 // stop's shed point, so the disk allows the rest) and S4 (the throttle, whose waits the stop's cut
 // ends). The stop returns within its budget plus the close margin and a second (S3's held commit is the
@@ -666,13 +743,24 @@ func k10S8(t *testing.T) {
 			var carried atomic.Int64
 			plugin.SetCloseOutbox(t, func(o *outbox.Outbox, ctx context.Context) error {
 				var n int64
-				_ = r.db.QueryRow(`SELECT count(*) FROM completion_numbering WHERE request_id = ?`, k10WS).Scan(&n)
+				if err := r.db.QueryRow(`SELECT count(*) FROM completion_numbering WHERE request_id = ?`, k10WS).Scan(&n); err != nil {
+					t.Errorf("read numbering carry: %v", err)
+				}
 				carried.Store(max(carried.Load(), n))
 				return o.CloseContext(ctx)
 			})
 			var release func()
+			_, _, rt := r.h.Plugin.Runtime()
+			var probe string
 			if c.base == "S3" {
 				_, release = r.holdCapture()
+				q, _ := rt.WriteQueue()
+				r.nonStream("stop probe request", "stop probe reply")
+				probe = fmt.Sprintf("r1-%d", r.seq.Load())
+				plugintest.WaitFor(t, "probe behind held commit", func() bool { n, _ := rt.WriteQueue(); return n >= q+5 })
+				if drops := nonZero(e.Stats.Dropped()); len(drops) != 0 {
+					t.Fatalf("S8: probe already shed at admission: %v", drops)
+				}
 			} else {
 				th.on.Store(true)
 				// CI offers 3 times P-W2's body rate, so 4 s leave a backlog behind the throttle.
@@ -686,32 +774,38 @@ func k10S8(t *testing.T) {
 			r.drive(d, into)
 			r.loads.Wait()
 			r.inStall.Store(false)
-			_, _, rt := r.h.Plugin.Runtime()
+			_, queuedPeak := rt.WriteQueue()
+			before := e.Stats.Dropped()["write_shed"]
 			backlog := rt.HeadAge(time.Now())
 			if backlog < time.Second {
 				t.Fatalf("S8: no backlog at the stop (head age %v)", backlog)
 			}
 			start := time.Now()
+			var released <-chan bool
 			if release != nil {
-				captureBy := budget - plugin.FinalSaveTimeout
-				time.AfterFunc(captureBy-min(capture.StopMargin, captureBy/2)/2, release)
+				released = releaseDuringShed(rt, start.Add(budget-plugin.FinalSaveTimeout), release)
 			}
 			if c.op == "shutdown" {
 				r.h.Plugin.Shutdown()
 			} else {
-				_, _ = r.h.Plugin.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(r.h.YAML+"workers: 1\n"))
+				if _, err := r.h.Plugin.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(r.h.YAML+"workers: 1\n")); err != nil {
+					t.Fatal(err)
+				}
 			}
 			took := time.Since(start)
-			if release != nil {
-				release()
+			if released != nil && !<-released {
+				t.Fatal("S8: missed the stop shedding window")
+			}
+			if q, peak := rt.WriteQueue(); q != 0 || peak == 0 || peak < queuedPeak {
+				t.Fatalf("C5: retiring queue length %d peak %d, peak before stop %d", q, peak, queuedPeak)
 			}
 			stored, offered := r.stored()
-			counted := r.k10Counted()
+			counted := r.wholeLoss()
 			dropped := nonZero(e.Stats.Dropped())
 			ord := r.checkOrder()
 			t.Logf("S8 %s %s: stop=%v budget=%v head_age_at_stop=%v offered=%d stored=%d counted=%d missing=%v rows=%d response_before_begin=%d/%d attempt_before_begin=%d dropped=%v carry_rows=%d %s %s",
 				c.base, c.op, took.Round(time.Millisecond), budget, backlog.Round(time.Millisecond), offered, stored, counted, r.missing(), ord.rows, ord.respFirst, ord.exchanges, ord.attemptFirst,
-				dropped, carried.Load(), r.checkHooks(), r.checkMemory())
+				dropped, carried.Load(), r.checkHooks(), r.checkMemory(rt))
 			if limit := budget + plugin.StopCloseMargin + time.Second; took > limit {
 				t.Fatalf("S8: the %s took %v, over %v", c.op, took, limit)
 			}
@@ -720,6 +814,9 @@ func k10S8(t *testing.T) {
 			}
 			if c.base == "S3" && counted != 0 {
 				t.Fatalf("S8: %d envelopes counted lost though the disk allowed the writer before the deadline (%v)", counted, dropped)
+			}
+			if c.base == "S3" {
+				r.checkStopFallbacks(probe, before, dropped)
 			}
 			if c.base == "S4" && uint64(counted) != dropped["stopped"] {
 				t.Fatalf("S8: %d envelopes counted lost, not all of them stopped (%v)", counted, dropped)
@@ -785,28 +882,34 @@ func k10S9(t *testing.T) {
 	r := newK10(t, k10Opts{scale: 1})
 	e := r.h.Plugin.Engine()
 	d := r.newDriver(pFlood, 9000) // no warm-up: every body is shed anyway
+	plugintest.WaitFor(t, "initial heartbeat", func() bool { return len(r.h.Srv.Heartbeats(r.h.SourceID)) > 0 })
 	r.startWindow()
 	freePool := fillPool(e)
+	defer freePool()
+	initial := e.Stats.Other()["drop_saves"]
 	r.drive(d, window+time.Second)
 	plugintest.WaitFor(t, "the first drop", func() bool { return e.Stats.Dropped()["body_budget"] > 0 })
-	time.Sleep(time.Second) // the first save after a quiet spell
+	plugintest.WaitFor(t, "first persisted drop save", func() bool { return e.Stats.Other()["drop_saves"] > initial && r.savedDrops()["body_budget"] > 0 })
 	saves0, hb0, shed0, start := e.Stats.Other()["drop_saves"], len(r.h.Srv.Heartbeats(r.h.SourceID)), e.Stats.Dropped()["body_budget"], time.Now()
 	time.Sleep(window)
 	saves1, hb1, shed1, took := e.Stats.Other()["drop_saves"], len(r.h.Srv.Heartbeats(r.h.SourceID)), e.Stats.Dropped()["body_budget"], time.Since(start)
 	freePool()
 	stored, offered := r.settleK10(5 * time.Minute)
 	r.inStall.Store(false)
-	r.finish(fmt.Sprintf("S9 window=%v", window), stored, offered, true)
+	r.finish(fmt.Sprintf("S9 window=%v", window), stored, offered)
 	allowed := 1 + uint64(took/uploader.DropSaveEvery) + uint64(hb1-hb0)
 	t.Logf("S9: drops in the window=%d saves=%d heartbeats=%d allowed=%d", shed1-shed0, saves1-saves0, hb1-hb0, allowed)
 	if shed1-shed0 < uint64(window/time.Second) {
 		t.Fatalf("S9: only %d drops in %v: the drops were not continuous", shed1-shed0, window)
 	}
+	if took >= uploader.DropSaveEvery+uploader.DropSaveGap && saves1-saves0 <= uint64(hb1-hb0) {
+		t.Fatalf("S9: no periodic save beyond %d heartbeats in %v", hb1-hb0, took)
+	}
 	if saves1-saves0 > allowed {
 		t.Fatalf("S9: %d counter saves in %v, at most %d allowed", saves1-saves0, took, allowed)
 	}
-	if stored != offered || r.k10Counted() != 0 {
-		t.Fatalf("S9: stored %d of %d, counted %d", stored, offered, r.k10Counted())
+	if stored != offered || r.wholeLoss() != 0 {
+		t.Fatalf("S9: stored %d of %d, counted %d", stored, offered, r.wholeLoss())
 	}
 }
 
@@ -833,10 +936,14 @@ func k10S10(t *testing.T) {
 		return o["begin_keyframe.no_base"] + o["begin_keyframe.interval"] + o["begin_keyframe.short_prefix"] + o["begin_keyframe.dropped"], o["begin_delta"]
 	}
 	r.startWindow()
-	r.drive(d, pre)
 	kf0, dl0 := encoding()
-	r.loads.Wait()
+	r.drive(d, pre)
+	r.settleK10(time.Minute)
+	r.quiet()
 	kf1, dl1 := encoding()
+	if dl1 == dl0 {
+		t.Fatal("S10: warmed conversations produced no deltas")
+	}
 	preShare := share(kf1-kf0, dl1-dl0)
 	// One forced shed: the pool is full for one exchange's request.
 	freePool := fillPool(e)
@@ -846,8 +953,7 @@ func k10S10(t *testing.T) {
 		t.Fatal("S10: the forced shed did not shed")
 	}
 	release := r.holdCaptureRetry()
-	d2 := &k10Driver{p: p, convs: d.convs, quit: make(chan struct{})}
-	r.drive(d2, hold+120*time.Second)
+	r.drive(d, hold+120*time.Second)
 	time.Sleep(hold)
 	released := time.Now()
 	release()
@@ -873,15 +979,15 @@ func k10S10(t *testing.T) {
 		w := pts[i-1]
 		begins := (kf - w.kf) + (dl - w.delta)
 		s := share(kf-w.kf, dl-w.delta)
-		if rt.HeadAge(now) < 5*time.Second && begins >= 4 && s <= preShare+0.1 {
+		if rt.HeadAge(now) < 5*time.Second && begins >= 4 && dl > w.delta && s <= preShare+0.1 {
 			recovered, postShare = now.Sub(released), s
 			break
 		}
 	}
-	d2.end()
+	d.end()
 	stored, offered := r.settleK10(5 * time.Minute)
 	r.inStall.Store(false)
-	r.finish(fmt.Sprintf("S10 conversations=%d hold=%v", p.conc, hold), stored, offered, true)
+	r.finish(fmt.Sprintf("S10 conversations=%d hold=%v", p.conc, hold), stored, offered)
 	t.Logf("S10: keyframe share before=%.2f after=%.2f recovered %v after the release", preShare, postShare, recovered.Round(100*time.Millisecond))
 	if recovered == 0 {
 		t.Fatalf("S10: no recovery within 120 s of the release (keyframe share before %.2f)", preShare)

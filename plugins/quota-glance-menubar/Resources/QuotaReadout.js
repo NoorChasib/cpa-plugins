@@ -10,9 +10,17 @@
   let active = 0;
   let pending = null;
   let observations = Promise.resolve();
+  // Both clocks can overlap. Order reads by start time because headers and
+  // bodies can arrive out of order. Even a 304 supersedes an earlier read.
+  let issued = 0;
+  let reported = 0;
 
-  const send = (kind, value, reason) => handler.postMessage({ session: config.session, kind, snapshot: value ?? null, reason: reason ?? null });
-  const unavailable = () => send("unavailable");
+  function send(order, kind, value, reason) {
+    if (order < reported) return;
+    reported = order;
+    handler.postMessage({ session: config.session, kind, snapshot: value ?? null, reason: reason ?? null });
+  }
+  const unavailable = (order, reason) => send(order, "unavailable", null, reason);
   const matches = (request) => {
     const url = new URL(request.url);
     return request.method === "GET" && url.origin === config.origin && config.summaryPaths.includes(url.pathname);
@@ -25,13 +33,16 @@
   // (access.ts readThrough), it is never repeated automatically: the console
   // request is forgotten, and the host told not to reload the page for it.
   // refresh() asks whether the server answers at all before it replays one.
-  function unanswered(request) {
+  function unanswered(request, order) {
     if (!throughConsole(request)) return false;
+    if (template?.order > order) return true;
     if (template && throughConsole(template)) {
       template = null;
       snapshot = null;
     }
-    send("unavailable", null, "unanswered");
+    // Even before the first reading, a newer temporary failure must not
+    // suppress the reload hold. A newer successful template returned above.
+    unavailable(Math.max(order, reported), "unanswered");
     return true;
   }
   // The dashboard page itself, which sits on CPA's resource tree: CPA checks
@@ -70,33 +81,41 @@
     if (windows.length > 500) throw new Error("Too many windows");
     return { stale: doc.stale, windows };
   }
-  async function observe(response, request) {
+  async function observe(response, request, order) {
+    if (template?.order > order) return;
     if (response.redirected || new URL(response.url || request.url).origin !== config.origin) {
-      if (unanswered(request)) return;
+      if (unanswered(request, order)) return;
       throw new Error("Unexpected redirect");
     }
+    // A temporary page error may have left this credential in use. A refusal
+    // still retires it, without publishing another error over the page's.
+    if ([401, 403, 429].includes(response.status)) {
+      template = null;
+      snapshot = null;
+      unavailable(order);
+      return;
+    }
+    if (order < reported) return;
     if (response.status === 304 && snapshot && template?.url === request.url
         && template.headers.get("Authorization") === request.headers.get("Authorization")
         && template.credentials === request.credentials
         && template.headers.get("If-None-Match") === request.headers.get("If-None-Match")) {
-      send("snapshot", snapshot);
+      template.order = order;
+      send(order, "snapshot", snapshot);
       return;
-    }
-    if ([401, 403, 429].includes(response.status)) {
-      template = null;
-      snapshot = null;
     }
     if (!response.ok) throw new Error("Summary unavailable");
     const next = project(await response.json());
+    if (order < reported) return;
     // Copy only reusable request fields. The page's old AbortSignal has a
     // 20-second deadline and must never be carried into a later poll.
     const headers = new Headers(request.headers);
     const etag = response.headers.get("ETag");
     if (etag) headers.set("If-None-Match", etag);
     else headers.delete("If-None-Match");
-    template = { url: request.url, headers, credentials: request.credentials };
+    template = { order, url: request.url, headers, credentials: request.credentials };
     snapshot = next;
-    send("snapshot", snapshot);
+    send(order, "snapshot", snapshot);
   }
 
   window.fetch = async function(input, init) {
@@ -112,15 +131,16 @@
     } catch {
       return originalFetch(input, init);
     }
+    const order = ++issued;
     active += 1;
     try {
       const response = await originalFetch(input, init);
       // Never consume or delay the response the dashboard itself needs.
       const copy = response.clone();
-      observations = observations.then(() => observe(copy, request)).catch(unavailable);
+      observations = observations.then(() => observe(copy, request, order)).catch(() => unavailable(order));
       return response;
     } catch (error) {
-      if (!unanswered(request)) unavailable();
+      if (!unanswered(request, order)) unavailable(order);
       throw error;
     } finally {
       active -= 1;
@@ -130,9 +150,14 @@
   async function refresh() {
     if (pending) return pending;
     if (active > 0) return;
-    await observations;
+    // Keep both drains inline. Returning from an async helper adds a turn
+    // where the page can enqueue a refusal and drop active back to zero
+    // before we decide whether to replay its request.
+    for (let seen; seen !== observations;) await (seen = observations);
     if (pending) return pending;
-    if (!template) { unavailable(); return; }
+    if (active > 0) return;
+    const order = ++issued;
+    if (!template) { unavailable(order); return; }
     pending = (async () => {
       const used = template;
       const controller = new AbortController();
@@ -156,7 +181,7 @@
               method: "HEAD", cache: "no-store", credentials: "omit", redirect: "manual", signal: controller.signal,
             });
           } catch {
-            send("unavailable", null, "network");
+            unavailable(order, "network");
             return;
           }
           // The page reads through the console on its own too, as it does when
@@ -165,7 +190,7 @@
           // the key is not presented again, and a newer reading needs no
           // replay. Every read already answered is observed first.
           for (let seen; seen !== observations;) await (seen = observations);
-          if (active > 0 || template !== used) return;
+          if (active > 0 || order < reported) return;
         }
         let response;
         try {
@@ -173,12 +198,12 @@
         } catch {
           // No answer. The host polls the resource door again within seconds;
           // the console door is never repeated (see unanswered).
-          if (!unanswered(request)) send("unavailable", null, "network");
+          if (!unanswered(request, order)) unavailable(order, "network");
           return;
         }
-        await observe(response, request);
+        await observe(response, request, order);
       } catch {
-        unavailable();
+        unavailable(order);
       } finally {
         clearTimeout(timeout);
       }

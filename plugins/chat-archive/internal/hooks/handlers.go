@@ -108,7 +108,7 @@ func (e *Engine) BeforeAuth(raw []byte) []byte {
 		en.NextInputSeq++
 	})
 	if cfg.Capture != "full" {
-		e.metaBegin(b, "")
+		e.metaBegin(b, "metadata")
 		return out
 	}
 	// The queued begin holds its decoded headers, strings and Metadata as well as its body: all of it
@@ -138,7 +138,6 @@ func (e *Engine) BeforeAuth(raw []byte) []byte {
 	default:
 		e.unopenBegin(req.RequestID, true)
 		e.Pool.Release(need)
-		b.Req.Body, b.Reserved = nil, 0
 		e.Stats.Drop("handoff_full")
 		e.record(HookBeforeAuth, 0, len(body), "handoff_full")
 		e.metaBegin(b, wire.DroppedBodyBudget)
@@ -152,10 +151,7 @@ func (e *Engine) BeforeAuth(raw []byte) []byte {
 // the budget refuses never opens, so it holds none of the exchange's other records.
 func (e *Engine) metaBegin(b *Begin, reason string) {
 	b.MetaOnly = reason
-	if reason == "" {
-		b.MetaOnly = "metadata"
-	}
-	b.Req.Body = nil
+	b.Req.Body, b.Reserved = nil, 0
 	n := BeginCharge(b)
 	if !e.ChargeMeta(MetaBegin, n) {
 		return
@@ -304,7 +300,7 @@ func (e *Engine) Response(raw []byte) []byte {
 		en.NextResponse++
 	})
 	if cfg.Capture != "full" {
-		e.metaResponse(r, "")
+		e.metaResponse(r, "metadata")
 		return OK
 	}
 	// As for a begin: the queued response's headers, strings and Metadata are charged with its body.
@@ -330,7 +326,6 @@ func (e *Engine) Response(raw []byte) []byte {
 	default:
 		e.With(req.RequestID, false, func(en *Entry) { en.Pending-- })
 		e.Pool.Release(need)
-		r.Body, r.Reserved = nil, 0
 		e.Stats.Drop("handoff_full")
 		e.metaResponse(r, wire.DroppedBodyBudget)
 	}
@@ -339,10 +334,7 @@ func (e *Engine) Response(raw []byte) []byte {
 
 func (e *Engine) metaResponse(r *Response, reason string) {
 	r.MetaOnly = reason
-	if reason == "" {
-		r.MetaOnly = "metadata"
-	}
-	r.Body = nil
+	r.Body, r.Reserved = nil, 0
 	e.sendControl(Control{Response: r}, MetaResponse, ResponseCharge(r))
 }
 
@@ -353,8 +345,8 @@ func (e *Engine) StreamChunk(raw []byte) []byte {
 	cfg := e.cfg.Load()
 	hook := HookStreamChunk
 	limit := protocol.MaxStreamChunk
-	if len(raw) > protocol.MaxStreamChunk {
-		// Could be a header-init (two request copies) under the body-hook cap; peek the index.
+	if len(raw) > min(protocol.MaxStreamChunk, cfg.MaxRPC) {
+		// Header-init uses the body cap, which can be above or below the payload cap.
 		idx := chunkIndex(raw)
 		if idx == protocol.StreamHeaderInit {
 			hook, limit = HookStreamHeaderInit, cfg.MaxRPC
@@ -404,7 +396,6 @@ func (e *Engine) StreamChunk(raw []byte) []byte {
 			e.newStreamGen(en)
 			it.Gen = en.StreamGen
 			en.ChunksQueued++
-			en.Stream = true
 		})
 		if charged {
 			select {
@@ -441,7 +432,6 @@ func (e *Engine) StreamChunk(raw []byte) []byte {
 	e.With(req.RequestID, true, func(en *Entry) {
 		noteHook(en, start.UnixNano())
 		e.evidence(en, &it)
-		en.Stream = true
 		it.Gen = en.StreamGen
 		if en.Truncated || en.Overflow || en.StreamBytes+n > StreamPerStream || !e.Pool.TryReserveStream(n+it.Charge) {
 			e.noteLoss(en, start.UnixNano())
@@ -585,11 +575,12 @@ func (e *Engine) UsageHook(raw []byte) []byte {
 	if rec.FailureBody != "" || rec.ResponseHeaders != nil {
 		limit = extras
 	}
-	size := int64(len(rec.FailureBody)) + headerBytes(rec.ResponseHeaders) + meta
+	withHeaders := headerBytes(rec.ResponseHeaders) + meta
+	size := int64(len(rec.FailureBody)) + withHeaders
 	if !e.reserveUsage(size, limit) {
 		e.Stats.Drop("usage_queue")
 		rec.FailureBody = ""
-		if size = headerBytes(rec.ResponseHeaders) + meta; rec.ResponseHeaders == nil || !e.reserveUsage(size, extras) {
+		if size = withHeaders; rec.ResponseHeaders == nil || !e.reserveUsage(size, extras) {
 			rec.ResponseHeaders = nil
 			if size = meta; !e.reserveUsage(size, e.usageCap) {
 				return OK
@@ -610,7 +601,7 @@ func (e *Engine) UsageHook(raw []byte) []byte {
 func (e *Engine) reserveUsage(n, limit int64) bool {
 	for {
 		cur := e.usageBytes.Load()
-		if cur+n > limit {
+		if n > limit-cur {
 			return false
 		}
 		if e.usageBytes.CompareAndSwap(cur, cur+n) {
@@ -623,8 +614,8 @@ func (e *Engine) reserveUsage(n, limit int64) bool {
 const usageRecordBytes = 512
 
 // usageMetaBytes is what a usage record keeps besides its failure body and response headers: its fixed size and every
-// string it decoded or derived. MaxUsage bounds the call, not one field, so a long model, base URL or session id is
-// charged as it is (review 2 of the round-4 fixes).
+// string it decoded or derived. MaxUsage bounds the whole call. Charge the full
+// length of each model, base URL, session id and other string.
 func usageMetaBytes(u *protocol.Usage) int64 {
 	n := usageRecordBytes
 	for _, s := range [...]string{u.RequestID, u.TraceID, u.SelectionID, u.Provider, u.BaseURL, u.ExecutorType, u.Model, u.Alias,
@@ -636,11 +627,11 @@ func usageMetaBytes(u *protocol.Usage) int64 {
 	return int64(n)
 }
 
-// Decoded header storage beyond the strings' contents (review 3 of the round-4 fixes), charged conservatively for amd64:
-// the map's first group (8 slots of a string key and a []string value, 40 bytes each, and control bytes); per key, its
-// slot again with the table's growth slack (a table is at least 7/16 full after it doubles, so a slot costs up to 94
-// bytes) and the decoder's smallest value array (4 string headers); per value, its string header (16 bytes) with
-// append's up to 2x capacity slack. So many short or empty values are charged for what they hold.
+// Charge decoded header storage beyond string contents conservatively on amd64.
+// The first map group has eight 40-byte slots and control bytes. Each key
+// adds a slot with growth slack (up to 94 bytes at 7/16 occupancy) and the
+// decoder's smallest value array of four string headers. Each value, even
+// an empty one, adds a 16-byte string header with up to 2x capacity slack.
 const (
 	headerMapBytes   = 8*40 + 64
 	headerKeyBytes   = 128 + 4*16

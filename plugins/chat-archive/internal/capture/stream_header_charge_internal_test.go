@@ -19,6 +19,7 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/safego"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
 )
 
 // streamHeaderRig is a runtime with no worker and no writer goroutine: a worker the test starts
@@ -96,7 +97,16 @@ func blockedWorkers(t *testing.T, rt *Runtime, e *hooks.Engine, rs [2]*hooks.Res
 	for _, r := range rs {
 		go func() { rt.doResponse(r); done <- struct{}{} }()
 	}
-	waitUntil(t, "both reservations trimmed", 10*time.Second, func() bool { return e.Pool.Used() < hb+bodies/2 })
+	waitUntil(t, "both body responses queued and trimmed", 10*time.Second, func() bool {
+		return queued(rt) == 2 && e.Pool.Used() < hb+bodies/2
+	})
+	rt.q.mu.Lock()
+	defer rt.q.mu.Unlock()
+	for _, req := range rt.q.nodes[rt.q.head:] {
+		if req.env.Kind != wire.KindExchangeResponse || len(req.env.Pieces) == 0 {
+			t.Fatalf("expected response with body, got %s with %d pieces", req.env.Kind, len(req.env.Pieces))
+		}
+	}
 	blocked = e.Pool.Used()
 	if blocked < hb {
 		t.Fatalf("pool %d with both envelopes queued, below the header charge %d the open segment still holds", blocked, hb)

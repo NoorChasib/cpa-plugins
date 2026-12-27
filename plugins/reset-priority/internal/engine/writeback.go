@@ -26,9 +26,9 @@ type writeItem struct {
 
 // writePlanLocked selects accounts whose physical priority may need to
 // change. An account is skipped when its best-known current priority already
-// equals the desired priority; ambiguity (unknown current) forces a
-// read-and-verify pass, which still results in no save when the latest
-// physical value already matches.
+// equals the desired priority, except that live recovery requires a physical
+// sentinel check. A matching list value alone cannot verify a sentinel that
+// dry-run never wrote. Verification still skips a redundant save.
 //
 // Quarantined accounts are planned like any other: the quarantine sentinel is
 // persisted to the physical auth JSON at
@@ -41,7 +41,7 @@ type writeItem struct {
 func (e *Engine) writePlanLocked() []writeItem {
 	var plan []writeItem
 	for _, acct := range e.accounts {
-		if acct.currentKnown && acct.currentPriority == acct.desired {
+		if acct.currentKnown && acct.currentPriority == acct.desired && !e.recoverySentinelPendingLocked(acct) {
 			continue
 		}
 		plan = append(plan, writeItem{
@@ -55,7 +55,7 @@ func (e *Engine) writePlanLocked() []writeItem {
 	return plan
 }
 
-// performWrites applies the plan through host callbacks.
+// performWrites applies the plan through host callbacks. Caller holds writeMu.
 //
 // Safety rules (spec section 13, plus the audited host.auth.save hazards of
 // CLIProxyAPI commit 81e1b5374f99c212f196f34956eeed964a46b8fa):
@@ -63,8 +63,8 @@ func (e *Engine) writePlanLocked() []writeItem {
 //   - host.auth.save is WHOLE-DOCUMENT replacement with no compare-and-swap
 //     or field patch, so the latest physical JSON is re-read via
 //     host.auth.get immediately before writing and ONLY the top-level
-//     "priority" field is mutated; every other field is preserved verbatim
-//     (values byte-for-byte via json.RawMessage).
+//     "priority" field is mutated. Other JSON values are preserved, though
+//     whitespace, field order and escaping can change during encoding.
 //   - The audited save-side upsert path rebuilds the runtime record as
 //     Status=active / Disabled=false regardless of the prior runtime state,
 //     so saving a credential CPA definitively reports as quarantined
@@ -73,7 +73,7 @@ func (e *Engine) writePlanLocked() []writeItem {
 //     accepts that residual tradeoff in order to persist the sentinel to the
 //     physical JSON at quarantine time: the sentinel priority itself keeps
 //     the auth at the bottom of selection, the document's own fields
-//     (including any "disabled" key) are preserved verbatim for CPA's
+//     (including any "disabled" key) keep their values for CPA's
 //     watcher/refresh cycle to re-establish the definitive state, and a
 //     reauth-required credential simply fails again on next use. The
 //     no-op-skip rule means this exposure occurs at most once per quarantine,
@@ -89,12 +89,6 @@ func (e *Engine) writePlanLocked() []writeItem {
 //     land during the save itself, the newer pass's own serialized write
 //     runs afterwards and converges the physical state.
 func (e *Engine) performWrites(ctx context.Context, plan []writeItem) {
-	if len(plan) == 0 {
-		return
-	}
-	e.writeMu.Lock()
-	defer e.writeMu.Unlock()
-
 	for _, item := range plan {
 		// Revalidate against live state under the state lock.
 		e.mu.Lock()
@@ -156,7 +150,7 @@ func (e *Engine) writeOne(ctx context.Context, item writeItem) {
 		return
 	}
 
-	// Decode into RawMessage values so unrelated fields survive verbatim.
+	// RawMessage keeps unrelated numeric values out of float64 conversions.
 	var doc map[string]json.RawMessage
 	if errUnmarshal := json.Unmarshal(got.JSON, &doc); errUnmarshal != nil || doc == nil {
 		e.recordWriteError(item.authIndex, "auth json is not an object; refusing to write")
@@ -176,22 +170,17 @@ func (e *Engine) writeOne(ctx context.Context, item writeItem) {
 		return
 	}
 
-	name := got.Name
-	if name == "" {
-		name = item.name
-	}
-	// Pair the final live-state/dry-run check with AuthSave. Reconfigure updates
-	// cfg before crossing this same gate, so returning from a dry-run update
-	// means no stale read-before-write can save afterward. The gate is released
-	// by defer: a save that panicked and kept it would block Reconfigure, and
-	// with it CPA's configuration apply, forever.
+	// Reconfigure holds saveMu while publishing cfg. An admitted save finishes
+	// first, while work blocked on AuthGet must pass the final live-state and
+	// dry-run checks below. Defer release so even a panicking save cannot
+	// permanently block configuration changes.
 	admitted, errSave := func() (bool, error) {
 		e.saveMu.Lock()
 		defer e.saveMu.Unlock()
 		if !e.writeItemCurrent(item) {
 			return false, nil
 		}
-		errSave := e.host.AuthSave(ctx, name, raw)
+		errSave := e.host.AuthSave(ctx, item.name, raw)
 		if errSave == nil {
 			e.updateCurrentPriority(item.authIndex, item.desired, true)
 		}
@@ -209,7 +198,7 @@ func (e *Engine) writeOne(ctx context.Context, item writeItem) {
 		return
 	}
 	e.logf("info", fmt.Sprintf(
-		"reset-priority: set priority of %s auth %s to %d", item.provider, name, item.desired))
+		"reset-priority: set priority of %s auth %s to %d", item.provider, item.name, item.desired))
 }
 
 func (e *Engine) writeItemCurrent(item writeItem) bool {
@@ -249,9 +238,16 @@ func (e *Engine) recordWriteError(authIndex, message string) {
 // parsePriorityRaw reads an existing top-level priority as a JSON number or
 // a numeric string, mirroring the host's tolerant parsing.
 func parsePriorityRaw(raw json.RawMessage) (int, bool) {
-	if len(raw) == 0 {
-		return 0, false
+	// Decode integer tokens without a float64 round trip. A pointer also
+	// distinguishes JSON null from a verified numeric zero.
+	var asInt *int
+	if err := json.Unmarshal(raw, &asInt); err == nil {
+		if asInt == nil {
+			return 0, false
+		}
+		return *asInt, true
 	}
+	// Retain the host's truncation of decimal and exponential forms.
 	var asFloat float64
 	if err := json.Unmarshal(raw, &asFloat); err == nil {
 		return int(asFloat), true

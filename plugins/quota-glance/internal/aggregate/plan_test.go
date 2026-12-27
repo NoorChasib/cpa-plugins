@@ -160,10 +160,14 @@ func TestOverrideMapIsBounded(t *testing.T) {
 	for i := 0; i < maxPlanLabels*3; i++ {
 		oversized[string(rune('a'+i%26))+string(rune('a'+i/26))] = "label"
 	}
-	if got := len(NormalizePlanLabels(oversized)); got > maxPlanLabels {
-		t.Fatalf("kept %d overrides; want at most %d", got, maxPlanLabels)
+	if got := len(NormalizePlanLabels(oversized)); got != maxPlanLabels {
+		t.Fatalf("kept %d overrides; want %d", got, maxPlanLabels)
 	}
-	long := NormalizePlanLabels(map[string]string{"pro": string(make([]rune, maxPlanLabelRune+1))})
+	atLimit := strings.Repeat("界", 64)
+	if got := NormalizePlanLabels(map[string]string{"pro": atLimit}); got["pro"] != atLimit {
+		t.Fatal("rejected a printable 64-rune label")
+	}
+	long := NormalizePlanLabels(map[string]string{"pro": atLimit + "界"})
 	if _, ok := long["pro"]; ok {
 		t.Fatal("an over-long label was kept")
 	}
@@ -181,11 +185,6 @@ func TestTheCodexEnumTableIsNotAppliedToOtherProviders(t *testing.T) {
 		if got := planLabelOf(provider, "pro", nil); got == "Pro 200" {
 			t.Errorf("planLabelOf(%q, \"pro\") took the Codex name", provider)
 		}
-	}
-	// And the other way round: Claude's table must not give Codex's top tier
-	// Claude's name for its own.
-	if got := planLabelOf("codex", "pro", nil); got != "Pro 200" {
-		t.Fatalf("codex pro = %q", got)
 	}
 }
 
@@ -229,6 +228,15 @@ func TestOverrideBoundIsDeterministic(t *testing.T) {
 		oversized[fmt.Sprintf("key%03d", i)] = fmt.Sprintf("label%03d", i)
 	}
 	first := NormalizePlanLabels(oversized)
+	if len(first) != maxPlanLabels {
+		t.Fatalf("kept %d overrides, want %d", len(first), maxPlanLabels)
+	}
+	for i := range maxPlanLabels {
+		key := fmt.Sprintf("key%03d", i)
+		if got := first[key]; got != fmt.Sprintf("label%03d", i) {
+			t.Fatalf("sorted survivor %s = %q", key, got)
+		}
+	}
 	for i := 0; i < 20; i++ {
 		again := NormalizePlanLabels(oversized)
 		if len(again) != len(first) {

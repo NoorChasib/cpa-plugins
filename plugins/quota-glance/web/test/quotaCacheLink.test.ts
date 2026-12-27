@@ -10,42 +10,13 @@
 import assert from "node:assert/strict"
 import { describe, test } from "node:test"
 
-import { doors, type Env, latchConsole, rootOf, type StorageLike, TOKEN_KEY, usableConsoleKey } from "../src/lib/access.ts"
+import { doors, latchConsole, rootOf, TOKEN_KEY, usableConsoleKey } from "../src/lib/access.ts"
 import { QUOTA_CACHE_PAGE, quotaCacheAnchor, quotaCacheEditURL } from "../src/lib/quotaCacheLink.ts"
-
-class MemoryStorage implements StorageLike {
-  values = new Map<string, string>()
-  writes: string[] = []
-  getItem(key: string): string | null {
-    return this.values.get(key) ?? null
-  }
-  setItem(key: string, value: string): void {
-    this.writes.push(key)
-    this.values.set(key, value)
-  }
-  removeItem(key: string): void {
-    this.writes.push(key)
-    this.values.delete(key)
-  }
-}
-
-const ORIGIN = "http://cpa.test:8317"
-const APP = "/v0/resource/plugins/quota-glance/app"
-
-function makeEnv(pathname = APP): Env & { storage: MemoryStorage } {
-  return {
-    storage: new MemoryStorage(),
-    origin: ORIGIN,
-    host: new URL(ORIGIN).host,
-    pathname,
-    userAgent: "Mozilla/5.0 (test) QuotaGlance/1",
-    now: () => 1_800_000_000,
-  }
-}
+import { makeEnv, ORIGIN, type TestEnv } from "./browserEnv.ts"
 
 /** A remembered console session, in the plain-JSON form the console's store also reads. */
-function remember(env: Env & { storage: MemoryStorage }, apiBase = env.origin): void {
-  env.storage.values.set(
+function remember(env: TestEnv, apiBase = env.origin): void {
+  env.storage.seed(
     "cli-proxy-auth",
     JSON.stringify({ state: { apiBase, managementKey: "mgmt-key-1", rememberPassword: true }, version: 0 }),
   )
@@ -80,7 +51,7 @@ describe("quotaCacheEditURL", () => {
   })
 
   test("keeps a reverse proxy's prefix, as Quota Cache's own page does", () => {
-    const env = makeEnv("/proxy/v0/resource/plugins/quota-glance/app")
+    const env = makeEnv({ pathname: "/proxy/v0/resource/plugins/quota-glance/app" })
     remember(env, `${ORIGIN}/proxy`)
     assert.equal(
       quotaCacheEditURL(access(false), env, "api-credits"),
@@ -105,7 +76,7 @@ describe("quotaCacheEditURL", () => {
   test("drawn with a dashboard password saved too: the door that reads does not decide it", () => {
     const env = makeEnv()
     remember(env)
-    env.storage.values.set(TOKEN_KEY, "dashboard-password-1")
+    env.storage.seed(TOKEN_KEY, "dashboard-password-1")
     // The page reads through the password first, and the console session is
     // still there for Quota Cache's page.
     assert.deepEqual(

@@ -117,6 +117,12 @@ func later(s time.Time, n uint32) want { return want{key: at(s), opener: n} }
 // numbering (begin 1, attempt 2, response 0), C1 keeps the bare key and C2 gets completion/<S2>;
 // lifecycle_input_seq names begin 1 where the plugin can prove it opened L2.
 func TestReuseKeysPerArrivalOrder(t *testing.T) {
+	response := func(g *eng) {
+		g.t.Helper()
+		if index := g.resp(rrid); index != 0 {
+			g.t.Fatalf("reopened response index=%d, want 0", index)
+		}
+	}
 	type l2nums struct{ seq, ord uint32 }
 	cases := []struct {
 		name string
@@ -130,7 +136,7 @@ func TestReuseKeysPerArrivalOrder(t *testing.T) {
 			c1 = g.take(rrid, s1, g.step(), 0)
 			s2 = g.step()
 			n.seq, n.ord = g.ba(rrid), g.aa(rrid)
-			g.resp(rrid)
+			response(g)
 			c2 = g.take(rrid, s2, g.step(), 0)
 			return
 		}, func(s2 time.Time) want { return later(s2, 1) }},
@@ -146,7 +152,7 @@ func TestReuseKeysPerArrivalOrder(t *testing.T) {
 				g.t.Fatal("C1 closed the entry of an active later lifecycle")
 			}
 			n.ord = g.aa(rrid)
-			g.resp(rrid)
+			response(g)
 			c2 = g.take(rrid, s2, g.step(), 0)
 			return
 		}, func(s2 time.Time) want { return later(s2, 1) }},
@@ -158,7 +164,7 @@ func TestReuseKeysPerArrivalOrder(t *testing.T) {
 			s2 = g.step()
 			n.seq, n.ord = g.ba(rrid), g.aa(rrid)
 			c1 = g.take(rrid, s1, ct, 0)
-			g.resp(rrid)
+			response(g)
 			c2 = g.take(rrid, s2, g.step(), 0)
 			return
 		}, func(s2 time.Time) want { return later(s2, 1) }},
@@ -189,7 +195,7 @@ func TestReuseKeysPerArrivalOrder(t *testing.T) {
 				g.t.Fatal("O2r: no tombstone")
 			}
 			n.ord = g.aa(rrid)
-			g.resp(rrid)
+			response(g)
 			c2 = g.take(rrid, s2, g.step(), 0)
 			return
 		}, func(s2 time.Time) want { return later(s2, 1) }},
@@ -200,7 +206,7 @@ func TestReuseKeysPerArrivalOrder(t *testing.T) {
 			ct := g.step()
 			s2 = g.step()
 			n.seq, n.ord = g.ba(rrid), g.aa(rrid)
-			g.resp(rrid)
+			response(g)
 			c2 = g.take(rrid, s2, g.step(), 0)
 			c1 = g.take(rrid, s1, ct, 0)
 			return
@@ -211,7 +217,7 @@ func TestReuseKeysPerArrivalOrder(t *testing.T) {
 			g.aa(rrid)
 			s2 = g.step()
 			n.seq, n.ord = g.ba(rrid), g.aa(rrid)
-			g.resp(rrid)
+			response(g)
 			c1 = g.take(rrid, s1, g.step(), 0) // after every L2 hook
 			c2 = g.take(rrid, s2, g.step(), 0) // from the tombstone: opener unproven
 			return
@@ -223,7 +229,7 @@ func TestReuseKeysPerArrivalOrder(t *testing.T) {
 			c1 = g.take(rrid, s1, g.step(), 0)
 			s2 = g.step()
 			n.seq, n.ord = g.ba(rrid), g.aa(rrid)
-			g.resp(rrid)
+			response(g)
 			g.advance(hooks.IdleAfter + time.Minute)
 			if g.e.Sweep(g.e.Now().Add(-hooks.IdleAfter)) != 1 {
 				g.t.Fatal("not swept")

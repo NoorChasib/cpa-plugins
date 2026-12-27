@@ -23,7 +23,6 @@ var (
 	_ func(*mask.Masker, context.Context, string) (string, mask.Hits, error) = (*mask.Masker).StringContext
 	_ func(*mask.Masker, string, map[string]time.Duration)                   = (*mask.Masker).ProfileRules
 
-	// The importer's mask-dry-run finds ProfileRules through this interface.
 	_ interface {
 		ProfileRules(s string, acc map[string]time.Duration)
 	} = (*mask.Masker)(nil)

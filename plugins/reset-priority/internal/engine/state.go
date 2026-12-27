@@ -57,7 +57,6 @@ const (
 // guarded by Engine.mu.
 type account struct {
 	authIndex string
-	id        string
 	name      string // physical auth file name used for host.auth.save
 	provider  string
 	label     string
@@ -76,7 +75,6 @@ type account struct {
 	// instant before it is trusted.
 	quarantineSentinelWrittenAt time.Time
 	fetchEpoch                  uint64
-	nextFetchSeq                uint64
 	latestStartedFetchSeq       uint64
 	latestWeeklyFetchSeq        uint64
 
@@ -87,8 +85,8 @@ type account struct {
 	lastError     string
 	writeError    string
 
-	// currentPriority is the best-known physical priority. currentKnown is
-	// false when only the ambiguous omitempty list value is available.
+	// currentPriority is the best-known physical priority. A listed zero
+	// or potentially rounded integer needs physical verification.
 	currentPriority int
 	currentKnown    bool
 	desired         int
@@ -100,30 +98,17 @@ type account struct {
 	// wantRetrySchedule asks the current reconcile pass to start a recovery
 	// retry sequence if the account is still not healthy after the fetch phase.
 	wantRetrySchedule bool
-	// wantAwaitingRetry is set exactly once on each transition caused by an
-	// expired reset. The next flush consumes it only after synchronous demotion
-	// writeback, then arms the immediate passive fetch and bounded retries.
+	// wantAwaitingRetry requests a schedule. Flush collects the request
+	// before writeback and revalidates it before arming the retries afterward.
 	wantAwaitingRetry bool
-	// awaitingNeedsImmediate distinguishes an expiry discovered only after a
-	// pre-deadline provider attempt returned. That attempt cannot count as the
-	// required post-demotion immediate retry, even when a full reconcile owns it.
+	// awaitingNeedsImmediate tracks an attempt still owed after demotion.
+	// Admission before the transition cannot satisfy that obligation.
 	awaitingNeedsImmediate bool
 	// reconcileFetchPending reserves this account's immediate provider attempt
 	// for the active full reconciliation. Exact-deadline flushes still demote and
 	// persist synchronously, but leave retry intent for that already-owned fetch
 	// instead of launching a duplicate detached request.
 	reconcileFetchPending bool
-}
-
-// stableKey is the deterministic tie-break key (spec section 12).
-func (a *account) stableKey() string {
-	if a.name != "" {
-		return a.name
-	}
-	if a.id != "" {
-		return a.id
-	}
-	return a.authIndex
 }
 
 // hasFutureReset reports whether the account's reset timestamp may be used
@@ -150,12 +135,8 @@ func (a *account) knownResetPassed(now time.Time) bool {
 // time; only a later token refresh or physical-file modification may clear that
 // guard. If no sentinel save occurred (dry-run, failed save, or a pre-existing
 // physical sentinel), ordinary runtime health classification remains sufficient.
-func (a *account) hasPostSentinelRecoveryEvidence(entry hostapi.AuthEntry) bool {
-	writtenAt := a.quarantineSentinelWrittenAt
-	if writtenAt.IsZero() {
-		return true
-	}
-	return entry.LastRefresh.After(writtenAt) || entry.ModTime.After(writtenAt)
+func hasPostSentinelRecoveryEvidence(writtenAt time.Time, entry hostapi.AuthEntry) bool {
+	return writtenAt.IsZero() || entry.LastRefresh.After(writtenAt) || entry.ModTime.After(writtenAt)
 }
 
 // cancelRetriesLocked invalidates and stops any scheduled bounded retries.

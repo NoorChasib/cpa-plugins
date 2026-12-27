@@ -162,7 +162,6 @@ body.view-menubar .desk{border:0;border-radius:0;height:100vh;min-height:700px}
 .ar b{font:600 12px var(--mono);color:var(--ink2);margin-left:3px}
 .amuted{display:flex;justify-content:space-between;gap:12px;margin-top:4px;font-size:11px;color:var(--ink3);white-space:nowrap}
 .amuted .num{font-size:10.5px;color:var(--ink2)}
-.amuted .tot{color:var(--ink2)}
 
 /* activity strip (unchanged vocabulary from today's page) */
 .act{display:flex;flex:none;align-items:center;gap:1.5px}
@@ -237,7 +236,6 @@ body.view-menubar .desk{border:0;border-radius:0;height:100vh;min-height:700px}
   border-left:1px solid rgba(255,255,255,.14);border-top:1px solid rgba(255,255,255,.14);transform:rotate(45deg);border-top-left-radius:3px}
 .popscroll{position:relative;height:100%;overflow-y:auto;border-radius:12px;scrollbar-width:none}
 .popscroll::-webkit-scrollbar{display:none}
-.desk-note{position:absolute;left:14px;bottom:12px;font-size:10.5px;color:rgba(255,255,255,.55)}
 </style>
 </head>
 <body>
@@ -399,14 +397,13 @@ body.view-menubar .desk{border:0;border-radius:0;height:100vh;min-height:700px}
         <div class="wt"><h3>Weekly</h3></div>
         <div class="chips"><span class="chip down"><svg viewBox="0 0 10 10"><path d="M5 8.5 1 2h8Z" fill="currentColor"/></svg>falling</span></div>
       </div>
-      <div class="hbar" role="img" aria-label="Pool 29% left: ops 100%, cy 13%, dee 0%. Plus 100% when ops resets in 19h">
-        <i class="seg c-b1" style="width:25.7%" data-tip="ops · 100% left"></i>
-        <i class="seg c-b2" style="width:3.3%" data-tip="cy · 13% left"></i>
-        <i class="ghost c-b1 end" style="width:71%" data-tip="ops returns +100% in 19h"></i>
+      <div class="hbar" role="img" aria-label="Pool 38% left. ops 100%, cy 13%, dee 0%. ops resets in 19h 22m.">
+        <i class="seg c-b1" style="width:33.3333%" data-tip="ops · 100% left"></i>
+        <i class="seg c-b2 end" style="width:4.3333%" data-tip="cy · 13% left"></i>
       </div>
       <div class="hfig">
-        <div class="big lv-low"><span class="num">29</span><span class="u">% left</span></div>
-        <div class="rec"><span class="num gain">+100%</span> when ops resets in <span class="num">19h</span></div>
+        <div class="big lv-low"><span class="num">38</span><span class="u">% left</span></div>
+        <div class="rec">ops resets in <span class="num">19h 22m</span></div>
       </div>
       <div class="hsub">
         <div class="legend"><span><i class="sw c-b1"></i>ops <span class="num">100%</span></span><span><i class="sw c-b2"></i>cy <span class="num">13%</span></span><span><i class="sw c-b3"></i>dee <span class="num">0%</span></span></div>
@@ -625,7 +622,6 @@ body.view-menubar .desk{border:0;border-radius:0;height:100vh;min-height:700px}
   });
   var copy=document.querySelector('#pageframe .qgwrap').cloneNode(true);
   copy.querySelectorAll('.inset').forEach(function(n){n.remove()});
-  copy.querySelectorAll('[id]').forEach(function(n){n.removeAttribute('id')});
   copy.querySelectorAll('.tipdemo').forEach(function(n){n.classList.remove('tipdemo')});
   copy.querySelectorAll('.win:not([data-pin])').forEach(function(w){
     w.classList.add('folded');w.querySelector('.fold').setAttribute('aria-expanded','false');

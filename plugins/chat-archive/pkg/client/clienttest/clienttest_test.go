@@ -120,6 +120,7 @@ func TestCommitFraming(t *testing.T) {
 		"uncompressed":     {[]byte("CAB1\xff\x00\x00\x00\x00"), map[string]string{wire.HeaderEpochSeen: "2", wire.HeaderArchiveID: "00000000-0000-4000-8000-0000000000c1"}, 200, ""},
 	}
 	for name, c := range cases {
+		before := len(f.srv.RequestBodies())
 		resp, eb := f.do(http.MethodPost, wire.PathCommit, f.token, c.body, c.header)
 		if resp.StatusCode != c.status || (c.code != "" && eb.Error != c.code) {
 			t.Errorf("%s: %d %+v", name, resp.StatusCode, eb)
@@ -127,16 +128,13 @@ func TestCommitFraming(t *testing.T) {
 		if c.status == 409 && (eb.Epoch != 2 || eb.ArchiveID != "00000000-0000-4000-8000-0000000000c1") {
 			t.Errorf("%s: epoch body %+v", name, eb)
 		}
-	}
-	// Bodies are recorded decompressed (canary scans read them).
-	var sawCAB1 bool
-	for _, b := range f.srv.RequestBodies() {
-		if bytes.HasPrefix(b, []byte("CAB1\xff")) {
-			sawCAB1 = true
+		// The uncompressed case cannot stand in for a decoded zstd body.
+		if name == "empty batch" || name == "epoch seen stale" || name == "no epoch headers" {
+			got := f.srv.RequestBodies()[before:]
+			if len(got) != 1 || !bytes.Equal(got[0], []byte("CAB1\xff\x00\x00\x00\x00")) {
+				t.Errorf("%s: missing exact decompressed CAB1 body", name)
+			}
 		}
-	}
-	if !sawCAB1 {
-		t.Errorf("no decompressed CAB1 body recorded")
 	}
 }
 

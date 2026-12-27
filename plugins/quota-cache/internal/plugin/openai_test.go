@@ -65,28 +65,12 @@ func headerless(t *testing.T, record []byte) []byte {
 	return out
 }
 
-// writeOpenAIOrganizations writes the OpenAI organizations file beside the
-// snapshot, as the page saves it: each organization a label and the slug
-// OpenAI's responses name it by, at revision 1.
-func (p *meterPlugin) writeOpenAIOrganizations(organizations ...[2]string) {
-	p.t.Helper()
-	items := []any{}
-	for _, o := range organizations {
-		items = append(items, map[string]any{"label": o[0], "organization_id": o[1], "rev": "1", "updated_at": "2026-10-01T00:00:00Z"})
-	}
-	raw, _ := json.Marshal(map[string]any{"schema": 1, "revision": "1", "organizations": items})
-	if err := os.MkdirAll(filepath.Dir(p.path), 0o700); err != nil {
-		p.t.Fatal(err)
-	}
-	writeFile(p.t, client.OpenAIOrganizationsPath(p.path), raw)
-}
-
-// openAIParts is the running cache's OpenAI lane.
-func (p *meterPlugin) openAIParts() laneParts {
+// runningParts captures a lane's stores and publisher under the plugin lock.
+func (p *meterPlugin) runningParts(l *lane) laneParts {
 	p.t.Helper()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	parts := p.openai.partsLocked()
+	parts := l.partsLocked()
 	if parts.store == nil || parts.organizations == nil || parts.publisher == nil {
 		p.t.Fatal("the cache is not running")
 	}
@@ -97,7 +81,7 @@ func (p *meterPlugin) openAIParts() laneParts {
 // revision and requires it to be accepted.
 func (p *meterPlugin) openAIOrganizationOps(ops ...map[string]any) map[string]any {
 	p.t.Helper()
-	revision := settings.RevisionText(p.openAIParts().organizations.Current().Revision)
+	revision := settings.RevisionText(p.runningParts(&p.openai).organizations.Current().Revision)
 	code, body, _ := p.post(map[string]any{"kind": settings.KindOpenAIOrganizations, "baseRevision": revision, "ops": ops})
 	if code != http.StatusOK {
 		p.t.Fatalf("OpenAI organizations batch %v: %d %v", ops, code, body)
@@ -109,28 +93,26 @@ func openAIRemoveOp(slug string) map[string]any {
 	return map[string]any{"op": settings.OpRemove, "id": client.OpenAICreditOrgAccount(slug)}
 }
 
-// openAIMeterFile is the OpenAI meter file, nil when there is none.
-func (p *meterPlugin) openAIMeterFile() *client.APIMeter {
+func (p *meterPlugin) optionalMeter(path string) *client.APIMeter {
 	p.t.Helper()
-	meter, err := client.LoadMeter(client.OpenAIMeterPath(p.path))
+	meter, err := client.LoadMeter(path)
 	if errors.Is(err, client.ErrMeterMissing) {
 		return nil
 	}
 	if err != nil {
-		p.t.Fatalf("OpenAI meter file: %v", err)
+		p.t.Fatalf("meter %s: %v", path, err)
 	}
 	return meter
 }
 
-// openAICreditsFile is the OpenAI credit state file, nil when there is none.
-func (p *meterPlugin) openAICreditsFile() *client.CreditState {
+func (p *meterPlugin) optionalCredits(path string) *client.CreditState {
 	p.t.Helper()
-	state, err := client.LoadCredits(client.OpenAICreditsPath(p.path))
+	state, err := client.LoadCredits(path)
 	if errors.Is(err, client.ErrCreditsMissing) {
 		return nil
 	}
 	if err != nil {
-		p.t.Fatalf("OpenAI credits file: %v", err)
+		p.t.Fatalf("credits %s: %v", path, err)
 	}
 	return state
 }
@@ -139,14 +121,13 @@ func (p *meterPlugin) openAICreditsFile() *client.CreditState {
 // file, nil when there is none.
 func (p *meterPlugin) openAIPublished() *client.CreditState {
 	p.t.Helper()
-	p.openAIParts().publisher.PublishNow()
-	return p.openAICreditsFile()
+	p.runningParts(&p.openai).publisher.PublishNow()
+	return p.optionalCredits(client.OpenAICreditsPath(p.path))
 }
 
-// openAIFiles names every snapshot.openai-*.json file beside the snapshot.
-func (p *meterPlugin) openAIFiles() []string {
+func (p *meterPlugin) providerFiles(provider string) []string {
 	p.t.Helper()
-	matches, err := filepath.Glob(filepath.Join(filepath.Dir(p.path), "snapshot.openai-*"))
+	matches, err := filepath.Glob(filepath.Join(filepath.Dir(p.path), "snapshot."+provider+"-*"))
 	if err != nil {
 		p.t.Fatal(err)
 	}
@@ -199,7 +180,7 @@ func wantOpenAIIDs(t *testing.T, name string, organizations any, slugs ...string
 func TestUsageRecordsReachBothMeters(t *testing.T) {
 	p := newMeterPlugin(t)
 	p.writeOrganizations([2]string{"sierra", fakeOrgA})
-	p.writeOpenAIOrganizations([2]string{"pro", proSlug})
+	p.writeOrganizationsTo(client.OpenAIOrganizationsPath(p.path), [2]string{"pro", proSlug})
 	p.configure(protocol.MethodPluginRegister, "")
 	p.usage(goldenRecord(t))
 	p.usage(openAIRecord(t))
@@ -209,7 +190,7 @@ func TestUsageRecordsReachBothMeters(t *testing.T) {
 	if claude.Received != 3 || claude.Counted != 1 || len(claude.Unlinked) != 0 || !slices.Equal(slices.Sorted(maps.Keys(claude.Organizations)), []string{fakeOrgA}) {
 		t.Fatalf("the Claude meter: %+v", claude)
 	}
-	openAI := p.openAIMeterFile()
+	openAI := p.optionalMeter(client.OpenAIMeterPath(p.path))
 	if openAI == nil || openAI.Received != 3 || openAI.Counted != 1 || !slices.Equal(slices.Sorted(maps.Keys(openAI.Organizations)), []string{proSlug}) {
 		t.Fatalf("the OpenAI meter: %+v", openAI)
 	}
@@ -249,7 +230,7 @@ func TestTheOpenAIMeterWatchesWithNoOrganizationListed(t *testing.T) {
 	p.usage(headerless(t, openAIRecord(t)))
 	p.usage(headerless(t, openAIRefusal(t)))
 	p.quiesce()
-	if files := p.openAIFiles(); len(files) != 0 {
+	if files := p.providerFiles("openai"); len(files) != 0 {
 		t.Fatalf("with nothing seen, wrote %v", files)
 	}
 
@@ -258,13 +239,13 @@ func TestTheOpenAIMeterWatchesWithNoOrganizationListed(t *testing.T) {
 	p.configure(protocol.MethodPluginRegister, "")
 	p.usage(openAIRecord(t))
 	p.quiesce()
-	file := p.openAIMeterFile()
+	file := p.optionalMeter(client.OpenAIMeterPath(p.path))
 	if file == nil || file.Counted != 0 || len(file.Organizations) != 0 || file.StopReason != client.MeterStopQuiesce ||
 		len(file.Unlinked) != 1 || file.Unlinked[0].OrganizationID != proSlug || file.Unlinked[0].Requests != 1 {
 		t.Fatalf("after a response named pro: %+v", file)
 	}
 	// Nothing is listed or saved, so there is no OpenAI state to publish.
-	if files := p.openAIFiles(); !slices.Equal(files, []string{"snapshot.openai-meter.json"}) {
+	if files := p.providerFiles("openai"); !slices.Equal(files, []string{"snapshot.openai-meter.json"}) {
 		t.Fatalf("files %v", files)
 	}
 
@@ -297,7 +278,7 @@ func TestTheOpenAIMeterWatchesWithNoOrganizationListed(t *testing.T) {
 	if p.openai.meter.Load() != nil {
 		t.Fatal("the OpenAI meter outlived the cache")
 	}
-	file = p.openAIMeterFile()
+	file = p.optionalMeter(client.OpenAIMeterPath(p.path))
 	if file.StopReason != client.MeterStopDisabled || len(file.Gaps) != 1 || file.Gaps[0].Reason != client.MeterStopQuiesce || file.Counted != 0 {
 		t.Fatalf("after disabled: %+v", file)
 	}
@@ -347,7 +328,7 @@ func TestAnOpenAIOrganizationAddedWhileWatchingIsCountedFromItsAdd(t *testing.T)
 		t.Fatalf("pro's credit: %d %v", code, body)
 	}
 	p.quiesce()
-	file := p.openAIMeterFile()
+	file := p.optionalMeter(client.OpenAIMeterPath(p.path))
 	pro, listed := file.Organizations[proSlug]
 	if !listed || !file.Since.Equal(since) || pro.Since.Before(added) || pro.UnlinkedAt != nil || file.Counted != 1 || len(file.Unlinked) != 0 {
 		t.Fatalf("meter %+v, pro %+v, added at %v", file, pro, added)
@@ -361,7 +342,7 @@ func TestAnOpenAIOrganizationAddedWhileWatchingIsCountedFromItsAdd(t *testing.T)
 	if requests != 1 {
 		t.Fatalf("pro has %d requests, want only the one after its add", requests)
 	}
-	account := accountIn(t, p.openAICreditsFile(), proAccount)
+	account := accountIn(t, p.optionalCredits(client.OpenAICreditsPath(p.path)), proAccount)
 	if account.Basis != client.CreditBasisCredit || !slices.Contains(account.DataIssues, client.CreditIssueMeterStartedLate) {
 		t.Fatalf("pro's account: %+v", account)
 	}
@@ -418,7 +399,7 @@ func TestOpenAISaveRoute(t *testing.T) {
 	if code != http.StatusOK || block["monthlyUsd"] != "200" || block["revision"] != saved {
 		t.Fatalf("pro's credit: %d %v", code, body)
 	}
-	if account := accountIn(t, p.openAICreditsFile(), proAccount); account.Settings.MonthlyUSD != "200" || account.OrganizationID != proSlug {
+	if account := accountIn(t, p.optionalCredits(client.OpenAICreditsPath(p.path)), proAccount); account.Settings.MonthlyUSD != "200" || account.OrganizationID != proSlug {
 		t.Fatalf("published %+v", account)
 	}
 	if raw, _ := os.ReadFile(settings.FilePath(p.path)); strings.Contains(string(raw), "oai-") {
@@ -427,7 +408,7 @@ func TestOpenAISaveRoute(t *testing.T) {
 	p.wantError("a monthly credit below zero", http.StatusBadRequest, settings.CodeMonthlyUSD,
 		batchOf(settings.KindOpenAIAPICredits, creditRow(proAccount, saved, "-1", nil, nil)))
 	stale := p.wantError("a stale row", http.StatusConflict, "conflict", batchOf(settings.KindOpenAIAPICredits, creditRow(proAccount, "", "300", nil, nil)))
-	if current, _ := stale["current"].(map[string]any)[proAccount].(map[string]any); !slices.Equal(anyStrings(stale["conflicts"]), []string{proAccount}) || current["monthlyUsd"] != "200" {
+	if current, _ := stale["current"].(map[string]any)[proAccount].(map[string]any); !slices.Equal(anyStrings(t, stale["conflicts"]), []string{proAccount}) || current["monthlyUsd"] != "200" {
 		t.Fatalf("the conflict: %v", stale)
 	}
 	p.wantError("Claude's account on the OpenAI card", http.StatusConflict, "not_editable",
@@ -439,13 +420,13 @@ func TestOpenAISaveRoute(t *testing.T) {
 	if code, body, _ := p.post(batchOf(settings.KindOpenAIAPICredits, creditRow(proAccount, saved, "200", renews, readingOf("150.00", at)))); code != http.StatusOK {
 		t.Fatalf("pro's reading: %d %v", code, body)
 	}
-	if reading := p.openAIParts().store.Current().APICredits[proAccount].Reading; reading == nil || reading.OrganizationID != proSlug || reading.RemainingUSD != "150.00" {
+	if reading := p.runningParts(&p.openai).store.Current().APICredits[proAccount].Reading; reading == nil || reading.OrganizationID != proSlug || reading.RemainingUSD != "150.00" {
 		t.Fatalf("the stored reading %+v", reading)
 	}
-	if account := accountIn(t, p.openAICreditsFile(), proAccount); account.Settings.Reading == nil || account.Settings.Reading.RemainingUSD != "150.00" {
+	if account := accountIn(t, p.optionalCredits(client.OpenAICreditsPath(p.path)), proAccount); account.Settings.Reading == nil || account.Settings.Reading.RemainingUSD != "150.00" {
 		t.Fatalf("published %+v", account)
 	}
-	saved = settings.RevisionText(p.openAIParts().store.Current().Revision)
+	saved = settings.RevisionText(p.runningParts(&p.openai).store.Current().Revision)
 
 	// An OpenAI organizations file that cannot be read refuses both OpenAI
 	// cards' rows, and leaves Claude's cards be.
@@ -454,18 +435,18 @@ func TestOpenAISaveRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, client.OpenAIOrganizationsPath(p.path), []byte(`{`))
-	p.openAIParts().publisher.tick(time.Now().UTC())
+	p.runningParts(&p.openai).publisher.tick(time.Now().UTC())
 	p.wantError("the OpenAI organizations unreadable", http.StatusServiceUnavailable, "organizations_unavailable", openAIOrganizations("", addOp("side", sideSlug)))
 	p.wantError("a held OpenAI row", http.StatusServiceUnavailable, "organizations_unavailable",
 		batchOf(settings.KindOpenAIAPICredits, creditRow(proAccount, saved, "300", nil, nil)))
 	p.organizationOps(addOp("bravo", fakeOrgB))
 	writeFile(t, client.OpenAIOrganizationsPath(p.path), good)
-	p.openAIParts().publisher.tick(time.Now().UTC())
+	p.runningParts(&p.openai).publisher.tick(time.Now().UTC())
 
 	// An OpenAI settings file that cannot be read refuses only the OpenAI
 	// API credits card.
 	writeFile(t, client.OpenAISettingsPath(p.path), []byte(`{"schema":2}`))
-	p.openAIParts().publisher.tick(time.Now().UTC())
+	p.runningParts(&p.openai).publisher.tick(time.Now().UTC())
 	p.wantError("the OpenAI settings unreadable", http.StatusServiceUnavailable, "settings_unavailable",
 		batchOf(settings.KindOpenAIAPICredits, creditRow(proAccount, saved, "300", nil, nil)))
 	if editor := p.statusOf()["openai_editor"].(map[string]any); editor["available"] != false || editor["reason"] != client.CreditEditingSettingsUnreadable {
@@ -488,15 +469,26 @@ func TestOpenAISaveRoute(t *testing.T) {
 
 	// Each lane logs its own lines, with kinds, account ids and counts, and
 	// never a slug, label or amount.
+	claudeChanges := 0
 	changes := []map[string]any{}
 	kinds := []any{}
 	for _, line := range p.host.logged() {
+		if line.message == "quota-cache organizations changed" || line.message == "quota-cache OpenAI organizations changed" {
+			if _, has := line.fields["credentials"]; has {
+				t.Fatalf("%q logs credentials", line.message)
+			}
+		}
 		switch line.message {
+		case "quota-cache organizations changed":
+			claudeChanges++
 		case "quota-cache OpenAI organizations changed":
 			changes = append(changes, line.fields)
 		case "quota-cache settings changed":
 			kinds = append(kinds, line.fields["kind"])
 		}
+	}
+	if claudeChanges != 1 {
+		t.Fatalf("expected one Claude organization edit, got %d", claudeChanges)
 	}
 	if len(changes) != 4 || changes[0]["added"] != 2 || changes[2]["removed"] != 2 {
 		t.Fatalf("OpenAI organizations changes %v", changes)
@@ -507,11 +499,18 @@ func TestOpenAISaveRoute(t *testing.T) {
 	p.noValueLogged(proSlug, strings.ToUpper(proSlug), acmeSlug, sideSlug, "pro upper", "150.00")
 }
 
-func anyStrings(v any) []string {
-	out := []string{}
-	list, _ := v.([]any)
+func anyStrings(t *testing.T, v any) []string {
+	t.Helper()
+	list, ok := v.([]any)
+	if !ok {
+		t.Fatalf("expected an array, got %T", v)
+	}
+	out := make([]string, 0, len(list))
 	for _, item := range list {
-		s, _ := item.(string)
+		s, ok := item.(string)
+		if !ok {
+			t.Fatalf("expected a string in array, got %T", item)
+		}
 		out = append(out, s)
 	}
 	return out
@@ -533,7 +532,7 @@ func TestAClaudeOnlyInstallWritesNoOpenAIFile(t *testing.T) {
 	if state := p.openAIPublished(); state != nil {
 		t.Fatalf("published %+v", state)
 	}
-	p.openAIParts().publisher.tick(time.Now().UTC())
+	p.runningParts(&p.openai).publisher.tick(time.Now().UTC())
 	status := p.statusOf()
 	if _, has := status["openai_meter"]; has || status["openai_credits"] != nil {
 		t.Fatalf("status openai_meter %v, openai_credits %v", status["openai_meter"], status["openai_credits"])
@@ -545,7 +544,7 @@ func TestAClaudeOnlyInstallWritesNoOpenAIFile(t *testing.T) {
 	p.configure(protocol.MethodPluginRegister, "")
 	p.published()
 	p.Shutdown()
-	if files := p.openAIFiles(); len(files) != 0 {
+	if files := p.providerFiles("openai"); len(files) != 0 {
 		t.Fatalf("wrote %v", files)
 	}
 	raw, err := os.ReadFile(client.CreditsPath(p.path))
@@ -605,6 +604,20 @@ func TestOpenAIStateIsPublishedBesideTheSnapshot(t *testing.T) {
 	}
 }
 
+func checkOptionalEditor(t *testing.T, name string, editor map[string]any) {
+	t.Helper()
+	for key, want := range map[string]any{"available": true, "reason": "", "revision": "", "max_api_credit_items": 16.0, "max_renewal_items": 0.0, "max_batch_bytes": 4096.0} {
+		if editor[key] != want {
+			t.Errorf("%s %s %v, want %v", name, key, editor[key], want)
+		}
+	}
+	for _, key := range []string{"credentials", "renewal_orphans", "api_credit_orphans", "held_api_credits"} {
+		if list, ok := editor[key].([]any); !ok || len(list) != 0 {
+			t.Errorf("%s %s %v", name, key, editor[key])
+		}
+	}
+}
+
 // The status route carries the OpenAI meter file once there is one, the OpenAI
 // state as a reader sees it, null while the lane publishes nothing, and the
 // OpenAI editor, with the same keys as Claude's and no credential or renewal
@@ -623,16 +636,7 @@ func TestStatusCarriesOpenAI(t *testing.T) {
 	if keys, want := slices.Sorted(maps.Keys(openAI)), slices.Sorted(maps.Keys(editor)); len(want) == 0 || !slices.Equal(keys, want) {
 		t.Fatalf("openai_editor keys %v, editor keys %v", keys, want)
 	}
-	for key, want := range map[string]any{"available": true, "reason": "", "revision": "", "max_api_credit_items": 16.0, "max_renewal_items": 0.0, "max_batch_bytes": 4096.0} {
-		if openAI[key] != want {
-			t.Errorf("openai_editor %s %v, want %v", key, openAI[key], want)
-		}
-	}
-	for _, key := range []string{"credentials", "renewal_orphans", "api_credit_orphans", "held_api_credits"} {
-		if list, ok := openAI[key].([]any); !ok || len(list) != 0 {
-			t.Errorf("openai_editor %s %v", key, openAI[key])
-		}
-	}
+	checkOptionalEditor(t, "openai_editor", openAI)
 	if organizations := openAI["organizations"].(map[string]any); organizations["available"] != true || organizations["revision"] != "" || len(organizations["items"].([]any)) != 0 {
 		t.Fatalf("openai_editor organizations %v", organizations)
 	}
@@ -672,17 +676,9 @@ func TestStopStopsBothLanes(t *testing.T) {
 	p := newRoutePlugin(t)
 	p.openAIOrganizationOps(addOp("pro", proSlug))
 	p.openAIPublished()
-	for _, stop := range []struct {
-		reason  string
-		do      func()
-		restart func()
-	}{
-		{client.MeterStopDisabled, func() { p.configure(protocol.MethodPluginReconfigure, "enabled: false\n") }, func() { p.configure(protocol.MethodPluginReconfigure, "") }},
-		{client.MeterStopQuiesce, p.quiesce, func() { p.configure(protocol.MethodPluginRegister, "") }},
-		{client.MeterStopShutdown, p.Shutdown, nil},
-	} {
+	for _, stop := range p.stopSequence() {
 		claudeStore, claudeOrganizations := p.storesOf()
-		openAI := p.openAIParts()
+		openAI := p.runningParts(&p.openai)
 		steps := p.traceStops()
 		stop.do()
 		got := steps()
@@ -703,10 +699,10 @@ func TestStopStopsBothLanes(t *testing.T) {
 		if file := p.meterFile(); file.StopReason != stop.reason {
 			t.Fatalf("%s: the Claude meter %+v", stop.reason, file)
 		}
-		if file := p.openAIMeterFile(); file == nil || file.StopReason != stop.reason {
+		if file := p.optionalMeter(client.OpenAIMeterPath(p.path)); file == nil || file.StopReason != stop.reason {
 			t.Fatalf("%s: the OpenAI meter %+v", stop.reason, file)
 		}
-		for name, state := range map[string]*client.CreditState{"Claude": p.creditsFile(), "OpenAI": p.openAICreditsFile()} {
+		for name, state := range map[string]*client.CreditState{"Claude": p.creditsFile(), "OpenAI": p.optionalCredits(client.OpenAICreditsPath(p.path))} {
 			if m := state.APICredits.Meter; m == nil || m.StoppedAtEpoch == nil || m.StopReason != stop.reason {
 				t.Fatalf("%s: %s's last state says the meter %+v", stop.reason, name, m)
 			}

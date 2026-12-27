@@ -2,8 +2,8 @@ package plugin
 
 import (
 	"database/sql"
-	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -157,9 +157,7 @@ func TestFailedReopenKeepsStoppedHistoryBindingAndLateAccounting(t *testing.T) {
 	if _, err := p.Handle(protocol.MethodPluginReconfigure, request); err != nil {
 		t.Fatalf("same-config recovery failed: %v", err)
 	}
-	if r := manage(t, p, "/v0/management/plugins/token-usage/summary", query()); r.StatusCode != 200 || !strings.Contains(string(r.Body), `"observed_events":"1"`) {
-		t.Fatalf("same-config recovery lost durable history: %d %s", r.StatusCode, r.Body)
-	}
+	assertSummaryCount(t, p, 1)
 }
 
 func TestConcurrentShutdownCountsEveryDeliveredCallback(t *testing.T) {
@@ -204,10 +202,10 @@ func waitReason(t *testing.T, p *Plugin, reason string) {
 	t.Fatalf("reason %q not reached: %v", reason, p.runtime().Snapshot())
 }
 
-func assertReadableDegraded(t *testing.T, p *Plugin, reason string) {
+func assertReadableDegraded(t *testing.T, p *Plugin, q url.Values, reason string) {
 	t.Helper()
 	for _, route := range []string{"summary", "models"} {
-		r := manage(t, p, "/v0/management/plugins/token-usage/"+route, query())
+		r := manage(t, p, "/v0/management/plugins/token-usage/"+route, q)
 		if r.StatusCode != 200 || !strings.Contains(string(r.Body), `"input_tokens":"9007199254740993"`) || !strings.Contains(string(r.Body), `"degraded":true`) || !strings.Contains(string(r.Body), fmt.Sprintf(`"reason":%q`, reason)) {
 			t.Fatalf("degraded %s did not expose committed data: %d %s", route, r.StatusCode, r.Body)
 		}
@@ -227,7 +225,7 @@ func TestDiskBudgetDoesNotHideCommittedManagementQueries(t *testing.T) {
 	if _, err := p.Handle(protocol.MethodUsageHandle, []byte(validUsage)); err == nil {
 		t.Fatal("budget fault accepted new observation")
 	}
-	assertReadableDegraded(t, p, "disk_budget")
+	assertReadableDegraded(t, p, query(), "disk_budget")
 	if err := os.Truncate(p.cfg.DatabasePath+".lock", 0); err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +239,7 @@ func TestMaintenanceFailureDoesNotHideCommittedManagementQueries(t *testing.T) {
 	p.now = func() time.Time { return time.Unix(0, at.Load()) }
 	t.Cleanup(p.Shutdown)
 	path := filepath.Join(t.TempDir(), "private", "usage.sqlite")
-	request, _ := json.Marshal(protocol.LifecycleRequest{SchemaVersion: 6, ConfigYAML: []byte(fmt.Sprintf("database-path: %q\nraw-retention: 1h\nflush-interval: 10ms\nmaintenance-interval: 1s\n", path))})
+	request := configurationRequest(fmt.Sprintf("database-path: %q\nraw-retention: 1h\nflush-interval: 10ms\nmaintenance-interval: 1s\n", path))
 	if _, err := p.Handle(protocol.MethodPluginRegister, request); err != nil {
 		t.Fatal(err)
 	}
@@ -267,15 +265,10 @@ func TestMaintenanceFailureDoesNotHideCommittedManagementQueries(t *testing.T) {
 	waitCommitted(t, p, "2")
 	at.Add(int64(time.Second))
 	waitReason(t, p, "maintenance_unavailable")
-	for _, route := range []string{"summary", "models"} {
-		q := query()
-		q.Set("from", fresh.Format(time.RFC3339Nano))
-		q.Set("to", p.now().Format(time.RFC3339Nano))
-		r := manage(t, p, "/v0/management/plugins/token-usage/"+route, q)
-		if r.StatusCode != 200 || !strings.Contains(string(r.Body), `"input_tokens":"9007199254740993"`) || !strings.Contains(string(r.Body), `"reason":"maintenance_unavailable"`) || !strings.Contains(string(r.Body), `"degraded":true`) {
-			t.Fatalf("maintenance fault hid committed %s: %d %s", route, r.StatusCode, r.Body)
-		}
-	}
+	q := query()
+	q.Set("from", fresh.Format(time.RFC3339Nano))
+	q.Set("to", p.now().Format(time.RFC3339Nano))
+	assertReadableDegraded(t, p, q, "maintenance_unavailable")
 	if _, err := external.Exec("DROP TRIGGER reject_cleanup"); err != nil {
 		t.Fatal(err)
 	}

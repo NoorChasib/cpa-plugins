@@ -152,12 +152,9 @@ func (p *Plugin) editorOf(parts laneParts, state *client.CreditState, snapshot c
 	editor := editorStatus{
 		Available: status.Editable(), Reason: editingReasonOf(status),
 		Revision: settings.RevisionText(values.Revision), MaxAPICreditItems: settings.MaxAPICreditItems, MaxBatchBytes: maxSettingsBytes,
-		Credentials: []editorCredential{}, RenewalOrphans: []renewalOrphan{}, APICreditOrphans: []client.CreditOrphan{},
-		HeldAPICredits: []client.CreditOrphan{}, Organizations: organizationsEditorOf(parts.organizations.Current(), spec.settings),
-	}
-	if status.State == client.CreditSettingsOK {
-		editor.APICreditOrphans = apiCreditOrphansOf(state, values)
-		editor.HeldAPICredits = heldAPICreditsOf(state, values)
+		Credentials: []editorCredential{}, RenewalOrphans: []renewalOrphan{},
+		APICreditOrphans: apiCreditOrphansOf(state, values), HeldAPICredits: heldAPICreditsOf(state, values),
+		Organizations: organizationsEditorOf(parts.organizations.Current(), spec.settings),
 	}
 	// Only Claude credentials renew, and only Claude's lane keeps their
 	// dates.
@@ -310,10 +307,9 @@ func epochOf(t *time.Time) *int64 {
 // The kind picks the lane: organizations, openaiOrganizations and
 // googleOrganizations are the three organizations cards, openaiApiCredits is
 // OpenAI's API credits card, googleCloudCredits Google's, and every other kind
-// is one of Claude's cards. Each request kind locks one store
-// at a time: the store's own lock inside its Apply, then linkMu for an
-// organizations change, then the publisher's lock to publish, each released
-// before the next is taken.
+// is one of Claude's cards. Each request locks one store at a time.
+// Google commits also use googleCommitMu. All commit locks are released
+// before relinking or publication.
 func (p *Plugin) saveSettings(req protocol.ManagementRequest) protocol.ManagementResponse {
 	p.mu.Lock()
 	running, claude, openai, google := p.cache != nil, p.claude.partsLocked(), p.openai.partsLocked(), p.google.partsLocked()
@@ -394,10 +390,6 @@ func (p *Plugin) saveBatch(parts laneParts, raw []byte, now time.Time) protocol.
 		roster = *rosterRead
 	}
 	fillFromState(&batch, state, roster)
-	if parts.lane.spec.settings.ListsCredentials() {
-		items, _ := parts.lane.itemsInForce()
-		fillCredentials(&batch, items)
-	}
 	stored := store.Current()
 	if fail := batch.Check(stored, now); fail != nil {
 		return fieldRefusal(fail)
@@ -408,7 +400,7 @@ func (p *Plugin) saveBatch(parts laneParts, raw []byte, now time.Time) protocol.
 	if refused := notEditable(batch, state, stored, rosterRead); len(refused) > 0 {
 		return notEditableRefusal(refused)
 	}
-	result, err := store.Apply(batch, publisher.LastMeter(), now)
+	result, err := p.applyValues(parts, batch, state, now)
 	var conflict *settings.ConflictError
 	var field *settings.FieldError
 	var refused *settings.NotEditableError
@@ -437,6 +429,34 @@ func (p *Plugin) saveBatch(parts laneParts, raw []byte, now time.Time) protocol.
 	})
 }
 
+// The settings and organizations stores have independent leaf locks.
+// For Google a key edit checks the last saved reading and a reading uses
+// the current keys, so neither may commit between the other's check and
+// write. Keep the same lock order in both directions.
+func (p *Plugin) applyValues(parts laneParts, batch settings.Batch, state *client.CreditState, now time.Time) (settings.Result, error) {
+	if parts.lane.spec.settings.ListsCredentials() {
+		p.googleCommitMu.Lock()
+		defer p.googleCommitMu.Unlock()
+		// A committed assignment may still be waiting to reach the meter
+		// and credit state. Refuse the entire batch without losing the draft.
+		items, source := parts.lane.itemsInForce()
+		current := parts.organizations.Current()
+		if state == nil || state.Organizations != source || current.State != source.State || settings.RevisionText(current.Revision) != source.Revision {
+			return settings.Result{}, settings.ErrOrganizationsUnavailable
+		}
+		fillCredentials(&batch, items)
+	}
+	return parts.store.Apply(batch, parts.publisher.LastMeter(), now)
+}
+
+func (p *Plugin) applyOrganizations(parts laneParts, batch settings.OrganizationsBatch, now time.Time) (settings.OrganizationsResult, error) {
+	if parts.lane.spec.settings.ListsCredentials() {
+		p.googleCommitMu.Lock()
+		defer p.googleCommitMu.Unlock()
+	}
+	return parts.organizations.Apply(batch, now)
+}
+
 // saveOrganizations is an organizations card's Save on the lane of parts.
 // The file is committed under its store's lock alone; then, under linkMu, the
 // lane's item list and meter follow it; then its state is published, before
@@ -463,7 +483,7 @@ func (p *Plugin) saveOrganizations(parts laneParts, raw []byte, now time.Time) p
 		return response(http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 	}
 	p.step("apply organizations")
-	result, err := organizations.Apply(batch, now)
+	result, err := p.applyOrganizations(parts, batch, now)
 	saved := err == nil && !result.Unchanged
 	// Apply reads the file again first when it changed since the
 	// followOrganizations above, and the store keeps what it read, whatever
@@ -491,8 +511,6 @@ func (p *Plugin) saveOrganizations(parts laneParts, raw []byte, now time.Time) p
 		})
 	case errors.As(err, &op):
 		return response(http.StatusBadRequest, map[string]any{"error": op.Code, "op": op.Op, "field": op.Field})
-	case errors.Is(err, settings.ErrOrganizationsUnavailable):
-		return response(http.StatusServiceUnavailable, map[string]string{"error": "organizations_unavailable"})
 	case err != nil:
 		return storeRefusal(err)
 	}
@@ -505,7 +523,7 @@ func (p *Plugin) saveOrganizations(parts laneParts, raw []byte, now time.Time) p
 	}
 	return response(http.StatusOK, map[string]any{
 		"ok": true, "unchanged": result.Unchanged, "revision": settings.RevisionText(result.Revision),
-		"organizations": organizationItemsOf(organizations.Current(), l.spec.settings),
+		"organizations": organizationItemsOf(result.Organizations, l.spec.settings),
 	})
 }
 
@@ -514,6 +532,8 @@ func storeRefusal(err error) protocol.ManagementResponse {
 	switch {
 	case errors.Is(err, settings.ErrClosed):
 		return response(http.StatusServiceUnavailable, map[string]string{"error": "cache_stopped"})
+	case errors.Is(err, settings.ErrOrganizationsUnavailable):
+		return response(http.StatusServiceUnavailable, map[string]string{"error": "organizations_unavailable"})
 	case errors.Is(err, settings.ErrUnavailable):
 		return response(http.StatusServiceUnavailable, map[string]string{"error": "settings_unavailable"})
 	case errors.Is(err, settings.ErrTooManyWrites):
@@ -610,17 +630,11 @@ func notEditable(batch settings.Batch, state *client.CreditState, stored setting
 			refused = append(refused, item.ID)
 		}
 	}
-	renewable, renewalOrphans := map[string]bool{}, map[string]bool{}
-	if roster != nil {
-		for _, c := range *roster {
-			renewable[c.AuthIndex] = client.ValidRenewalID(c.AuthIndex)
-		}
-		for _, orphan := range renewalOrphansOf(stored, *roster) {
-			renewalOrphans[orphan.ID] = true
-		}
-	}
 	for _, item := range batch.Renewals {
-		if !renewable[item.ID] && !(renewalOrphans[item.ID] && item.Clears()) {
+		listed := batch.Credentials[item.ID]
+		_, saved := stored.Renewals[item.ID]
+		orphan := roster != nil && !listed && saved
+		if !(listed && client.ValidRenewalID(item.ID)) && !(orphan && item.Clears()) {
 			refused = append(refused, item.ID)
 		}
 	}

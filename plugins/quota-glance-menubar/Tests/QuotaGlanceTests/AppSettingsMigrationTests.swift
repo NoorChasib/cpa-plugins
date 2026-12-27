@@ -73,9 +73,14 @@ final class AppSettingsMigrationTests: XCTestCase {
     func testStoredReadoutIsNotMigratedAgain() throws {
         let store = defaults()
         let chosen = MenuBarReadout(style: .splitPill, windows: [fable], badge: .whenProvidersDiffer, showsAppIcon: false)
-        store.set(try JSONEncoder().encode(chosen), forKey: "menuBarReadout")
+        let original = Data("""
+        {"style":"splitPill","windows":[{"providerID":"claude","rowID":"weekly_fable"}],
+         "badge":"whenProvidersDiffer","showsAppIcon":false,"futureOption":{"keep":true}}
+        """.utf8)
+        store.set(original, forKey: "menuBarReadout")
         store.set(try JSONEncoder().encode(QuotaSelection(providerID: "codex", rowID: "weekly")), forKey: "menuBarQuota")
         XCTAssertEqual(AppSettings(defaults: store).readout, chosen)
+        XCTAssertEqual(store.data(forKey: "menuBarReadout"), original, "Reading a stored choice must preserve future fields")
     }
 
     func testStackedStylesAreStoredAndReadBack() throws {
@@ -90,6 +95,14 @@ final class AppSettingsMigrationTests: XCTestCase {
         }
     }
 
+    private func codexRows() throws -> [QuotaWindow] {
+        try JSONDecoder().decode(QuotaReadoutSnapshot.self, from: Data("""
+        {"stale":false,"windows":[
+          {"selection":{"providerID":"codex","rowID":"session"},"title":"Codex · Session","remainingPercent":88},
+          {"selection":{"providerID":"codex","rowID":"weekly"},"title":"Codex · Weekly","remainingPercent":66}]}
+        """.utf8)).windows
+    }
+
     func testSavingFromSettingsOpenDuringAdoptionKeepsTheAdoptedWindows() throws {
         // A new install on a Codex-only dashboard, with Settings open when the
         // first summary arrives. Settings' draft must follow the adoption, or
@@ -100,12 +113,7 @@ final class AppSettingsMigrationTests: XCTestCase {
         settings.save(location)
         var draft = settings.readout
         draft.style = .splitPill
-        let json = """
-        {"stale":false,"windows":[
-          {"selection":{"providerID":"codex","rowID":"session"},"title":"Codex · Session","remainingPercent":80},
-          {"selection":{"providerID":"codex","rowID":"weekly"},"title":"Codex · Weekly","remainingPercent":60}]}
-        """
-        let codex = try JSONDecoder().decode(QuotaReadoutSnapshot.self, from: Data(json.utf8)).windows
+        let codex = try codexRows()
         XCTAssertTrue(settings.adoptFirstSummary(codex))
         draft = draft.followingAdoptedWindows(settings.readout.windows)
         settings.save(location, readout: draft)
@@ -119,17 +127,35 @@ final class AppSettingsMigrationTests: XCTestCase {
         let store = defaults()
         let settings = AppSettings(defaults: store)
         settings.save(try DashboardLocation("https://quota.example.com/app"))
-        let json = """
-        {"stale":false,"windows":[
-          {"selection":{"providerID":"codex","rowID":"session"},"title":"Codex · Session","remainingPercent":88},
-          {"selection":{"providerID":"codex","rowID":"weekly"},"title":"Codex · Weekly","remainingPercent":66}]}
-        """
-        let snapshot = try JSONDecoder().decode(QuotaReadoutSnapshot.self, from: Data(json.utf8))
-        XCTAssertTrue(settings.adoptFirstSummary(snapshot.windows))
+        let rows = try codexRows()
+        XCTAssertTrue(settings.adoptFirstSummary(rows))
         XCTAssertEqual(settings.readout.windows.map(\.providerID), ["codex", "codex"])
         // Later summaries never rewrite the choice, even back to the default pair.
         settings.readout = .newInstall
-        XCTAssertFalse(settings.adoptFirstSummary(snapshot.windows))
+        XCTAssertFalse(settings.adoptFirstSummary(rows))
         XCTAssertEqual(settings.readout, .newInstall)
+    }
+
+    func testReturningToADashboardStartsFreshWhetherOrNotTheOtherDashboardLoaded() throws {
+        let first = try DashboardLocation("https://first.example.com/app")
+        let second = try DashboardLocation("https://second.example.com/app")
+        let rows = try codexRows()
+        for otherLoaded in [false, true] {
+            let store = defaults()
+            let settings = AppSettings(defaults: store)
+            settings.save(first)
+            XCTAssertTrue(settings.adoptFirstSummary(rows))
+            settings.save(second)
+            if otherLoaded { XCTAssertTrue(settings.adoptFirstSummary(rows)) }
+            settings.save(first)
+            XCTAssertEqual(settings.readout.windows, MenuBarReadout.defaultWindows)
+            XCTAssertFalse(settings.adoptFirstSummary([]), "An empty roster does not use up adoption")
+            XCTAssertTrue(settings.adoptFirstSummary(rows), "Other dashboard loaded: \(otherLoaded)")
+            XCTAssertEqual(settings.readout.windows, rows.map(\.selection))
+            settings.save(first, readout: .newInstall)
+            let relaunched = AppSettings(defaults: store)
+            XCTAssertFalse(relaunched.adoptFirstSummary(rows), "Re-saving the same URL or relaunching keeps the user's choice")
+            XCTAssertEqual(relaunched.readout, .newInstall)
+        }
     }
 }

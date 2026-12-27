@@ -19,16 +19,14 @@ function SkeletonCard({ rows }: { rows: number }) {
         <span className="h-[10px] w-[70px] rounded bg-card-2" />
       </div>
       {Array.from({ length: rows }, (_, index) => (
-        <div key={index} className="qg-acct">
-          <div className="qg-aline">
+        <div key={index} className="qg-arow">
+          <div className="qg-awho">
             <span className="h-[11px] w-[52%] rounded bg-card-2" />
             <span className="h-[18px] w-[54px] rounded-full bg-card-2" />
           </div>
           <span className="qg-abar" />
-          <div className="qg-afig">
-            <span className="h-[11px] w-[54px] rounded bg-card-2" />
-            <span className="ml-auto h-[11px] w-[74px] rounded bg-card-2" />
-          </div>
+          <span className="qg-apct h-[11px] w-[32px] justify-self-end rounded bg-card-2" />
+          <span className="qg-arst h-[11px] w-[74px] justify-self-end rounded bg-card-2" />
         </div>
       ))}
     </div>
@@ -38,7 +36,7 @@ function SkeletonCard({ rows }: { rows: number }) {
 export function Skeleton() {
   return (
     <div aria-busy="true" aria-label="Loading capacity" className="animate-pulse">
-      <div className="qg-pbar is-bare">
+      <div className="qg-phead">
         <span className="h-[13px] w-[58px] rounded bg-card-2" />
       </div>
       <SkeletonCard rows={3} />

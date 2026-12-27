@@ -20,9 +20,6 @@ type Provider struct {
 	// has; an id without it is not one whose stored values can be edited
 	// (settingsOf's cacheTooOld).
 	accountPrefix string
-	// entryProvider is the provider of the snapshot entry each item is taken
-	// as.
-	entryProvider string
 	pricing       client.CreditPricing
 	// priceDay prices one UTC day of usage at the rates in force that day:
 	// day is the 00:00 UTC start of the meter's day bucket the usage is in.
@@ -48,7 +45,6 @@ var Claude = &Provider{
 	id:            "",
 	title:         "Monthly API Credit",
 	accountPrefix: "org-",
-	entryProvider: client.ProviderAnthropicAPI,
 	pricing:       client.CreditPricing{AsOf: pricingAsOf, Source: pricingSource, CacheWrites: pricingCacheWrites},
 	priceDay:      claudePriceDay,
 }
@@ -60,7 +56,6 @@ var OpenAI = &Provider{
 	id:            client.ProviderOpenAIAPI,
 	title:         "Monthly OpenAI API Credit",
 	accountPrefix: client.OpenAICreditAccountPrefix,
-	entryProvider: client.ProviderOpenAIAPI,
 	pricing:       client.CreditPricing{AsOf: openAIPricingAsOf, Source: openAIPricingSource, CacheWrites: openAIPricingCacheWrites},
 	priceDay:      openAIPriceDay,
 	sentence:      openAISentenceOf,
@@ -75,7 +70,6 @@ var Google = &Provider{
 	id:            client.ProviderGoogleCloud,
 	title:         "Google Cloud Credit",
 	accountPrefix: client.GoogleCreditAccountPrefix,
-	entryProvider: client.ProviderGoogleCloud,
 	pricing:       client.CreditPricing{AsOf: googlePricingAsOf, Source: googlePricingSource, CacheWrites: googlePricingCacheWrites},
 	priceDay:      googlePriceDay,
 	sentence:      googleSentenceOf,

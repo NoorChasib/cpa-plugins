@@ -1,9 +1,11 @@
 package stream
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -63,8 +65,27 @@ func TestReassemblyLinearInDeltas(t *testing.T) {
 		if len(small) != 1 || len(large) != 1 {
 			t.Fatalf("%s: responses %d / %d", format, len(small), len(large))
 		}
-		if want := strings.Repeat("abcd", 4*n); !strings.Contains(string(large[0].Body), want) {
-			t.Fatalf("%s: accumulated text is not the concatenation of the deltas", format)
+		for size, r := range map[int]Response{n: small[0], 4 * n: large[0]} {
+			want := strings.Repeat("abcd", size)
+			root := body(t, r)
+			var got []any
+			switch format {
+			case "claude":
+				got = []any{root["content"].([]any)[0].(obj)["thinking"]}
+			case "openai":
+				msg := root["choices"].([]any)[0].(obj)["message"].(obj)
+				got = []any{msg["content"], msg["tool_calls"].([]any)[0].(obj)["function"].(obj)["arguments"]}
+			case "openai-response":
+				got = []any{root["output"].([]any)[0].(obj)["input"]}
+			case "gemini":
+				content := root["candidates"].([]any)[0].(obj)["content"].(obj)
+				got = []any{content["parts"].([]any)[0].(obj)["text"]}
+			}
+			for i, value := range got {
+				if value != want {
+					t.Errorf("%s field %d: incorrect concatenation of %d deltas", format, i, size)
+				}
+			}
 		}
 		if ratio := float64(a4) / float64(a1); ratio > 6 {
 			t.Errorf("%s: 4x the deltas allocated %.1fx (%d vs %d bytes): not linear", format, ratio, a4, a1)
@@ -115,11 +136,15 @@ func TestResponsesPartIndexBounded(t *testing.T) {
 		if len(out[0].Body) > 4096 || !strings.Contains(string(out[0].Body), `"text":"kept"`) {
 			t.Fatalf("index %s: body %d bytes", idx, len(out[0].Body))
 		}
+		want := []any{obj{"type": "message", "id": "m1", "content": []any{obj{}, obj{"text": "kept"}}}}
+		if got := body(t, out[0])["output"]; !reflect.DeepEqual(got, want) {
+			t.Errorf("index %s leaked an invalid part: %v", idx, got)
+		}
 	}
 }
 
 // TestInteractionsStreamSignatureStubbed: an Interactions stream carries the thought
-// signature in a thought_signature delta; after reassembly and the canon split, only its sha256
+// signature in a thought_signature delta. After reassembly, only its sha256
 // and length remain, the thought summary text is kept, and a "signature" inside tool arguments is
 // user data and left for masking.
 func TestInteractionsStreamSignatureStubbed(t *testing.T) {
@@ -138,12 +163,17 @@ func TestInteractionsStreamSignatureStubbed(t *testing.T) {
 	if len(out) != 1 {
 		t.Fatalf("responses = %d", len(out))
 	}
-	body := string(out[0].Body)
-	sum := sha256.Sum256([]byte(sig))
-	if strings.Contains(body, sig) || !strings.Contains(body, hex.EncodeToString(sum[:])) {
-		t.Fatal("thought_signature delta not stubbed with its sha256")
+	events := body(t, out[0])["events"].([]any)
+	if len(events) != len(chunks) {
+		t.Fatalf("got %d events", len(events))
 	}
-	if !strings.Contains(body, "thinking-marker-synthetic") || !strings.Contains(body, "tool-arg-synthetic") {
+	sum := sha256.Sum256([]byte(sig))
+	want := obj{"$opaque": obj{"sha256": hex.EncodeToString(sum[:]), "len": float64(len(sig))}}
+	if got := events[3].(obj)["delta"].(obj)["signature"]; !reflect.DeepEqual(got, want) || bytes.Contains(out[0].Body, []byte(sig)) {
+		t.Fatal("thought signature is not an exact opaque stub")
+	}
+	if events[2].(obj)["delta"].(obj)["content"].(obj)["text"] != "thinking-marker-synthetic" ||
+		events[5].(obj)["step"].(obj)["arguments"].(obj)["signature"] != "tool-arg-synthetic" {
 		t.Fatal("thought summary or tool argument lost")
 	}
 }
@@ -161,20 +191,31 @@ func TestAssemblerLargeEventManyChunks(t *testing.T) {
 		b.WriteString("\n\n")
 		return []byte(b.String())
 	}
-	run := func(ev []byte) int {
+	run := func(ev []byte) ([]Event, time.Duration) {
 		var a Assembler
-		n := 0
+		var events []Event
+		start := time.Now()
 		for i := 0; i < len(ev); i += 1024 {
-			n += len(a.Add(ev[i:min(i+1024, len(ev))]))
+			events = append(events, a.Add(ev[i:min(i+1024, len(ev))])...)
 		}
-		return n + len(a.Finish())
+		events = append(events, a.Finish()...)
+		return events, time.Since(start)
 	}
 	small, large := build(1<<20), build(4<<20)
-	var n1, n4 int
-	a1 := allocated(func() { n1 = run(small) })
-	a4 := allocated(func() { n4 = run(large) })
-	if n1 != 1 || n4 != 1 {
-		t.Fatalf("events %d / %d", n1, n4)
+	var e1, e4 []Event
+	var d1, d4 time.Duration
+	a1 := allocated(func() { e1, d1 = run(small) })
+	a4 := allocated(func() { e4, d4 = run(large) })
+	if len(e1) != 1 || len(e4) != 1 {
+		t.Fatalf("events %d / %d", len(e1), len(e4))
+	}
+	if !bytes.Equal(e1[0].Data, small[len("data: "):len(small)-2]) || !bytes.Equal(e4[0].Data, large[len("data: "):len(large)-2]) {
+		t.Fatal("assembled payload differs from input")
+	}
+	// Revalidating the entire growing prefix can reuse scratch buffers,
+	// so the allocation bound alone does not catch quadratic scanning.
+	if !raceEnabled && d4 > max(2*time.Second, 8*d1) {
+		t.Errorf("repeated prefix scanning: 1 MiB %v, 4 MiB %v", d1, d4)
 	}
 	if ratio := float64(a4) / float64(a1); ratio > 6 {
 		t.Errorf("4x the event size allocated %.1fx (%d vs %d bytes): not linear", ratio, a4, a1)

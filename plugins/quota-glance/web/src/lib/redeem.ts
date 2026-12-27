@@ -13,18 +13,9 @@
 // spendThrough). With the dashboard password it is a GET to the spend route,
 // carrying the press in a header, because CPA dispatches nothing but GET to a
 // resource route; with a console session it is a POST to the management
-// redeem route. Either way it carries a press id, and the plugin's ledger
-// answers a second copy of the same press with the first copy's answer rather
-// than spending again. The page sends the same id again only after an answer
-// it never got, so pressing again after a dropped connection asks what the
-// first press came to instead of making a second one.
-//
-// A second press after an unknown outcome reported by the plugin is the
-// reader's decision, not this page's, and it is safe only while the plugin
-// makes it so: until the deadline it names, it replays the same claim rather
-// than starting a fresh one, so the provider sees one request twice instead of
-// two requests. Past that deadline a press is a new claim, and the page says
-// so rather than promising a replay.
+// redeem route. A repeated press ID can retrieve the earlier answer from
+// the same running instance. A new ID can retry an unresolved provider
+// claim while that instance retains it. A new backend has neither record.
 //
 // "Nothing was spent" is printed only where an answer proves it. An answer the
 // page cannot read — a gateway's error page, CPA's own plain-text 502 — proves
@@ -53,7 +44,6 @@ import { accessContext, openDoors } from "./session"
 import { formatClock } from "./time"
 
 export { describeOutcome, fellShort, partlyApplied } from "./outcome"
-export type { CooldownState, RedeemOutcome, RedeemResult } from "./outcome"
 
 /**
  * A failure with something worth printing.
@@ -167,12 +157,11 @@ export async function redeemReset(credentialId: string, kind?: string): Promise<
     }
     throw new RedeemError("unknown", status, null, replayed, kept)
   }
-  // The plugin answers 200 only with an outcome, and the commonest outcome is
-  // a reset spent. An unreadable 200 is that answer lost on the way back, not
-  // a press that did nothing.
-  if (!answer.json) throw new RedeemError("unreadable", status, null, false, kept)
+  // A gateway can replace a successful reply with its own JSON. Only an
+  // outcome the press book accepted is an answer we can display.
+  if (answer.outcome === null) throw new RedeemError("unreadable", status, null, replayed, kept)
   return {
-    outcome: typeof body.outcome === "string" ? body.outcome : "reset",
+    outcome: answer.outcome,
     windowsReset: typeof body.windowsReset === "number" ? body.windowsReset : 0,
     remainingCount: typeof body.remainingCount === "number" ? body.remainingCount : 0,
     snapshotPending: body.snapshotPending !== false,
@@ -273,7 +262,7 @@ function errorSentence(error: RedeemError, name: string, kind: string): string {
       const until = error.retryUntilEpoch
       const repeat =
         until !== null && until > Date.now() / 1000
-          ? ` Until ${formatClock(until)}, pressing ${button} again retries this same claim and cannot spend a second reset. After that, or if CPA or Quota Glance restarts or is updated first, a press is a new claim.`
+          ? ` Until ${formatClock(until)}, ${button} retries this pending claim only on the same running plugin. Another press can spend a second reset after that time, on another server, or if CPA or Quota Glance restarts, is updated or is switched off and on.`
           : ` Pressing ${button} again may make a new claim, which spends a second reset if this one went through.`
       return `${who} did not confirm the ${reset}, so it may have been applied. Check this account’s usage first.${repeat}`
     }
@@ -319,7 +308,6 @@ function errorSentence(error: RedeemError, name: string, kind: string): string {
       // plugin's own checks — so that much is proven. Anything else is not: a
       // reverse proxy's 502 or 504 page, CPA's plain-text 502, an unreadable
       // 200 all mean the answer was lost, not that nothing happened.
-      if (error.status === 404) return "Redeeming is switched off for this dashboard."
       if (error.status >= 400 && error.status < 500) return "The reset could not be applied. Nothing was spent."
       return lostAnswer("The answer did not come back in a form this page can read", name)
   }

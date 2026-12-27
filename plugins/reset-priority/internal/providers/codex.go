@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"math/big"
 	"strconv"
 	"time"
@@ -119,18 +118,14 @@ func candidateWindows(root map[string]any) []map[string]any {
 			"secondary_window", "secondaryWindow",
 			"primary", "secondary",
 		} {
-			if v, ok := envelope[key]; ok {
-				if window, okObj := asObject(v); okObj {
-					out = append(out, window)
-				}
+			if window, ok := asObject(envelope[key]); ok {
+				out = append(out, window)
 			}
 		}
 	}
 	for _, key := range []string{"rate_limit", "rateLimit", "rate_limits", "rateLimits"} {
-		if v, ok := root[key]; ok {
-			if envelope, okObj := asObject(v); okObj {
-				appendWindows(envelope)
-			}
+		if envelope, ok := asObject(root[key]); ok {
+			appendWindows(envelope)
 		}
 	}
 	// Some payload variants place the windows at the top level.
@@ -247,24 +242,18 @@ func plausibleResetAt(resetAt, observedAt time.Time) bool {
 	return !resetAt.Before(observedAt.Add(-window)) && !resetAt.After(observedAt.Add(window))
 }
 
-// parseResetAfterSeconds validates a relative reset offset. Fractional
-// seconds are allowed and preserved (spec section 8: second-level or better
-// precision), but the offset must be finite and within
-// [0, weeklyWindowSeconds]: the regular weekly window can never be further
-// than one full window away from resetting, and the bound also keeps the
-// float64 -> time.Duration conversion far from overflow (604800 s is
-// ~6.05e14 ns, versus math.MaxInt64 ~9.22e18 ns).
+// parseResetAfterSeconds checks the original decimal against the weekly
+// bound before discarding any fraction of a nanosecond. Rounding through
+// float64 can turn an out-of-range value into a valid one.
 func parseResetAfterSeconds(raw any) (time.Duration, bool) {
 	v, ok := raw.(json.Number)
 	if !ok {
 		return 0, false
 	}
-	seconds, err := v.Float64()
-	if err != nil {
+	seconds, ok := new(big.Rat).SetString(v.String())
+	if !ok || seconds.Sign() < 0 || seconds.Cmp(big.NewRat(weeklyWindowSeconds, 1)) > 0 {
 		return 0, false
 	}
-	if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 || seconds > weeklyWindowSeconds {
-		return 0, false
-	}
-	return time.Duration(seconds * float64(time.Second)), true
+	ns := new(big.Int).Mul(seconds.Num(), big.NewInt(int64(time.Second)))
+	return time.Duration(ns.Quo(ns, seconds.Denom()).Int64()), true
 }

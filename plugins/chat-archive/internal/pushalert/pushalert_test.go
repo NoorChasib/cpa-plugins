@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,13 +17,19 @@ func TestEvaluateRateLimitsAndSendsCountsOnly(t *testing.T) {
 	var mu sync.Mutex
 	var bodies []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
 		mu.Lock()
 		bodies = append(bodies, string(b))
 		mu.Unlock()
 	}))
 	defer srv.Close()
+	old := Endpoint
 	Endpoint = srv.URL
+	t.Cleanup(func() { Endpoint = old })
 	a, ok := New("app-token-synthetic", "user-key-synthetic", 6)
 	if !ok {
 		t.Fatal("not configured")
@@ -49,7 +57,17 @@ func TestEvaluateRateLimitsAndSendsCountsOnly(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(bodies) != 3 || !strings.Contains(bodies[0], "chat-archive") {
-		t.Fatalf("sent = %v", bodies)
+	var messages []string
+	for _, body := range bodies {
+		form, err := url.ParseQuery(body)
+		if err != nil || len(form["message"]) != 1 || form.Get("title") != "chat-archive" {
+			t.Fatal("invalid alert form")
+		}
+		messages = append(messages, form.Get("message"))
+	}
+	slices.Sort(messages)
+	want := []string{"chat-archive fault: auth_failed", "chat-archive: oldest pending envelope is 7 h old", "chat-archive: outbox pressure level 2"}
+	if !slices.Equal(messages, want) {
+		t.Errorf("wrong alert messages: %q", messages)
 	}
 }
