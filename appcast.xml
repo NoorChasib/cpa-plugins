@@ -4,16 +4,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Quota Glance</title>
         <item>
-            <title>0.6.0</title>
-            <pubDate>Sun, 11 Oct 2026 00:09:24 +0000</pubDate>
-            <sparkle:version>0.6.0</sparkle:version>
-            <sparkle:shortVersionString>0.6.0</sparkle:shortVersionString>
+            <title>0.7.0</title>
+            <pubDate>Sun, 27 Dec 2026 20:31:32 +0000</pubDate>
+            <sparkle:version>0.7.0</sparkle:version>
+            <sparkle:shortVersionString>0.7.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <enclosure url="https://github.com/NoorChasib/cpa-plugins/releases/download/quota-glance-menubar/v0.6.0/Quota-Glance-0.6.0-macOS.dmg" length="975448" type="application/octet-stream" sparkle:edSignature="1xWm1gwT6GaKy97zxIxLbRYD2GCFn3NXRKz1RdjZ/tP6bDURJYFDcfkkM6rNcCJboQO6zQAnNTASxBvF/M7/AQ=="></enclosure>
+            <enclosure url="https://github.com/NoorChasib/cpa-plugins/releases/download/quota-glance-menubar/v0.7.0/Quota-Glance-0.7.0-macOS.dmg" length="968536" type="application/octet-stream" sparkle:edSignature="qqPqkG62txY9rmVZvG+IfrsS0vrv0nkx34+1fHmZY5g8mjAqbx4m2ENYZMnf8OPFpOJysGUA7qurPcsKyIGqCQ=="></enclosure>
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: nH/k15WZwShJ1tAVlJCFpQD8ldzV/epvGONUrKGEXjRFRgxmfaRvAl0sgenI3a2W7bDT0lYdoutYiOOs16mwCw==
+edSignature: nwyB62IqMwastCKcDluVRIarLivZJ4+WGPmqtGscxdPlm+4xaW4xZrFi+ijnm5lTbyigY/ILX8OfrHisfGh5Aw==
 length: 1163
 -->
