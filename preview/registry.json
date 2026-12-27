@@ -174,16 +174,16 @@
         "Claude",
         "Codex"
       ],
-      "version": "0.2.2",
+      "version": "0.3.0",
       "install": {
         "type": "direct",
         "artifacts": [
           {
             "goos": "linux",
             "goarch": "amd64",
-            "url": "https://github.com/NoorChasib/cpa-plugins/releases/download/reset-priority/v0.2.2/reset-priority_0.2.2_linux_amd64.zip",
-            "sha256": "94fe1ff95d5bd23e34c87e63323e43d8cb9f4b7bd1b69d39139e1dde515c3b67",
-            "size": 4430621
+            "url": "https://github.com/NoorChasib/cpa-plugins/releases/download/reset-priority/v0.3.0/reset-priority_0.3.0_linux_amd64.zip",
+            "sha256": "768c23badc40850cb0c42e5cbe850d2057f5d889cd65fd6c7e1007bfbce676c5",
+            "size": 4434364
           }
         ]
       }
