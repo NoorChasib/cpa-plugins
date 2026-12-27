@@ -193,7 +193,7 @@
       "name": "Token Usage",
       "description": "Persistent CPA-reported raw token usage by provider/model. Linux amd64 only; not billing or lossless accounting.",
       "author": "NoorChasib",
-      "version": "0.1.4",
+      "version": "0.2.0",
       "repository": "https://github.com/NoorChasib/cpa-plugins",
       "license": "MIT",
       "install": {
@@ -202,9 +202,9 @@
           {
             "goos": "linux",
             "goarch": "amd64",
-            "url": "https://github.com/NoorChasib/cpa-plugins/releases/download/token-usage/v0.1.4/token-usage_0.1.4_linux_amd64.zip",
-            "sha256": "216de30df74c72b1ff88a24c2ffe24fd4927bf19cfd8193d4aa7c2e8292e4364",
-            "size": 3210363
+            "url": "https://github.com/NoorChasib/cpa-plugins/releases/download/token-usage/v0.2.0/token-usage_0.2.0_linux_amd64.zip",
+            "sha256": "91f15d7352975884a7ef6209b2e086e5f0fb564ae54a456ecd8f2ad40b5bd71c",
+            "size": 3222936
           }
         ]
       },
