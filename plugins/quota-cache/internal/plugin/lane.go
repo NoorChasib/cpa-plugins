@@ -86,6 +86,13 @@ var googleSpec = &laneSpec{
 	organizationsChanged: "quota-cache Google billing accounts changed",
 }
 
+// creditList is one immutable publication. The entries and their source
+// revision must always come from the same organizations snapshot.
+type creditList struct {
+	items []creditItem
+	state client.CreditOrganizations
+}
+
 // lane is one provider's running parts.
 type lane struct {
 	spec *laneSpec
@@ -102,12 +109,8 @@ type lane struct {
 	// lock, since CPA delivers usage records on its own goroutine and must
 	// never wait on a configure.
 	meter atomic.Pointer[meter.Meter]
-	// apiCredits is the item list in force, the organizations file's
-	// (itemsOf), and itemsState is the organizations block published with
-	// it. The fetcher reads Claude's on every scan, so a change on the page
-	// needs no restart.
-	apiCredits atomic.Pointer[[]creditItem]
-	itemsState atomic.Pointer[client.CreditOrganizations]
+	// Each relink publishes a complete list to the publisher and fetcher.
+	apiCredits atomic.Pointer[creditList]
 	// linkOrganizations is the organizations store of the running cache, nil
 	// while it is stopped. Guarded by Plugin.linkMu.
 	linkOrganizations *settings.OrganizationStore
@@ -136,14 +139,10 @@ func (p *Plugin) lanes() [3]*lane { return [3]*lane{&p.claude, &p.openai, &p.goo
 // itemsInForce is what the lane's publisher computes from: the item list and
 // the organizations block published with it.
 func (l *lane) itemsInForce() ([]creditItem, client.CreditOrganizations) {
-	items, state := []creditItem{}, client.CreditOrganizations{State: client.OrganizationsStateMissing}
 	if loaded := l.apiCredits.Load(); loaded != nil {
-		items = *loaded
+		return loaded.items, loaded.state
 	}
-	if loaded := l.itemsState.Load(); loaded != nil {
-		state = *loaded
-	}
-	return items, state
+	return []creditItem{}, client.CreditOrganizations{State: client.OrganizationsStateMissing}
 }
 
 // stopMeter stops the lane's running meter, if any, with reason, and forgets

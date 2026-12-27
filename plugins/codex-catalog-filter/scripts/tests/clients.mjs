@@ -57,7 +57,11 @@ class FakeElement {
     this.focused = false
   }
   addEventListener(type, listener) { this.listeners.set(type, [...(this.listeners.get(type) || []), listener]) }
-  fire(type) { for (const listener of this.listeners.get(type) || []) listener({type, target: this, preventDefault() {}}) }
+  fire(type) {
+    if (type === 'click') assert.equal(this.disabled, false, 'cannot click disabled ' + (this.attributes.id || this.textContent))
+    this.dispatch(type)
+  }
+  dispatch(type) { for (const listener of this.listeners.get(type) || []) listener({type, target: this, preventDefault() {}}) }
   setAttribute(name, value) { this.attributes[name] = String(value) }
   getAttribute(name) { return name in this.attributes ? this.attributes[name] : null }
   append(...nodes) { this.children.push(...nodes) }
@@ -79,12 +83,22 @@ function find(root, predicate) {
 // them as plain data.
 const plain = (value) => JSON.parse(JSON.stringify(value))
 const json = (status, value) => new Response(JSON.stringify(value), {status, headers: {'Content-Type': 'application/json; charset=utf-8'}})
+function delayedBody(ready) {
+  const body = new ReadableStream({start(controller) {
+    ready((raw) => {
+      controller.enqueue(new TextEncoder().encode(raw))
+      controller.close()
+    })
+  }})
+  return new Response(body, {headers: {'Content-Type': 'application/json'}})
+}
+
 // Lets every pending promise and the page's short timers run.
 const settle = async () => { for (let i = 0; i < 100; i++) await new Promise((resolve) => setImmediate(resolve)) }
 
 // Opens the page. respond(request) answers each fetch; storage is the
 // browser's local storage for this origin.
-function openPage({respond = () => new Promise(() => {}), storage = SESSION, failingStorage = false} = {}) {
+function openPage({respond = () => new Promise(() => {}), storage = SESSION, failingStorage = false, delay = queueMicrotask, confirm = () => true} = {}) {
   const ids = pageIds()
   const elements = new Map()
   const document = {
@@ -97,6 +111,7 @@ function openPage({respond = () => new Promise(() => {}), storage = SESSION, fai
   }
   const store = new Map(Object.entries(storage))
   const requests = []
+  const listeners = new Map()
   const context = vm.createContext({
     location: {protocol: 'http:', host: HOST, origin: ROOT, pathname: '/v0/resource/plugins/codex-catalog-filter/settings'},
     document,
@@ -111,7 +126,7 @@ function openPage({respond = () => new Promise(() => {}), storage = SESSION, fai
       },
     },
     navigator: {userAgent: 'Mozilla/5.0 TestUA/1'},
-    addEventListener() {}, confirm: () => true,
+    addEventListener: (type, listener) => listeners.set(type, listener), confirm,
     fetch: async (url, init) => {
       const request = {url, method: init.method, body: init.body === undefined ? undefined : JSON.parse(init.body), authorization: init.headers.Authorization}
       requests.push(request)
@@ -119,7 +134,7 @@ function openPage({respond = () => new Promise(() => {}), storage = SESSION, fai
     },
     // The page waits 500 ms between checks after saving; run those at once.
     // Its 15 s request timeout never fires.
-    setTimeout: (callback, ms) => { if (ms <= 1000) Promise.resolve().then(callback); return 0 },
+    setTimeout: (callback, ms) => { if (ms <= 1000) delay(callback); return 0 },
     clearTimeout() {},
     TextEncoder, TextDecoder, atob, URL, Headers, AbortController,
   })
@@ -127,7 +142,7 @@ function openPage({respond = () => new Promise(() => {}), storage = SESSION, fai
   vm.runInContext(script, context)
   const el = (id) => document.getElementById(id)
   const toggle = (prefix, client, id) => find(el(prefix + '-rows'), (e) => e.tagName === 'INPUT' && e.getAttribute('aria-label') === 'Show ' + id + ' in ' + client)
-  return {el, requests, store, toggle, logic: vm.runInContext('ModelPickerLogic', context), notice: () => el('notice').textContent}
+  return {el, requests, store, toggle, emit: (type, event) => listeners.get(type)(event), logic: vm.runInContext('ModelPickerLogic', context), notice: () => el('notice').textContent}
 }
 
 const logic = openPage({storage: {}}).logic
@@ -150,7 +165,7 @@ function makeState({codex = {}, agy = {}, claude = {}} = {}) {
     models: [{slug: 'gpt-6-sol', display_name: 'GPT 6 Sol', visibility: 'list', enabled: true, switched: false}, {slug: 'grok-4.7', display_name: 'Grok 4.7', visibility: 'list', enabled: true, switched: false}],
     switches: {},
     ...codex,
-    version: '0.2.0',
+    version: '0.3.0',
     antigravity: {
       config_key: 'antigravity', configured: true, error: '', using: 'config', new_models: 'disabled', switches: {}, models_source: 'client', saved: true,
       path: AGY_PATH, default_model: '', title_model: '', fetched_at: '2026-11-19T10:00:00Z', served_at: '2026-11-19T10:00:00Z', served_from: 'cpa', last_error: '', last_error_at: null,
@@ -200,11 +215,25 @@ function server(initial) {
   return stand
 }
 
+async function loadedPage(initial = makeState()) {
+  const stand = server(initial)
+  const page = openPage({respond: stand.respond})
+  await settle()
+  return {page, stand}
+}
+
+function setChecked(input, checked) {
+  assert.equal(input.disabled, false)
+  input.checked = checked
+  input.fire('change')
+}
+
 const agyConfig = ({switches = {}, new_models = 'disabled', default_model = '', title_model = ''} = {}) =>
   logic.base('antigravity', {antigravity: {switches, new_models, default_model, title_model}})
 
 test('the page’s Antigravity preview matches the plugin’s for CPA’s real list', () => {
   assert.equal(realModels.length, 89)
+  const original = structuredClone(realModels)
   for (const {name, config, want} of realCases) {
     const preview = logic.agyPreview(realModels, agyConfig(config))
     assert.deepEqual(plain({
@@ -217,6 +246,7 @@ test('the page’s Antigravity preview matches the plugin’s for CPA’s real l
       fallback: preview.fallback,
       warnings: preview.warnings,
     }), plain(want), name)
+    assert.deepEqual(realModels, original, name + ' must preserve the input models')
   }
 })
 
@@ -280,10 +310,14 @@ test('nothing switched on serves CPA’s Gemini text models, then any text model
   const list = [agyModel('gpt-6-sol'), agyModel('gemini-4-neon'), agyModel('gemini-tts', {non_text: true})]
   const gemini = logic.agyPreview(list, agyConfig())
   assert.equal(gemini.fallback, true)
+  assert.deepEqual(plain(gemini.warnings), ["No model is switched on, so CPA's Gemini text models are served instead."])
   assert.deepEqual(plain(gemini.entries.map((e) => e.id)), ['gemini-4-neon'])
   const other = logic.agyPreview([agyModel('gpt-6-sol'), agyModel('grok-tts', {non_text: true})], agyConfig())
   assert.deepEqual(plain(other.entries.map((e) => e.id)), ['gpt-6-sol'])
-  assert.equal(logic.agyPreview([agyModel('grok-tts', {non_text: true})], agyConfig()).entries.length, 0)
+  assert.deepEqual(plain(other.warnings), ["No model is switched on, so CPA's text models are served instead."])
+  const empty = logic.agyPreview([agyModel('grok-tts', {non_text: true})], agyConfig())
+  assert.equal(empty.entries.length, 0)
+  assert.equal(empty.warnings.length, 0)
 })
 
 test('a switch is pending only while it differs from what applies without it', () => {
@@ -357,9 +391,7 @@ test('carrying changes onto a newer saved state drops those it already holds', (
 })
 
 test('the page renders every client from index.html’s own elements', async () => {
-  const stand = server(makeState())
-  const page = openPage({respond: stand.respond})
-  await settle()
+  const {page} = await loadedPage()
   assert.deepEqual(page.requests.map((r) => r.method + ' ' + r.url), ['GET ' + STATE_URL])
   assert.equal(page.requests[0].authorization, 'Bearer ' + KEY)
   assert.equal(page.el('workspace').hidden, false)
@@ -379,6 +411,8 @@ test('the page renders every client from index.html’s own elements', async () 
   for (const prefix of ['codex', 'agy', 'claude']) {
     assert.equal(page.el(prefix + '-save').disabled, true, prefix + ' has nothing to save')
     assert.equal(page.el(prefix + '-dirty').hidden, true)
+    assert.equal(page.el(prefix + '-new-models').value, prefix === 'agy' ? 'disabled' : 'enabled')
+    assert.match(page.el(prefix + '-seen').textContent, /2026-11-19 10:00:00 UTC/)
   }
   // Chips say a model has no switch, and agy's non-text models stay off.
   assert.match(page.el('codex-rows').text, /No switch: on/)
@@ -391,9 +425,7 @@ test('the page renders every client from index.html’s own elements', async () 
 })
 
 test('Enable shown leaves agy’s non-text models alone unless the filter names them', async () => {
-  const stand = server(makeState())
-  const page = openPage({respond: stand.respond})
-  await settle()
+  const {page} = await loadedPage()
   page.el('agy-enable-shown').fire('click')
   assert.equal(page.toggle('agy', 'Antigravity', 'gpt-6-sol').checked, true)
   assert.equal(page.toggle('agy', 'Antigravity', 'grok-tts').checked, false)
@@ -403,9 +435,17 @@ test('Enable shown leaves agy’s non-text models alone unless the filter names 
   page.el('agy-enable-shown').fire('click')
   assert.equal(page.toggle('agy', 'Antigravity', 'grok-tts').checked, true, 'a filtered bulk switch is deliberate')
   // Codex and Claude Code have no such rule.
-  page.el('claude-disable-shown').fire('click')
-  page.el('claude-enable-shown').fire('click')
-  assert.equal(page.el('claude-dirty').hidden, true)
+  for (const [prefix, name, ids] of [
+    ['claude', 'Claude Code', ['claude-opus-5-5', 'gpt-6-sol']],
+    ['codex', 'Codex', ['gpt-6-sol', 'grok-4.7']],
+  ]) {
+    page.el(prefix + '-disable-shown').fire('click')
+    for (const id of ids) assert.equal(page.toggle(prefix, name, id).checked, false)
+    assert.equal(page.el(prefix + '-dirty').hidden, false)
+    page.el(prefix + '-enable-shown').fire('click')
+    for (const id of ids) assert.equal(page.toggle(prefix, name, id).checked, true)
+    assert.equal(page.el(prefix + '-dirty').hidden, true)
+  }
 })
 
 test('a rejected client value can be replaced by saving, with nothing changed', async () => {
@@ -430,27 +470,19 @@ test('a rejected client value can be replaced by saving, with nothing changed', 
 })
 
 test('a success notice goes once anything changes', async () => {
-  const stand = server(makeState())
-  const page = openPage({respond: stand.respond})
-  await settle()
-  const sol = page.toggle('agy', 'Antigravity', 'gpt-6-sol')
-  sol.checked = true
-  sol.fire('change')
+  const {page} = await loadedPage()
+  setChecked(page.toggle('agy', 'Antigravity', 'gpt-6-sol'), true)
   page.el('agy-save').fire('click')
   await settle()
   assert.match(page.notice(), /^Saved Antigravity\./)
-  const neon = page.toggle('agy', 'Antigravity', 'gemini-4-neon-xhigh')
-  neon.checked = true
-  neon.fire('change')
+  setChecked(page.toggle('agy', 'Antigravity', 'gemini-4-neon-xhigh'), true)
   assert.equal(page.notice(), '')
   assert.equal(page.el('notice').hidden, true)
 })
 
 test('the slot counter and order follow switches live, before saving', async () => {
   const many = Array.from({length: 33}, (_, i) => agyModel('custom-' + String(i).padStart(2, '0')))
-  const stand = server(makeState({agy: {models: [agyModel('gemini-4-argon-high', {builtin: true, builtin_enum: 1417}), ...many]}}))
-  const page = openPage({respond: stand.respond})
-  await settle()
+  const {page} = await loadedPage(makeState({agy: {models: [agyModel('gemini-4-argon-high', {builtin: true, builtin_enum: 1417}), ...many]}}))
   page.el('agy-enable-shown').fire('click')
   assert.equal(page.el('agy-slots').textContent, '32 of 32 slots')
   assert.equal(page.el('agy-slots').className, 'pill warn')
@@ -466,14 +498,10 @@ test('the slot counter and order follow switches live, before saving', async () 
 })
 
 test('saving Antigravity re-reads the state and merges onto newer settings from another tab', async () => {
-  const stand = server(makeState({agy: {switches: {'gpt-6-sol': true}}}))
-  const page = openPage({respond: stand.respond})
-  await settle()
+  const {page, stand} = await loadedPage(makeState({agy: {switches: {'gpt-6-sol': true}}}))
   // Another tab saves after this one loaded.
   stand.state = applyPatch(stand.state, {antigravity: {models: {'gpt-6-sol': true, 'gemini-4-argon-high': true}, 'new-models': 'disabled', 'default-model': 'gemini-4-argon-high'}})
-  const neon = page.toggle('agy', 'Antigravity', 'gemini-4-neon-xhigh')
-  neon.checked = true
-  neon.fire('change')
+  setChecked(page.toggle('agy', 'Antigravity', 'gemini-4-neon-xhigh'), true)
   assert.equal(page.toggle('agy', 'Antigravity', 'gemini-4-neon-xhigh').focused, true, 'focus stays on the switch after the table is redrawn')
   page.el('agy-title').value = 'gemini-3.5-flash-lite'
   page.el('agy-title').fire('change')
@@ -493,15 +521,9 @@ test('saving Antigravity re-reads the state and merges onto newer settings from 
 })
 
 test('saving one client sends only its key and keeps the other clients’ unsaved changes', async () => {
-  const stand = server(makeState({codex: {switches: {'grok-4.7': false}}}))
-  const page = openPage({respond: stand.respond})
-  await settle()
-  const claude = page.toggle('claude', 'Claude Code', 'gpt-6-sol')
-  claude.checked = false
-  claude.fire('change')
-  const codex = page.toggle('codex', 'Codex', 'gpt-6-sol')
-  codex.checked = false
-  codex.fire('change')
+  const {page, stand} = await loadedPage(makeState({codex: {switches: {'grok-4.7': false}}}))
+  setChecked(page.toggle('claude', 'Claude Code', 'gpt-6-sol'), false)
+  setChecked(page.toggle('codex', 'Codex', 'gpt-6-sol'), false)
   page.el('codex-save').fire('click')
   await settle()
   assert.deepEqual(stand.patches, [{models: {'gpt-6-sol': false, 'grok-4.7': false}}])
@@ -515,11 +537,8 @@ test('saving one client sends only its key and keeps the other clients’ unsave
 })
 
 test('the Claude Code filter switch saves the whole claude-code subtree', async () => {
-  const stand = server(makeState({claude: {switches: {'claude-opus-5-5': true}}}))
-  const page = openPage({respond: stand.respond})
-  await settle()
-  page.el('claude-filter').checked = false
-  page.el('claude-filter').fire('change')
+  const {page, stand} = await loadedPage(makeState({claude: {switches: {'claude-opus-5-5': true}}}))
+  setChecked(page.el('claude-filter'), false)
   assert.match(page.el('claude-warning').textContent, /The filter is off/)
   page.el('claude-save').fire('click')
   await settle()
@@ -528,9 +547,7 @@ test('the Claude Code filter switch saves the whole claude-code subtree', async 
 })
 
 test('choosing a switched-off model as default switches it on', async () => {
-  const stand = server(makeState({agy: {switches: {'gpt-6-sol': false}}}))
-  const page = openPage({respond: stand.respond})
-  await settle()
+  const {page, stand} = await loadedPage(makeState({agy: {switches: {'gpt-6-sol': false}}}))
   page.el('agy-default').value = 'gpt-6-sol'
   page.el('agy-default').fire('change')
   assert.equal(page.toggle('agy', 'Antigravity', 'gpt-6-sol').checked, true)
@@ -544,17 +561,17 @@ test('a rejected key stops requests: no PATCH and no retry', async () => {
   let reads = 0
   const page = openPage({respond: (request) => (request.method === 'GET' && ++reads > 1 ? json(401, {error: 'invalid management key'}) : stand.respond(request))})
   await settle()
-  const sol = page.toggle('agy', 'Antigravity', 'gpt-6-sol')
-  sol.checked = true
-  sol.fire('change')
+  setChecked(page.toggle('agy', 'Antigravity', 'gpt-6-sol'), true)
   page.el('agy-save').fire('click')
   await settle()
   assert.deepEqual(page.requests.map((r) => r.method), ['GET', 'GET'])
   assert.equal(stand.patches.length, 0)
   assert.match(page.notice(), /rejected/)
   assert.equal(page.el('workspace').hidden, true)
-  page.el('agy-save').fire('click')
-  page.el('codex-save').fire('click')
+  assert.equal(page.el('refresh').disabled, false)
+  assert.equal(page.el('workspace').getAttribute('aria-busy'), 'false')
+  page.el('agy-save').dispatch('click')
+  page.el('codex-save').dispatch('click')
   await settle()
   assert.equal(page.requests.length, 2, 'nothing is sent after a rejected key until Refresh')
 })
@@ -568,9 +585,7 @@ test('a value the plugin rejects is reported, after a bounded number of checks',
   }
   const page = openPage({respond})
   await settle()
-  const sol = page.toggle('agy', 'Antigravity', 'gpt-6-sol')
-  sol.checked = true
-  sol.fire('change')
+  setChecked(page.toggle('agy', 'Antigravity', 'gpt-6-sol'), true)
   page.el('agy-save').fire('click')
   await settle()
   assert.equal(page.requests.length, 1 + 1 + 1 + 10, 'load, re-read, PATCH, then ten checks')
@@ -579,22 +594,18 @@ test('a value the plugin rejects is reported, after a bounded number of checks',
 })
 
 test('a client section the page cannot read is shown as unavailable; the others still work', async () => {
-  const stand = server({...makeState(), claude_code: {config_key: 'claude-code', models: 'nope'}})
-  const page = openPage({respond: stand.respond})
-  await settle()
+  const {page} = await loadedPage({...makeState(), claude_code: {config_key: 'claude-code', models: 'nope'}})
   assert.equal(page.el('claude-content').hidden, true)
   assert.equal(page.el('claude-unusable').hidden, false)
   assert.equal(page.el('codex-content').hidden, false)
   assert.equal(page.el('codex-rows').children.length, 2)
-  page.el('claude-save').fire('click')
+  page.el('claude-save').dispatch('click')
   await settle()
   assert.equal(page.requests.length, 1)
 })
 
 test('a rejected client value shows what still applies', async () => {
-  const stand = server(makeState({agy: {error: 'antigravity: unknown key', using: 'last-good'}}))
-  const page = openPage({respond: stand.respond})
-  await settle()
+  const {page} = await loadedPage(makeState({agy: {error: 'antigravity: unknown key', using: 'last-good'}}))
   assert.equal(page.el('agy-error').hidden, false)
   assert.match(page.el('agy-error').textContent, /^The plugin rejected the antigravity value in CPA’s configuration: antigravity: unknown key\. Antigravity uses the last valid settings/)
 })
@@ -615,4 +626,438 @@ test('open sections are remembered per browser, and failing storage changes noth
   failing.el('agy-section').open = false
   assert.doesNotThrow(() => failing.el('agy-section').fire('toggle'))
   assert.equal(failing.el('workspace').hidden, false)
+})
+
+test('Save checks the merged 4096-switch limit before PATCH, including changes from another tab', async () => {
+  const switches = (n) => Object.fromEntries(Array.from({length: n}, (_, i) => ['m' + i, true]))
+  for (const [loaded, fresh] of [[4095, 4095], [4096, 4096], [4095, 4096]]) {
+    const {page, stand} = await loadedPage(makeState({codex: {switches: switches(loaded)}}))
+    setChecked(page.toggle('codex', 'Codex', 'gpt-6-sol'), false)
+    stand.state.switches = switches(fresh)
+    assert.equal(page.el('codex-save').disabled, false)
+    page.el('codex-save').fire('click')
+    await settle()
+    if (fresh === 4095) {
+      assert.equal(stand.patches.length, 1)
+      assert.equal(Object.keys(stand.patches[0].models).length, 4096)
+      assert.equal(stand.patches[0].models['gpt-6-sol'], false)
+      assert.match(page.notice(), /^Saved Codex/)
+    } else {
+      assert.deepEqual(page.requests.map((r) => r.method), ['GET', 'GET'])
+      assert.match(page.notice(), /4096 switches/)
+      assert.equal(page.toggle('codex', 'Codex', 'gpt-6-sol').checked, false)
+      assert.equal(page.el('codex-dirty').hidden, false)
+      assert.equal(page.el('codex-discard').disabled, false)
+    }
+  }
+})
+
+test('Save refuses a client whose model ids alone exceed the shared YAML budget', async () => {
+  const models = Array.from({length: 1100}, (_, i) => ({
+    slug: '界'.repeat(80) + i, enabled: true, switched: false,
+  }))
+  const {page, stand} = await loadedPage(makeState({codex: {models}}))
+  page.el('codex-disable-shown').fire('click')
+  page.el('codex-save').fire('click')
+  await settle()
+  assert.match(page.notice(), /256 KiB/)
+  assert.equal(stand.patches.length, 0)
+  assert.equal(page.el('codex-dirty').hidden, false)
+  page.el('codex-enable-shown').fire('click')
+  setChecked(page.toggle('codex', 'Codex', models[0].slug), false)
+  page.el('codex-save').fire('click')
+  await settle()
+  assert.deepEqual(stand.patches, [{models: {[models[0].slug]: false}}])
+})
+
+test('Save counts mapping keys and Boolean values even when just the ids fit in 256 KiB', async () => {
+  for (const [count, width, fits] of [[1024, 255, false], [4096, 63, false], [1024, 247, false], [1024, 236, true]]) {
+    const models = Array.from({length: count}, (_, i) => ({
+      slug: 'm' + String(i).padStart(width - 1, '0'), enabled: true, switched: false,
+    }))
+    assert.ok(count * width < 256 * 1024)
+    const {page, stand} = await loadedPage(makeState({codex: {models}}))
+    page.el('codex-disable-shown').fire('click')
+    page.el('codex-save').fire('click')
+    await settle()
+    if (fits) {
+      assert.equal(Object.keys(stand.patches[0].models).length, count)
+      assert.match(page.notice(), /^Saved Codex/)
+    } else {
+      assert.deepEqual(page.requests.map((r) => r.method), ['GET', 'GET'])
+      assert.match(page.notice(), /256 KiB/)
+      assert.equal(page.el('codex-dirty').hidden, false)
+      assert.equal(page.el('codex-discard').disabled, false)
+    }
+  }
+})
+
+test('The latest saved switches share the budget, but a last-good fallback is not the saved map', async () => {
+  const switches = Object.fromEntries(Array.from({length: 700}, (_, i) => ['m'.repeat(200) + i, true]))
+  for (const fallback of [false, true]) {
+    const {page, stand} = await loadedPage(makeState({codex: {switches}}))
+    setChecked(page.toggle('codex', 'Codex', 'gpt-6-sol'), false)
+    Object.assign(stand.state.antigravity, {switches, using: fallback ? 'last-good' : 'config', error: fallback ? 'bad config' : ''})
+    page.el('codex-save').fire('click')
+    await settle()
+    assert.equal(stand.patches.length, fallback ? 1 : 0)
+    assert.match(page.notice(), fallback ? /^Saved Codex/ : /256 KiB/)
+  }
+})
+
+test('Save measures UTF-8 bytes and uses Go whitespace rules before persisting model ids', async () => {
+  for (const [slug, valid] of [['界'.repeat(85) + 'x', true], ['界'.repeat(86), false], ['\u0085id', false], ['id\u3000', false], ['\ufeffid', true]]) {
+    const {page, stand} = await loadedPage(makeState({codex: {models: [{slug, enabled: true, switched: false}]}}))
+    setChecked(page.toggle('codex', 'Codex', slug), false)
+    assert.equal(page.el('codex-save').disabled, false)
+    page.el('codex-save').fire('click')
+    await settle()
+    if (valid) {
+      assert.deepEqual(stand.patches, [{models: {[slug]: false}}])
+      assert.match(page.notice(), /^Saved Codex/)
+    } else {
+      assert.deepEqual(page.requests.map((r) => r.method), ['GET', 'GET'])
+      assert.match(page.notice(), /256 UTF-8 bytes/)
+      assert.equal(page.el('codex-dirty').hidden, false)
+      setChecked(page.toggle('codex', 'Codex', slug), true)
+      assert.equal(page.el('codex-dirty').hidden, true)
+    }
+  }
+})
+
+test('the same id limits apply to client switches and agy roles, without blocking another client', async () => {
+  const id = '界'.repeat(86)
+  const {page, stand} = await loadedPage(makeState({agy: {models: [agyModel(id)]}, claude: {models: [claudeModel(id)]}}))
+  page.el('agy-default').value = id
+  page.el('agy-default').fire('change')
+  page.el('claude-disable-shown').fire('click')
+  for (const prefix of ['agy', 'claude']) {
+    assert.equal(page.el(prefix + '-save').disabled, false)
+    page.el(prefix + '-save').fire('click')
+    await settle()
+    assert.match(page.notice(), /256 UTF-8 bytes/)
+    assert.equal(page.el(prefix + '-dirty').hidden, false)
+    assert.equal(stand.patches.length, 0)
+  }
+  page.el('codex-disable-shown').fire('click')
+  page.el('codex-save').fire('click')
+  await settle()
+  assert.deepEqual(stand.patches, [{models: {'gpt-6-sol': false, 'grok-4.7': false}}])
+})
+
+test('initial rejection leaves Refresh usable and waits for an explicit new session', async () => {
+  const stand = server(makeState())
+  const page = openPage({respond: (r) => r.authorization === 'Bearer ' + KEY ? json(403, {}) : stand.respond(r)})
+  await settle()
+  assert.equal(page.requests.length, 1)
+  assert.match(page.notice(), /rejected/)
+  assert.equal(page.el('workspace').hidden, true)
+  assert.equal(page.el('refresh').disabled, false)
+  page.store.set('managementKey', KEY + '-changed')
+  page.el('refresh').fire('click')
+  await settle()
+  assert.equal(page.requests.length, 2)
+  assert.equal(page.el('workspace').hidden, false)
+})
+
+test('a storage change invalidates a pending save even during the confirmation delay', async () => {
+  const stand = server(makeState())
+  const timers = []
+  const page = openPage({respond: stand.respond, delay: (next) => timers.push(next)})
+  await settle()
+  page.el('codex-disable-shown').fire('click')
+  page.el('codex-save').fire('click')
+  await settle()
+  assert.deepEqual(page.requests.map((r) => r.method), ['GET', 'GET', 'PATCH'])
+  assert.equal(timers.length, 1)
+  page.store.set('managementKey', KEY + '-changed')
+  page.emit('storage', {key: 'managementKey'})
+  assert.equal(page.el('workspace').hidden, true)
+  timers.shift()()
+  await settle()
+  assert.equal(page.requests.length, 3, 'no confirmation under the replacement session')
+  assert.match(page.notice(), /session changed/)
+  assert.equal(page.el('workspace').hidden, true)
+  assert.equal(page.el('refresh').disabled, false)
+  page.el('refresh').fire('click')
+  await settle()
+  assert.equal(page.requests.length, 4)
+  assert.equal(page.el('workspace').hidden, false)
+})
+
+test('a late body cannot overwrite a new load after storage or pagehide clears the page', async () => {
+  for (const event of ['storage', 'pagehide']) {
+    let resolveOld
+    let reads = 0
+    const first = delayedBody((resolve) => { resolveOld = resolve })
+    const page = openPage({respond: () => ++reads === 1 ? first : json(200, makeState({codex: {models: []}}))})
+    await settle()
+    page.emit(event, {key: null})
+    assert.equal(page.el('refresh').disabled, false)
+    page.el('refresh').fire('click')
+    await settle()
+    assert.equal(page.requests.length, 2)
+    assert.equal(page.el('workspace').hidden, false)
+    resolveOld(JSON.stringify(makeState()))
+    await settle()
+    assert.equal(page.el('codex-rows').children.length, 0, event + ' must invalidate the first response')
+    assert.equal(page.notice(), '')
+  }
+})
+
+test('changing the session while a response body is read prevents saving even without a storage event', async () => {
+  let resolveBody
+  const stand = server(makeState())
+  let reads = 0
+  const page = openPage({respond: (r) => {
+    if (++reads === 2) return delayedBody((resolve) => { resolveBody = resolve })
+    return stand.respond(r)
+  }})
+  await settle()
+  page.el('codex-disable-shown').fire('click')
+  page.el('codex-save').fire('click')
+  await settle()
+  page.store.set('managementKey', KEY + '-changed')
+  resolveBody(JSON.stringify(stand.state))
+  await settle()
+  assert.deepEqual(page.requests.map((r) => r.method), ['GET', 'GET'])
+  assert.equal(page.el('workspace').hidden, true)
+  assert.equal(page.el('refresh').disabled, false)
+})
+
+test('an authorization failure in confirmation stops the whole save immediately', async () => {
+  const stand = server(makeState())
+  const page = openPage({respond: (r) => stand.patches.length ? json(401, {}) : stand.respond(r)})
+  await settle()
+  page.el('codex-disable-shown').fire('click')
+  page.el('codex-save').fire('click')
+  await settle()
+  assert.deepEqual(page.requests.map((r) => r.method), ['GET', 'GET', 'PATCH', 'GET'])
+  assert.match(page.notice(), /rejected/)
+  assert.equal(page.el('workspace').hidden, true)
+  assert.equal(page.el('refresh').disabled, false)
+})
+
+test('an unreadable sibling keeps its draft isolated until it is readable again or explicitly discarded', async () => {
+  const stand = server(makeState())
+  let prompts = 0
+  let discard = false
+  const page = openPage({respond: stand.respond, confirm: () => { prompts++; return discard }})
+  await settle()
+  page.el('claude-disable-shown').fire('click')
+  const previous = stand.state.claude_code
+  stand.state.claude_code = {models: 'unreadable'}
+  page.el('codex-disable-shown').fire('click')
+  page.el('codex-save').fire('click')
+  await settle()
+  assert.match(page.notice(), /^Saved Codex/)
+  assert.equal(page.el('claude-content').hidden, true)
+  assert.equal(page.el('claude-dirty').hidden, false)
+  assert.match(page.el('claude-unusable').textContent, /unsaved changes/)
+  page.el('claude-save').dispatch('click')
+  page.el('refresh').fire('click')
+  await settle()
+  assert.equal(prompts, 1)
+  assert.equal(page.requests.length, 4, 'the invalid section cannot save and refresh was cancelled')
+  stand.state.claude_code = previous
+  page.el('codex-enable-shown').fire('click')
+  page.el('codex-save').fire('click')
+  await settle()
+  assert.equal(page.el('claude-content').hidden, false)
+  assert.equal(page.toggle('claude', 'Claude Code', 'gpt-6-sol').checked, false)
+  assert.equal(page.el('claude-save').disabled, false)
+  discard = true
+  page.el('refresh').fire('click')
+  await settle()
+  assert.equal(prompts, 2)
+  assert.equal(page.el('claude-dirty').hidden, true)
+  assert.equal(page.toggle('claude', 'Claude Code', 'gpt-6-sol').checked, true)
+})
+
+test('Forget overrides pending changes for vanished models and Keep restores the pending value', async () => {
+  const saved = 'claude-opus-5-5'
+  const added = 'gpt-6-sol'
+  for (const keep of [false, true]) {
+    const {page, stand} = await loadedPage(makeState({claude: {switches: {[saved]: true}}}))
+    page.el('claude-disable-shown').fire('click')
+    stand.state.claude_code.models = []
+    page.el('codex-disable-shown').fire('click')
+    page.el('codex-save').fire('click')
+    await settle()
+    const row = (id) => page.el('claude-stale-list').children.find((r) => r.children[0].textContent.startsWith(id + ':'))
+    for (const id of [added, saved]) {
+      assert.ok(row(id), 'missing vanished model ' + id)
+      assert.match(row(id).text, /off.*unsaved/)
+      row(id).children[1].fire('click')
+      assert.equal(row(id).children[1].textContent, 'Keep')
+    }
+    // A second save of another section must not undo the Forget.
+    page.el('codex-enable-shown').fire('click')
+    page.el('codex-save').fire('click')
+    await settle()
+    for (const id of [added, saved]) {
+      assert.equal(row(id).children[1].textContent, 'Keep')
+      if (keep) row(id).children[1].fire('click')
+    }
+    page.el('claude-save').fire('click')
+    await settle()
+    assert.deepEqual(stand.patches.at(-1)['claude-code'].models, keep ? {[saved]: false, [added]: false} : {})
+    assert.equal(page.el('claude-dirty').hidden, true)
+  }
+})
+
+test('a forgotten draft does not become dirty again when the model reappears', async () => {
+  const id = 'gpt-6-sol'
+  const {page, stand} = await loadedPage(makeState({claude: {models: [claudeModel(id)]}}))
+  page.el('claude-disable-shown').fire('click')
+  stand.state.claude_code.models = []
+  page.el('codex-disable-shown').fire('click')
+  page.el('codex-save').fire('click')
+  await settle()
+  page.el('claude-stale-list').children[0].children[1].fire('click')
+  stand.state.claude_code.models = [claudeModel(id)]
+  page.el('codex-enable-shown').fire('click')
+  page.el('codex-save').fire('click')
+  await settle()
+  assert.equal(page.toggle('claude', 'Claude Code', id).checked, true)
+  assert.equal(page.el('claude-dirty').hidden, true)
+  assert.equal(page.el('claude-save').disabled, true)
+})
+
+test('discarding vanished model edits restores only saved switches', async () => {
+  const {page, stand} = await loadedPage(makeState({claude: {switches: {'gpt-6-sol': true}}}))
+  page.el('claude-disable-shown').fire('click')
+  stand.state.claude_code.models = []
+  page.el('codex-disable-shown').fire('click')
+  page.el('codex-save').fire('click')
+  await settle()
+  const list = page.el('claude-stale-list')
+  assert.equal(list.children.length, 2)
+  list.children[0].children[1].fire('click')
+  page.el('claude-discard').fire('click')
+  assert.equal(list.children.length, 1)
+  assert.equal(list.children[0].children[0].textContent, 'gpt-6-sol: on')
+  assert.equal(page.el('claude-dirty').hidden, true)
+})
+
+test('Codex counts only listed enabled models in the picker', async () => {
+  const models = ['list', 'hide', 'future', undefined].map((visibility, i) => ({slug: 'm' + i, enabled: true, switched: false, visibility}))
+  const {page} = await loadedPage(makeState({codex: {models}}))
+  assert.equal(page.el('codex-counts').textContent, '4 of 4 on · 1 in the picker')
+  assert.equal(page.el('codex-warning').hidden, true)
+  setChecked(page.toggle('codex', 'Codex', 'm0'), false)
+  assert.equal(page.el('codex-counts').textContent, '3 of 4 on · 0 in the picker')
+  assert.match(page.el('codex-warning').textContent, /No model would appear/)
+})
+
+test('live agy labels follow the selected order, including genuine suffixed names', async () => {
+  const models = [
+    agyModel('a', {label: 'Shared (c)'}),
+    agyModel('b', {label: 'Shared'}),
+    agyModel('c', {label: 'Shared'}),
+  ]
+  const {page} = await loadedPage(makeState({agy: {models, switches: {b: true}}}))
+  const order = () => page.el('agy-order-list').children.map((li) => [li.children[0].textContent, li.children[1].textContent.trim()])
+  assert.deepEqual(order(), [['b', 'Shared']])
+  page.el('agy-enable-shown').fire('click')
+  assert.deepEqual(order(), [['a', 'Shared (c)'], ['b', 'Shared'], ['c', 'Shared (c) (2)']])
+  assert.equal(page.el('agy-rows').children[2].children[3].textContent, 'Shared (c) (2)')
+  page.el('agy-default').value = 'c'
+  page.el('agy-default').fire('change')
+  assert.deepEqual(order(), [['c', 'Shared'], ['a', 'Shared (c)'], ['b', 'Shared (b)']])
+  assert.match(page.el('agy-roles').textContent, /^Default: Shared \(c\) ·/)
+  assert.equal(page.el('agy-rows').children[1].children[3].textContent, 'Shared (b)')
+})
+
+test('a disambiguated saved label keeps its original base when the default and title change', async () => {
+  const models = [
+    agyModel('a', {label: 'Shared'}),
+    agyModel('b-flash-lite', {label: 'Shared (b-flash-lite)', base_label: 'Shared'}),
+  ]
+  const {page} = await loadedPage(makeState({agy: {models, new_models: 'enabled'}}))
+  assert.equal(page.el('agy-rows').children[1].children[3].textContent, 'Shared (b-flash-lite)')
+  assert.equal(page.el('agy-roles').textContent, 'Default: Shared (a) · Titles: Shared (b-flash-lite)')
+  page.el('agy-default').value = 'b-flash-lite'
+  page.el('agy-default').fire('change')
+  assert.equal(page.el('agy-rows').children[1].children[3].textContent, 'Shared')
+  assert.equal(page.el('agy-rows').children[0].children[3].textContent, 'Shared (a)')
+  assert.equal(page.el('agy-roles').textContent, 'Default: Shared (b-flash-lite) · Titles: Shared (b-flash-lite)')
+})
+
+test('the expanded state of a saved 3000-row Codex catalog loads in all three sections', async () => {
+  const models = Array.from({length: 3000}, (_, i) => {
+    const slug = 'm' + String(i).padStart(4, '0')
+    return {slug, display_name: slug.padEnd(400, 'a'), enabled: true, switched: false, visibility: 'list'}
+  })
+  const state = makeState({
+    codex: {models},
+    agy: {models_source: 'codex', models: models.map((m) => agyModel(m.slug, {label: m.display_name, display_name: m.display_name}))},
+    claude: {models_source: 'codex', models: models.map((m) => claudeModel(m.slug, {display_name: m.display_name}))},
+  })
+  assert.ok(JSON.stringify(state).length > 4 * 1024 * 1024)
+  const page = openPage({respond: server(state).respond})
+  await settle()
+  assert.equal(page.notice(), '')
+  for (const prefix of ['codex', 'agy', 'claude']) assert.equal(page.el(prefix + '-rows').children.length, models.length)
+})
+
+test('the page still bounds unexpectedly large state replies', async () => {
+  const response = json(200, makeState())
+  response.headers.set('Content-Length', String(32 * 1024 * 1024 + 1))
+  const page = openPage({respond: () => response})
+  await settle()
+  assert.match(page.notice(), /large response/)
+  assert.equal(page.el('workspace').hidden, true)
+})
+
+test('chunked bodies count actual bytes and preserve split UTF-8 characters', async () => {
+  const raw = new TextEncoder().encode(JSON.stringify({...makeState(), version: '界'}))
+  const split = raw.indexOf(0xe7) + 1
+  assert.ok(split > 0)
+  const stream = new ReadableStream({start(controller) {
+    controller.enqueue(raw.slice(0, split))
+    controller.enqueue(raw.slice(split))
+    controller.close()
+  }})
+  const page = openPage({respond: () => new Response(stream, {headers: {'Content-Type': 'application/json'}})})
+  await settle()
+  assert.equal(page.el('version').textContent, 'Plugin 界')
+
+  const chunk = new Uint8Array(1024 * 1024)
+  let sent = 0
+  let cancelled = false
+  const runaway = new ReadableStream({
+    pull(controller) {
+      if (sent++ === 34) controller.close()
+      else controller.enqueue(chunk)
+    },
+    cancel() { cancelled = true },
+  })
+  const large = openPage({respond: () => new Response(runaway, {headers: {'Content-Type': 'application/json'}})})
+  await settle()
+  assert.match(large.notice(), /large response/)
+  assert.equal(cancelled, true)
+})
+
+test('row status distinguishes explicit false and pending choices from inherited property names', async () => {
+  const models = ['constructor', '__proto__', 'toString'].map((slug) => ({slug, enabled: true, switched: false, visibility: 'list'}))
+  const switches = JSON.parse('{"constructor":false,"__proto__":true}')
+  const {page} = await loadedPage(makeState({codex: {models, switches}, agy: {models: []}}))
+  const rows = page.el('codex-rows')
+  assert.match(rows.children[0].text, /Set by you/)
+  assert.match(rows.children[1].text, /Set by you/)
+  assert.match(rows.children[2].text, /No switch: on/)
+  assert.equal(page.toggle('codex', 'Codex', 'constructor').checked, false)
+  setChecked(page.toggle('codex', 'Codex', 'constructor'), true)
+  assert.match(rows.children[0].text, /Changed, not saved/)
+  assert.doesNotMatch(rows.children[0].text, /Set by you/)
+  assert.equal(page.el('agy-warnings').hidden, true)
+  assert.match(page.el('agy-empty').text, /No client has fetched/)
+})
+
+test('unsaved lists warn about an older or missing snapshot after restart', async () => {
+  const {page} = await loadedPage(makeState({codex: {saved: false}, agy: {saved: false}, claude: {saved: false}}))
+  for (const prefix of ['codex', 'agy', 'claude']) {
+    assert.match(page.el(prefix + '-seen').textContent, /older list or no list/)
+  }
 })

@@ -63,9 +63,6 @@ import { Chevron } from "./Fold"
  * are all one sort and keep the rows and the "Use one" they always had; an
  * account holding several opens onto each one's own deadline, as Claude's
  * card gives each kind its own.
- *
- * Nothing at all is drawn when no credential in the provider holds one, which
- * is the ordinary case.
  */
 
 const plural = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`
@@ -365,12 +362,8 @@ function ConfirmDialog({
         </>
       ) : (
         <p className="mt-[10px] text-[12.5px] leading-[1.65] text-ink-2">
-          {/* A count of one is said as "the only" one: "one of … 1 banked
-            * reset" is a sentence nobody would write, and an account holding a
-            * single Claude grant is the common case. */}
           This spends {count === 1 ? "the only banked reset" : `one of the ${plural(count, "banked reset")}`} that{" "}
           {who} holds, straight away. {effect.clears}
-          {effect.rule && ` ${effect.rule}`}
         </p>
       )}
       {/* The sentence that matters. A banked reset is an entitlement the
@@ -696,7 +689,7 @@ function ResetRow({
   const estimate = currentPreview(credential, preview, checking, now)
   // `?? ""` and `?? null` for a document from a plugin older than the hold.
   const hold = holdText(figures.hold ?? "", figures.holdUntilEpoch ?? null, now)
-  const cooling = (figures.hold ?? "") === "cooldown" && hold !== null
+  const cooling = figures.hold === "cooldown" && hold !== null
   // Each reset's own deadline, on a plain Codex row; the whole inventory is
   // the row's, so it is read from the account. Drawn only where it says more
   // than the row does, and never while the account is being checked.
@@ -913,9 +906,9 @@ function UnsortedGroup({
 /**
  * The card: what spending one does on this provider, a row per account
  * holding any — grouped by kind on Claude — and what each press came to.
- * Present while any account holds one or a press still has something to
- * report — the last reset spent takes its row away, and the outcome must not
- * go with it.
+ * Keep the card for an open confirmation, a notice or this week's Fable
+ * history even if the last reset disappears. The reader still needs to
+ * see what happened to that press.
  *
  * `fold` is the section's: whether the reader opened a card or list by its
  * name, and the press that opens or shuts it. Each Codex row's list of
@@ -971,7 +964,7 @@ export function BankedResetsCard({
       {layout.unsorted.length > 0 && <UnsortedGroup holding={layout.unsorted} names={names} state={state} />}
       {signedOut && <p className="qg-pnote">To spend a reset from here, sign in again.</p>}
       <ResetNotices state={state} />
-      <ResetConfirm state={state} />
+      {state.asking && <ResetConfirm state={state} />}
     </article>
   )
 }
@@ -1047,9 +1040,9 @@ function focusAfterDismiss(button: HTMLElement) {
 /**
  * What each press came to, right under the rows that made them.
  *
- * One live region, present whenever the provider has rows or anything to
- * report, so an outcome is announced when it arrives rather than when a region
- * is created around it — which some readers miss. Each line stays until it is
+ * Keep the live region for the card’s lifetime, including a poll that drops
+ * its last row during a press. Some readers miss the first notice when a region
+ * is created around it. Each line stays until it is
  * dismissed or its account is pressed again for the same kind: an outcome
  * that may say a reset is spent is not something to time out.
  *
@@ -1058,7 +1051,6 @@ function focusAfterDismiss(button: HTMLElement) {
  * reached nothing kind-specific — does not say.
  */
 function ResetNotices({ state }: { state: BankedResets }) {
-  if (state.holding.length === 0 && state.notices.length === 0) return null
   return (
     <div role="status" className="qg-notices">
       {state.notices.map((notice) => {

@@ -27,19 +27,19 @@ those figures to.
 
 ## Guarantees
 
-- **All percentages are REMAINING capacity.** quota-cache records used capacity;
-  the conversion happens once, here. `used_percent: 76` arrives as
-  `remainingFraction: 0.24` / `remainingPercent: 24`.
-- **Both a fraction and an integer percent** are emitted so the bar width and
-  the printed label cannot disagree. Size bars from the fraction, print the int.
-- **Everything is precomputed.** Thresholds, wording, and ordering are decided
-  server-side. A client that recomputes them will disagree with another client.
-- **Quota comes from the snapshot; routing activity comes from the host.**
-  `credentials[].activity` is the one part of this document that is not built
-  from the quota-cache snapshot, and the one part that moves between snapshot
-  writes. The plugin therefore rebuilds on a short timer as well as on a write.
-  That rebuild reads a file and asks CPA in-process for its roster; as
-  everywhere else here, **it contacts no provider**.
+- **Quota bars show remaining capacity.** The server converts
+  `used_percent: 76` to `remainingFraction: 0.24` and `remainingPercent: 24`.
+  Use the fraction for the width and the rounded integer for the label.
+  The Fable preview separately reports usage and estimated gains in
+  percentage points. Those gains can be fractional.
+- **Use the server's levels, ordering and forecasts.** Clients can format
+  countdowns and describe the supplied recovery fields.
+- **Quota readings come from the snapshot.** CPA supplies request activity
+  through its in-process roster callback. The Claude, OpenAI and Google
+  credit states and warm-up status are published separately. A change to
+  any of these files can update the summary between quota polls, including
+  renewal dates. The watcher also rebuilds on a timer. A rebuild contacts
+  no provider.
 - **`credentials[]` is pre-sorted** by each credential's `weekly` window reset,
   soonest first; those without one sort last. **Every row's `entries[]` repeats
   that order.** Do not re-sort.
@@ -48,11 +48,15 @@ those figures to.
   reported nothing for the window is present with `hasReading: false` rather
   than omitted, because a credential silently missing from a card cannot be told
   apart from one the operator never added.
-- **`hasReading: false` is not zero.** Every numeric field on such an entry is
-  zero and none of them means anything: render a dash. An absent reading and an
-  exhausted credential are the same bytes and opposite facts.
-- **Times are integer Unix epoch seconds.** Nullable ones are `null`, never
-  omitted and never zero. `generatedAtEpoch + resetInSeconds == resetAtEpoch`.
+- **A missing reading is different from exhausted quota.** With
+  `hasReading: false`, render a dash for the quota. The numeric quota
+  fields are zero and the reset fields are null. The credential may still
+  have a scheduled `nextAttemptEpoch` (zero when unknown).
+- **Times are integer Unix epoch seconds.** Use `resetAtEpoch` as the
+  deadline. For a future reset in a fresh build,
+  `generatedAtEpoch + resetInSeconds == resetAtEpoch`. An elapsed reset
+  keeps its timestamp with zero seconds left. A fallback rebuild can also
+  advance `generatedAtEpoch` while retaining earlier row countdowns.
 - **The header line is precomputed too.** `observedAtEpoch` is the newest
   successful observation across every credential and `nextAttemptEpoch` the
   soonest poll quota-cache has scheduled — the two halves of "observed 4m ago ·
@@ -76,29 +80,23 @@ those figures to.
 | Value | Meaning |
 | --- | --- |
 | `ok` | Polled successfully. |
-| `error` | Its last poll failed. Last-known figures are still shown, marked. |
-| `pending` | quota-cache knows about it but has not polled it yet. No data, not an error. |
+| `error` | A poll failed after a successful observation. The last known figures are marked. |
+| `pending` | Quota Cache knows the credential but has no successful observation yet. Initial attempts may have failed. |
 | `unsupported` | quota-cache does not poll this provider. |
 | `disabled` | Disabled in CPA. |
 | `unavailable` | CPA will not route to it right now — typically a quota cooldown after a 429. |
 
-The last two answer a different question from the rest: whether CPA will route
-to the credential, not whether quota-cache can read it. They are reported here
-because there is one `status` field and routing state wins it when set — but
-they say nothing about the figures. A parked credential is still polled, still
-appears on every card, and counts in every mean exactly as it would if CPA were
-routing to it. The one kind of account with a reading that a mean leaves out —
-on Claude's session row, an account whose weekly is spent — is judged from its
-weekly reading and never from this field, so a cooldown neither causes that
-nor prevents it
-([Claude's session and Fable](#claudes-session-and-fable-bounded-by-the-weekly)).
-Render it normally and mark it; `credentials[].status` is the only place that
-fact lives.
+Routing state takes precedence over poll status. A routing cooldown leaves
+the credential eligible for quota polling. Disabling it in CPA excludes it
+from a successful Quota Cache scan. Existing readings still count until the
+updated snapshot removes them. Claude Session eligibility depends on the
+weekly reading, independently of routing status.
 
-`counters.observedOK` and `counters.observeError` follow the **poll**, not the
-status: a credential polled cleanly is counted as observed whether or not CPA
-will route to it. Credentials never polled at all (`pending`, `unsupported`) are
-in `counters.credentials` and in neither.
+`counters.credentials` includes the entire roster. Only credentials with a
+successful observation contribute to `observedOK` or `observeError`. A later
+failure counts toward `observeError`. A first failure before any observation
+contributes to neither, even if a retry is scheduled. A refresh in flight
+alone does not indicate failure.
 
 ### `entries[].state` — is this particular reading trustworthy?
 
@@ -110,7 +108,7 @@ A different question from `status`, and a different set.
 | `error` | The last poll failed. The previous figures are still shown. |
 | `stale` | The observation is older than the configured `stale-after`. |
 | `noData` | No reading: this credential did not report this window. Nothing is wrong with it — a plan with no Fable allowance lands here. |
-| `pending` | No reading: quota-cache has not polled this credential yet. |
+| `pending` | No successful observation yet, including after a failed first poll. |
 | `unsupported` | No reading: quota-cache does not poll this provider. |
 
 The last three always accompany `hasReading: false`. `disabled` and
@@ -376,8 +374,10 @@ which account, and on Claude which kind, to spend. **Never offer redemption
 without `redeemable`** — the count's on Codex, the kind's on Claude. It is
 false when redeeming is switched off in configuration (`allow-redeem: false`),
 when the credential is disabled in CPA, on any provider other than Codex and
-Claude, and for a Claude kind that is `unknown`. The count still shows in every
-one of those cases; only the control goes.
+Claude, and for a Claude kind that is `unknown`. The count remains visible
+while the snapshot still reports it. After Quota Cache removes a disabled
+credential from a new snapshot, its roster entry can remain with
+`resetCredits: null`. A failed scan or stale fallback can delay that change.
 
 `redeemable` says the plugin would accept a press — for a Claude kind, a press
 naming that kind. Whether this client can send one is its own question: a dashboard left with no way in — no password saved
@@ -488,10 +488,11 @@ plugin older than this field omits it; read a missing field as `null`.
 
 A top-level array, always present: each renewal date Quota Cache stores whose
 credential is not in `credentials[]`, `{id, date, revision, updatedAtEpoch}`,
-oldest `updatedAtEpoch` first. Quota Cache's page clears them. It is empty when
-the roster could not be read, since there is then nothing to tell an orphan
-from a credential the host failed to report, and when Quota Cache has published
-no usable state.
+oldest `updatedAtEpoch` first. Quota Cache's page clears them. The list is
+empty without usable credit state or a roster to compare against. If a roster
+read fails after a good build, the plugin compares the latest renewal dates
+against the last good roster. Orphans can still appear under
+`rosterUnavailable`. Check the current roster before removing a saved date.
 
 ### `renewalEstimated` — whether that renewal is an estimate
 
@@ -550,7 +551,10 @@ The account's spendable balance beyond its windows, already written out.
 Codex's comes from its credit balance and Grok's from its prepaid balance.
 Grok's monthly allowance and on-demand cap are limits rather than money held,
 and are not reported here. `null` for every other provider and whenever the
-balance was not in the last successful poll. Like `resetCredits` it is the last
+balance was not in the last successful poll. To bound expansion of decimal
+exponents, the plugin also omits an amount requiring more than 1,024 fractional
+digits in its final unit. Display rounding never changes `amount`.
+Like `resetCredits` it is the last
 reading, stale or not; `status` says how old that is. It is a figure, never a
 bar: there is no ceiling to take a fraction of.
 
@@ -653,16 +657,15 @@ run in this order, and the first that fails answers:
 
 #### One press, one spend
 
-A press that carries a `pressId`, on any route, is looked up in the plugin's
-press ledger before anything else — the `redeemable` check included:
+After the route's checks, the same running plugin looks up a `pressId` in
+its in-memory ledger before checking the current document. Both routes share
+that ledger.
 
-- The first copy of an id spends, and its answer — success or error, status,
-  headers and body — is recorded.
-- Every later copy of that id is handed the recorded answer byte for byte, plus
-  `X-Quota-Glance-Replayed: 1`, and spends nothing. A copy that arrives while
-  the first is still under way waits for it, up to 60 seconds — the press's own
-  bound and five more — and past that gets `409 already_in_flight`, still
-  spending nothing.
+- The first copy runs the press and records its answer, including a refusal.
+- A matching repeat within the window gets the recorded status, headers and
+  body plus `X-Quota-Glance-Replayed: 1`. If the first copy is still running,
+  the repeat waits up to 60 seconds and then returns `409 already_in_flight`.
+  Neither path starts a second spend.
 - The lookup comes first because a second copy is owed the first copy's answer
   even after the document stops offering the account, which is exactly what
   happens after a press that spent its last reset.
@@ -676,27 +679,24 @@ press ledger before anything else — the `redeemable` check included:
   one is still under way or inside its ten minutes, a new press gets
   `409 already_in_flight` rather than an old one being forgotten early, because
   forgetting one early is what would let a copy of it spend again.
-- It is in memory. A CPA restart, an update of the plugin or switching it off
-  and on forgets every id, and the next copy of an old press is then a new
-  press.
+- Reconfiguring the same plugin keeps both the ledger and the provider claim
+  journal. A restart, update or replacement loses both. Another backend has
+  its own records. In either case a repeat can start a fresh claim and spend
+  the next available reset. Disable automatic proxy retries on these routes.
+  A GET marked with `Early-Data` is separately refused before ledger lookup.
 
-That is what makes a GET safe to repeat: a browser resending after a dropped
-connection, a proxy retrying an idempotent method against another upstream, or
-an edge replaying early data all repeat the id, and get an answer instead of a
-second spend.
-
-The ledger and the claim journal stack without overlapping. The ledger repeats
-this plugin's answer, for the same press; the journal repeats a provider claim,
-for a new press. An `outcome_unknown` answer is recorded like any other, so the
-same `pressId` is told `outcome_unknown` again with no second provider call,
-while a press with a new id goes through the journal and repeats the same
-claim.
+A matching `pressId` replays the plugin's answer, including
+`outcome_unknown`. A new press on the same credential and kind can repeat
+the unresolved provider claim while that instance still holds it. The claim
+window starts when the claim is made, the ledger window when the answer is
+recorded.
 
 A client should keep a press's id while it does not know what the plugin did
 with it, and send that id again if the reader presses again: after an answer
 that was not the plugin's — the request failed, a response at 500 or above
 without one of the codes in the table below (a gateway's page, or a gateway's
-own JSON), a 2xx it could not read — and after a repeat of such a press that
+own JSON), or a 2xx without a JSON object containing a nonblank string
+`outcome` — and after a repeat of such a press that
 was turned away before the plugin ran, which says nothing about the press it
 repeated. The plugin's own answer settles the id, and so does a new press
 turned away; the next press then gets a new one. Word a replayed answer as
@@ -709,7 +709,13 @@ What the plugin does with a press depends on the provider, and in both cases
 it asks the provider what is spendable before it spends anything:
 
 - **Codex** reads the account's credits and consumes the one closest to
-  lapsing.
+  lapsing. Quota Cache resolves `account_id` or `chatgpt_account_id` at
+  the root, then inside `tokens`, then from the ID token's claims. Glance
+  trims the same fields and requires the nonblank account IDs to agree.
+  When both ID tokens are nonblank, only the root token can supply a
+  missing ID. A conflicting ID in either token stops the press before
+  inventory, as does a missing account. An unresolved claim remains
+  pending until settled or expired.
 - **Claude** reads the account's organization and its grant status, and claims
   a grant **of the kind the press names, and never of another**: the grant the
   provider recommends when it is of that kind and spendable, or else the one
@@ -752,16 +758,21 @@ fresh reading, and the next poll replaces it.
 quota-cache's snapshot and will not move until its next poll. Say so rather than
 letting the dashboard silently disagree with itself.
 
-`refreshRequested` says whether the plugin asked Quota Cache to poll this
-account now, then every other one, so the card catches up within a minute
-rather than at that next poll. It asks after a press whose spend request went
+After a reset, Glance asks Quota Cache to prioritize the target account.
+The refresh round leaves other accounts' failure backoff intact. A request
+during an active round advances its own target without rescheduling every
+account already polled. If only provider pauses are holding up the round, a
+new request can start a fresh round. The timing estimate applies only to the
+target.
+
+Glance asks after a press whose spend request went
 out and was not refused: `reset`, `nothingToReset`, `alreadyUsed` on the press
 that repeats an unknown claim, and `outcome_unknown` or `retry_window_closed`
 when this press sent the spend. It never asks after a press that spent nothing
 or sent nothing, a repeat refused or never sent included. The request is a
 small file beside Quota Cache's snapshot, the one file there this plugin writes
 ([cache format](../../quota-cache/docs/cache-format.md#refresh-after-a-banked-reset)).
-`true` means the request was written, a Quota Cache that acts on it is
+`refreshRequested: true` means the request was written, a Quota Cache that acts on it is
 running, and its snapshot says it can poll the account within about a minute.
 It is running when the credit state that Quota Cache 0.2.0 and newer publish
 beside the snapshot at least every minute is under three minutes old. A
@@ -796,7 +807,7 @@ carries that same clock's time, so the two compare directly. A copy of the
 press is answered with the first copy's answer and so names the first copy's
 request, which Quota Cache may already have acted on.
 
-After a `true`, the dashboard says the card updates within a minute (for a
+After a `true`, the dashboard says the card usually updates within a minute (for a
 replayed answer, that Quota Cache was asked then), marks the account
 **Checking the new limits…**, and reads the document every five seconds until
 it carries an observation of the account at or after `refreshRequestedAtEpoch`
@@ -825,7 +836,7 @@ outcome as `cooldown`:
 | --- | --- |
 | absent | The outcome is not a confirmed reset, so CPA's cooldown was not touched. Every outcome but `reset` and `alreadyUsed`, and `alreadyUsed` on a fresh claim. |
 | `cleared` | CPA cleared the credential's cooldown, and its answer named that same credential. |
-| `failed` | **Partial success.** The reset is spent, but CPA did not confirm the clear: it refused, answered for another credential, or did not answer within five seconds. CPA may keep skipping the account until its cooldown ends. |
+| `failed` | **Partial success.** The reset is spent, but CPA did not confirm the clear: it refused, answered for another credential, or did not answer before the wait ended. CPA may keep skipping the account until its cooldown ends. |
 | `unsupported` | **Partial success.** As `failed`, on a CPA older than v8.0.12, which has no such callback. |
 | `unconfirmed` | Codex accepted the spend but its answer did not say `reset` — a code this build does not know, or a body it could not read. The credit is gone, so the outcome is still `reset`, but that is not evidence enough to clear CPA's cooldown, so it was left alone. |
 
@@ -835,16 +846,13 @@ press that repeats a claim left unknown, the provider saying that same claim
 a refusal, a hold, `noCredit`, `nothingToReset`, and a fresh claim finding its
 grant already used clear nothing.
 
-The clear runs after the claim is settled and taken off the journal, so it can
-never turn into another spend. The press waits at most five seconds for it, with
-the credential still reserved: a press arriving in that time is
-`already_in_flight`, and a copy of the same press is handed the same answer from
-the ledger without clearing again. CPA serves the clear with no deadline of its
-own, so past five seconds the press answers `failed` rather than holding a spent
-reset's answer until the browser gives up; the credential is then free, even if
-CPA is still finishing the clear, and whatever CPA says later is discarded. The
-next press is a fresh claim either way, which checks the provider's inventory
-before it spends. A clear that did not happen is never retried by the plugin.
+The plugin settles the claim before clearing the cooldown. It reserves the
+credential while it waits, for at most five seconds or until the press
+deadline, whichever comes first. A new press during the wait receives
+`already_in_flight`. A duplicate can retrieve the recorded answer from the
+same instance without clearing again. If the wait expires, the plugin reports
+`failed` alongside the spent reset. CPA may finish the clear later. The plugin
+discards late answers and never retries a failed clear.
 The remedy for `failed` and `unsupported` is **Clear cooldown** on the credential
 in the CPA console; pressing the button again (**Use one** on Codex, or the
 kind's own button on Claude, such as **Use full reset**) would spend another
@@ -910,7 +918,8 @@ nothing). A repeat does not extend it — the provider matches a repeated reques
 id against the original — so every `outcome_unknown` for the same claim names
 the same instant. Print it as a time, never as "ten minutes": the reader of the
 second answer has less of the window left than the reader of the first. A
-press that starts before it repeats the **same claim** — the same
+repeat reaching the same running instance while the claim is pending and
+inside that window uses the **same claim** — the same
 credit or grant and the same request id, which the provider matches against the
 original — so it reports what happened to the first attempt or makes it once,
 and can never spend a second reset. It skips the inventory read, which would see
@@ -942,13 +951,15 @@ pending kind and the same `retryUntilEpoch`, and the claim stays on record. It
 cannot repeat a claim for a different grant, and it must not claim beside it:
 if the earlier claim did spend, the reader is owed that answer before a second
 reset of any kind is spent. Once the pending kind's press settles the claim, or
-its window closes, the other kind can be spent as usual.
+its window closes, the other kind can be spent as usual. A lost browser
+reply alone does not keep a claim unresolved. If the provider already
+answered the plugin, a different kind can spend another reset immediately.
 
 A client must not print "nothing was spent" for an answer it cannot read. A
 code it does not recognise, or no readable code at all, proves nothing was
 spent only on a 4xx, which is a request turned away before the plugin acted —
 CPA's sign-in gate, or the plugin's own checks. On any other status — a reverse
-proxy's 502 or 504 page, CPA's plain-text 502, a 200 whose body does not parse
+proxy's 502 or 504 page, CPA's plain-text 502, a 2xx missing a usable outcome
 — the outcome is unknown, worded like `outcome_unknown` without its promise.
 
 Which provider statuses count as which is fixed: a 2xx with a result the plugin
@@ -960,10 +971,11 @@ generously than Claude's, because Codex consumes the credit on acceptance: a
 Codex 2xx the plugin cannot read, or whose code it does not know, is reported
 as `reset` rather than as unknown. A Claude 2xx it cannot read is unknown.
 
-**Timing.** A press takes at most 55 seconds: each read is bounded at 12, and
-the spend at 25 — Claude Code's own bound for the claim — and the spend is only
-sent with that much time left, so it is never cut short by the press around it.
-CPA puts no deadline of its own on any of the three routes. Give the request at
+**Timing.** The API gives the exchange a 55-second budget including the
+credential lookup. Each read gets up to 12 seconds. A spend starts only with
+its full 25 seconds available. The cooldown wait uses the remaining budget.
+A synchronous CPA callback can overrun its context, so this does not
+guarantee a response within 55 seconds. Give the request at
 least 65 seconds before abandoning it, and treat an abandoned request as
 `outcome_unknown`: the plugin may still have sent the spend. A reverse proxy in
 front of CPA must allow at least 60 seconds and pass `Authorization` and
@@ -1090,13 +1102,11 @@ are distinguished by whether `resetAtEpoch` is null.
 | `snapshotSchemaUnsupported` | quota-cache wrote a schema this build does not understand. |
 | `rosterUnavailable` | CPA could not list credentials. |
 
-On any of the last three the **last good document keeps being served**, marked
-stale. An empty response is indistinguishable from a broken install, so it is
-never sent in place of data that was valid a moment ago. What Quota Cache's
-credit state decides in it, `apiCredits`, `renewalOrphans` and each
-credential's renewal fields, is rebuilt from the same snapshot and roster with
-the credit state as it is now, so a value entered on Quota Cache's page
-meanwhile shows at once.
+For the last three reasons, Glance keeps serving the last good document
+when one exists and marks it stale. It overlays the current credit cards,
+renewal fields, renewal orphans, warm-up status and reset eligibility using
+the last good snapshot and roster. The quota rows retain their earlier
+measurements and countdowns.
 
 ### `stringsEscaped` — whether CPA escaped this response's strings
 
@@ -1235,9 +1245,10 @@ Name the next recovery from the entries with `resetsNext` rather than from
 client that draws the pool account by account lays the `poolShare` slices end
 to end in entry order and the `recoveryShare` slices after them, hatched; the
 track that is left is capacity no scheduled reset is about to return. A
-held-out account has no slice, because its shares are `0`. The dashboard draws
-the pool as one fill sized from `remainingFraction` and one hatched stretch
-from `projectedGainFraction`, which are the same totals.
+held-out Claude Session has zero `poolShare`. Its weekly unlock can contribute
+a positive `recoveryShare`, or restore access without increasing the mean.
+Use the supplied share in both cases. The dashboard draws one fill from
+`remainingFraction` and one hatched stretch from `projectedGainFraction`.
 
 Print an account's own figure from `remainingPercent`, as everywhere else. A
 `heldOut` entry, or a `pooledPercent` below `remainingPercent`, is the pool

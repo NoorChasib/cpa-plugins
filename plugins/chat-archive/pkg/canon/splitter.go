@@ -81,10 +81,8 @@ func newSplitter(ctx context.Context, m stringMasker, stripURL func(string) stri
 
 // parse parses b against the split's node budget (Options.MaxNodes).
 func (s *splitter) parse(b []byte) (*node, parser, error) {
-	n, p, err := parseBudget(b, s.nodes)
-	if s.nodes >= 0 {
-		s.nodes = max(p.left, 0)
-	}
+	n, p, err := parseBudget(s.ctx, b, s.nodes)
+	s.nodes = p.left
 	return n, p, err
 }
 
@@ -163,22 +161,22 @@ func (s *splitter) enc(n *node) []byte {
 	return e.buf
 }
 
-func (s *splitter) addPiece(kind wire.PieceKind, contentType string, b []byte) wire.Hash {
-	p := NewPiece(kind, contentType, b)
+func (s *splitter) addPiece(p Piece) wire.Hash {
 	if _, ok := s.pieces[p.Hash]; !ok {
 		s.pieces[p.Hash] = p
 	}
 	return p.Hash
 }
 
-func (s *splitter) jsonPiece(n *node) wire.Hash { return s.addPiece(wire.PieceJSON, "", s.enc(n)) }
-
-func (s *splitter) textPiece(x string) wire.Hash {
-	return s.addPiece(wire.PieceText, "", []byte(s.maskStr(x)))
+func (s *splitter) jsonPiece(n *node) wire.Hash {
+	return s.addPiece(NewPiece(wire.PieceJSON, "", s.enc(n)))
 }
 
-func (s *splitter) startUnit() { s.cur = nil }
+func (s *splitter) textPiece(x string) wire.Hash {
+	return s.addPiece(NewPiece(wire.PieceText, "", []byte(s.maskStr(x))))
+}
 
+// endUnit transfers this unit’s references and resets the list for the next one.
 func (s *splitter) endUnit() []wire.Hash {
 	r := s.cur
 	s.cur = nil
@@ -224,27 +222,24 @@ func (s *splitter) skeletonPiece(n *node) {
 	s.skelRefs = append(s.endUnit(), h)
 }
 
-// toolsFrom moves an array body[key] to the Tools piece, with per-tool cache_control in ToolsV.
-func (s *splitter) toolsFrom(body *node, key string) {
-	t := body.get(key)
+// toolsFrom moves the tools array to the Tools piece, with per-tool cache_control in ToolsV.
+func (s *splitter) toolsFrom(body *node) {
+	t := body.get("tools")
 	if !t.isArray() {
 		return
 	}
-	body.del(key)
+	body.del("tools")
 	var tv []*node
 	for i, el := range t.elems {
-		if el.isObject() {
-			if cc := el.del("cache_control"); cc != nil {
-				v := objNode()
-				v.set("cache_control", cc)
-				e := objNode()
-				e.set("i", numNode(i))
-				e.set("v", v)
-				tv = append(tv, e)
-			}
+		if cc := el.del("cache_control"); cc != nil {
+			v := objNode()
+			v.set("cache_control", cc)
+			e := objNode()
+			e.set("i", numNode(i))
+			e.set("v", v)
+			tv = append(tv, e)
 		}
 	}
-	s.startUnit()
 	h := s.jsonPiece(t)
 	s.tools = &h
 	s.toolsRefs = append(s.endUnit(), h)
@@ -317,13 +312,16 @@ func (s *splitter) attach(data []byte, mime, enc string) *node {
 		data = s.maskRuns(data)
 		masked = true
 	}
-	h := sha256.Sum256(data)
+	return s.storeAttachment(data, mime, enc, masked)
+}
+
+func (s *splitter) storeAttachment(data []byte, mime, enc string, masked bool) *node {
+	p := NewPiece(wire.PieceAttachment, mime, data)
 	dropped := int64(len(data)) > s.maxAtt
 	if dropped {
 		s.oversize++
 	} else {
-		s.addPiece(wire.PieceAttachment, mime, data)
-		s.cur = append(s.cur, h)
+		s.cur = append(s.cur, s.addPiece(p))
 	}
 	b := []byte(`{"$att":{`)
 	if dropped {
@@ -339,7 +337,7 @@ func (s *splitter) attach(data []byte, mime, enc string) *node {
 	b = append(b, `,"mime":`...)
 	b = appendString(b, mime)
 	b = append(b, `,"sha256":"`...)
-	b = hex.AppendEncode(b, h[:])
+	b = hex.AppendEncode(b, p.Hash[:])
 	return rawNode(append(b, `"}}`...))
 }
 
@@ -386,9 +384,6 @@ func utf8Runs(b []byte, fn func(seg []byte, valid bool)) {
 func (s *splitter) attachable(b []byte, declared string) bool {
 	if len(b) >= MinAttachment {
 		return true
-	}
-	if len(b) == 0 {
-		return false
 	}
 	if utf8.Valid(b) {
 		out, _, ok := s.mask(string(b))
@@ -465,17 +460,6 @@ func isTextMedia(m string) bool {
 	return strings.HasPrefix(m, "text/") || strings.HasSuffix(m, "+json") || strings.HasSuffix(m, "+xml")
 }
 
-// b64Encodings are the four RFC 4648 base64 forms decodeB64 accepts.
-var b64Encodings = [...]struct {
-	enc       *base64.Encoding
-	url, pads bool
-}{
-	{base64.StdEncoding, false, true},
-	{base64.RawStdEncoding, false, false},
-	{base64.URLEncoding, true, true},
-	{base64.RawURLEncoding, true, false},
-}
-
 // decodeB64 decodes base64 in any RFC 4648 form, standard or URL-safe alphabet, padded or not, with
 // ASCII whitespace ignored (proto3 JSON accepts every form for bytes). The
 // exact form is not recorded: the stub's enc stays "base64" or "dataurl".
@@ -492,16 +476,21 @@ func decodeB64(x string) ([]byte, bool) {
 		return nil, false
 	}
 	std, url := strings.ContainsAny(x, "+/"), strings.ContainsAny(x, "-_")
-	padded := strings.HasSuffix(x, "=")
-	for _, e := range b64Encodings {
-		if (e.url && std) || (!e.url && url) || (e.pads != padded && (padded || len(x)%4 != 0)) {
-			continue
-		}
-		if b, err := e.enc.DecodeString(x); err == nil {
-			return b, true
-		}
+	if std && url {
+		return nil, false
 	}
-	return nil, false
+	enc, padded := base64.RawStdEncoding, base64.StdEncoding
+	if url {
+		enc, padded = base64.RawURLEncoding, base64.URLEncoding
+	}
+	if strings.HasSuffix(x, "=") {
+		enc = padded
+	}
+	b, err := enc.DecodeString(x)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
 }
 
 // parseDataURL splits data:<mime>[;params];base64,<data>. Only base64 data URLs qualify.
@@ -547,11 +536,11 @@ func (s *splitter) b64Stub(x, mime string) (*node, bool) {
 }
 
 // dataOrB64Stub handles fields that hold either a data URL or bare base64.
-func (s *splitter) dataOrB64Stub(x, mime string) (*node, bool) {
-	if _, _, ok := parseDataURL(x); ok {
+func (s *splitter) dataOrB64Stub(x string) (*node, bool) {
+	if strings.Contains(x, ":") { // a bare base64 value cannot contain a colon
 		return s.dataURLStub(x)
 	}
-	return s.b64Stub(x, mime)
+	return s.b64Stub(x, "")
 }
 
 // stubField replaces o[k] when it is a string the stub function accepts.
@@ -569,9 +558,7 @@ func (s *splitter) finish(sp *Split) (*Split, error) {
 		return nil, s.err
 	}
 	sp.Skeleton, sp.Tools = s.skel, s.tools
-	if s.toolsV != nil {
-		sp.ToolsV = s.toolsV
-	}
+	sp.ToolsV = s.toolsV
 	sp.System, sp.Items = s.sys.items, s.items.items
 	sp.refs = splitRefs{skel: s.skelRefs, tools: s.toolsRefs, sys: s.sys.refs, items: s.items.refs}
 	for f := range s.flags {
@@ -583,6 +570,9 @@ func (s *splitter) finish(sp *Split) (*Split, error) {
 		if p, ok := s.pieces[h]; ok {
 			sp.Pieces = append(sp.Pieces, p)
 		}
+	}
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
 	}
 	return sp, nil
 }

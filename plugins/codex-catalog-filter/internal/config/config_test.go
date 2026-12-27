@@ -51,6 +51,9 @@ func TestParseCPAURL(t *testing.T) {
 	for doc, want := range map[string]string{
 		"enabled: true\n":                            DefaultCPAURL,
 		"cpa-url: http://127.0.0.1:9000\n":           "http://127.0.0.1:9000",
+		"cpa-url: http://:8317\n":                    "http://127.0.0.1:8317",
+		"cpa-url: https://:443/\n":                   "https://127.0.0.1:443",
+		"cpa-url: http://[::1]:8317/\n":              "http://[::1]:8317",
 		"cpa-url: https://cpa.internal:8317/\n":      "https://cpa.internal:8317",
 		"cpa-url: ''\nmodels: {claude-x: false}\n":   DefaultCPAURL,
 		"models: {claude-x: false}\ncpa-url: null\n": DefaultCPAURL,
@@ -60,7 +63,7 @@ func TestParseCPAURL(t *testing.T) {
 			t.Errorf("%q: got %+v, %v; want %s", doc, settings, err, want)
 		}
 	}
-	for _, value := range []string{"127.0.0.1:8317", "ftp://127.0.0.1", "http://", "http://127.0.0.1:8317/v1", "http://127.0.0.1:8317?x=1", "http://user:pass@127.0.0.1:8317", "http://127.0.0.1:8317#f"} {
+	for _, value := range []string{"127.0.0.1:8317", "ftp://127.0.0.1", "http://", "http://:", "https://:0/", "http://:65536", "http://[]:8317", "http://:8317/v1", "http://127.0.0.1:8317/v1", "http://127.0.0.1:8317?x=1", "http://user:pass@127.0.0.1:8317", "http://127.0.0.1:8317#f"} {
 		if _, err := Parse([]byte("cpa-url: '" + value + "'\n")); err == nil {
 			t.Errorf("cpa-url %q accepted", value)
 		}
@@ -148,6 +151,10 @@ func TestParseClientDefaults(t *testing.T) {
 	if err != nil || settings.Antigravity.Configured || settings.ClaudeCode.Configured || settings.Antigravity.Err != "" || settings.ClaudeCode.Err != "" {
 		t.Fatalf("null subtrees = %+v, %v", settings, err)
 	}
+	settings, err = Parse([]byte("antigravity: {}\nclaude-code: {}\n"))
+	if err != nil || !settings.Antigravity.Configured || !settings.ClaudeCode.Configured || settings.Antigravity.Err != "" || settings.ClaudeCode.Err != "" {
+		t.Fatalf("explicit empty mappings = %+v, %v", settings, err)
+	}
 }
 
 func TestParseClientSubtrees(t *testing.T) {
@@ -177,6 +184,9 @@ claude-code:
 	c := settings.ClaudeCode
 	if !c.Configured || c.Err != "" || c.Filter || c.Rules.EnableNew() || c.Rules.Allows("gpt-6-sol") {
 		t.Fatalf("claude-code = %+v", c)
+	}
+	if on, ok := c.Rules.Switched("gpt-6-sol"); !ok || on {
+		t.Fatal("explicit off switch lost under disabled new-models")
 	}
 	// Codex keeps its own switches.
 	if settings.Rules.Allows("gpt-x") || !settings.Rules.Allows("grok-4.7") {
@@ -295,5 +305,40 @@ func TestParseStillRejectsUnknownTopLevelKeys(t *testing.T) {
 		if _, err := Parse([]byte(doc)); err == nil {
 			t.Errorf("%q accepted", doc)
 		}
+	}
+}
+
+func TestSwitchLimitsAndWholeDocumentBudget(t *testing.T) {
+	id := strings.Repeat("界", 85)
+	if _, err := Parse([]byte("models: {" + id + "x: true}\n")); err != nil {
+		t.Errorf("256-byte id rejected: %v", err)
+	}
+	if _, err := Parse([]byte("models: {" + id + "界: true}\n")); err == nil {
+		t.Error("258-byte id accepted")
+	}
+	var switches strings.Builder
+	switches.WriteString("models:\n")
+	for i := range 4096 {
+		fmt.Fprintf(&switches, "  m%04d: true\n", i)
+	}
+	if _, err := Parse([]byte(switches.String())); err != nil {
+		t.Fatalf("4096 short switches rejected: %v", err)
+	}
+	const limit = 256 << 10
+	prefix := "antigravity: {models: {x: true}}\nstore:\n  metadata: "
+	doc := prefix + strings.Repeat("a", limit-len(prefix))
+	if _, err := Parse([]byte(doc)); err != nil {
+		t.Fatalf("configuration at 256 KiB rejected: %v", err)
+	}
+	if _, err := Parse([]byte(doc + "\n")); err == nil {
+		t.Error("one byte over the whole-document limit accepted")
+	}
+	var client strings.Builder
+	client.WriteString("antigravity:\n  models:\n")
+	for i := range 2200 {
+		fmt.Fprintf(&client, "    m%0127d: true\n", i)
+	}
+	if _, err := Parse([]byte(client.String())); err == nil {
+		t.Error("oversized client mapping must fail before per-client fallback")
 	}
 }

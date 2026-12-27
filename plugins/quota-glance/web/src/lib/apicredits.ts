@@ -417,10 +417,6 @@ export function wantsReading(account: Pick<APICreditAccount, "state" | "counted"
   return account.counted && READING_SETTLES.some((issue) => has(account, issue))
 }
 
-/** A row that lacks nothing but the reading a stacking credit starts from. */
-const needsOnlyReading = (account: Pick<APICreditAccount, "dataIssues">) =>
-  has(account, "needsReading") && !has(account, "needsCredit") && !has(account, "needsRefillDate")
-
 /**
  * Whether Quota Cache's page can edit this row: nothing but the card's own
  * reason keeps it from it. A row no page could edit — no organization, a
@@ -440,7 +436,9 @@ export function editsInQuotaCache(account: Pick<APICreditAccount, "settings">): 
 function linkOf(account: APICreditAccount): CreditLink | undefined {
   if (!editsInQuotaCache(account)) return undefined
   if (account.state === "pending" && has(account, "needsCredentials")) return "keys"
-  if (account.state === "needsSettings") return needsOnlyReading(account) ? "reading" : "settings"
+  if (account.state === "needsSettings") {
+    return wantsReading(account) && !has(account, "needsRefillDate") ? "reading" : "settings"
+  }
   return wantsReading(account) ? "reading" : undefined
 }
 
@@ -1204,25 +1202,6 @@ export function refillWhen(renewsAtEpoch: number | null, cycleStartEpoch: number
   if (remaining <= 0) return { kind: "due" }
   if (remaining < DAY) return { kind: "within", seconds: remaining }
   return { kind: "days", days: Math.floor(renewsAtEpoch / DAY) - Math.floor(now / DAY) }
-}
-
-/**
- * Why Quota Cache's page cannot edit a row, for a reason no page could lift;
- * null for any other, which is the card's (editingOffText).
- */
-export function notEditableText(reason: string): string | null {
-  switch (reason) {
-    case "noOrganization":
-      return "Add this organization's organization-id in Quota Cache's config to edit it."
-    case "duplicateOrganization":
-      return "Another item in Quota Cache's config has the same organization-id; edit that one."
-    case "overLimit":
-      return "Only the first 16 items in claude-api-credits can be edited."
-    case "cacheTooOld":
-      return "Update Quota Cache to edit this organization."
-    default:
-      return null
-  }
 }
 
 /**

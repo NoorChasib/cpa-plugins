@@ -26,6 +26,7 @@ import {
   ENTERED_HERE,
   type GrantWords,
   grantWords,
+  markText,
   meterLine,
   notCountedText,
   pastCredit,
@@ -39,23 +40,11 @@ import {
   spendFoot,
   spendSource,
 } from "../lib/apicredits"
+import { LEVEL_CLASS, LEVEL_INK } from "../lib/levels"
 import { useNowSeconds } from "../lib/now"
 import { recoveryNames } from "../lib/pool"
 import { formatClock, formatDate, formatDuration, formatUTCClock, formatUTCDate } from "../lib/time"
 import type { APICreditAccount, APICredits } from "../lib/types"
-
-/** The big figure's ink, from the level the server computed. */
-const LEVEL_CLASS: Record<string, string> = {
-  ok: "is-ok",
-  low: "is-low",
-  critical: "is-crit",
-}
-
-/** A figure's ink on a row. */
-const LEVEL_INK: Record<string, string> = {
-  low: "text-warn",
-  critical: "text-crit",
-}
 
 /** A mark's chip, from its tone. A wait is amber like a low level; a refusal red like an empty one. */
 const CHIP_TONE: Record<string, string> = {
@@ -148,11 +137,7 @@ function linkText(link: CreditLink, copy: CreditCopy): string {
  */
 interface CreditLinks {
   card: string | null
-  keys?: string | null
-}
-
-function linkURL(links: CreditLinks, link: CreditLink): string | null {
-  return link === "keys" && links.keys !== undefined ? links.keys : links.card
+  keys: string | null
 }
 
 /**
@@ -162,7 +147,7 @@ function linkURL(links: CreditLinks, link: CreditLink): string | null {
  * where it is entered, while this browser may follow one (`links`).
  */
 function Note({ note, now, links, copy }: { note: CreditNote; now: number; links: CreditLinks; copy: CreditCopy }) {
-  const url = note.link ? linkURL(links, note.link) : null
+  const url = note.link === "keys" ? links.keys : links.card
   return (
     <p className={`qg-cnote is-${note.tone}`}>
       {noteText(note, now)}
@@ -233,9 +218,7 @@ function CreditRow({
         {level && <span className={`qg-chip ${CHIP_TONE[level.tone]}`}>{level.figure && <><span className="num">{level.figure}</span>{" "}</>}{level.word}</span>}
         {condition && (condition.word || condition.since !== undefined) && (
           <span className={`qg-chip ${CHIP_TONE[condition.tone]}`}>
-            {condition.since !== undefined
-              ? `${condition.word ? `${condition.word} · ` : ""}${formatDuration(now - condition.since)} old`
-              : condition.word}
+            {markText(condition, condition.since !== undefined ? formatDuration(now - condition.since) : "")}
           </span>
         )}
       </span>
@@ -264,7 +247,7 @@ function CreditRow({
           <span className="text-ink-4">—</span>
         ) : (
           <>
-            {figures.leftMark && <span className="qg-cmark">{figures.leftMark} </span>}
+            {figures.leftMark && `${figures.leftMark} `}
             <b className={`num ${LEVEL_INK[account.level] ?? ""}`}>{figures.left}</b>
             {figures.of ? (
               <>
@@ -284,7 +267,7 @@ function CreditRow({
           <span className="text-ink-4">—</span>
         ) : (
           <>
-            {figures.usedMark && <span className="qg-cmark">{figures.usedMark} </span>}
+            {figures.usedMark && `${figures.usedMark} `}
             <b className="num">{figures.used}</b>
             {figures.usedWord === "spent" ? " spent" : <span className="qg-short"> used</span>}
             {figures.past && (
@@ -336,7 +319,7 @@ export function APICreditsCard({
   open,
   onToggle,
   link,
-  keysLink,
+  keysLink = link,
   copy = CLAUDE_COPY,
 }: {
   credits: APICredits
@@ -349,7 +332,7 @@ export function APICreditsCard({
   /** The words that depend on whose credit it is; the Claude credit's by default. */
   copy?: CreditCopy
 }) {
-  const links: CreditLinks = keysLink === undefined ? { card: link } : { card: link, keys: keysLink }
+  const links: CreditLinks = { card: link, keys: keysLink }
   const now = useNowSeconds()
   const bodyID = useId()
   const titleID = useId()
@@ -362,8 +345,7 @@ export function APICreditsCard({
   }
   const refill = pool.nextRefill
   const who = refill ? recoveryNames(refill.accountIds.map(label)) : null
-  const when = refill ? refillWhen(refill.refillAtEpoch, null, now) : null
-  const distance = when && when.kind !== "due" ? refillDistance(when) : ""
+  const distance = refill ? refillDistance(refillWhen(refill.refillAtEpoch, null, now)) : ""
   const whenText = distance ? `in ${distance}` : "now"
   const words = grantWords(credits)
   const shared = sharedIssues(accounts)

@@ -45,6 +45,7 @@ var (
 	_ func(string, uint32) string                           = wire.ExchangeAttemptKey
 	_ func(string, uint32) string                           = wire.ExchangeResponseKey
 	_ func(string) string                                   = wire.ExchangeCompletionKey
+	_ func(string, time.Time) string                        = wire.ExchangeCompletionKeyAt
 	_ func(string) string                                   = wire.UsageKey
 	_ func(string, string, string) string                   = wire.ClaudeUUIDKey
 	_ func(string, string, string) string                   = wire.ClaudeNoUUIDKey
@@ -108,6 +109,6 @@ var (
 		wire.Accepted{}, wire.MaskAcceptance{}, wire.ExactSet{}, wire.EnrollRequest{}, wire.EnrollResponse{},
 		wire.CallerRequest{}, wire.CallerResponse{}, wire.CoverageRequest{}, wire.CoverageResponse{},
 		wire.Coverage{}, wire.HeartbeatResponse{}, wire.Limits{}, wire.Heartbeat{}, wire.OutboxStats{},
-		wire.UploaderStats{}, wire.RuntimeStats{}, wire.MaskerStats{}, wire.ImporterStats{},
+		wire.UploaderStats{}, wire.RuntimeStats{WritePath: &wire.WritePathStats{}}, wire.MaskerStats{}, wire.ImporterStats{},
 	}
 )

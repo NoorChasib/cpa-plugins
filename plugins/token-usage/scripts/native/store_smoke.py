@@ -31,7 +31,7 @@ import spike
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "eceasy/cli-proxy-api@sha256:72205ea2dff7e3e3ef23b03de4e17b169ff7449c02b12f2924a3d4d3eee68b7d"
 PYTHON_IMAGE = "python@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285"
-VERSION = "0.1.4"
+VERSION = "0.2.0"
 PUBLIC = "/v0/resource/plugins/token-usage/status"
 STORE_URL = "http://127.0.0.1:8318/registry.json"
 BAD_URL = "http://127.0.0.1:8318/bad-registry.json"
@@ -148,8 +148,10 @@ def public_shell(base, expected=None):
     for key in (None, spike.MANAGEMENT_KEY, "wrong-synthetic-key"):
         assert spike.request(base, PUBLIC + "?provider=ignored&managementKey=ignored", key=key) == (200, raw)
     for path in ("/v0/resource/plugins/token-usage/summary", "/v0/resource/plugins/token-usage/models",
-                 "/v0/resource/token-usage/status", "/v0/management/v0/resource/plugins/token-usage/status"):
+                 "/v0/resource/token-usage/status"):
         assert spike.request(base, path, key=None)[0] in (401, 404), path
+    # Authenticate this route check so a refusal cannot masquerade as a missing route.
+    assert spike.request(base, "/v0/management/v0/resource/plugins/token-usage/status")[0] == 404
     return raw
 
 
@@ -241,6 +243,40 @@ def loopback_ingress(ip, port):
     return server, thread
 
 
+def cleanup_case(directory, made, fixture, ingress, primary):
+    failures = []
+
+    def attempt(label, action, *args):
+        try:
+            action(*args)
+        except Exception as error:
+            failures.append(f"{label}: {sanitize(str(error))}")
+
+    def save_log(target):
+        path = directory / ("fixture.log" if target == fixture else "cpa.log")
+        path.write_text(sanitize(docker("logs", target)))
+
+    if ingress:
+        server, thread = ingress
+        attempt("stop ingress", server.shutdown)
+        attempt("close ingress", server.server_close)
+        attempt("join ingress", thread.join, 5)
+        if thread.is_alive():
+            failures.append("ingress did not stop")
+    for kind, target in reversed(made):
+        if kind == "container":
+            attempt("collect logs for " + target, save_log, target)
+            attempt("remove " + target, docker, "rm", "--force", target)
+        else:
+            attempt("remove " + target, docker, kind, "rm", target)
+    attempt("remove synthetic config", shutil.rmtree, directory / "config")
+    if failures:
+        message = "Store smoke cleanup failed: " + "; ".join(failures)
+        if primary is None:
+            raise RuntimeError(message)
+        primary.add_note(message)
+
+
 def run_case(parent, library, version, *, unavailable=False, old=False, expected_shell=None):
     name = "old-release-red" if old else "storage-unavailable" if unavailable else "installed"
     directory = parent / name
@@ -279,11 +315,12 @@ def run_case(parent, library, version, *, unavailable=False, old=False, expected
     cfg["claude-api-key"] = []
     config_dir = directory / "config"
     config_dir.mkdir()
-    (config_dir / "config.yaml").write_text(json.dumps(cfg))
-    (config_dir / "config.yaml").chmod(0o600)
     made = []
     ingress = None
+    primary = None
     try:
+        (config_dir / "config.yaml").write_text(json.dumps(cfg))
+        (config_dir / "config.yaml").chmod(0o600)
         docker("network", "create", "--internal", network)
         made.append(("network", network))
         assert json.loads(docker("network", "inspect", network))[0]["Internal"] is True
@@ -416,20 +453,11 @@ def run_case(parent, library, version, *, unavailable=False, old=False, expected
             "browser_seam": "native page + pinned official codec remembered session + real CPA JSON; not full console sign-in/navigation"}, indent=2))
         print("PASS: actual HTTP store handler -> generated enabled/store/no database-path -> native metadata/menu/auth -> executor -> default SQLite on ONE plugins volume -> restart +1 -> native browser", flush=True)
         return shell
+    except BaseException as error:
+        primary = error
+        raise
     finally:
-        if ingress:
-            ingress[0].shutdown()
-            ingress[0].server_close()
-            ingress[1].join()
-        for kind, target in reversed(made):
-            if kind == "container":
-                (directory / ("fixture.log" if target == fixture else "cpa.log")).write_text(sanitize(docker("logs", target)))
-                docker("rm", "--force", target)
-            else:
-                docker(kind, "rm", target)
-        # The config is synthetic, but retain only redacted logs/plugin metadata.
-        for path in config_dir.iterdir():
-            path.unlink()
+        cleanup_case(directory, made, fixture, ingress, primary)
 
 
 def main():
@@ -448,9 +476,8 @@ def main():
     assert subprocess.check_output(["node", "--version"], text=True).strip() == "v26.8.1"
     assert subprocess.check_output([os.environ["TOKEN_USAGE_AGENT_BROWSER"], "--version"], text=True).strip() == "agent-browser 0.37.1"
     assert release.digest(Path(os.environ["TOKEN_USAGE_AGENT_BROWSER"])) == "f8e5f9294bd0da70dda61854f12004fd61c668cd682bfb600cdf6d0df73dea69"
-    for image in (IMAGE, PYTHON_IMAGE):
-        docker("image", "inspect", image)  # Missing pinned images fail; no mutable fallback.
     info = json.loads(docker("image", "inspect", IMAGE))[0]
+    docker("image", "inspect", PYTHON_IMAGE)
     assert info["Os"] == "linux" and info["Architecture"] == "amd64" and info["Config"]["WorkingDir"] == "/CLIProxyAPI"
     directory = Path(tempfile.mkdtemp(prefix="token-usage-store-"))
     print("Actual store/image/browser acceptance artifacts: " + str(directory), flush=True)

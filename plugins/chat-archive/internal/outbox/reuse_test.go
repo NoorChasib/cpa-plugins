@@ -6,7 +6,6 @@ package outbox
 import (
 	"context"
 	"encoding/json"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -26,16 +25,6 @@ func completionEnv(t *testing.T, rid string, started time.Time, outcome string, 
 		e.AltKey = wire.ExchangeCompletionKeyAt(rid, started)
 	}
 	return e
-}
-
-func openReuse(t *testing.T) *Outbox {
-	t.Helper()
-	o, err := Open(Options{Dir: filepath.Join(t.TempDir(), "data"), CapBytes: 1 << 40, Retention: 168 * time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { o.Close() })
-	return o
 }
 
 func storedKeys(t *testing.T, o *Outbox) map[string]wire.Envelope {
@@ -63,7 +52,7 @@ func storedKeys(t *testing.T, o *Outbox) map[string]wire.Envelope {
 // written again is a duplicate.
 func TestAltKeyFallback(t *testing.T) {
 	ctx := context.Background()
-	o := openReuse(t)
+	o, _ := openTest(t)
 	s1 := time.Date(2026, 11, 18, 5, 0, 0, 0, time.UTC)
 	s2 := s1.Add(time.Second)
 	if res, err := o.Write(ctx, []NewEnvelope{completionEnv(t, "r", s1, "failed", true)}); err != nil || len(res.Inserted) != 1 || res.Rekeyed != 0 {
@@ -93,7 +82,7 @@ func TestAltKeyFallback(t *testing.T) {
 // started_at key, once; one without started_at, or another kind, is left alone.
 func TestRekey(t *testing.T) {
 	ctx := context.Background()
-	o := openReuse(t)
+	o, _ := openTest(t)
 	s := time.Date(2026, 11, 18, 5, 0, 0, 0, time.UTC)
 	res, err := o.Write(ctx, []NewEnvelope{completionEnv(t, "r", s, "succeeded", false), completionEnv(t, "z", time.Time{}, "failed", false)})
 	if err != nil || len(res.Inserted) != 2 {

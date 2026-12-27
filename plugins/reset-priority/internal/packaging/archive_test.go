@@ -3,6 +3,7 @@ package packaging
 import (
 	"archive/zip"
 	"bytes"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,15 @@ import (
 
 	"github.com/NoorChasib/cpa-plugins/plugins/reset-priority/internal/plugin"
 )
+
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
 
 // writeFixtures creates a fake shared library and license in dir.
 func writeFixtures(t *testing.T, dir string, libName string) (libPath, licensePath string) {
@@ -25,7 +35,26 @@ func writeFixtures(t *testing.T, dir string, libName string) (libPath, licensePa
 	return libPath, licensePath
 }
 
-func buildReleaseMatrix(t *testing.T, out string) {
+func TestDeterministicZipNames(t *testing.T) {
+	for _, tc := range []struct {
+		files     []ArchiveFile
+		wantError string
+	}{
+		{[]ArchiveFile{{Name: "single"}}, ""},
+		{[]ArchiveFile{{Name: "z"}, {Name: "a"}, {Name: "z"}}, "duplicate entry"},
+		{[]ArchiveFile{{Name: ""}, {Name: ""}}, "bare root filename"},
+		{[]ArchiveFile{{Name: "nested/entry"}}, "bare root filename"},
+		{[]ArchiveFile{{Name: `nested\entry`}}, "bare root filename"},
+	} {
+		var buf bytes.Buffer
+		err := WriteDeterministicZip(&buf, tc.files)
+		if (err == nil) != (tc.wantError == "") || err != nil && !strings.Contains(err.Error(), tc.wantError) {
+			t.Errorf("entries %+v: got %v, want %q", tc.files, err, tc.wantError)
+		}
+	}
+}
+
+func buildReleaseMatrix(t *testing.T, out string) (map[string]string, string) {
 	t.Helper()
 	for _, platform := range ReleasePlatforms {
 		ext, err := LibraryExtension(platform.GOOS)
@@ -37,6 +66,15 @@ func buildReleaseMatrix(t *testing.T, out string) {
 			t.Fatalf("BuildReleaseArchive(%s): %v", platform, err)
 		}
 	}
+	sums, err := VerifyReleaseDir(out, plugin.PluginID, plugin.PluginVersion, ReleasePlatforms)
+	if err != nil {
+		t.Fatalf("VerifyReleaseDir: %v", err)
+	}
+	combined := filepath.Join(out, "checksums.txt")
+	if err := WriteChecksumsFile(combined, sums); err != nil {
+		t.Fatalf("WriteChecksumsFile: %v", err)
+	}
+	return sums, combined
 }
 
 func TestBuildReleaseArchiveLayoutAndSidecar(t *testing.T) {
@@ -55,10 +93,7 @@ func TestBuildReleaseArchiveLayoutAndSidecar(t *testing.T) {
 
 	// The archive must satisfy the installer's layout rules and contain
 	// exactly the library and LICENSE at the ZIP root.
-	raw, err := os.ReadFile(artifact.ArchivePath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := readFile(t, artifact.ArchivePath)
 	reader, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
 		t.Fatal(err)
@@ -73,12 +108,18 @@ func TestBuildReleaseArchiveLayoutAndSidecar(t *testing.T) {
 	if !names["reset-priority.so"] || !names["LICENSE"] || len(names) != 2 {
 		t.Errorf("archive entries = %v, want exactly reset-priority.so and LICENSE", names)
 	}
+	for name, path := range map[string]string{"reset-priority.so": libPath, "LICENSE": licensePath} {
+		got, err := fs.ReadFile(reader, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, readFile(t, path)) {
+			t.Errorf("%s payload differs from %s", name, path)
+		}
+	}
 
 	// Sidecar: bare filename, parseable, matching digest.
-	sidecarRaw, err := os.ReadFile(artifact.ChecksumPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sidecarRaw := readFile(t, artifact.ChecksumPath)
 	sums, err := ParseChecksums(string(sidecarRaw))
 	if err != nil {
 		t.Fatalf("sidecar unparseable: %v", err)
@@ -100,8 +141,8 @@ func TestBuildReleaseArchiveDeterministic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawA, _ := os.ReadFile(first.ArchivePath)
-	rawB, _ := os.ReadFile(second.ArchivePath)
+	rawA := readFile(t, first.ArchivePath)
+	rawB := readFile(t, second.ArchivePath)
 	if !bytes.Equal(rawA, rawB) {
 		t.Errorf("identical inputs produced different archives")
 	}
@@ -115,25 +156,13 @@ func TestVerifyReleaseDirAndCombinedChecksums(t *testing.T) {
 	out := filepath.Join(dir, "dist")
 
 	// Build the full five-platform release matrix from fixtures.
-	buildReleaseMatrix(t, out)
-
-	sums, err := VerifyReleaseDir(out, plugin.PluginID, plugin.PluginVersion, ReleasePlatforms)
-	if err != nil {
-		t.Fatalf("VerifyReleaseDir: %v", err)
-	}
+	sums, combined := buildReleaseMatrix(t, out)
 	if len(sums) != len(ReleasePlatforms) {
 		t.Fatalf("verified %d archives, want %d", len(sums), len(ReleasePlatforms))
 	}
 
 	// Combined checksums.txt: bare filenames, deterministic, parseable.
-	combined := filepath.Join(out, "checksums.txt")
-	if err := WriteChecksumsFile(combined, sums); err != nil {
-		t.Fatalf("WriteChecksumsFile: %v", err)
-	}
-	raw, err := os.ReadFile(combined)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := readFile(t, combined)
 	parsed, err := ParseChecksums(string(raw))
 	if err != nil {
 		t.Fatalf("combined checksums unparseable: %v", err)
@@ -148,21 +177,12 @@ func TestVerifyReleaseDirAndCombinedChecksums(t *testing.T) {
 	}
 }
 
-// buildPublishedRelease builds the full five-platform matrix, writes the
-// combined checksums.txt, and removes the per-archive sidecars so the
-// directory looks exactly like downloaded published GitHub release assets.
+// buildPublishedRelease reproduces the historical five-platform layout
+// with a combined ZIP-only manifest and no per-archive sidecars.
 func buildPublishedRelease(t *testing.T) (out, checksumsPath string) {
 	t.Helper()
 	out = filepath.Join(t.TempDir(), "release")
-	buildReleaseMatrix(t, out)
-	sums, err := VerifyReleaseDir(out, plugin.PluginID, plugin.PluginVersion, ReleasePlatforms)
-	if err != nil {
-		t.Fatalf("VerifyReleaseDir: %v", err)
-	}
-	checksumsPath = filepath.Join(out, "checksums.txt")
-	if err := WriteChecksumsFile(checksumsPath, sums); err != nil {
-		t.Fatalf("WriteChecksumsFile: %v", err)
-	}
+	_, checksumsPath = buildReleaseMatrix(t, out)
 	entries, err := os.ReadDir(out)
 	if err != nil {
 		t.Fatal(err)
@@ -198,6 +218,21 @@ func TestVerifyPublishedReleaseDir(t *testing.T) {
 func TestVerifyPublishedReleaseDirFailures(t *testing.T) {
 	archive := "reset-priority_" + plugin.PluginVersion + "_linux_amd64.zip"
 
+	omitChecksum := func(t *testing.T) (string, string) {
+		t.Helper()
+		out, checksumsPath := buildPublishedRelease(t)
+		raw := readFile(t, checksumsPath)
+		sums, err := ParseChecksums(string(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		delete(sums, archive)
+		if err := WriteChecksumsFile(checksumsPath, sums); err != nil {
+			t.Fatal(err)
+		}
+		return out, checksumsPath
+	}
+
 	t.Run("missing checksums file", func(t *testing.T) {
 		out, checksumsPath := buildPublishedRelease(t)
 		if err := os.Remove(checksumsPath); err != nil {
@@ -210,10 +245,7 @@ func TestVerifyPublishedReleaseDirFailures(t *testing.T) {
 
 	t.Run("digest mismatch", func(t *testing.T) {
 		out, checksumsPath := buildPublishedRelease(t)
-		raw, err := os.ReadFile(checksumsPath)
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := readFile(t, checksumsPath)
 		flipped := "0"
 		if raw[0] == '0' {
 			flipped = "1"
@@ -238,19 +270,7 @@ func TestVerifyPublishedReleaseDirFailures(t *testing.T) {
 	})
 
 	t.Run("archive without entry", func(t *testing.T) {
-		out, checksumsPath := buildPublishedRelease(t)
-		raw, err := os.ReadFile(checksumsPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sums, err := ParseChecksums(string(raw))
-		if err != nil {
-			t.Fatal(err)
-		}
-		delete(sums, archive)
-		if err := WriteChecksumsFile(checksumsPath, sums); err != nil {
-			t.Fatal(err)
-		}
+		out, checksumsPath := omitChecksum(t)
 		if _, err := VerifyPublishedReleaseDir(out, plugin.PluginID, plugin.PluginVersion, ReleasePlatforms, checksumsPath); err == nil || !strings.Contains(err.Error(), "no entry") {
 			t.Errorf("archive missing from checksums.txt: err = %v, want no-entry error", err)
 		}
@@ -258,10 +278,7 @@ func TestVerifyPublishedReleaseDirFailures(t *testing.T) {
 
 	t.Run("non-canonical checksums file", func(t *testing.T) {
 		out, checksumsPath := buildPublishedRelease(t)
-		raw, err := os.ReadFile(checksumsPath)
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := readFile(t, checksumsPath)
 		upper := strings.ToUpper(string(raw[:64])) + string(raw[64:])
 		if err := os.WriteFile(checksumsPath, []byte(upper), 0o644); err != nil {
 			t.Fatal(err)
@@ -272,19 +289,7 @@ func TestVerifyPublishedReleaseDirFailures(t *testing.T) {
 	})
 
 	t.Run("missing required platform", func(t *testing.T) {
-		out, checksumsPath := buildPublishedRelease(t)
-		raw, err := os.ReadFile(checksumsPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sums, err := ParseChecksums(string(raw))
-		if err != nil {
-			t.Fatal(err)
-		}
-		delete(sums, archive)
-		if err := WriteChecksumsFile(checksumsPath, sums); err != nil {
-			t.Fatal(err)
-		}
+		out, checksumsPath := omitChecksum(t)
 		if err := os.Remove(filepath.Join(out, archive)); err != nil {
 			t.Fatal(err)
 		}
@@ -318,7 +323,7 @@ func TestVerifyReleaseDirFailures(t *testing.T) {
 	t.Run("tampered archive fails checksum", func(t *testing.T) {
 		out := build(t)
 		path := filepath.Join(out, archive)
-		raw, _ := os.ReadFile(path)
+		raw := readFile(t, path)
 		// Valid ZIP with valid layout but different bytes: rebuild with a
 		// different library body, keeping the stale sidecar.
 		if err := os.WriteFile(libPath, []byte("different bytes"), 0o755); err != nil {
@@ -328,7 +333,7 @@ func TestVerifyReleaseDirFailures(t *testing.T) {
 		if _, err := BuildReleaseArchive(other, plugin.PluginID, plugin.PluginVersion, "linux", "amd64", libPath, licensePath); err != nil {
 			t.Fatal(err)
 		}
-		swapped, _ := os.ReadFile(filepath.Join(other, archive))
+		swapped := readFile(t, filepath.Join(other, archive))
 		if bytes.Equal(raw, swapped) {
 			t.Fatal("fixture archives unexpectedly identical")
 		}
@@ -350,15 +355,33 @@ func TestVerifyReleaseDirFailures(t *testing.T) {
 		}
 	})
 
-	t.Run("foreign zip name", func(t *testing.T) {
-		out := build(t)
-		if err := os.WriteFile(filepath.Join(out, "other-plugin_9.9.9_linux_amd64.zip"), []byte("zip?"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := VerifyReleaseDir(out, plugin.PluginID, plugin.PluginVersion, linuxAmd64); err == nil {
-			t.Error("foreign archive name accepted")
-		}
-	})
+	for label, foreign := range map[string]string{
+		"foreign id":      "other-plugin_" + plugin.PluginVersion + "_linux_amd64.zip",
+		"foreign version": plugin.PluginID + "_9.9.9_linux_amd64.zip",
+	} {
+		t.Run(label, func(t *testing.T) {
+			out := build(t)
+			sums, err := VerifyReleaseDir(out, plugin.PluginID, plugin.PluginVersion, linuxAmd64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Keep one valid archive and its matching sidecar. Only one part
+			// of the expected filename differs.
+			if err := os.Rename(filepath.Join(out, archive), filepath.Join(out, foreign)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(out, archive+".sha256")); err != nil {
+				t.Fatal(err)
+			}
+			if err := WriteChecksumsFile(filepath.Join(out, foreign+".sha256"), map[string]string{foreign: sums[archive]}); err != nil {
+				t.Fatal(err)
+			}
+			_, err = VerifyReleaseDir(out, plugin.PluginID, plugin.PluginVersion, linuxAmd64)
+			if err == nil || !strings.Contains(err.Error(), `unexpected archive "`+foreign+`"`) {
+				t.Errorf("expected rejection of archive name %q, got %v", foreign, err)
+			}
+		})
+	}
 
 	t.Run("platform outside exact matrix", func(t *testing.T) {
 		out := build(t)
@@ -374,10 +397,7 @@ func TestVerifyReleaseDirFailures(t *testing.T) {
 	t.Run("uppercase sidecar digest", func(t *testing.T) {
 		out := build(t)
 		path := filepath.Join(out, archive+".sha256")
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := readFile(t, path)
 		if len(raw) < 64 {
 			t.Fatalf("short sidecar: %q", raw)
 		}

@@ -1,7 +1,10 @@
 package stream
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -206,6 +209,22 @@ func TestResponsesStreamNativeCodexEmptyCompletedOutput(t *testing.T) {
 	if len(out) != 2 || out[1].(map[string]any)["content"].([]any)[0].(map[string]any)["text"] != "marker-gamma" {
 		t.Fatalf("output = %v", out)
 	}
+	reasoning := out[0].(obj)
+	want := []any{obj{"type": "summary_text", "text": "plan"}}
+	if reasoning["encrypted_content"] != "ZW5j" || !reflect.DeepEqual(reasoning["summary"], want) {
+		t.Fatalf("done-only fields missing: %v", reasoning)
+	}
+	// A stream that never sends a final item still needs the deltas.
+	deltaOnly := feed(t, "openai-response", []string{
+		ev("response.created", `,"response":{"id":"resp_2"}`),
+		ev("response.output_item.added", `,"output_index":0,"item":{"type":"message","content":[]}`),
+		ev("response.output_text.delta", `,"output_index":0,"content_index":0,"delta":"delta-"`),
+		ev("response.output_text.delta", `,"output_index":0,"content_index":0,"delta":"only"`),
+		ev("response.completed", `,"response":{"id":"resp_2","status":"completed","output":[]}`),
+	}, StatusCompleted)
+	if len(deltaOnly) != 1 || !strings.Contains(string(deltaOnly[0].Body), `"text":"delta-only"`) {
+		t.Fatal("delta-only response lost text")
+	}
 }
 
 func TestResponsesSupersededAndSteering(t *testing.T) {
@@ -252,27 +271,59 @@ func TestGenericStream(t *testing.T) {
 		"data: {\"type\":\"image_generation.partial_image\",\"partial_image_b64\":\"aGVsbG8=\"}\n\n",
 		"data: {\"type\":\"image_generation.completed\",\"b64_json\":\"aGk=\"}\n\n",
 	}, StatusCompleted)
-	if len(rs) != 1 || strings.Contains(string(rs[0].Body), "aGVsbG8=") || !strings.Contains(string(rs[0].Body), "partial_image") {
-		t.Fatalf("generic = %+v %s", rs, rs[0].Body)
+	if len(rs) != 1 {
+		t.Fatalf("generic responses=%d", len(rs))
+	}
+	want := []any{
+		obj{"type": "image_generation.partial_image", "partial_image": obj{"sha256": fmt.Sprintf("%x", sha256.Sum256([]byte("hello"))), "len": float64(5)}},
+		obj{"type": "image_generation.completed", "b64_json": "aGk="},
+	}
+	if got := body(t, rs[0])["events"]; !reflect.DeepEqual(got, want) || strings.Contains(string(rs[0].Body), "aGVsbG8=") {
+		t.Fatalf("image events=%v", got)
 	}
 }
 
-// TestAssemblerReleasesLargePayloadBuffer: once a multi-MiB SSE payload is dispatched (copied into its
-// event), the assembler does not keep the buffer it was gathered in, so it holds nothing of it after
+// TestAssemblerReleasesLargePayloadBuffer: once a multi-MiB SSE payload is dispatched,
+// the assembler does not keep the buffer it was gathered in, so it holds nothing of it after
 // the stream charge for that payload is returned; a small payload's buffer is still reused. (Before, the
 // buffer's capacity stayed with the assembler until the segment was retired.)
 func TestAssemblerReleasesLargePayloadBuffer(t *testing.T) {
 	var a Assembler
 	big := `{"type":"response.completed","response":{"output_text":"` + strings.Repeat("x", 4<<20) + `"}}`
-	evs := a.Add([]byte("event: response.completed\ndata: " + big + "\n\n"))
-	if len(evs) != 1 || len(evs[0].Data) != len(big) {
+	chunk := []byte("event: response.completed\ndata: " + big + "\n\ndata: {\"next\":1}\n\n")
+	evs := a.Add(chunk)
+	if len(evs) != 2 || len(evs[0].Data) != len(big) {
 		t.Fatalf("%d events", len(evs))
 	}
 	if c := cap(a.data); c > maxKeptData {
 		t.Fatalf("assembler keeps a %d-byte payload buffer after dispatch", c)
 	}
 	a.Add([]byte("data: {\"type\":\"ping\"}\n\n"))
+	clear(chunk)
+	if string(evs[0].Data) != big || string(evs[1].Data) != `{"next":1}` {
+		t.Fatal("payload shared with a later event or caller's chunk")
+	}
 	if c := cap(a.data); c == 0 {
 		t.Fatal("a small payload's buffer was not kept for reuse")
+	}
+}
+
+func TestAssemblerDoesNotRetainLargePadding(t *testing.T) {
+	var a Assembler
+	evs := a.Add([]byte("data: " + strings.Repeat(" ", 2<<20) + "{}\n\n"))
+	if len(evs) != 1 || string(evs[0].Data) != "{}" || cap(evs[0].Data) > maxKeptData || cap(a.data) > maxKeptData {
+		t.Fatal("padded small event retained oversized storage")
+	}
+}
+
+func BenchmarkLargeStreamEvent(b *testing.B) {
+	chunk := []byte("data: {\"text\":\"" + strings.Repeat("x", 4<<20) + "\"}\n\n")
+	b.ReportAllocs()
+	for b.Loop() {
+		var a Assembler
+		events := a.Add(chunk)
+		if len(events) != 1 || len(events[0].Data) < 4<<20 {
+			b.Fatal("missing event")
+		}
 	}
 }

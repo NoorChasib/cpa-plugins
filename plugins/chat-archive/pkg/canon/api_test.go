@@ -6,6 +6,8 @@ package canon_test
 import (
 	"context"
 	"encoding/json"
+	"reflect"
+	"testing"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/canon"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/mask"
@@ -63,3 +65,19 @@ func (memoShape) Get(wire.Hash) (string, mask.Hits, bool) { return "", nil, fals
 func (memoShape) Add(wire.Hash, string, mask.Hits)        {}
 
 var _ canon.Memo = memoShape{}
+
+func TestOpaqueStubAPI(t *testing.T) {
+	typ := reflect.TypeFor[canon.OpaqueStub]()
+	for _, field := range []struct {
+		name, tag string
+		typ       reflect.Type
+	}{
+		{"SHA256", "sha256", reflect.TypeFor[wire.Hash]()},
+		{"Len", "len", reflect.TypeFor[int64]()},
+	} {
+		got, ok := typ.FieldByName(field.name)
+		if !ok || got.Type != field.typ || got.Tag.Get("json") != field.tag {
+			t.Errorf("OpaqueStub.%s has incompatible field or JSON tag", field.name)
+		}
+	}
+}

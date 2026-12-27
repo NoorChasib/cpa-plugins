@@ -1,6 +1,7 @@
 package clock
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -19,13 +20,8 @@ func TestFakeFiresInOrderIncludingNestedSchedules(t *testing.T) {
 	clk.Advance(3 * time.Second)
 
 	want := []string{"a", "a.5", "b"}
-	if len(order) != len(want) {
+	if !slices.Equal(order, want) {
 		t.Fatalf("order = %v, want %v", order, want)
-	}
-	for i := range want {
-		if order[i] != want[i] {
-			t.Fatalf("order = %v, want %v", order, want)
-		}
 	}
 	if !clk.Now().Equal(start.Add(3 * time.Second)) {
 		t.Errorf("Now = %s", clk.Now())
@@ -62,5 +58,32 @@ func TestFakeExactSubSecondFireTime(t *testing.T) {
 	clk.Advance(2 * time.Hour)
 	if !firedAt.Equal(start.Add(d)) {
 		t.Errorf("fired at %s, want %s", firedAt, start.Add(d))
+	}
+}
+
+func TestFakeDeadlineTiesAndCancellation(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		clk := NewFake(time.Unix(0, 0))
+		var order []int
+		var first Timer
+		first = clk.AfterFunc(time.Second, func() {
+			if first.Stop() {
+				t.Error("callback stopped itself after firing")
+			}
+			order = append(order, 1)
+			clk.AfterFunc(0, func() { order = append(order, 3) })
+		})
+		second := clk.AfterFunc(time.Second, func() { order = append(order, 2) })
+		want := []int{1, 2, 3}
+		if cancel {
+			if !second.Stop() || second.Stop() {
+				t.Fatal("cancellation must succeed once")
+			}
+			want = []int{1, 3}
+		}
+		clk.Advance(time.Second)
+		if !slices.Equal(order, want) || len(clk.PendingAt()) != 0 || second.Stop() {
+			t.Errorf("cancel=%v order=%v pending=%v", cancel, order, clk.PendingAt())
+		}
 	}
 }

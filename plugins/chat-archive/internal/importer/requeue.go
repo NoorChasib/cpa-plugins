@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -136,6 +137,9 @@ func (r *runner) printCheck(u *unitRec) error {
 	return nil
 }
 
+// The summary prints run errors. Never include a source path, content or a decoder error.
+var errRequeueRead = errors.New("cannot read requeue input; restore access or repair the file and retry")
+
 // rebuildDead rebuilds one dead row's envelope from its source, or returns nil when it is gone.
 func (r *runner) rebuildDead(d Dead, o requeueOpts) (*unitRec, error) {
 	root, rel, _ := strings.Cut(d.FileKey, "/")
@@ -145,43 +149,55 @@ func (r *runner) rebuildDead(d Dead, o requeueOpts) (*unitRec, error) {
 		return nil, nil
 	}
 	f.Path = filepath.Join(dir, filepath.FromSlash(rel))
-	if err := statRef(&f); err != nil {
-		if f.Role != RoleCodexRollout {
-			return nil, nil
-		}
+	err := statRef(&f)
+	if errors.Is(err, os.ErrNotExist) && f.Role == RoleCodexRollout {
 		// Codex may have compressed the rollout since: its content is the same file's (zst.go).
 		f.Path, f.Zstd = f.Path+zstSuffix, true
-		if err := statRef(&f); err != nil {
-			return nil, nil
-		}
+		err = statRef(&f)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, errRequeueRead
 	}
 	if c, ok := r.cursors[d.FileKey]; !ok || c.ScanGen != d.ScanGen {
 		return nil, nil // rescanned since: the recorded position no longer names these bytes
 	}
-	fh, err := os.Open(f.Path)
-	if err != nil {
-		return nil, nil
-	}
-	defer fh.Close() // the rebuilt unit needs no file afterwards: requeue never moves a cursor
 	fs := &fileState{ref: f, scanGen: d.ScanGen}
 	u := &unitRec{fs: fs, ordinal: d.LineOrdinal, offset: d.ByteOffset, length: d.ByteLen, requeue: &d}
 	var bl *built
 	if f.Whole {
+		fh, openErr := os.Open(f.Path)
+		if openErr != nil {
+			return nil, errRequeueRead
+		}
+		defer fh.Close()
 		var n int64
 		bl, n, err = r.b.readWhole(f, fh, r.embeddedScripts)
-		if errors.Is(err, errRead) || n != d.ByteLen {
-			return nil, nil
+		if errors.Is(err, errRead) {
+			return nil, errRequeueRead
 		}
-		u.end = d.ByteLen
-		if err != nil && !errors.Is(err, errSkip) {
-			return nil, err
+		if n != d.ByteLen {
+			return nil, nil
 		}
 	} else {
 		// The record's line and the byte before it (the previous line's newline), from the content: the file
 		// itself, or a compressed rollout's decompressed stream.
+		if f.Zstd && f.Size == 0 {
+			return nil, errRequeueRead // no complete zstd frame yet
+		}
 		lo := max(d.ByteOffset-1, 0)
 		buf := make([]byte, d.ByteOffset-lo+d.ByteLen+1)
-		if err := readContentAt(f, buf, lo); err != nil || buf[len(buf)-1] != '\n' || d.ByteOffset > 0 && buf[0] != '\n' {
+		if err := readContentAt(f, buf, lo); err != nil {
+			// A clean short stream proves the old range is gone. A broken
+			// frame returns a distinct error from zstReader.Read.
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, nil
+			}
+			return nil, errRequeueRead
+		}
+		if buf[len(buf)-1] != '\n' || d.ByteOffset > 0 && buf[0] != '\n' {
 			return nil, nil
 		}
 		buf = buf[d.ByteOffset-lo:]
@@ -191,7 +207,10 @@ func (r *runner) rebuildDead(d Dead, o requeueOpts) (*unitRec, error) {
 			content = content[:len(content)-1]
 		}
 		if f.Role == RoleCodexRollout {
-			cf, cerr := r.codexInfo(f)
+			cf, cerr := r.codexInfo(f, true)
+			if errors.Is(cerr, errRolloutRead) || errors.Is(cerr, os.ErrNotExist) {
+				return nil, errRequeueRead
+			}
 			if cerr != nil {
 				return nil, cerr
 			}
@@ -199,9 +218,9 @@ func (r *runner) rebuildDead(d Dead, o requeueOpts) (*unitRec, error) {
 		} else {
 			bl, err = r.b.claudeRecord(f, content)
 		}
-		if err != nil && !errors.Is(err, errSkip) {
-			return nil, err
-		}
+	}
+	if err != nil && !errors.Is(err, errSkip) {
+		return nil, err
 	}
 	if bl == nil || !o.remask && !o.split && !bl.keyedAs(d.Key) {
 		return nil, nil
@@ -218,9 +237,6 @@ func (r *runner) rebuildDead(d Dead, o requeueOpts) (*unitRec, error) {
 // archive's re-check, with the exact set the masker was built from, passes the envelope.
 func recheck(m *mask.Masker, b *built, loc *wire.Locator) (rules, parts []string, err error) {
 	ids := map[string]bool{}
-	if len(b.body) == 0 {
-		return nil, nil, nil // a too-large unit (markTooLarge): never sent
-	}
 	found := func(part string, fs []mask.Finding) {
 		if len(fs) > 0 {
 			parts = append(parts, part)

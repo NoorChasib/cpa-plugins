@@ -38,6 +38,7 @@ func TestStrictAndBounds(t *testing.T) {
 		"exact fp":        "exact-fingerprints: [abc]\n",
 		"data dir":        "data-dir: /\n",
 		"token-usage dir": "data-dir: /CLIProxyAPI/plugins/data/token-usage\n",
+		"usage child":     "data-dir: /CLIProxyAPI/plugins/data/token-usage/child\n",
 		"cap":             "outbox-cap-bytes: 1000\n",
 		"retention":       "replay-retention-hours: 1\n",
 		"memory":          "memory-limit-mib: 64\n",
@@ -56,11 +57,22 @@ func TestStrictAndBounds(t *testing.T) {
 			t.Errorf("%s: error echoes a value: %v", name, err)
 		}
 	}
-	if _, err := Parse(nil); err == nil {
-		t.Fatal("empty accepted")
+	if _, err := Parse([]byte("data-dir: /CLIProxyAPI/plugins/data/token-usage-backup\n")); err != nil {
+		t.Fatalf("rejected a sibling directory: %v", err)
 	}
-	if _, err := Parse(make([]byte, 65<<10)); err == nil {
-		t.Fatal("oversize accepted")
+	const prefix = "workers: 2\n#"
+	exact := prefix + strings.Repeat("x", (64<<10)-len(prefix))
+	if _, err := Parse([]byte(exact)); err != nil {
+		t.Fatalf("64 KiB rejected: %v", err)
+	}
+	if _, err := Parse([]byte(exact + "x")); err != errBounded {
+		t.Fatalf("over-limit valid YAML: %v", err)
+	}
+	if _, err := Parse(nil); err != errBounded {
+		t.Fatalf("empty config: %v", err)
+	}
+	if _, err := Parse([]byte("unrecognized: synthetic\n")); err != errInvalid {
+		t.Errorf("unknown field should have a generic decode failure, got %v", err)
 	}
 }
 
@@ -99,18 +111,40 @@ func TestResolveSecrets(t *testing.T) {
 	if err := os.Chmod(key, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Resolve(); err == nil || strings.Contains(err.Error(), "kkkk") {
+	if _, err := c.Resolve(); err == nil || !strings.Contains(err.Error(), "hmac-key-file") || strings.Contains(err.Error(), "kkkk") {
 		t.Fatalf("0644 key accepted or echoed: %v", err)
 	}
 	if err := os.WriteFile(key, []byte("short"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Chmod(key, 0o600)
-	if _, err := c.Resolve(); err == nil {
-		t.Fatal("short key accepted")
+	if err := os.Chmod(key, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	t.Setenv("CA_TEST_TOKEN", "")
-	if _, err := c.Resolve(); err == nil {
-		t.Fatal("unset env accepted")
+	if _, err := c.Resolve(); err == nil || !strings.Contains(err.Error(), "hmac-key (at least 32 bytes)") {
+		t.Fatalf("short key: %v", err)
+	}
+	if err := os.WriteFile(key, []byte(strings.Repeat("k", 40)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, token := range []string{"", " \n"} {
+		t.Setenv("CA_TEST_TOKEN", token)
+		if _, err := c.Resolve(); err == nil || !strings.Contains(err.Error(), "source-token-env") {
+			t.Fatalf("empty token: %v", err)
+		}
+	}
+	c.SourceTokenEnv = ""
+	if _, err := c.Resolve(); err == nil || !strings.Contains(err.Error(), "source-token (not configured)") {
+		t.Fatalf("missing token reference: %v", err)
+	}
+}
+
+func TestArchiveURLRejectsEvenEmptyFragments(t *testing.T) {
+	for _, suffix := range []string{"#", "/#", "#fragment", "/v1", "?"} {
+		if _, err := Parse([]byte("archive-url: \"https://archive.example.invalid" + suffix + "\"\n")); err == nil || !strings.Contains(err.Error(), "archive-url") {
+			t.Errorf("accepted URL suffix %q or returned the wrong diagnostic", suffix)
+		}
+	}
+	if c, err := Parse([]byte("archive-url: https://archive.example.invalid/\n")); err != nil || c.ArchiveURL != "https://archive.example.invalid" {
+		t.Fatalf("root slash: %v", err)
 	}
 }

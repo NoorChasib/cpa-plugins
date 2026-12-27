@@ -46,7 +46,11 @@ func TestParseQuotaAlerts(t *testing.T) {
 		raw  string
 	}{
 		{"poll too frequent", "quota-poll-interval: 30s"},
-		{"warning above exhausted", "quota-warning-percent: 100"},
+		{"warning above exhausted", "quota-warning-percent: 100\nquota-exhausted-percent: 99"},
+		{"NaN warning", "quota-warning-percent: .nan"},
+		{"NaN exhaustion", "quota-exhausted-percent: .nan"},
+		{"zero exhausted", "quota-exhausted-percent: 0"},
+		{"warning above 100", "quota-warning-percent: 101"},
 		{"warning equals exhausted", "quota-warning-percent: 80\nquota-exhausted-percent: 80"},
 		{"zero warning", "quota-warning-percent: 0"},
 		{"exhausted above 100", "quota-exhausted-percent: 101"},
@@ -127,6 +131,15 @@ max-concurrent-checks: 8
 	if cfg.ScanInterval != 2*time.Minute || cfg.StartupGrace != 5*time.Second || cfg.HTTPTimeout != 7*time.Second || cfg.UnauthorizedConfirmAfter != 2*time.Minute || cfg.UsageRecheckDelay != 12*time.Second {
 		t.Fatalf("durations not parsed: %+v", cfg)
 	}
+	if cfg.TransientConfirmAfter != 15*time.Minute || cfg.NotificationCoalesceWindow != 2*time.Second || cfg.RemovedStateRetention != 48*time.Hour {
+		t.Fatalf("incorrect confirmation, coalescing or retention durations: %+v", cfg)
+	}
+	if cfg.PushoverAppTokenEnv != "CUSTOM_APP" || cfg.PushoverUserKeyEnv != "CUSTOM_USER" || cfg.PushoverAppTokenFile != "/run/secrets/app" || cfg.PushoverUserKeyFile != "/run/secrets/user" || cfg.PushoverDevice != "phone" {
+		t.Fatal("incorrect Pushover overrides")
+	}
+	if !cfg.Enabled || cfg.ManagementURL != "https://cpa.example.test/management" || cfg.StateFile != "/var/lib/cpa-plugin/state.json" {
+		t.Fatal("incorrect plugin overrides")
+	}
 	if cfg.NotifyRecovery || !cfg.NotifyDisabled || !cfg.NotifyRemoved || cfg.ReminderInterval != 0 {
 		t.Fatalf("booleans/reminder not parsed: %+v", cfg)
 	}
@@ -141,6 +154,7 @@ func TestParseRejectsUnsafeOrInvalidValues(t *testing.T) {
 		raw  string
 	}{
 		{"unsupported provider", "providers: [gemini]"},
+		{"non-numeric CPA priority", "priority: high"},
 		{"invalid duration", "scan-interval: tomorrow"},
 		{"zero scan", "scan-interval: 0s"},
 		{"emergency priority", "failure-notification-priority: 2"},
@@ -198,5 +212,38 @@ func TestResolveCredentialsMissingAndInvalidAreSanitized(t *testing.T) {
 	_, invalid := cfg.ResolveCredentials(func(string) string { return secret })
 	if invalid.State != "invalid" || strings.Contains(invalid.Error, secret) {
 		t.Fatalf("invalid status leaked secret: %+v", invalid)
+	}
+}
+
+func TestPositiveFractionalQuotaSettings(t *testing.T) {
+	cfg, err := Parse([]byte("quota-warning-percent: 0.25\nquota-exhausted-percent: 0.5\nquota-http-timeout: 500ms"))
+	if err != nil || cfg.QuotaWarningPercent != 0.25 || cfg.QuotaExhaustedPercent != 0.5 || cfg.QuotaHTTPTimeout != 500*time.Millisecond {
+		t.Fatalf("positive fractions rejected: %v", err)
+	}
+	for _, key := range []string{"quota-warning-percent", "quota-exhausted-percent", "quota-http-timeout"} {
+		_, err := Parse([]byte(key + ": 0"))
+		if err == nil || !strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), "greater than 0") {
+			t.Errorf("%s misleading lower bound: %v", key, err)
+		}
+	}
+	if _, err := Parse([]byte("quota-exhausted-percent: 100\nquota-http-timeout: 1m")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDurationParseOrderAndExplicitZero(t *testing.T) {
+	keys := []string{"scan-interval", "startup-grace", "transient-confirm-after", "unauthorized-confirm-after", "usage-recheck-delay", "reminder-interval", "notification-coalesce-window", "removed-state-retention", "pushover-http-timeout", "quota-poll-interval", "quota-http-timeout"}
+	for i, key := range keys {
+		raw := ""
+		for _, bad := range keys[i:] {
+			raw += bad + ": invalid\n"
+		}
+		if _, err := Parse([]byte(raw)); err == nil || !strings.HasPrefix(err.Error(), key+":") {
+			t.Errorf("want first error for %q, got %v", key, err)
+		}
+	}
+	cfg, err := Parse([]byte("startup-grace: 0\nreminder-interval: 0\nnotification-coalesce-window: 0\nremoved-state-retention: 0\n"))
+	if err != nil || cfg.StartupGrace != 0 || cfg.ReminderInterval != 0 || cfg.NotificationCoalesceWindow != 0 || cfg.RemovedStateRetention != 0 || cfg.ScanInterval != time.Minute {
+		t.Fatalf("zero or omitted durations changed: %+v err=%v", cfg, err)
 	}
 }

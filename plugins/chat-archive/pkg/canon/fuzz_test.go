@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
@@ -80,6 +81,8 @@ func FuzzSplit(f *testing.F) {
 	} {
 		f.Add([]byte(s), uint8(i), i%2 == 1)
 	}
+	f.Add([]byte(`{"$att":{"len":"long"},"nested":{"$opaque":{"sha256":42}}}`), uint8(7), false)
+	f.Add([]byte(`{"$att":{"sha256":"`+strings.Repeat("0", 64)+`","len":false}}`), uint8(7), false)
 	f.Fuzz(func(t *testing.T, body []byte, sel uint8, response bool) {
 		e := newEnv(t)
 		format := formats[int(sel)%len(formats)]
@@ -92,10 +95,13 @@ func FuzzSplit(f *testing.F) {
 		if err != nil {
 			t.Fatalf("split: %v", err)
 		}
-		checkInvariants(t, sp)
+		supplied := map[string]bool{}
+		// A non-JSON body has no supplied JSON stubs.
+		_ = visitStubs(body, func(key string, v map[string]any) { supplied[stubIdentity(t, key, v)] = true })
+		checkSplit(t, sp, supplied)
 		if format == FormatClaude || format == FormatOpenAIResponses {
 			if ms, err := e.splitter(Options{}).messages(format, body); err == nil {
-				checkInvariants(t, ms)
+				checkSplit(t, ms, supplied)
 			}
 		}
 	})

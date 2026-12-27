@@ -8,7 +8,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/token-usage/internal/protocol"
 )
@@ -38,10 +37,12 @@ func configurationRequest(yaml string) []byte {
 }
 
 func TestInitialStorageFailureKeepsMetadataAndStatusDiscoverableUntilRecovery(t *testing.T) {
-	p := New()
-	p.now = func() time.Time { return testNow }
-	t.Cleanup(p.Shutdown)
-	badPath := filepath.Join(t.TempDir(), "private-path-canary.sqlite")
+	p := newFixedPlugin(t)
+	dir := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	badPath := filepath.Join(dir, "private-path-canary.sqlite")
 	corrupt := []byte("private-corrupt-history-canary")
 	if err := os.WriteFile(badPath, corrupt, 0600); err != nil {
 		t.Fatal(err)
@@ -86,6 +87,9 @@ func TestInitialStorageFailureKeepsMetadataAndStatusDiscoverableUntilRecovery(t 
 		}
 	}
 	p.RejectNativeUsage()
+	if _, err := os.Stat(badPath + ".lock"); err != nil {
+		t.Fatalf("corrupt fixture did not reach SQLite initialization: %v", err)
+	}
 	if data, err := os.ReadFile(badPath); err != nil || string(data) != string(corrupt) {
 		t.Fatalf("failed initialization reset history: %q %v", data, err)
 	}
@@ -96,17 +100,14 @@ func TestInitialStorageFailureKeepsMetadataAndStatusDiscoverableUntilRecovery(t 
 		t.Fatal(err)
 	}
 	waitCommitted(t, p, "1")
-	if r := manage(t, p, "/v0/management/plugins/token-usage/summary", query()); r.StatusCode != 200 || !strings.Contains(string(r.Body), `"observed_events":"1"`) {
-		t.Fatalf("corrected storage did not durably collect: %d %s", r.StatusCode, r.Body)
-	}
+	assertSummaryCount(t, p, 1)
 }
 
 func TestExplicitDatabaseKeepsHistoryWithoutUsingDefaultOrStoreDiscovery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "private", "existing.sqlite")
-	seed := New()
-	seed.now = func() time.Time { return testNow }
-	t.Cleanup(seed.Shutdown)
-	request := registrationRequest(path)
+	seed := newFixedPlugin(t)
+	yaml := registrationYAML(path)
+	request := configurationRequest(yaml)
 	if _, err := seed.Handle(protocol.MethodPluginRegister, request); err != nil {
 		t.Fatal(err)
 	}
@@ -123,37 +124,33 @@ func TestExplicitDatabaseKeepsHistoryWithoutUsingDefaultOrStoreDiscovery(t *test
 		t.Fatal(err)
 	}
 	t.Chdir(cwd)
-	p := New()
-	p.now = seed.now
-	t.Cleanup(p.Shutdown)
+	p := newFixedPlugin(t)
 	if _, err := p.Handle(protocol.MethodPluginRegister, request); err != nil {
 		t.Fatal(err)
 	}
-	if r := manage(t, p, "/v0/management/plugins/token-usage/summary", query()); r.StatusCode != 200 || !strings.Contains(string(r.Body), `"observed_events":"1"`) {
-		t.Fatalf("explicit existing history was redirected or reset: %d %s", r.StatusCode, r.Body)
-	}
-	var lifecycle protocol.LifecycleRequest
-	if err := json.Unmarshal(request, &lifecycle); err != nil {
-		t.Fatal(err)
-	}
+	assertSummaryCount(t, p, 1)
 	// A host store update and selection metadata must not close an active
 	// collector or require a restart. Changed URLs are never path hints.
 	updated := strings.ReplaceAll(installedConfiguration, "0.1.0", "99.0.0") + "priority: 99\n"
-	request = configurationRequest(string(lifecycle.ConfigYAML) + updated)
+	request = configurationRequest(yaml + updated)
+	active := p.runtime()
 	if _, err := p.Handle(protocol.MethodPluginReconfigure, request); err != nil {
 		t.Fatalf("host metadata update changed runtime identity: %v", err)
+	}
+	if p.runtime() != active || active.Stopped() {
+		t.Fatal("metadata-only update replaced or stopped the live collector")
 	}
 	if _, err := p.Handle(protocol.MethodUsageHandle, []byte(validUsage)); err != nil {
 		t.Fatal(err)
 	}
 	waitCommitted(t, p, "2")
-	p.Handle(protocol.MethodPluginQuiesce, nil)
+	if _, err := p.Handle(protocol.MethodPluginQuiesce, nil); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := p.Handle(protocol.MethodPluginReconfigure, request); err != nil {
 		t.Fatal(err)
 	}
-	if r := manage(t, p, "/v0/management/plugins/token-usage/summary", query()); r.StatusCode != 200 || !strings.Contains(string(r.Body), `"observed_events":"2"`) {
-		t.Fatalf("metadata-only reopen lost committed history: %d %s", r.StatusCode, r.Body)
-	}
+	assertSummaryCount(t, p, 2)
 	if data, err := os.ReadFile(trap); err != nil || string(data) != "default-path-canary" {
 		t.Fatalf("explicit configuration touched default storage: %q %v", data, err)
 	}
@@ -235,6 +232,9 @@ func TestStoreInstallWithoutDatabasePathCapturesWorkingDirectoryOnce(t *testing.
 	original, later := t.TempDir(), t.TempDir()
 	shared := filepath.Join(original, "plugins")
 	if err := os.Mkdir(shared, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0755); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(original)

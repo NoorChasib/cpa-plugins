@@ -54,16 +54,13 @@ type Code int
 // Result codes for Rule.Fail (sqlite3.h primary and extended codes).
 const (
 	IOErrRead  Code = 10 | 1<<8   // SQLITE_IOERR_READ
-	IOErrWrite Code = 10 | 3<<8   // SQLITE_IOERR_WRITE
 	IOErrFsync Code = 10 | 4<<8   // SQLITE_IOERR_FSYNC
-	IOErrTrunc Code = 10 | 6<<8   // SQLITE_IOERR_TRUNCATE
-	Full       Code = 13          // SQLITE_FULL
 	IOErr      Code = 10          // SQLITE_IOERR
 	noFailure  Code = C.SQLITE_OK // the operation runs after its wait
 )
 
 // Rule picks the operations it affects and what happens to them. An affected operation first
-// waits (Hold, else Delay and Until), then runs, or returns Fail when Fail is set. A rule with no
+// waits (Hold, else Delay), then runs, or returns Fail when Fail is set. A rule with no
 // wait and no Fail only counts what it matches.
 type Rule struct {
 	Dir   string // files whose path is under this directory
@@ -72,9 +69,8 @@ type Rule struct {
 	Skip  int    // matching operations let through before the rule affects any
 	Count int    // matching operations affected after Skip (0: every one until Disarm)
 
-	Hold  <-chan struct{} // wait until this closes (Delay and Until are ignored)
+	Hold  <-chan struct{} // wait until this closes (Delay is ignored)
 	Delay time.Duration   // else wait this long
-	Until time.Time       // and at least until this time (a disk frozen until then)
 	Fail  Code            // then return this code instead of running the operation
 }
 
@@ -260,12 +256,8 @@ func (h *Handle) wait() {
 	var timer <-chan time.Time
 	switch {
 	case r.Hold != nil:
-	case r.Delay > 0 || !r.Until.IsZero():
-		d := max(r.Delay, time.Until(r.Until))
-		if d <= 0 {
-			return
-		}
-		t := time.NewTimer(d)
+	case r.Delay > 0:
+		t := time.NewTimer(r.Delay)
 		defer t.Stop()
 		timer = t.C
 	default:

@@ -120,7 +120,6 @@ func TestPickDeclinesInOrder(t *testing.T) {
 	expect(t, r, request(t, "", "12"), now, explored("12"))
 	expect(t, r, request(t, "", "12"), now, decline(ReasonUnmapped))
 	unknown := configKey("99")
-	unknown.Attributes["source"] = "config:claude[000000000099]"
 	expect(t, r, newRequest("", unknown).bytes(t), now, Decision{AuthID: id("99"), Reason: ReasonExplored})
 	expect(t, r, newRequest("", unknown, configKey("12")).bytes(t), now, decline(ReasonUnmapped))
 
@@ -191,11 +190,10 @@ func TestPickScope(t *testing.T) {
 			c.Attributes["source"] = "config:openai-compatibility[00000000000d]"
 		}),
 	}
-	for name, candidate := range out {
+	for _, candidate := range out {
 		r := routing(t, f.input())
 		expect(t, r, newRequest("", configKey("0b"), candidate).bytes(t), now, decline(ReasonOutOfScope))
 		expect(t, r, newRequest("", candidate).bytes(t), now, decline(ReasonOutOfScope))
-		_ = name
 	}
 
 	// oauth spelled with a space after the colon misses the fast path, and
@@ -594,7 +592,6 @@ func TestPickAlwaysAnswersWithACandidate(t *testing.T) {
 		candidates := []cpaCandidate{}
 		for n := range rng.IntN(9) {
 			c := configKey(suffix(n))
-			c.Attributes["source"] = "config:claude[0000000000" + suffix(n) + "]"
 			switch rng.IntN(25) {
 			case 0:
 				c.Provider = "codex"
@@ -680,28 +677,41 @@ func TestPickAllocations(t *testing.T) {
 
 	// The decision over a decoded request, for every kind of answer, with
 	// every candidate already known to exploration.
-	r := routing(t, f.input())
-	r.Pick(inScope, now) // explores 12, which creates its entry
+	r := routing(t, fresh.input())
+	expect(t, r, inScope, now, explored("12"))
 	table := r.table.Load()
-	for name, raw := range map[string][]byte{
-		"routed":            inScope,
-		"failover":          request(t, id("0f"), "10", "11", "12"),
-		"in-band failure":   request(t, id("12"), without("12")...),
-		"no eligible":       request(t, "", "0a", "0c", "13"),
-		"unmapped":          request(t, "", "12"),
-		"explore not ready": request(t, id("0b"), "12", "0a"),
+	for _, tc := range []struct {
+		name    string
+		raw     []byte
+		want    Decision
+		demoted bool
+	}{
+		{"routed", inScope, routed("0b"), false},
+		{"failover", request(t, id("0f"), "10", "11", "12"), routed("11"), true},
+		{"in-band failure", request(t, id("12"), without("12")...), routed("0b"), false},
+		{"no eligible", request(t, "", "0a", "0c", "13"), decline(ReasonNoEligible), false},
+		{"unmapped", request(t, "", "12"), decline(ReasonUnmapped), false},
+		{"explore not ready", request(t, id("0b"), "12", "0a"), decline(ReasonNoEligible), false},
 	} {
 		var w pickWire
-		if err := json.Unmarshal(raw, &w); err != nil {
+		if err := json.Unmarshal(tc.raw, &w); err != nil {
 			t.Fatal(err)
 		}
+		if got := r.choose(table, &w, now); got.d != tc.want || got.demoted != tc.demoted {
+			t.Fatalf("%s: got %+v, demoted %t, want %+v, demoted %t", tc.name, got.d, got.demoted, tc.want, tc.demoted)
+		}
 		if allocs := testing.AllocsPerRun(200, func() { r.choose(table, &w, now) }); allocs != 0 {
-			t.Errorf("deciding %s allocates %v times; want 0", name, allocs)
+			t.Errorf("deciding %s allocates %v times; want 0", tc.name, allocs)
 		}
 	}
-	// Re-claiming an entry that is ready again allocates nothing either.
+	// Every invocation, including the warm-up, must take a ready slot.
 	twelve := id("12")
-	if allocs := testing.AllocsPerRun(200, func() { r.claim(twelve, kindUnmapped, "7", now.Add(24*time.Hour)) }); allocs != 0 {
+	if allocs := testing.AllocsPerRun(200, func() {
+		now = now.Add(MaxExploreWait)
+		if !r.claim(twelve, kindUnmapped, "7", now) {
+			t.Fatal("the existing exploration entry was not ready")
+		}
+	}); allocs != 0 {
 		t.Errorf("re-claiming allocates %v times; want 0", allocs)
 	}
 }

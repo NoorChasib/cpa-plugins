@@ -1,7 +1,6 @@
 package settings
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"regexp"
@@ -97,11 +96,9 @@ type Organizations struct {
 	// empty, and the first add creates it), or unreadable (nothing applies
 	// and nothing may be saved until it is moved aside).
 	State string
-	// Revision goes up with each committed batch. A file written where there
-	// was none, by the first add, starts past every revision an earlier file
-	// could have had (firstRevision), and a batch after an older copy was put
-	// back goes past the highest its store has seen, so a page that read a
-	// file since deleted or replaced conflicts with the new one.
+	// Revision goes past the highest revision this store has seen. The
+	// first write after opening or losing a file also uses a clock floor
+	// to protect drafts across a restore (nextRevision).
 	// Each entry's Rev is the revision that last wrote it. 0 without a file.
 	Revision uint64
 	// Items are the organizations in display order, never nil.
@@ -227,19 +224,13 @@ func decodeOrganizationsDoc(p *Provider, raw []byte) (doc organizationsDoc, cred
 		doc.Organizations = make([]organizationDoc, 0, len(google.Organizations))
 	}
 	for _, entry := range google.Organizations {
-		if entry.Credentials == nil || *entry.Credentials == nil {
+		if entry.Credentials == nil {
 			return organizationsDoc{}, nil, false
 		}
 		doc.Organizations = append(doc.Organizations, organizationDoc{Label: entry.Label, OrganizationID: entry.OrganizationID, Rev: entry.Rev, UpdatedAt: entry.UpdatedAt})
 		credentials = append(credentials, credentialsDoc{list: *entry.Credentials, changedAt: entry.CredentialsChangedAt})
 	}
 	return doc, credentials, true
-}
-
-// decodeOrganizations reads the Claude organizations file:
-// decodeOrganizationsFor(Claude, raw).
-func decodeOrganizations(raw []byte) (Organizations, error) {
-	return decodeOrganizationsFor(Claude, raw)
 }
 
 // decodeOrganizationsFor reads p's organizations file and applies its load
@@ -305,9 +296,6 @@ func fits(p *Provider, item Organization, list []Organization) bool {
 	if org, ok := p.normalizeOrganization(item.OrganizationID); !ok || org != item.OrganizationID {
 		return false
 	}
-	if !p.credentials && item.Credentials != nil {
-		return false
-	}
 	if p.credentials {
 		normalized, code := normalizeCredentials(item.Credentials)
 		if code != "" || !slices.Equal(normalized, item.Credentials) || credentialHeldAt(list, item.Credentials, -1) >= 0 ||
@@ -333,7 +321,7 @@ func normalizeCredentials(credentials []string) ([]string, string) {
 		}
 	}
 	sorted := slices.Sorted(slices.Values(credentials))
-	if len(slices.Compact(slices.Clone(sorted))) != len(sorted) {
+	if len(slices.Compact(sorted)) != len(sorted) {
 		return nil, CodeDuplicateCredential
 	}
 	if sorted == nil {
@@ -412,10 +400,6 @@ func parseRevision(s string) (uint64, bool) {
 	return n, err == nil
 }
 
-// encodeOrganizations writes o as the Claude organizations file:
-// encodeOrganizationsFor(Claude, o).
-func encodeOrganizations(o Organizations) ([]byte, error) { return encodeOrganizationsFor(Claude, o) }
-
 // encodeOrganizationsFor writes o as p's organizations file: with each
 // entry's credentials, [] for none, and when they last changed in Google's,
 // and without either in every other.
@@ -426,7 +410,7 @@ func encodeOrganizationsFor(p *Provider, o Organizations) ([]byte, error) {
 		google := googleOrganizationsDoc{Schema: &schema, Revision: &revision, Organizations: make([]googleOrganizationDoc, 0, len(o.Items))}
 		for _, item := range o.Items {
 			label, org, rev, updated := item.Label, item.OrganizationID, strconv.FormatUint(item.Rev, 10), stampOf(item.UpdatedAt)
-			credentials := slices.Clone(item.Credentials)
+			credentials := item.Credentials
 			if credentials == nil {
 				credentials = []string{}
 			}
@@ -484,7 +468,7 @@ func organizationsOf(p *Provider, raw []byte, stamp fileStamp, ok bool) Organiza
 // is held, and no caller may publish, log or call into the host while
 // holding it. Readers never take it.
 type OrganizationStore struct {
-	path string
+	path, settingsPath string
 	// provider gives the file's load rules and the organizations' account
 	// ids, which a rename or remove names.
 	provider *Provider
@@ -504,7 +488,8 @@ type OrganizationStore struct {
 	// seen is the highest revision this store has read or written, kept
 	// across a delete and across a file put back with a lower revision, which
 	// nextRevision starts past.
-	seen uint64
+	seen      uint64
+	committed bool
 
 	current atomic.Pointer[Organizations]
 
@@ -525,7 +510,8 @@ func OpenOrganizations(snapshotPath string) *OrganizationStore {
 // OpenOrganizationsFor loads p's organizations file beside the snapshot at
 // snapshotPath. It never fails for the file's sake, and writes nothing.
 func OpenOrganizationsFor(p *Provider, snapshotPath string) *OrganizationStore {
-	s := &OrganizationStore{path: p.OrganizationsPath(snapshotPath), provider: p, write: writeFile, syncDir: syncDirectory, read: readStamped}
+	s := &OrganizationStore{path: p.OrganizationsPath(snapshotPath), settingsPath: p.settingsPath(snapshotPath),
+		provider: p, write: writeFile, syncDir: syncDirectory, read: readStamped}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.load()
@@ -559,24 +545,6 @@ func (s *OrganizationStore) reload() bool {
 	moved := !stampOfFile(s.path).same(s.stamp)
 	s.load()
 	return moved || !s.retry
-}
-
-// firstRevision is the revision of a file written where there is none, past
-// every revision this store has seen (the package's firstRevision).
-func (s *OrganizationStore) firstRevision(now time.Time) uint64 {
-	return firstRevision(s.seen, now)
-}
-
-// nextRevision is the revision a batch over current writes: one past every
-// revision this store has seen, not past current's, so a page that read a
-// file since replaced by an older copy holds no base revision a new write can
-// give out again. A file written where there is none starts at firstRevision.
-// The caller holds s.mu and has read the file again if it changed.
-func (s *OrganizationStore) nextRevision(current *Organizations, now time.Time) uint64 {
-	if current.State == client.OrganizationsStateMissing {
-		return s.firstRevision(now)
-	}
-	return s.seen + 1
 }
 
 // Path is the organizations file's path.
@@ -630,6 +598,7 @@ func (s *OrganizationStore) commit(next Organizations) error {
 	}
 	s.stamp, s.retry, s.seen = stampOfFile(s.path), false, max(s.seen, next.Revision)
 	s.current.Store(&next)
+	s.committed = true
 	return nil
 }
 
@@ -669,21 +638,18 @@ func ParseOrganizationsBatch(raw []byte) (OrganizationsBatch, error) {
 // kind included, is ErrInvalidRequest. The values themselves are judged by
 // Apply.
 func ParseOrganizationsBatchFor(p *Provider, raw []byte) (OrganizationsBatch, error) {
-	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' {
-		return OrganizationsBatch{}, ErrInvalidRequest
-	}
 	var envelope struct {
-		Kind         required          `json:"kind"`
-		BaseRevision required          `json:"baseRevision"`
-		Ops          []json.RawMessage `json:"ops"`
+		Kind         required                         `json:"kind"`
+		BaseRevision required                         `json:"baseRevision"`
+		Ops          requiredField[[]json.RawMessage] `json:"ops"`
 	}
 	if strictDecode(raw, &envelope) != nil || !envelope.Kind.set || envelope.Kind.value != p.organizationsKind ||
 		!envelope.BaseRevision.set || !revisionShape.MatchString(envelope.BaseRevision.value) ||
-		len(envelope.Ops) == 0 || len(envelope.Ops) > MaxOrganizationOps {
+		len(envelope.Ops.value) == 0 || len(envelope.Ops.value) > MaxOrganizationOps {
 		return OrganizationsBatch{}, ErrInvalidRequest
 	}
 	b := OrganizationsBatch{BaseRevision: envelope.BaseRevision.value}
-	for _, rawOp := range envelope.Ops {
+	for _, rawOp := range envelope.Ops.value {
 		var head struct {
 			Op *string `json:"op"`
 		}
@@ -760,16 +726,16 @@ type credentialList struct {
 }
 
 func (c *credentialList) UnmarshalJSON(raw []byte) error {
-	if string(raw) == "null" {
-		return errors.New("null")
+	if c.set || string(raw) == "null" {
+		return ErrInvalidRequest
 	}
-	var list []string
+	var list []required
 	if err := json.Unmarshal(raw, &list); err != nil {
 		return err
 	}
-	c.set, c.value = true, list
-	if c.value == nil {
-		c.value = []string{}
+	c.set, c.value = true, make([]string, len(list))
+	for i, credential := range list {
+		c.value[i] = credential.value
 	}
 	return nil
 }
@@ -798,8 +764,9 @@ func (e *OrganizationsConflictError) Error() string { return "conflict" }
 
 // OrganizationsResult is a batch Apply accepted.
 type OrganizationsResult struct {
-	// Revision is the file's revision after the batch.
-	Revision uint64
+	// Organizations is the exact list and revision accepted by Apply,
+	// even if another edit commits before the response is sent.
+	Organizations
 	// Unchanged is true when the list came out as it was, and nothing was
 	// written.
 	Unchanged bool
@@ -844,23 +811,58 @@ func (s *OrganizationStore) Apply(b OrganizationsBatch, now time.Time) (Organiza
 	if b.BaseRevision != RevisionText(current.Revision) {
 		return OrganizationsResult{}, &OrganizationsConflictError{Revision: RevisionText(current.Revision), Organizations: current.clone()}
 	}
-	revision := s.nextRevision(current, now)
+	// Validate and recognize no-ops even when no new revision is available.
+	revision, revisionErr := nextRevision(s.seen, now, !s.committed || current.State == client.OrganizationsStateMissing)
 	list, result, fail := b.apply(s.provider, current.Items, revision, now)
 	if fail != nil {
 		return OrganizationsResult{}, fail
 	}
 	if sameOrganizations(list, current.Items) {
-		return OrganizationsResult{Revision: current.Revision, Unchanged: true}, nil
+		return OrganizationsResult{Organizations: current.clone(), Unchanged: true}, nil
 	}
 	if !s.writes.allows(now) {
 		return OrganizationsResult{}, ErrTooManyWrites
+	}
+	if revisionErr != nil {
+		return OrganizationsResult{}, revisionErr
+	}
+	if s.provider.credentials && (result.Added > 0 || result.Credentials > 0) {
+		// A retained reading can be newer than the request's clock. It
+		// survives removal, same-second edits can advance its logical time,
+		// and an earlier request may finish after a concurrent reading.
+		values := LoadFor(s.provider, s.settingsPath)
+		if values.Unreadable {
+			return OrganizationsResult{}, ErrUnavailable
+		}
+		for _, op := range b.Ops {
+			var i int
+			switch op.Op {
+			case OpAdd:
+				org, _ := s.provider.normalizeOrganization(op.OrganizationID)
+				i = organizationAt(list, org)
+			case OpCredentials:
+				i = idAt(s.provider, list, op.ID)
+				old := idAt(s.provider, current.Items, op.ID)
+				if i >= 0 && old >= 0 && list[i].CredentialsChangedAt.Equal(current.Items[old].CredentialsChangedAt) {
+					continue // Sending unchanged keys must not retire a reading.
+				}
+			default:
+				continue
+			}
+			if i >= 0 {
+				reading := values.APICredits[s.provider.AccountOf(list[i])].Reading
+				if reading != nil && reading.EnteredAt.After(list[i].CredentialsChangedAt) {
+					list[i].CredentialsChangedAt = reading.EnteredAt
+				}
+			}
+		}
 	}
 	next := Organizations{State: client.OrganizationsStateOK, Revision: revision, Items: list}
 	if err := s.commit(next); err != nil {
 		return OrganizationsResult{}, err
 	}
 	s.writes = append(s.writes, now)
-	result.Revision = revision
+	result.Organizations = next.clone()
 	return result, nil
 }
 
@@ -874,10 +876,8 @@ func (s *OrganizationStore) Apply(b OrganizationsBatch, now time.Time) (Organiza
 // account it leaves before the one on the account it joins, and the list
 // holds at most client.MaxGoogleCredentials after each op.
 func (b OrganizationsBatch) apply(p *Provider, list []Organization, revision uint64, now time.Time) ([]Organization, OrganizationsResult, *OpError) {
+	// Operations replace whole credential lists. Only the outer slice is edited.
 	list = slices.Clone(list)
-	for i := range list {
-		list[i].Credentials = slices.Clone(list[i].Credentials)
-	}
 	var result OrganizationsResult
 	for i, op := range b.Ops {
 		fail := func(code, field string) ([]Organization, OrganizationsResult, *OpError) {

@@ -12,9 +12,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/account-health-pushover/internal/config"
+	"github.com/NoorChasib/cpa-plugins/plugins/account-health-pushover/internal/testutil"
 )
 
 func configuredTestConfig(t *testing.T) config.Config {
@@ -24,6 +26,53 @@ func configuredTestConfig(t *testing.T) config.Config {
 	cfg := config.Default()
 	cfg.HTTPTimeout = time.Second
 	return cfg
+}
+
+func fixedResponseClient(t *testing.T, status int, body string) (*Client, *atomic.Int32) {
+	t.Helper()
+	cfg := configuredTestConfig(t)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(server.Close)
+	return NewClient(cfg, server.URL, server.Client()), &calls
+}
+
+func requireBoundedStop(t *testing.T, d *Dispatcher, message string) {
+	t.Helper()
+	returned := make(chan struct{})
+	go func() {
+		d.Stop()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal(message)
+	}
+}
+
+func stuckDispatcher(t *testing.T, budget time.Duration) (*Dispatcher, <-chan struct{}, func()) {
+	t.Helper()
+	client := NewClient(configuredTestConfig(t), ProductionEndpoint, &http.Client{Transport: &failingRoundTripper{}})
+	sleeping := make(chan struct{})
+	stuck := make(chan struct{})
+	signal := sync.OnceFunc(func() { close(sleeping) })
+	release := sync.OnceFunc(func() { close(stuck) })
+	client.sleep = func(context.Context, time.Duration) error {
+		signal()
+		<-stuck // Deliberately ignore cancellation until the test releases us.
+		return nil
+	}
+	d := NewDispatcher(client, 4, 0)
+	d.stopTimeout = budget
+	d.Start()
+	t.Cleanup(d.StopAndWait)
+	t.Cleanup(release)
+	return d, sleeping, release
 }
 
 func TestPushoverSuccessAndBlankDeviceOmitted(t *testing.T) {
@@ -80,14 +129,7 @@ func TestPushoverConfiguredDeviceIncluded(t *testing.T) {
 }
 
 func TestPushoverStatusZeroFailsWithoutRetry(t *testing.T) {
-	cfg := configuredTestConfig(t)
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		_, _ = io.WriteString(w, `{"status":0,"errors":["invalid"]}`)
-	}))
-	defer server.Close()
-	client := NewClient(cfg, server.URL, server.Client())
+	client, calls := fixedResponseClient(t, http.StatusOK, `{"status":0,"errors":["invalid"]}`)
 	result := client.Send(context.Background(), Message{Body: "test"})
 	if result.Accepted || calls.Load() != 1 || result.Error == "" {
 		t.Fatalf("result=%+v calls=%d", result, calls.Load())
@@ -95,16 +137,8 @@ func TestPushoverStatusZeroFailsWithoutRetry(t *testing.T) {
 }
 
 func TestPushover400DoesNotRetryOrLeakSecrets(t *testing.T) {
-	cfg := configuredTestConfig(t)
 	secret := strings.Repeat("A", 30)
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"status":0,"errors":["token `+secret+` is invalid"]}`)
-	}))
-	defer server.Close()
-	client := NewClient(cfg, server.URL, server.Client())
+	client, calls := fixedResponseClient(t, http.StatusBadRequest, `{"status":0,"errors":["token `+secret+` is invalid"]}`)
 	result := client.Send(context.Background(), Message{Body: "test"})
 	if calls.Load() != 1 || result.Accepted {
 		t.Fatalf("result=%+v calls=%d", result, calls.Load())
@@ -115,15 +149,7 @@ func TestPushover400DoesNotRetryOrLeakSecrets(t *testing.T) {
 }
 
 func TestPushover429DoesNotBlindlyRetry(t *testing.T) {
-	cfg := configuredTestConfig(t)
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = io.WriteString(w, `{"status":0}`)
-	}))
-	defer server.Close()
-	client := NewClient(cfg, server.URL, server.Client())
+	client, calls := fixedResponseClient(t, http.StatusTooManyRequests, `{"status":0}`)
 	result := client.Send(context.Background(), Message{Body: "test"})
 	if calls.Load() != 1 || !strings.Contains(result.Error, "quota") {
 		t.Fatalf("result=%+v calls=%d", result, calls.Load())
@@ -135,15 +161,7 @@ func TestPushover429DoesNotBlindlyRetry(t *testing.T) {
 }
 
 func TestPushover500RetriesAtMostThreeAttempts(t *testing.T) {
-	cfg := configuredTestConfig(t)
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = io.WriteString(w, `{"status":0}`)
-	}))
-	defer server.Close()
-	client := NewClient(cfg, server.URL, server.Client())
+	client, calls := fixedResponseClient(t, http.StatusInternalServerError, `{"status":0}`)
 	var sleeps atomic.Int32
 	client.sleep = func(context.Context, time.Duration) error {
 		sleeps.Add(1)
@@ -203,11 +221,7 @@ func TestPushoverMessageLengthsAreBounded(t *testing.T) {
 
 func TestDispatcherQueueIsBoundedAndNonBlocking(t *testing.T) {
 	cfg := configuredTestConfig(t)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"status":1}`)
-	}))
-	defer server.Close()
-	client := NewClient(cfg, server.URL, server.Client())
+	client := NewClient(cfg, ProductionEndpoint, &http.Client{Transport: &failingRoundTripper{}})
 	dispatcher := NewDispatcher(client, 1, 0)
 	start := time.Now()
 	first := dispatcher.Enqueue(Job{Message: Message{Body: "one"}})
@@ -263,11 +277,7 @@ func TestDispatcherBeginDrainFlushesCoalescingAndRejectsNewWork(t *testing.T) {
 	if dispatcher.Enqueue(Job{Message: Message{Body: "must be rejected"}}) {
 		t.Fatal("dispatcher accepted work after draining started")
 	}
-	select {
-	case <-request:
-	case <-time.After(time.Second):
-		t.Fatal("drain did not flush the active coalescing window")
-	}
+	testutil.Wait(t, request, time.Second, "drain did not flush the active coalescing window")
 	select {
 	case result := <-callback:
 		if !result.Accepted {
@@ -284,14 +294,7 @@ func TestDispatcherBeginDrainFlushesCoalescingAndRejectsNewWork(t *testing.T) {
 }
 
 func TestDispatcherDropsInvalidJobBeforeSend(t *testing.T) {
-	cfg := configuredTestConfig(t)
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		_, _ = io.WriteString(w, `{"status":1}`)
-	}))
-	defer server.Close()
-	client := NewClient(cfg, server.URL, server.Client())
+	client, calls := fixedResponseClient(t, http.StatusOK, `{"status":1}`)
 	dispatcher := NewDispatcher(client, 4, 10*time.Millisecond)
 	dispatcher.Start()
 	defer dispatcher.Stop()
@@ -421,7 +424,6 @@ func TestDispatcherSplitsOversizedCoalescedGroupsAndScopesCallbacks(t *testing.T
 	callbackCounts := make([]int, jobCount)
 	done := make(chan int, jobCount)
 	for i := 0; i < jobCount; i++ {
-		i := i
 		labels[i] = fmt.Sprintf("account-%02d-%s", i, strings.Repeat("x", 56))
 		if !dispatcher.Enqueue(Job{
 			Message: Message{
@@ -441,11 +443,7 @@ func TestDispatcherSplitsOversizedCoalescedGroupsAndScopesCallbacks(t *testing.T
 		}
 	}
 	for range jobCount {
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for split-batch callbacks")
-		}
+		testutil.Wait(t, done, 5*time.Second, "timed out waiting for split-batch callbacks")
 	}
 
 	requestMu.Lock()
@@ -486,7 +484,6 @@ func TestDispatcherReportsUnattemptedJobsWhenSplitDrainIsInterrupted(t *testing.
 	cfg := configuredTestConfig(t)
 	requestStarted := make(chan struct{})
 	handlerRelease := make(chan struct{})
-	defer close(handlerRelease)
 	var requestMu sync.Mutex
 	var requestBodies []string
 	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -505,6 +502,7 @@ func TestDispatcherReportsUnattemptedJobsWhenSplitDrainIsInterrupted(t *testing.
 		}
 	}))
 	defer server.Close()
+	defer close(handlerRelease)
 
 	client := NewClient(cfg, server.URL, &http.Client{})
 	dispatcher := NewDispatcher(client, 64, time.Hour)
@@ -516,7 +514,6 @@ func TestDispatcherReportsUnattemptedJobsWhenSplitDrainIsInterrupted(t *testing.
 	callbackCounts := make([]int, jobCount)
 	done := make(chan int, jobCount)
 	for i := 0; i < jobCount; i++ {
-		i := i
 		labels[i] = fmt.Sprintf("account-%02d-%s", i, strings.Repeat("x", 100))
 		if !dispatcher.Enqueue(Job{
 			Message: Message{Kind: "failure", Priority: 1, Provider: "Claude", Label: labels[i], Reason: strings.Repeat("r", 80)},
@@ -529,19 +526,11 @@ func TestDispatcherReportsUnattemptedJobsWhenSplitDrainIsInterrupted(t *testing.
 			t.Fatalf("could not enqueue job %d", i)
 		}
 	}
-	select {
-	case <-requestStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("first oversized partition did not start")
-	}
+	testutil.Wait(t, requestStarted, 5*time.Second, "first oversized partition did not start")
 	dispatcher.Stop()
 
 	for range jobCount {
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("accepted valid jobs did not all receive a terminal result")
-		}
+		testutil.Wait(t, done, 5*time.Second, "accepted valid jobs did not all receive a terminal result")
 	}
 	requestMu.Lock()
 	gotBodies := append([]string(nil), requestBodies...)
@@ -577,7 +566,6 @@ func TestDispatcherRevalidatesEachSplitGroupBeforeSending(t *testing.T) {
 	var bodies []string
 	firstStarted := make(chan struct{})
 	releaseFirst := make(chan struct{})
-	var firstOnce sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		requestMu.Lock()
@@ -585,7 +573,7 @@ func TestDispatcherRevalidatesEachSplitGroupBeforeSending(t *testing.T) {
 		bodies = append(bodies, r.PostForm.Get("message"))
 		requestMu.Unlock()
 		if requestIndex == 0 {
-			firstOnce.Do(func() { close(firstStarted) })
+			close(firstStarted)
 			<-releaseFirst
 		}
 		_, _ = io.WriteString(w, `{"status":1}`)
@@ -602,7 +590,6 @@ func TestDispatcherRevalidatesEachSplitGroupBeforeSending(t *testing.T) {
 	valid := make([]atomic.Bool, jobCount)
 	callbacks := make([]atomic.Int32, jobCount)
 	for i := 0; i < jobCount; i++ {
-		i := i
 		labels[i] = fmt.Sprintf("account-%02d-%s", i, strings.Repeat("x", 100))
 		valid[i].Store(true)
 		if !dispatcher.Enqueue(Job{
@@ -615,11 +602,7 @@ func TestDispatcherRevalidatesEachSplitGroupBeforeSending(t *testing.T) {
 			t.Fatalf("could not enqueue job %d", i)
 		}
 	}
-	select {
-	case <-firstStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("first split request did not start")
-	}
+	testutil.Wait(t, firstStarted, 5*time.Second, "first split request did not start")
 	valid[jobCount-1].Store(false)
 	close(releaseFirst)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -646,14 +629,14 @@ func TestDispatcherRevalidatesEachSplitGroupBeforeSending(t *testing.T) {
 
 func TestDispatcherReportsLaterKindAndPriorityGroupsUnattempted(t *testing.T) {
 	cfg := configuredTestConfig(t)
-	requestStarted := make(chan struct{})
+	requestStarted := make(chan string, 1)
 	handlerRelease := make(chan struct{})
 	var calls atomic.Int32
 	var startOnce sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
+		_ = r.ParseForm()
 		calls.Add(1)
-		startOnce.Do(func() { close(requestStarted) })
+		startOnce.Do(func() { requestStarted <- r.PostForm.Get("message") })
 		select {
 		case <-r.Context().Done():
 		case <-handlerRelease:
@@ -664,35 +647,37 @@ func TestDispatcherReportsLaterKindAndPriorityGroupsUnattempted(t *testing.T) {
 		server.Close()
 	}()
 	client := NewClient(cfg, server.URL, &http.Client{})
-	dispatcher := NewDispatcher(client, 4, time.Hour)
+	// Fill one whole batch, independently varying each grouping dimension
+	// from the first job. A graceful flush could split the batch too early.
+	const count = 32
+	dispatcher := NewDispatcher(client, count, time.Hour)
 	dispatcher.Start()
-	results := make([]DeliveryResult, 3)
-	callbackCounts := make([]atomic.Int32, 3)
-	done := make(chan int, 3)
-	messages := []Message{
-		{Kind: "failure", Priority: 1, Body: "first"},
-		{Kind: "recovery", Priority: 0, Body: "second"},
-		{Kind: "failure", Priority: 0, Body: "third"},
+	defer dispatcher.StopAndWait()
+	results := make([]DeliveryResult, count)
+	callbackCounts := make([]atomic.Int32, count)
+	done := make(chan int, count)
+	messages := make([]Message, count)
+	messages[0] = Message{Kind: "failure", Priority: 1, Body: "first"}
+	messages[1] = Message{Kind: "recovery", Priority: 1, Body: "other kind"}
+	for i := 2; i < count; i++ {
+		messages[i] = Message{Kind: "failure", Priority: 0, Body: "other priority"}
 	}
 	for i, message := range messages {
-		i := i
 		if !dispatcher.Enqueue(Job{Message: message, Callback: func(result DeliveryResult) { results[i] = result; callbackCounts[i].Add(1); done <- i }}) {
 			t.Fatalf("could not enqueue job %d", i)
 		}
 	}
-	dispatcher.BeginDrain()
 	select {
-	case <-requestStarted:
+	case body := <-requestStarted:
+		if body != "first" {
+			t.Errorf("first request contains other jobs: %q", body)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("first kind/priority group did not start")
 	}
 	dispatcher.Stop()
 	for range messages {
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("kind/priority group did not receive a terminal result")
-		}
+		testutil.Wait(t, done, 5*time.Second, "kind/priority group did not receive a terminal result")
 	}
 	if results[0].Unattempted {
 		t.Fatalf("started group was reported unattempted: %+v", results[0])
@@ -714,22 +699,30 @@ func TestDispatcherReportsLaterKindAndPriorityGroupsUnattempted(t *testing.T) {
 
 func TestDispatcherStopWhileCollectingReportsAcceptedJobUnattempted(t *testing.T) {
 	cfg := configuredTestConfig(t)
-	client := NewClient(cfg, ProductionEndpoint, nil)
+	transport := &failingRoundTripper{}
+	client := NewClient(cfg, ProductionEndpoint, &http.Client{Transport: transport})
 	dispatcher := NewDispatcher(client, 4, time.Hour)
 	collectStarted := make(chan struct{})
-	dispatcher.collectStarted = func() { close(collectStarted) }
+	dispatcher.collectStarted = func() {
+		close(collectStarted)
+		<-dispatcher.ctx.Done()
+		select {
+		case <-dispatcher.flush:
+			t.Error("immediate stop opened the graceful flush gate")
+		default:
+		}
+	}
 	dispatcher.Start()
 	result := make(chan DeliveryResult, 1)
 	if !dispatcher.Enqueue(Job{Message: Message{Body: "collecting"}, Callback: func(delivery DeliveryResult) { result <- delivery }}) {
 		t.Fatal("could not enqueue collecting job")
 	}
-	select {
-	case <-collectStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("dispatcher did not enter coalescing collection")
-	}
+	testutil.Wait(t, collectStarted, 5*time.Second, "dispatcher did not enter coalescing collection")
 
-	dispatcher.Stop()
+	dispatcher.StopAndWait()
+	if n := transport.calls.Load(); n != 0 {
+		t.Fatalf("immediate stop made %d HTTP attempts", n)
+	}
 	select {
 	case delivery := <-result:
 		if !delivery.Unattempted || delivery.Accepted || !delivery.At.IsZero() || delivery.Error != "" {
@@ -737,6 +730,9 @@ func TestDispatcherStopWhileCollectingReportsAcceptedJobUnattempted(t *testing.T
 		}
 	default:
 		t.Fatal("accepted collecting job received no terminal result")
+	}
+	if len(result) != 0 {
+		t.Fatal("collecting job resolved more than once")
 	}
 }
 
@@ -769,21 +765,8 @@ func TestDispatcherStopCancelsInFlightHTTPDelivery(t *testing.T) {
 	}) {
 		t.Fatal("could not enqueue test job")
 	}
-	select {
-	case <-requestStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("delivery request never reached the test server")
-	}
-	stopReturned := make(chan struct{})
-	go func() {
-		dispatcher.Stop()
-		close(stopReturned)
-	}()
-	select {
-	case <-stopReturned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Stop did not return while an HTTP request was in flight")
-	}
+	testutil.Wait(t, requestStarted, 5*time.Second, "delivery request never reached the test server")
+	requireBoundedStop(t, dispatcher, "Stop did not return while an HTTP request was in flight")
 	select {
 	case result := <-delivered:
 		if result.Accepted || result.Error == "" {
@@ -792,23 +775,11 @@ func TestDispatcherStopCancelsInFlightHTTPDelivery(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("in-flight job callback was not invoked after cancellation")
 	}
-	select {
-	case <-dispatcher.done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("dispatcher worker did not exit after cancellation")
-	}
+	testutil.Wait(t, dispatcher.done, 2*time.Second, "dispatcher worker did not exit after cancellation")
 }
 
 func TestDispatcherStopCancelsRetryBackoff(t *testing.T) {
-	cfg := configuredTestConfig(t)
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = io.WriteString(w, `{"status":0}`)
-	}))
-	defer server.Close()
-	client := NewClient(cfg, server.URL, server.Client())
+	client, calls := fixedResponseClient(t, http.StatusInternalServerError, `{"status":0}`)
 	sleeping := make(chan struct{})
 	var sleepOnce sync.Once
 	client.sleep = func(ctx context.Context, _ time.Duration) error {
@@ -826,21 +797,8 @@ func TestDispatcherStopCancelsRetryBackoff(t *testing.T) {
 	}) {
 		t.Fatal("could not enqueue test job")
 	}
-	select {
-	case <-sleeping:
-	case <-time.After(5 * time.Second):
-		t.Fatal("delivery never entered its retry backoff")
-	}
-	stopReturned := make(chan struct{})
-	go func() {
-		dispatcher.Stop()
-		close(stopReturned)
-	}()
-	select {
-	case <-stopReturned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Stop did not return while a retry backoff was in progress")
-	}
+	testutil.Wait(t, sleeping, 5*time.Second, "delivery never entered its retry backoff")
+	requireBoundedStop(t, dispatcher, "Stop did not return while a retry backoff was in progress")
 	select {
 	case result := <-delivered:
 		if result.Accepted || !strings.Contains(result.Error, "canceled") {
@@ -880,16 +838,8 @@ func TestDispatcherStopWithinBoundsCallbackCompletionAndIdle(t *testing.T) {
 		dispatcher.StopWithin(20 * time.Millisecond)
 		close(stopDone)
 	}()
-	select {
-	case <-callbackStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("unattempted callback did not start")
-	}
-	select {
-	case <-stopDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("bounded stop hung behind callback completion")
-	}
+	testutil.Wait(t, callbackStarted, 5*time.Second, "unattempted callback did not start")
+	testutil.Wait(t, stopDone, 2*time.Second, "bounded stop hung behind callback completion")
 	idleCtx, cancelIdle := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancelIdle()
 	if dispatcher.WaitIdle(idleCtx) {
@@ -914,57 +864,54 @@ func TestDispatcherStopWithinBoundsCallbackCompletionAndIdle(t *testing.T) {
 
 func TestDispatcherFinalStopJoinsLosingUnattemptedResolver(t *testing.T) {
 	cfg := configuredTestConfig(t)
-	client := NewClient(cfg, ProductionEndpoint, nil)
-	dispatcher := NewDispatcher(client, 4, 0)
-	if !dispatcher.Enqueue(Job{Message: Message{Body: "queued"}}) {
-		t.Fatal("could not enqueue queued job")
-	}
-	dispatcher.stateMu.Lock()
-	var accepted Job
-	for _, job := range dispatcher.pendingJobs {
-		accepted = job
-		break
-	}
-	dispatcher.stateMu.Unlock()
-	if accepted.state == nil {
-		t.Fatal("accepted job was not registered")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		client := NewClient(cfg, ProductionEndpoint, nil)
+		dispatcher := NewDispatcher(client, 4, 0)
+		if !dispatcher.Enqueue(Job{Message: Message{Body: "queued"}}) {
+			t.Fatal("could not enqueue queued job")
+		}
+		dispatcher.stateMu.Lock()
+		var accepted Job
+		for _, job := range dispatcher.pendingJobs {
+			accepted = job
+			break
+		}
+		dispatcher.stateMu.Unlock()
+		if accepted.state == nil {
+			t.Fatal("accepted job was not registered")
+		}
 
-	claimPaused := make(chan struct{})
-	releaseResolver := make(chan struct{})
-	var pauseOnce sync.Once
-	dispatcher.beforeUnattemptedClaim = func() {
-		pauseOnce.Do(func() {
-			close(claimPaused)
-			<-releaseResolver
-		})
-	}
-	dispatcher.StopWithin(0)
-	select {
-	case <-claimPaused:
-	case <-time.After(5 * time.Second):
-		t.Fatal("unattempted resolver did not reach its claim boundary")
-	}
-	if !dispatcher.resolve(accepted, DeliveryResult{}, false) {
-		t.Fatal("competing resolver did not complete the accepted job")
-	}
+		claimPaused := make(chan struct{})
+		releaseResolver := make(chan struct{})
+		release := sync.OnceFunc(func() { close(releaseResolver) })
+		defer release()
+		var pauseOnce sync.Once
+		dispatcher.beforeUnattemptedClaim = func() {
+			pauseOnce.Do(func() {
+				close(claimPaused)
+				<-releaseResolver
+			})
+		}
+		dispatcher.StopWithin(0)
+		testutil.Wait(t, claimPaused, 5*time.Second, "unattempted resolver did not reach its claim boundary")
+		if !dispatcher.resolve(accepted, DeliveryResult{}, false) {
+			t.Fatal("competing resolver did not complete the accepted job")
+		}
 
-	finalDone := make(chan struct{})
-	go func() {
-		dispatcher.StopAndWait()
-		close(finalDone)
-	}()
-	select {
-	case <-finalDone:
-		t.Fatal("final stop returned while a losing resolver goroutine was live")
-	default:
-	}
-	close(releaseResolver)
-	select {
-	case <-finalDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("final stop did not return after the losing resolver exited")
-	}
+		finalDone := make(chan struct{})
+		go func() {
+			dispatcher.StopAndWait()
+			close(finalDone)
+		}()
+		synctest.Wait()
+		select {
+		case <-finalDone:
+			t.Fatal("final stop returned while a losing resolver goroutine was live")
+		default:
+		}
+		release()
+		testutil.Wait(t, finalDone, 5*time.Second, "final stop did not return after the losing resolver exited")
+	})
 }
 
 func TestDispatcherStopCompletesAbandonmentClaimedByPreemptedWorker(t *testing.T) {
@@ -984,7 +931,6 @@ func TestDispatcherStopCompletesAbandonmentClaimedByPreemptedWorker(t *testing.T
 			<-releaseWorker
 		}
 	}
-	var abandonCalls atomic.Int32
 	abandonCalled := make(chan struct{}, 2)
 	callbackCalled := make(chan struct{}, 1)
 	dispatcher.Start()
@@ -992,34 +938,21 @@ func TestDispatcherStopCompletesAbandonmentClaimedByPreemptedWorker(t *testing.T
 		Message: Message{Body: "invalid"},
 		Valid:   func() bool { return false },
 		Abandon: func() {
-			abandonCalls.Add(1)
 			abandonCalled <- struct{}{}
 		},
 		Callback: func(DeliveryResult) { callbackCalled <- struct{}{} },
 	}) {
 		t.Fatal("could not enqueue invalid job")
 	}
-	select {
-	case <-abandonClaimed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("worker did not claim abandonment bookkeeping")
-	}
+	testutil.Wait(t, abandonClaimed, 5*time.Second, "worker did not claim abandonment bookkeeping")
 
 	stopDone := make(chan struct{})
 	go func() {
 		dispatcher.StopWithin(50 * time.Millisecond)
 		close(stopDone)
 	}()
-	select {
-	case <-abandonCalled:
-	case <-time.After(5 * time.Second):
-		t.Fatal("stop did not complete the preempted abandonment hook")
-	}
-	select {
-	case <-stopDone:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("bounded stop waited for the preempted worker")
-	}
+	testutil.Wait(t, abandonCalled, 5*time.Second, "stop did not complete the preempted abandonment hook")
+	testutil.Wait(t, stopDone, 500*time.Millisecond, "bounded stop waited for the preempted worker")
 	select {
 	case <-callbackCalled:
 		t.Fatal("invalid job received a terminal callback")
@@ -1032,20 +965,10 @@ func TestDispatcherStopCompletesAbandonmentClaimedByPreemptedWorker(t *testing.T
 	if !dispatcher.WaitStopped(ctx) {
 		t.Fatal("worker did not exit after release")
 	}
-	if abandonCalls.Load() < 1 {
-		t.Fatal("abandonment bookkeeping was not invoked")
-	}
 }
 
 func TestDispatcherCancellationBeforeAttemptReportsUnattempted(t *testing.T) {
-	cfg := configuredTestConfig(t)
-	var calls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		_, _ = io.WriteString(w, `{"status":1}`)
-	}))
-	defer server.Close()
-	client := NewClient(cfg, server.URL, server.Client())
+	client, calls := fixedResponseClient(t, http.StatusOK, `{"status":1}`)
 	dispatcher := NewDispatcher(client, 4, 0)
 	beforeAttempt := make(chan struct{})
 	releaseAttempt := make(chan struct{})
@@ -1058,11 +981,7 @@ func TestDispatcherCancellationBeforeAttemptReportsUnattempted(t *testing.T) {
 	if !dispatcher.Enqueue(Job{Message: Message{Body: "cancel before attempt"}, Callback: func(delivery DeliveryResult) { result <- delivery }}) {
 		t.Fatal("could not enqueue job")
 	}
-	select {
-	case <-beforeAttempt:
-	case <-time.After(5 * time.Second):
-		t.Fatal("dispatcher did not reach the attempt boundary")
-	}
+	testutil.Wait(t, beforeAttempt, 5*time.Second, "dispatcher did not reach the attempt boundary")
 	dispatcher.cancel()
 	close(releaseAttempt)
 	select {
@@ -1079,52 +998,19 @@ func TestDispatcherCancellationBeforeAttemptReportsUnattempted(t *testing.T) {
 }
 
 func TestDispatcherStopIsBoundedWhenDeliveryIgnoresCancellation(t *testing.T) {
-	cfg := configuredTestConfig(t)
-	transport := &failingRoundTripper{}
-	client := NewClient(cfg, ProductionEndpoint, &http.Client{Transport: transport})
-	sleeping := make(chan struct{})
-	stuck := make(chan struct{})
-	var sleepOnce, releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(stuck) }) }
-	defer release()
-	client.sleep = func(context.Context, time.Duration) error {
-		sleepOnce.Do(func() { close(sleeping) })
-		// Deliberately ignore cancellation to simulate a stuck delivery.
-		<-stuck
-		return nil
-	}
-	dispatcher := NewDispatcher(client, 4, 0)
-	dispatcher.stopTimeout = 50 * time.Millisecond
-	dispatcher.Start()
+	dispatcher, sleeping, release := stuckDispatcher(t, 50*time.Millisecond)
 	if !dispatcher.Enqueue(Job{Message: Message{Body: "stuck"}}) {
 		t.Fatal("could not enqueue test job")
 	}
-	select {
-	case <-sleeping:
-	case <-time.After(5 * time.Second):
-		t.Fatal("delivery never got stuck in its backoff")
-	}
-	stopReturned := make(chan struct{})
-	go func() {
-		dispatcher.Stop()
-		close(stopReturned)
-	}()
-	select {
-	case <-stopReturned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("bounded Stop hung behind a delivery that ignores cancellation")
-	}
+	testutil.Wait(t, sleeping, 5*time.Second, "delivery never got stuck in its backoff")
+	requireBoundedStop(t, dispatcher, "bounded Stop hung behind a delivery that ignores cancellation")
 	select {
 	case <-dispatcher.done:
 		t.Fatal("worker exited while still stuck; Stop should have abandoned it")
 	default:
 	}
 	release()
-	select {
-	case <-dispatcher.done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("abandoned worker did not exit once its blocking call returned")
-	}
+	testutil.Wait(t, dispatcher.done, 2*time.Second, "abandoned worker did not exit once its blocking call returned")
 }
 
 func TestDispatcherStopBeforeStartReportsValidQueuedJobsUnattempted(t *testing.T) {
@@ -1171,20 +1057,7 @@ func TestDispatcherStopBeforeStartReportsValidQueuedJobsUnattempted(t *testing.T
 }
 
 func TestDispatcherReportsQueueBehindCancellationIgnoringWorkerUnattempted(t *testing.T) {
-	cfg := configuredTestConfig(t)
-	transport := &failingRoundTripper{}
-	client := NewClient(cfg, ProductionEndpoint, &http.Client{Transport: transport})
-	sleeping := make(chan struct{})
-	stuck := make(chan struct{})
-	var sleepOnce sync.Once
-	client.sleep = func(context.Context, time.Duration) error {
-		sleepOnce.Do(func() { close(sleeping) })
-		<-stuck
-		return nil
-	}
-	dispatcher := NewDispatcher(client, 4, 0)
-	dispatcher.stopTimeout = 20 * time.Millisecond
-	dispatcher.Start()
+	dispatcher, sleeping, release := stuckDispatcher(t, 20*time.Millisecond)
 	firstResult := make(chan DeliveryResult, 1)
 	queuedResult := make(chan DeliveryResult, 1)
 	var queuedCallbacks atomic.Int32
@@ -1192,11 +1065,7 @@ func TestDispatcherReportsQueueBehindCancellationIgnoringWorkerUnattempted(t *te
 	if !dispatcher.Enqueue(Job{Message: Message{Body: "stuck"}, Callback: func(result DeliveryResult) { firstResult <- result }}) {
 		t.Fatal("could not enqueue stuck job")
 	}
-	select {
-	case <-sleeping:
-	case <-time.After(5 * time.Second):
-		t.Fatal("first job did not enter cancellation-ignoring backoff")
-	}
+	testutil.Wait(t, sleeping, 5*time.Second, "first job did not enter cancellation-ignoring backoff")
 	if !dispatcher.Enqueue(Job{Message: Message{Body: "queued"}, Callback: func(result DeliveryResult) { queuedCallbacks.Add(1); queuedResult <- result }}) {
 		t.Fatal("could not enqueue job behind stuck worker")
 	}
@@ -1213,7 +1082,7 @@ func TestDispatcherReportsQueueBehindCancellationIgnoringWorkerUnattempted(t *te
 	default:
 		t.Fatal("bounded stop did not resolve queued work before the stuck worker resumed")
 	}
-	close(stuck)
+	release()
 	select {
 	case result := <-firstResult:
 		if result.Unattempted {
@@ -1227,11 +1096,7 @@ func TestDispatcherReportsQueueBehindCancellationIgnoringWorkerUnattempted(t *te
 		t.Fatal("invalid queued job received a callback")
 	default:
 	}
-	select {
-	case <-dispatcher.done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("released dispatcher worker did not exit")
-	}
+	testutil.Wait(t, dispatcher.done, 5*time.Second, "released dispatcher worker did not exit")
 	if queuedCallbacks.Load() != 1 {
 		t.Fatalf("queued callback count=%d, want exactly one", queuedCallbacks.Load())
 	}
@@ -1246,14 +1111,206 @@ func TestDispatcherStopWithoutStartReturnsImmediately(t *testing.T) {
 	cfg := configuredTestConfig(t)
 	client := NewClient(cfg, ProductionEndpoint, nil)
 	dispatcher := NewDispatcher(client, 4, 0)
-	stopReturned := make(chan struct{})
-	go func() {
-		dispatcher.Stop()
-		close(stopReturned)
-	}()
-	select {
-	case <-stopReturned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Stop blocked for a dispatcher that was never started")
+	requireBoundedStop(t, dispatcher, "Stop blocked for a dispatcher that was never started")
+}
+
+func TestStopCompletesBookkeepingBeforeWorkerChecksValidity(t *testing.T) {
+	cfg := configuredTestConfig(t)
+	synctest.Test(t, func(t *testing.T) {
+		client := NewClient(cfg, ProductionEndpoint, &http.Client{Transport: &failingRoundTripper{}})
+		d := NewDispatcher(client, 1, time.Hour)
+		collecting := make(chan struct{})
+		resumeWorker := make(chan struct{})
+		d.collectStarted = func() { close(collecting); <-resumeWorker }
+		started := make(chan struct{})
+		resumeHook := make(chan struct{})
+		var finished atomic.Bool
+		var callbacks atomic.Int32
+		d.Start()
+		if !d.Enqueue(Job{
+			Abandon: func() {
+				close(started)
+				<-resumeHook
+				finished.Store(true)
+			},
+			Valid: func() bool {
+				if !finished.Load() {
+					t.Error("validity checked before abandonment was recorded")
+				}
+				return true
+			},
+			Callback: func(result DeliveryResult) {
+				callbacks.Add(1)
+				if !result.Unattempted {
+					t.Error("canceled job was attempted")
+				}
+			},
+		}) {
+			t.Fatal("enqueue failed")
+		}
+		<-collecting
+		go d.StopAndWait()
+		<-started
+		close(resumeWorker)
+		synctest.Wait()
+		close(resumeHook)
+		synctest.Wait()
+		if callbacks.Load() != 1 {
+			t.Fatalf("callbacks=%d", callbacks.Load())
+		}
+	})
+}
+
+func TestQueueSnapshotWhileWorkerCollectsAndAdmissionDrops(t *testing.T) {
+	client := NewClient(configuredTestConfig(t), ProductionEndpoint, &http.Client{Transport: &failingRoundTripper{}})
+	d := NewDispatcher(client, 1, time.Hour)
+	collecting := make(chan struct{})
+	release := make(chan struct{})
+	d.collectStarted = func() { close(collecting); <-release }
+	d.Start()
+	defer d.StopAndWait()
+	defer close(release)
+	if !d.Enqueue(Job{}) {
+		t.Fatal("first enqueue rejected")
 	}
+	testutil.Wait(t, collecting, 5*time.Second, "worker did not collect the job")
+	if n := client.Snapshot().NotificationQueue; n != 0 {
+		t.Errorf("queue still reports %d collected jobs", n)
+	}
+	if !d.Enqueue(Job{}) {
+		t.Fatal("empty queue rejected a job")
+	}
+	for i := uint64(1); i <= 3; i++ {
+		if d.Enqueue(Job{}) {
+			t.Fatal("full queue admitted a job")
+		}
+		if s := client.Snapshot(); s.NotificationQueue != 1 || s.NotificationDropped != i {
+			t.Fatalf("queue=%d dropped=%d want 1,%d", s.NotificationQueue, s.NotificationDropped, i)
+		}
+	}
+}
+
+func TestPushoverSuccessRequiresTheWholeResponseWithinLimit(t *testing.T) {
+	const ok = `{"status":1}`
+	full := ok + strings.Repeat(" ", 16*1024-len(ok))
+	for _, tc := range []struct {
+		suffix string
+		accept bool
+	}{{"", true}, {"!", false}, {" ", false}} {
+		client, calls := fixedResponseClient(t, http.StatusOK, full+tc.suffix)
+		client.sleep = func(context.Context, time.Duration) error {
+			t.Fatal("an ambiguous delivery must not be retried")
+			return nil
+		}
+		got := client.Send(t.Context(), Message{Body: "test"})
+		if got.Accepted != tc.accept || calls.Load() != 1 {
+			t.Fatalf("suffix %q: result=%+v, calls=%d", tc.suffix, got, calls.Load())
+		}
+	}
+}
+
+func TestTruncatedResponsePreservesHTTPRetryPolicy(t *testing.T) {
+	for _, status := range []int{408, 429, 503, 200} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					w.Header().Set("Content-Length", "100")
+					w.WriteHeader(status)
+				}
+				_, _ = io.WriteString(w, `{"status":1}`)
+			}))
+			defer server.Close()
+			client := NewClient(configuredTestConfig(t), server.URL, server.Client())
+			var delays []time.Duration
+			client.sleep = func(_ context.Context, d time.Duration) error { delays = append(delays, d); return nil }
+			result := client.Send(t.Context(), Message{Body: "test"})
+			if status == 408 || status == 503 {
+				if !result.Accepted || calls.Load() != 2 || len(delays) != 1 || delays[0] != 5*time.Second {
+					t.Fatalf("result=%+v calls=%d delays=%v", result, calls.Load(), delays)
+				}
+			} else {
+				if result.Accepted || calls.Load() != 1 || len(delays) != 0 {
+					t.Fatalf("result=%+v calls=%d", result, calls.Load())
+				}
+				if status == 429 && (!strings.Contains(result.Error, "quota") || client.Snapshot().LastError != result.Error) {
+					t.Fatal("lost quota diagnosis")
+				}
+			}
+		})
+	}
+}
+
+func TestWeeklyQuotaSplitKeepsCompleteMultibyteDetails(t *testing.T) {
+	var jobs []Job
+	for i := range 32 {
+		jobs = append(jobs, Job{Message: Message{Kind: "quota_warning", Provider: "Claude", Body: fmt.Sprintf("%02d %s 96%% used, 4%% remaining\nResets: Monday", i, strings.Repeat("界", 100))}})
+	}
+	groups := splitCoalescedJobs(jobs)
+	if len(groups) < 2 {
+		t.Fatal("oversized weekly batch was not split")
+	}
+	seen := 0
+	for _, group := range groups {
+		body := coalescedMessage(group).Body
+		if len([]rune(body)) > 1024 {
+			t.Fatal("weekly partition exceeds Pushover limit")
+		}
+		for _, job := range group {
+			if strings.Count(body, job.Message.Body) != 1 {
+				t.Fatal("incomplete account in weekly partition")
+			}
+			seen++
+		}
+	}
+	if seen != len(jobs) {
+		t.Fatalf("covered %d of %d jobs", seen, len(jobs))
+	}
+}
+
+func TestNotificationTextPolicies(t *testing.T) {
+	for _, tc := range []struct {
+		input       string
+		limit       int
+		title, body string
+	}{
+		{"  a\tb\nc\rd\x00e  ", 20, "a b c d e", "a\tb\nc d e"},
+		{"\r\n\t ", 10, "", ""},
+		{"  界xy  ", 2, "界…", "界…"},
+		{"界x", 1, "界", "界"},
+		{"界\nx", 0, "界 x", "界\nx"},
+	} {
+		if got := BoundText(tc.input, tc.limit); got != tc.title {
+			t.Errorf("title %q, want %q", got, tc.title)
+		}
+		if got := BoundMessage(tc.input, tc.limit); got != tc.body {
+			t.Errorf("body %q, want %q", got, tc.body)
+		}
+	}
+}
+
+func TestFinalStopWaitsForAlreadyResolvingCallback(t *testing.T) {
+	cfg := configuredTestConfig(t)
+	synctest.Test(t, func(t *testing.T) {
+		d := NewDispatcher(NewClient(cfg, ProductionEndpoint, &http.Client{Transport: &failingRoundTripper{}}), 1, 0)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		if !d.Enqueue(Job{Callback: func(DeliveryResult) { close(entered); <-release }}) {
+			t.Fatal("enqueue rejected")
+		}
+		// Another resolver already owns the callback. Neither a worker join
+		// nor waiting for stop's own resolvers is enough to cover it.
+		go d.resolveUnattempted(<-d.queue)
+		<-entered
+		done := make(chan struct{})
+		go func() { d.StopAndWait(); close(done) }()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Error("final stop returned while the callback was running")
+		default:
+		}
+		close(release)
+		testutil.Wait(t, done, time.Second, "final stop did not return after callback release")
+	})
 }

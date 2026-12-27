@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -87,7 +88,7 @@ func TestBuiltinTablesMatchObservedAgyBehaviour(t *testing.T) {
 	if len(builtinIDEnum) != 36 || len(wireAliases) != 25 {
 		t.Fatalf("tables: %d ids, %d aliases", len(builtinIDEnum), len(wireAliases))
 	}
-	for _, id := range []string{"gemini-3.1-flash-image", "grok-imagine-image", "imagen-4.0", "dall-e-3", "gemini-3-pro-image-preview", "x-image-gen"} {
+	for _, id := range []string{"gemini-3.1-flash-image", "grok-imagine-image", "imagen-4.0", "dall-e-3", "gemini-3-pro-image-preview", "x-image-gen", "X-IMAGE-GENERATION-preview"} {
 		if !HiddenAsImage(id) {
 			t.Errorf("%s: agy would drop it as an image model", id)
 		}
@@ -97,7 +98,7 @@ func TestBuiltinTablesMatchObservedAgyBehaviour(t *testing.T) {
 			t.Errorf("%s: agy does not drop it", id)
 		}
 	}
-	if WireID("gemini-4-neon-xhigh") != "gemini-4-neon" || WireID("grok-4.7") != "grok-4.7" {
+	if _, aliased := wireAliases["grok-4.7"]; aliased || wireAliases["gemini-4-neon-xhigh"] != "gemini-4-neon" {
 		t.Fatal("wire ids")
 	}
 }
@@ -113,6 +114,7 @@ func TestParseGeminiList(t *testing.T) {
 		"openai":        `{"object":"list","data":[{"id":"x"}]}`,
 		"not an object": `[]`,
 		"trailing":      `{"models":[{"name":"models/x"}]} {}`,
+		"junk":          `{"models":[{"name":"models/x"}]}x`,
 		"bad entry":     `{"models":["x"]}`,
 		"malformed":     `{"models":[`,
 	} {
@@ -120,7 +122,7 @@ func TestParseGeminiList(t *testing.T) {
 			t.Errorf("%s accepted", name)
 		}
 	}
-	got, ok := ParseGeminiList([]byte(`{"models":[{"name":"models/a"},{"name":"a"},{"name":""},{"name":"b"}]}`))
+	got, ok := ParseGeminiList([]byte(`{"models":[{"name":"models/a"},{"name":"a"},{"name":""},{"name":"b"}]}` + " \t\r\n"))
 	if !ok || len(got) != 2 || got[0].ID != "a" || got[1].ID != "b" {
 		t.Fatalf("dedupe = %+v", got)
 	}
@@ -227,6 +229,10 @@ func TestTokenLimits(t *testing.T) {
 		{"output-only", 0, 200000, 0, 65536, TokensClamped},
 		{"output-only-small", 0, 8192, 0, 8192, TokensPassed},
 		{"input-only", 128000, 0, 128000, 0, TokensPassed},
+		{"negative-input", -1, 65537, 0, 65536, TokensClamped},
+		{"negative-output", 3, -1, 3, 0, TokensPassed},
+		{"odd", 3, 2, 3, 1, TokensClamped},
+		{"tiny", 1, 1, 1, 0, TokensClamped},
 	} {
 		in, out, kind := Tokens(Model{ID: tc.id, InputTokenLimit: tc.in, OutputTokenLimit: tc.out})
 		if in != tc.wantIn || out != tc.wantOut || kind != tc.kind {
@@ -267,44 +273,11 @@ func TestBuildFieldsPerEntry(t *testing.T) {
 	r := Build(fixture(t), Selection{Switched: switches(map[string]bool{
 		"gemini-4-argon-high": true, "gemini-4-neon-xhigh": true, "grok-4.7": true, "or-glm-5-3-flash": true, "gpt-6.1-sol": true,
 	})})
-	w := decode(t, r.Body)
-	got := map[string]string{}
-	for _, e := range w.List {
-		got[e.ModelID] = fmt.Sprintf("%s|%v|%v|%v|%v", e.DisplayName, deref(e.MaxTokens), deref(e.MaxOutputTokens), derefBool(e.SupportsThinking), deref(e.ThinkingBudget))
-	}
-	want := map[string]string{
-		"gemini-4-argon-high": "Gemini 4 Argon (High)|-|-|-|-",
-		"gemini-4-neon-xhigh": "Gemini 4 Neon (XHigh)|1048576|65536|true|32768",
-		"grok-4.7":            "Grok 4.7|500000|65536|-|-",
-		"or-glm-5-3-flash":    "z-ai/glm-5.3-flash|-|-|-|-",
-		"gpt-6.1-sol":         "GPT 6.1 Sol|272000|128000|-|-",
-	}
-	for id, w := range want {
-		if got[id] != w {
-			t.Errorf("%s = %s, want %s", id, got[id], w)
-		}
-	}
-	if len(got) != len(want) {
-		t.Fatalf("list = %v", got)
-	}
+	decode(t, r.Body) // independently reject unknown wire fields
 	// Sorted by id, byte for byte.
 	if string(r.Body) != `{"defaultModelId":"gemini-4-argon-high","list":[{"modelId":"gemini-4-argon-high","displayName":"Gemini 4 Argon (High)"},{"modelId":"gemini-4-neon-xhigh","displayName":"Gemini 4 Neon (XHigh)","maxTokens":1048576,"maxOutputTokens":65536,"supportsThinking":true,"thinkingBudget":32768},{"modelId":"gpt-6.1-sol","displayName":"GPT 6.1 Sol","maxTokens":272000,"maxOutputTokens":128000},{"modelId":"grok-4.7","displayName":"Grok 4.7","maxTokens":500000,"maxOutputTokens":65536},{"modelId":"or-glm-5-3-flash","displayName":"z-ai/glm-5.3-flash"}]}` {
 		t.Fatalf("body = %s", r.Body)
 	}
-}
-
-func deref(p *int) string {
-	if p == nil {
-		return "-"
-	}
-	return fmt.Sprint(*p)
-}
-
-func derefBool(p *bool) string {
-	if p == nil {
-		return "-"
-	}
-	return fmt.Sprint(*p)
 }
 
 func TestBuildOrdersDefaultAndTitle(t *testing.T) {
@@ -365,7 +338,11 @@ func TestBuildIgnoresCPAsOrder(t *testing.T) {
 					shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
 				}
 				slices.Reverse(shuffled)
+				before := slices.Clone(shuffled)
 				got := Build(shuffled, sel)
+				if !reflect.DeepEqual(shuffled, before) {
+					t.Fatal("Build modified the caller's model list")
+				}
 				if string(got.Body) != string(want.Body) || !slices.Equal(got.Preview.Skipped, want.Preview.Skipped) || !slices.Equal(got.Preview.Warnings, want.Preview.Warnings) {
 					t.Fatalf("%+v: order %d changed the list:\n%s\n%s", sel, seed, got.Body, want.Body)
 				}
@@ -419,6 +396,15 @@ func TestSlotCapKeepsTheFirst32AndReportsTheRest(t *testing.T) {
 			placeholders[e.Placeholder] = true
 		}
 	}
+	if len(placeholders) != 32 {
+		t.Fatalf("assigned %d distinct placeholders, want 32", len(placeholders))
+	}
+	// Both first probe M356. The lexically later id takes the next slot.
+	pair := Build([]Model{{ID: "custom-20"}, {ID: "custom-17"}}, Selection{EnableNew: true}).Preview.Entries
+	if len(pair) != 2 || pair[0].ID != "custom-17" || pair[0].Placeholder != 356 ||
+		pair[1].ID != "custom-20" || pair[1].Placeholder != 357 {
+		t.Fatalf("collision assignments = %+v", pair)
+	}
 }
 
 func TestBuiltinsSharingAnEnumTakeASlot(t *testing.T) {
@@ -442,9 +428,10 @@ func TestDuplicateLabelsAreDisambiguated(t *testing.T) {
 }
 
 func TestImageModelIsNeverTheDefault(t *testing.T) {
-	r := Build([]Model{{ID: "grok-imagine-image"}, {ID: "gpt-6-sol"}}, Selection{Switched: switches(map[string]bool{"grok-imagine-image": true, "gpt-6-sol": true})})
-	if w := decode(t, r.Body); w.DefaultModelID != "gpt-6-sol" {
-		t.Fatalf("default = %s", w.DefaultModelID)
+	r := Build([]Model{{ID: "gpt-6-sol"}, {ID: "gemini-3.1-flash-image"}}, Selection{Switched: switches(map[string]bool{"gemini-3.1-flash-image": true, "gpt-6-sol": true})})
+	w := decode(t, r.Body)
+	if !slices.Equal(ids(w), []string{"gemini-3.1-flash-image", "gpt-6-sol"}) || w.DefaultModelID != "gpt-6-sol" || r.Preview.DefaultModelID != w.DefaultModelID {
+		t.Fatalf("list = %v, default = %s, preview = %s", ids(w), w.DefaultModelID, r.Preview.DefaultModelID)
 	}
 }
 
@@ -475,7 +462,7 @@ func TestOnlyImageModelsSwitchedOnServesTheFallback(t *testing.T) {
 
 func TestBuildNeverEmitsAnEmptyList(t *testing.T) {
 	// Only non-text models: nothing to serve, so no body at all.
-	if r := Build([]Model{{ID: "grok-tts"}}, Selection{}); r.Body != nil {
+	if r := Build([]Model{{ID: "grok-tts"}}, Selection{}); r.Body != nil || len(r.Preview.Warnings) != 0 {
 		t.Fatalf("body = %s", r.Body)
 	}
 	// No Gemini text model: any text model is the fallback.
@@ -483,10 +470,16 @@ func TestBuildNeverEmitsAnEmptyList(t *testing.T) {
 	if w := decode(t, r.Body); !slices.Equal(ids(w), []string{"gpt-6-sol"}) || !r.Preview.Fallback {
 		t.Fatalf("fallback = %v", ids(w))
 	}
+	if !slices.Equal(r.Preview.Warnings, []string{"No model is switched on, so CPA's text models are served instead."}) {
+		t.Errorf("all-text warning = %v", r.Preview.Warnings)
+	}
 	// Everything switched off: still the fallback.
 	r = Build([]Model{{ID: "gemini-4-argon"}}, Selection{EnableNew: true, Switched: switches(map[string]bool{"gemini-4-argon": false})})
 	if w := decode(t, r.Body); !slices.Equal(ids(w), []string{"gemini-4-argon"}) || !r.Preview.Fallback {
 		t.Fatalf("all off = %v", ids(w))
+	}
+	if !slices.Equal(r.Preview.Warnings, []string{"No model is switched on, so CPA's Gemini text models are served instead."}) {
+		t.Errorf("Gemini warning = %v", r.Preview.Warnings)
 	}
 }
 
@@ -518,16 +511,15 @@ func FuzzBuild(f *testing.F) {
 			t.Fatalf("invalid catalog %s", r.Body)
 		}
 		seen := map[string]bool{}
-		shown := false
+		labels := map[string]bool{}
 		for _, e := range w.List {
-			if e.ModelID == "" || e.DisplayName == "" || strings.TrimSpace(e.DisplayName) == e.ModelID || seen[e.ModelID] {
+			if e.ModelID == "" || e.DisplayName == "" || strings.TrimSpace(e.DisplayName) == e.ModelID || seen[e.ModelID] || labels[e.DisplayName] {
 				t.Fatalf("bad entry in %s", r.Body)
 			}
-			seen[e.ModelID] = true
-			shown = shown || !HiddenAsImage(e.ModelID)
+			seen[e.ModelID], labels[e.DisplayName] = true, true
 		}
-		if !seen[w.DefaultModelID] || !shown || HiddenAsImage(w.DefaultModelID) {
-			t.Fatalf("default not listed, or nothing agy shows: %s", r.Body)
+		if !seen[w.DefaultModelID] || HiddenAsImage(w.DefaultModelID) {
+			t.Fatalf("default missing or hidden: %s", r.Body)
 		}
 		reversed := slices.Clone(models)
 		slices.Reverse(reversed)
@@ -535,4 +527,55 @@ func FuzzBuild(f *testing.F) {
 			t.Fatalf("CPA's order changed the list: %s, %s", r.Body, again.Body)
 		}
 	})
+}
+
+func TestGeminiTextClipsAtRuneBoundaries(t *testing.T) {
+	for _, n := range []int{1022, 1023} {
+		prefix := strings.Repeat("a", n)
+		input, want := prefix+"é", prefix
+		if n == 1022 {
+			want = input
+		}
+		models, ok := ParseGeminiList([]byte(fmt.Sprintf(`{"models":[{"name":"models/x","displayName":%q,"description":%q}]}`, input, input)))
+		if !ok || len(models) != 1 || models[0].DisplayName != want || models[0].Description != want {
+			t.Errorf("incorrect clipping after %d ASCII bytes", n)
+			continue
+		}
+		if got := decode(t, Build(models, Selection{EnableNew: true}).Body).List[0].DisplayName; got != want {
+			t.Errorf("wrong served label after %d ASCII bytes", n)
+		}
+	}
+}
+
+func TestBuildResolvesCollisionsWithExistingSuffixedLabels(t *testing.T) {
+	models := []Model{{ID: "a", DisplayName: "Shared (c)"}, {ID: "b", DisplayName: "Shared"}, {ID: "c", DisplayName: "Shared"}}
+	for _, tc := range []struct {
+		def         string
+		ids, labels []string
+	}{
+		{"", []string{"a", "b", "c"}, []string{"Shared (c)", "Shared", "Shared (c) (2)"}},
+		{"c", []string{"c", "a", "b"}, []string{"Shared", "Shared (c)", "Shared (b)"}},
+	} {
+		for range 2 {
+			result := Build(models, Selection{EnableNew: true, DefaultModel: tc.def})
+			w := decode(t, result.Body)
+			if !slices.Equal(ids(w), tc.ids) || len(result.Preview.Entries) != len(tc.ids) {
+				t.Fatalf("order = %v, preview = %+v", ids(w), result.Preview.Entries)
+			}
+			for i, entry := range w.List {
+				if entry.DisplayName != tc.labels[i] || entry.DisplayName == entry.ModelID || result.Preview.Entries[i].DisplayName != entry.DisplayName {
+					t.Errorf("model %s: wire %q, preview %q, want %q", entry.ModelID, entry.DisplayName, result.Preview.Entries[i].DisplayName, tc.labels[i])
+				}
+			}
+			slices.Reverse(models)
+		}
+	}
+}
+
+func TestImplicitFirstFlashLiteKeepsTitle(t *testing.T) {
+	const first, second = "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"
+	result := Build([]Model{{ID: second}, {ID: first}}, Selection{EnableNew: true, TitleModel: second})
+	if got := ids(decode(t, result.Body)); !slices.Equal(got, []string{first, second}) || result.Preview.TitleModelID != first || len(result.Preview.Warnings) == 0 {
+		t.Fatalf("order %v, title %q, warnings %v", got, result.Preview.TitleModelID, result.Preview.Warnings)
+	}
 }

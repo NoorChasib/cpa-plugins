@@ -86,9 +86,9 @@ public struct MenuBarReadout: Codable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let style = (try? c.decodeIfPresent(String.self, forKey: .style)).flatMap { $0 }.flatMap(ReadoutStyle.init(rawValue:))
-        let badge = (try? c.decodeIfPresent(String.self, forKey: .badge)).flatMap { $0 }.flatMap(BadgeMode.init(rawValue:))
-        let icon = (try? c.decodeIfPresent(Bool.self, forKey: .showsAppIcon)).flatMap { $0 }
+        let style = (try? c.decodeIfPresent(String.self, forKey: .style)).flatMap(ReadoutStyle.init(rawValue:))
+        let badge = (try? c.decodeIfPresent(String.self, forKey: .badge)).flatMap(BadgeMode.init(rawValue:))
+        let icon = try? c.decodeIfPresent(Bool.self, forKey: .showsAppIcon)
         // Decode windows one by one so a single malformed entry is dropped, not the list.
         var windows: [QuotaSelection] = []
         if var list = try? c.nestedUnkeyedContainer(forKey: .windows) {
@@ -154,12 +154,10 @@ public struct MenuBarReadout: Codable, Equatable {
     /// no Claude rows, use its first provider's first two rows instead.
     /// Returns nil when nothing should change.
     public func adoptingFirstSummary(_ available: [QuotaWindow]) -> MenuBarReadout? {
-        guard windows == Self.defaultWindows, !available.isEmpty,
-              !available.contains(where: { $0.selection.providerID == "claude" }),
-              let first = available.first?.selection.providerID else { return nil }
-        let rows = available.filter { $0.selection.providerID == first }.prefix(2).map(\.selection)
+        guard windows == Self.defaultWindows, let first = available.first?.selection.providerID,
+              !available.contains(where: { $0.selection.providerID == "claude" }) else { return nil }
         var copy = self
-        copy.windows = Array(rows)
+        copy.windows = available.filter { $0.selection.providerID == first }.prefix(2).map(\.selection)
         return copy.normalized()
     }
 

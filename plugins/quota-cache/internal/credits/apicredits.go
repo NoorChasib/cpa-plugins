@@ -36,7 +36,6 @@ type creditCycle struct {
 type creditAccount struct {
 	provider *Provider
 	out      client.CreditAccount
-	entry    client.Entry
 	credit   *client.APICredit
 
 	grant    *big.Rat
@@ -71,31 +70,25 @@ type creditAccount struct {
 // none. Nothing comes from the roster: these are Console organizations from
 // quota-cache's own list, OpenAI API organizations from its OpenAI list, or
 // Cloud Billing accounts from its Google list, so the item is what says the
-// account exists. Each is taken as the entry of the
-// provider's kind (anthropic-api for Claude) the cache would write for it.
+// account exists.
 func apiCreditsOf(in Input, now time.Time) *client.CreditDocument {
 	provider := in.Provider
 	if provider == nil {
 		provider = Claude
 	}
-	accounts := []*creditAccount{}
-	for _, item := range in.Items {
-		entry := client.Entry{Provider: provider.entryProvider, AuthIndex: item.ID, APICredit: item.Credit}
-		accounts = append(accounts, &creditAccount{provider: provider, entry: entry, credit: entry.APICredit, issues: map[string]bool{},
-			credentials: item.Credentials, credentialsChangedAt: item.CredentialsChangedAt})
-	}
-	if len(accounts) == 0 {
+	if len(in.Items) == 0 {
 		return nil
 	}
-	// The list's order, then label, then id, so a document built twice is
-	// byte-identical. An entry with no api_credit at all has no position and
-	// goes last.
-	for _, a := range accounts {
-		a.out = client.CreditAccount{ID: a.entry.AuthIndex, Order: -1}
-		if a.credit != nil {
-			a.out.Label, a.out.Order = a.credit.Label, a.credit.Position
+	accounts := make([]*creditAccount, 0, len(in.Items))
+	for _, item := range in.Items {
+		out := client.CreditAccount{ID: item.ID, Order: -1}
+		if item.Credit != nil {
+			out.Label, out.Order = item.Credit.Label, item.Credit.Position
 		}
+		accounts = append(accounts, &creditAccount{provider: provider, out: out, credit: item.Credit, issues: map[string]bool{},
+			credentials: item.Credentials, credentialsChangedAt: item.CredentialsChangedAt})
 	}
+	// Stable display order, then label and ID. Missing credits come last.
 	sort.Slice(accounts, func(i, j int) bool {
 		a, b := accounts[i], accounts[j]
 		if (a.credit == nil) != (b.credit == nil) {
@@ -136,11 +129,7 @@ func apiCreditsOf(in Input, now time.Time) *client.CreditDocument {
 		a.judge(in, editing, now)
 		credits.Accounts = append(credits.Accounts, a.out)
 	}
-	if provider.grantModel == client.CreditGrantModelStacking {
-		credits.Pool = stackingPoolOf(accounts, now)
-	} else {
-		credits.Pool = creditPoolOf(accounts, now)
-	}
+	credits.Pool = provider.creditPoolOf(accounts, now)
 	return credits
 }
 
@@ -157,12 +146,8 @@ func editingOf(in Input) client.CreditEditing {
 // The first state that matches wins; the rules are numbered as in the
 // contract. A stacking credit has rules of its own (judgeStacking).
 func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.Time) {
-	if a.stacking() {
-		a.judgeStacking(in, editing, now)
-		return
-	}
 	out, c, m := &a.out, a.credit, in.Meter
-	stored, hasStored := in.Settings.APICredits[a.entry.AuthIndex]
+	stored, hasStored := in.Settings.APICredits[a.out.ID]
 	out.DataIssues, out.Unpriced = []string{}, []client.CreditUnpriced{}
 	if c != nil {
 		out.OrganizationID = c.OrganizationID
@@ -173,27 +158,35 @@ func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.T
 	if stored.MonthlyUSD != "" {
 		a.grant, out.MonthlyCreditSource = exactDollars(stored.MonthlyUSD), client.CreditSourceDashboard
 	}
-	// 2. The cycle, from the refill date entered on the page.
+	// 2. The cycle, from the refill or grant date entered on the page.
 	out.RenewsSource = client.CreditSourceNone
 	if stored.Renews != "" {
 		out.RenewsSource = client.CreditSourceDashboard
 	}
 	if cycle, err := client.CreditCycleAt(stored.Renews, now); err == nil {
-		a.cycle = creditCycle{CreditCycle: cycle, OK: true}
+		a.cycle, a.renews = creditCycle{CreditCycle: cycle, OK: true}, stored.Renews
 		out.CycleStartEpoch = epochPointerOf(cycle.Start)
 		out.RenewsAtEpoch = epochPointerOf(cycle.End)
 		in := cycle.End.Unix() - now.Unix()
 		out.RenewsInSeconds = &in
 	}
-	// 3. The Console reading, used only while it can still describe this
-	// cycle of this organization.
+	// 3. A stacking reading can span grant dates, but belongs to a
+	// specific set of credentials. Each model has its own age limit.
 	if r := stored.Reading; r != nil {
-		a.unused = a.readingUnusedReason(r, now)
+		if a.stacking() {
+			a.unused = a.stackingReadingUnusedReason(r, now)
+		} else {
+			a.unused = a.readingUnusedReason(r, now)
+		}
 		if a.unused == "" {
 			a.reading = r
 		}
 	}
 	out.Settings = a.settingsOf(stored, hasStored, editing)
+	if a.stacking() {
+		a.judgeStacking(in, now)
+		return
+	}
 
 	org, inMeter := client.MeterOrganization{}, false
 	if m != nil && c != nil && c.OrganizationID != "" {
@@ -245,7 +238,7 @@ func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.T
 		cycleCosts, cyclePart = a.spendSince(org, a.cycle.Start, a.cycle.Start, nil)
 	}
 	if a.reading != nil {
-		readingCosts, readingPart = a.spendSince(org, a.reading.At, a.reading.Baseline.DayStart, &a.reading.Baseline.Usage)
+		readingCosts, readingPart = a.spendSince(org, a.reading.At, a.reading.Baseline.DayStart, a.reading.Baseline.Usage)
 	}
 	var anchor time.Time
 	var window *costs
@@ -255,7 +248,6 @@ func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.T
 		anchor, window, part = a.cycle.Start, &cycleCosts, cyclePart
 		a.setSpent(cycleCosts.at5m, a.cycle.Start)
 	case a.reading != nil:
-		anchor, window, part = a.reading.At, &readingCosts, readingPart
 		a.setSpent(readingCosts.at5m, a.reading.At)
 	}
 
@@ -289,7 +281,7 @@ func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.T
 		a.overage = nonNegative(new(big.Rat).Sub(cycleCosts.at5m, a.grant))
 	}
 	if a.left != nil {
-		a.estimate = new(big.Rat).Set(a.left)
+		a.estimate = a.left // A refusal replaces left below, leaving this value intact.
 		a.flag(a.overage.Sign() > 0, client.CreditIssueOverCredit)
 	}
 
@@ -312,7 +304,6 @@ func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.T
 	}
 	if out6 && a.left != nil {
 		a.left = new(big.Rat)
-		out.EstimateLeftText = moneyOf(a.estimate)
 	}
 	if a.left != nil && a.grant != nil {
 		a.used = clampRat(new(big.Rat).Sub(a.grant, a.left), a.grant)
@@ -326,24 +317,7 @@ func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.T
 	// only from what the meter covers, when OpenAI's cost report covers
 	// whole days of the window.
 	if !anchor.IsZero() {
-		after := func(t *time.Time) bool { return t != nil && t.After(anchor) && meteredAt(*t, anchor, part) }
-		late := org.Since.After(anchor)
-		if a.reading != nil {
-			late = startedAfterReading(org, anchor)
-		}
-		a.flag(late && (part == nil || anchor.Before(part.from) || org.Since.After(part.until)), client.CreditIssueMeterStartedLate)
-		a.flag(meterGapAfter(m, anchor, part, now), client.CreditIssueMeterGap)
-		a.flag(after(m.LastDroppedAt), client.CreditIssueMeterDropped)
-		a.flag(after(org.LastOverflowAt), client.CreditIssueMeterFull)
-		a.flag(after(m.LastUnattributedAt), client.CreditIssueMeterUnattributed)
-		a.flag(after(m.LastRejectedAt), client.CreditIssueMeterRejected)
-		out.Unpriced = window.unpricedList()
-		a.flag(len(out.Unpriced) > 0, client.CreditIssueUnpricedModel)
-		for _, issue := range []string{client.CreditIssueMeterStartedLate, client.CreditIssueMeterGap, client.CreditIssueMeterDropped, client.CreditIssueMeterFull,
-			client.CreditIssueMeterUnattributed, client.CreditIssueMeterRejected, client.CreditIssueUnpricedModel} {
-			out.LowerBound = out.LowerBound || a.issues[issue]
-		}
-		out.LowerBound = out.LowerBound || stale
+		a.checkMeterCoverage(m, org, anchor, now, part, window)
 		extra := nonNegative(new(big.Rat).Sub(window.at1h, window.at5m))
 		out.CacheWriteExtra = floatOf(extra)
 		if extra.Cmp(centOf) >= 0 {
@@ -375,9 +349,8 @@ func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.T
 			out.Used, out.UsedText = floatOf(a.used), moneyOf(a.used)
 		}
 		if a.grant != nil && a.grant.Sign() > 0 {
-			out.RemainingFraction = clampFraction(fractionOf(a.left, a.grant))
-			out.RemainingPercent = percentOf(out.RemainingFraction)
-			out.Level = levelOf(out.RemainingFraction)
+			out.RemainingFraction, out.RemainingPercent = shareOf(a.left, a.grant)
+			out.Level = levelOf(out.RemainingPercent)
 		}
 		if out6 {
 			out.RemainingFraction, out.RemainingPercent, out.Level = 0, 0, client.LevelCritical
@@ -389,6 +362,7 @@ func (a *creditAccount) judge(in Input, editing client.CreditEditing, now time.T
 		out.State = client.CreditStateNeedsSettings
 	case out6:
 		out.State = client.CreditStateOut
+		out.EstimateLeftText = moneyOf(a.estimate)
 	case stale:
 		out.State = client.CreditStateStale
 	default:
@@ -423,12 +397,8 @@ func (a *creditAccount) nearlySpent() bool {
 // readingUnusedReason is why a stored reading cannot describe this cycle of
 // this organization, or "" when it can.
 func (a *creditAccount) readingUnusedReason(r *settings.Reading, now time.Time) string {
-	org := ""
-	if a.credit != nil {
-		org = a.credit.OrganizationID
-	}
 	switch {
-	case r.OrganizationID != org:
+	case r.OrganizationID != a.out.OrganizationID:
 		return client.CreditReadingOtherOrganization
 	case r.At.After(now):
 		return client.CreditReadingFuture
@@ -456,7 +426,7 @@ func (a *creditAccount) settingsOf(stored settings.APICredit, hasStored bool, ed
 	if r := stored.Reading; r != nil {
 		s.Reading = &client.StoredReading{RemainingUSD: r.RemainingUSD, AtEpoch: r.At.Unix(), EnteredAtEpoch: r.EnteredAt.Unix()}
 	}
-	id := a.entry.AuthIndex
+	id := a.out.ID
 	switch {
 	case strings.HasPrefix(id, "item-"):
 		switch {
@@ -511,8 +481,8 @@ func (a *creditAccount) issueSentenceOf(issue string, c *client.APICredit) strin
 // not.
 func (a *creditAccount) flagCosts() {
 	if v := a.costs; v != nil {
-		a.flag(v.failing && (v.report == nil || a.matchedBy != ""), client.CreditIssueCostsFailing)
-		a.flag(v.report != nil && v.other, client.CreditIssueCostsOtherOrganization)
+		a.flag(v.lastError != "" && (v.report == nil || a.matchedBy != ""), client.CreditIssueCostsFailing)
+		a.flag(v.report != nil && len(v.matched) == 0, client.CreditIssueCostsOtherOrganization)
 	}
 }
 
@@ -593,11 +563,8 @@ func (a *creditAccount) sentenceOf(issue string, c *client.APICredit) string {
 func readingUnusedSentenceOf(reason string, reading *client.StoredReading) string {
 	switch reason {
 	case client.CreditReadingBeforeRefill:
-		amount, at := "", time.Time{}
-		if reading != nil {
-			amount = moneyOf(exactDollars(reading.RemainingUSD))
-			at = time.Unix(reading.AtEpoch, 0)
-		}
+		amount := moneyOf(exactDollars(reading.RemainingUSD))
+		at := time.Unix(reading.AtEpoch, 0)
 		return "Your Console reading of " + amount + " on " + formatUTCDate(at) + " was before the last refill, so it is not used."
 	case client.CreditReadingOtherOrganization:
 		return "Your Console reading was for a different organization-id, so it is not used."
@@ -647,6 +614,32 @@ func boolToUint(b bool) uint64 {
 // formatUTCDate is a calendar day as UTC sees it, "Sep 30", as the page
 // prints refill dates.
 func formatUTCDate(t time.Time) string { return t.UTC().Format("Jan 2") }
+
+// checkMeterCoverage marks what the meter may have missed after a
+// reading or refill, excluding any settled days covered by a cost report.
+func (a *creditAccount) checkMeterCoverage(m *client.APIMeter, org client.MeterOrganization, anchor, now time.Time, part *reportPart, window *costs) {
+	out := &a.out
+	after := func(t *time.Time) bool { return t != nil && t.After(anchor) && meteredAt(*t, anchor, part) }
+	late := org.Since.After(anchor)
+	if a.reading != nil {
+		late = startedAfterReading(org, anchor)
+	}
+	a.flag(late && (part == nil || anchor.Before(part.from) || org.Since.After(part.until)), client.CreditIssueMeterStartedLate)
+	a.flag(meterGapAfter(m, anchor, part, now), client.CreditIssueMeterGap)
+	a.flag(after(m.LastDroppedAt), client.CreditIssueMeterDropped)
+	a.flag(after(org.LastOverflowAt), client.CreditIssueMeterFull)
+	a.flag(after(m.LastUnattributedAt), client.CreditIssueMeterUnattributed)
+	a.flag(after(m.LastRejectedAt), client.CreditIssueMeterRejected)
+	out.Unpriced = window.unpricedList()
+	// Capacity overflow already has its own warning. A model name the
+	// meter could not normalize may be lost even with room to spare.
+	a.flag(len(out.Unpriced) > 0 || (window.unnamed > 0 && !a.issues[client.CreditIssueMeterFull]), client.CreditIssueUnpricedModel)
+	for _, issue := range []string{client.CreditIssueMeterStartedLate, client.CreditIssueMeterGap, client.CreditIssueMeterDropped, client.CreditIssueMeterFull,
+		client.CreditIssueMeterUnattributed, client.CreditIssueMeterRejected, client.CreditIssueUnpricedModel} {
+		out.LowerBound = out.LowerBound || a.issues[issue]
+	}
+	out.LowerBound = out.LowerBound || a.issues[client.CreditIssueStale]
+}
 
 // startedAfterReading reports whether counting for org began after a reading
 // taken at. The page's readings are to the minute, so an organization added and
@@ -741,7 +734,7 @@ func Orphans(v settings.Values) []client.CreditOrphan { return orphansOf(v, nil)
 func orphansOf(v settings.Values, accounts []*creditAccount) []client.CreditOrphan {
 	listed := map[string]bool{}
 	for _, a := range accounts {
-		listed[a.entry.AuthIndex] = true
+		listed[a.out.ID] = true
 	}
 	out := []client.CreditOrphan{}
 	for id, stored := range v.APICredits {
@@ -763,7 +756,7 @@ func orphansOf(v settings.Values, accounts []*creditAccount) []client.CreditOrph
 }
 
 // creditPoolOf sums the counted accounts: those in state ok, stale or out.
-func creditPoolOf(accounts []*creditAccount, now time.Time) client.CreditPool {
+func (p *Provider) creditPoolOf(accounts []*creditAccount, now time.Time) client.CreditPool {
 	pool := client.CreditPool{AccountCount: len(accounts)}
 	monthly, used, left, overage := new(big.Rat), new(big.Rat), new(big.Rat), new(big.Rat)
 	counted := []*creditAccount{}
@@ -788,10 +781,12 @@ func creditPoolOf(accounts []*creditAccount, now time.Time) client.CreditPool {
 	pool.Used, pool.UsedText = floatOf(used), moneyOf(used)
 	pool.Left, pool.LeftText = floatOf(left), moneyOf(left)
 	pool.Overage, pool.OverageText = floatOf(overage), moneyOf(overage)
+	if p.grantModel == client.CreditGrantModelStacking {
+		return stackingPoolOf(pool, counted, used, left, now)
+	}
 	if monthly.Sign() > 0 {
-		pool.RemainingFraction = clampFraction(fractionOf(left, monthly))
-		pool.RemainingPercent = percentOf(pool.RemainingFraction)
-		pool.Level = levelOf(pool.RemainingFraction)
+		pool.RemainingFraction, pool.RemainingPercent = shareOf(left, monthly)
+		pool.Level = levelOf(pool.RemainingPercent)
 	}
 
 	// Only a refill that restores something counts: an account that has used
@@ -824,8 +819,7 @@ func creditPoolOf(accounts []*creditAccount, now time.Time) client.CreditPool {
 		}
 	}
 	refill.Gain, refill.GainText = floatOf(gain), moneyOf(gain)
-	refill.GainFraction = fractionOf(gain, monthly)
-	refill.GainPercent = percentOf(refill.GainFraction)
+	refill.GainFraction, refill.GainPercent = shareOf(gain, monthly)
 	pool.NextRefill = refill
 	pool.FullAtEpoch = epochPointerOf(latest)
 	in := latest.Unix() - now.Unix()
@@ -884,26 +878,6 @@ func clampRat(r, max *big.Rat) *big.Rat {
 		return r.Set(max)
 	}
 	return r
-}
-
-func clampFraction(f float64) float64 {
-	switch {
-	case f < 0:
-		return 0
-	case f > 1:
-		return 1
-	}
-	return f
-}
-
-// fractionOf is part over whole as the 0-1 figure a bar is sized from, and 0
-// when whole is 0: a credit of nothing has nothing left to show. Converted to
-// a float once, here, from the exact ratio.
-func fractionOf(part, whole *big.Rat) float64 {
-	if whole.Sign() == 0 {
-		return 0
-	}
-	return floatOf(new(big.Rat).Quo(part, whole))
 }
 
 // floatOf is the one conversion from an exact amount to the JSON number beside

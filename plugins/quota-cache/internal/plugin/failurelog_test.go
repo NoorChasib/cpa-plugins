@@ -20,6 +20,26 @@ type logLine struct {
 	fields         map[string]any
 }
 
+func TestRefreshWarning(t *testing.T) {
+	var warning refreshWarning
+	start := time.Date(2026, 10, 7, 12, 0, 0, 0, time.UTC)
+	outage := errors.New("cache snapshot cannot be written")
+	for elapsed := time.Duration(0); elapsed < time.Hour; elapsed += 10 * time.Second {
+		want := elapsed%(10*time.Minute) == 0
+		if warning.due(outage, start.Add(elapsed)) != want {
+			t.Fatalf("warning at %v, want %v", elapsed, want)
+		}
+	}
+	if !warning.due(outage, start) {
+		t.Fatal("clock rollback hid an outage")
+	}
+	for _, other := range []error{nil, fmt.Errorf("host: %w", cache.ErrRosterNotReady)} {
+		if warning.due(other, start) || !warning.due(outage, start) {
+			t.Fatalf("result %v should end the outage without a generic warning", other)
+		}
+	}
+}
+
 // logHost is claudeHost keeping every line logged to it. Its one credential is
 // listed the way CPA lists a real one, with a file name and an email, so a
 // line that leaked either would show.
@@ -53,7 +73,7 @@ func (h *logHost) logged() []logLine {
 }
 
 // pollOnce runs one poll through the real writer and returns what it saved.
-func pollOnce(t *testing.T, host *logHost, now time.Time) client.Snapshot {
+func pollOnce(t *testing.T, host Host, now time.Time) client.Snapshot {
 	t.Helper()
 	opts := cache.Options{Path: filepath.Join(t.TempDir(), "cache", "snapshot.json"), Interval: 15 * time.Minute, Spacing: time.Second}
 	current, err := cache.Open(opts, fetcherWith(host, ""))
@@ -131,7 +151,8 @@ func TestOtherFailedPollsAreLoggedAsInfo(t *testing.T) {
 				t.Fatalf("logged %+v; want one info line", lines)
 			}
 			fields := lines[0].fields
-			if fields["provider"] != "claude" || fields["auth_index"] != "one" || fields["http_status"] != tc.status ||
+			status, present := fields["http_status"]
+			if fields["provider"] != "claude" || fields["auth_index"] != "one" || present != (tc.status != nil) || status != tc.status ||
 				fields["next_attempt"] != logTimeOf(snapshot.Entries[client.Key("claude", "one")].NextAttempt) {
 				t.Fatalf("fields = %v", fields)
 			}

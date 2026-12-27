@@ -246,16 +246,16 @@ func TestStopWithStalledWriter(t *testing.T) {
 // after a GC with the envelopes referenced, is at most its retained-byte estimate (its budgets'
 // charge before the carried budget is subtracted).
 func TestHeldBytesCoversAllocation(t *testing.T) {
-	rt, e := queueRuntime(t, 1)
+	rt, _ := queueRuntime(t, 1)
 	ms := rt.opts.Masker.Get()
-	kept, hints, _ := func() ([]wire.Header, wire.ArchiveHints, error) {
-		h := http.Header{}
-		for i := 0; i < 40; i++ {
-			h.Set(fmt.Sprintf("X-Synthetic-%d", i), strings.Repeat("v", 200))
-		}
-		k, hi, _ := headers.FilterRequest(h, ms.Masker, rt.opts.HMACKeyID, rt.opts.HMACKey)
-		return k, hi, nil
-	}()
+	h := http.Header{}
+	for i := range 40 {
+		h.Set(fmt.Sprintf("X-Stainless-Synthetic-%d", i), strings.Repeat("v", 200))
+	}
+	kept, hints, _ := headers.FilterRequest(h, ms.Masker, rt.opts.HMACKeyID, rt.opts.HMACKey)
+	if len(kept) != 40 {
+		t.Fatalf("kept %d of 40 allocation-test headers", len(kept))
+	}
 	type built struct {
 		env   outbox.NewEnvelope
 		extra int64
@@ -312,7 +312,6 @@ func TestHeldBytesCoversAllocation(t *testing.T) {
 			return built{env, 0}
 		},
 	}
-	_ = e
 	const n = 400
 	for name, build := range kinds {
 		t.Run(name, func(t *testing.T) {
@@ -569,8 +568,12 @@ func TestTopUpRefusedShedsBody(t *testing.T) {
 			if shed := eb.Body.Dropped == wire.DroppedBodyBudget; shed != c.shed || e.Stats.Dropped()["body_budget"] != map[bool]uint64{true: 1}[c.shed] {
 				t.Fatalf("body dropped %q, body_budget %d; want shed %v", eb.Body.Dropped, e.Stats.Dropped()["body_budget"], c.shed)
 			}
-			if !c.shed && e.Pool.Used()-c.used < retainedBytes(r.env, 0) {
-				t.Fatalf("pool %d for an envelope that retains %d", e.Pool.Used()-c.used, retainedBytes(r.env, 0))
+			if c.shed {
+				if len(r.env.Pieces) != 0 || len(r.env.Refs) != 0 {
+					t.Fatal("shed request retained pieces or refs")
+				}
+			} else if growth := e.Pool.Used() - c.used; eb.Body.Dropped != "" || len(r.env.Pieces) == 0 || growth <= need || growth < retainedBytes(r.env, 0) {
+				t.Fatalf("expected a topped-up body, got %d pieces, dropped %q, pool %d from %d reserved", len(r.env.Pieces), eb.Body.Dropped, growth, need)
 			}
 			rt.finished(r)
 			if e.Pool.Used() != c.used || e.Metadata.Used() != 0 {

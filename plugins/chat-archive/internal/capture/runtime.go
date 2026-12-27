@@ -148,9 +148,7 @@ func (rt *Runtime) initContexts() {
 	rt.drainCtx, rt.drainStop = context.WithCancel(context.Background())
 	rt.writerCtx, rt.writerEnd = context.WithCancel(context.Background())
 	rt.cut, rt.cutStop = context.WithCancel(context.Background())
-	if rt.q == nil {
-		rt.q = newWriteQueue()
-	}
+	rt.q = newWriteQueue()
 	rt.swapFn = rt.swap
 }
 
@@ -158,12 +156,6 @@ func (rt *Runtime) setPressure(ps outbox.PressureState) {
 	rt.pressure.Store(int32(ps.Level))
 	rt.pressureByCap.Store(ps.ByCap)
 }
-
-// Prefix returns the prefix map (dead-letter notifications).
-func (rt *Runtime) Prefix() *PrefixMap { return rt.prefix }
-
-// Stop is StopBy with no deadline but DrainTimeout.
-func (rt *Runtime) Stop() { rt.StopBy(time.Time{}) }
 
 // StopBy drains what admission let in, within DrainTimeout and before deadline (when not zero).
 // The engine's admission must already be stopping, so the queues only shrink. First the stream
@@ -428,13 +420,10 @@ func (rt *Runtime) doBegin(b *hooks.Begin) {
 	written := false
 	reserved := b.Reserved
 	b.Reserved = 0
-	handed := false // the reservation went to the writer with the envelope
-	ended := false  // the begin ended in the order gate (endBegin)
+	handed := false // endBegin takes responsibility for the gate and reservation, even on refusal
 	defer func() {
 		if !handed {
 			e.Pool.Release(reserved)
-		}
-		if !ended {
 			rt.endBegin(rid, nil) // not written: the exchange's held records go on without it
 		}
 		b.Req.Body = nil
@@ -442,8 +431,6 @@ func (rt *Runtime) doBegin(b *hooks.Begin) {
 			rt.completeDeferred(d)
 		}
 	}()
-	ms := rt.opts.Masker.Get()
-	kept, hints, _ := headers.FilterRequest(b.Req.Headers, ms.Masker, rt.opts.HMACKeyID, rt.opts.HMACKey)
 	in := canon.Input{Format: CanonFormat(b.Req.SourceFormat), Body: b.Req.Body,
 		ContentType: hooks.HeaderGet(b.Req.Headers, "Content-Type"), ContentEncoding: hooks.HeaderList(b.Req.Headers, "Content-Encoding")}
 	sr, err := rt.split(rt.drainCtx, in, reserved, false)
@@ -451,6 +438,8 @@ func (rt *Runtime) doBegin(b *hooks.Begin) {
 		e.Stats.Drop("stopped")
 		return
 	}
+	ms := sr.masker(rt.opts.Masker)
+	kept, hints, _ := headers.FilterRequest(b.Req.Headers, ms.Masker, rt.opts.HMACKeyID, rt.opts.HMACKey)
 	env, fb, commit, err := rt.buildBeginFB(b, sr, kept, hints, true)
 	if err != nil {
 		return
@@ -475,7 +464,7 @@ func (rt *Runtime) doBegin(b *hooks.Begin) {
 	}
 	b.Req.Body, b.Req.Headers = nil, nil
 	reserved = rt.trimKept(reserved, env, commit.bytes())
-	handed, ended = true, true
+	handed = true
 	written = rt.endBegin(rid, func() bool {
 		return rt.writeBody(rid, env, fb, hooks.MetaBegin, rt.beginCommitted(commit), rt.poolRelease(reserved), reserved, commit.bytes())
 	})
@@ -700,9 +689,10 @@ var (
 // place. At its end it flushes everything still queued, in order and in groups, then returns; flush
 // counts what the stop's cut leaves unwritten.
 func (rt *Runtime) writer(ctx context.Context) {
+	defer rt.inflightAt.Store(0) // also clear a group interrupted by panic
 	for {
 		safego.Checkpoint("writer")
-		var g writeGroup
+		g := writeGroup{inflightAt: &rt.inflightAt}
 		now := time.Now()
 		full := rt.q.popShed(&g, rt.shedder(now))
 		rt.notePopped(&g, now)
@@ -751,7 +741,7 @@ func (rt *Runtime) writer(ctx context.Context) {
 // flushQueued flushes everything queued, in order and in groups (the writer's exit).
 func (rt *Runtime) flushQueued() {
 	for {
-		var g writeGroup
+		g := writeGroup{inflightAt: &rt.inflightAt}
 		now := time.Now()
 		rt.q.popShed(&g, rt.shedder(now))
 		rt.notePopped(&g, now)
@@ -934,13 +924,10 @@ func (rt *Runtime) MaskerStats() wire.MaskerStats {
 		l := append([]float64(nil), m.lat...)
 		sort.Float64s(l)
 		s.P50MS = l[len(l)/2]
-		s.P99MS = l[min(len(l)-1, len(l)*99/100)]
+		s.P99MS = l[len(l)*99/100]
 	}
 	return s
 }
-
-// Pressure returns the last pressure level the writer saw.
-func (rt *Runtime) Pressure() int { return int(rt.pressure.Load()) }
 
 // RefreshPressure recomputes pressure (maintenance, every 60 s).
 func (rt *Runtime) RefreshPressure() outbox.PressureState {

@@ -34,22 +34,19 @@ func r1Stall() time.Duration {
 // r1Run is a stallRun with the R1 load driver and its offered-key manifest.
 type r1Run struct {
 	*stallRun
-	mu       sync.Mutex
-	offered  map[string]bool
-	streamSx []string // key suffixes one stream exchange stores (calibrated)
-	seq      atomic.Int64
-	loads    sync.WaitGroup
-	live     atomic.Uint64 // peak live heap during the stall window
-	inStall  atomic.Bool
-	hookMax  atomic.Int64
-	bigText  string
-	prod     *prodLoad // the production-shaped body load, when the scenario has one
-	steadyN  *steadyLoad
-}
-
-// steadyLoad counts the envelopes a steady driver offered, at the time it offers them.
-type steadyLoad struct {
-	n atomic.Int64
+	mu                               sync.Mutex
+	offered                          map[string]bool
+	streamSx                         []string // key suffixes one stream exchange stores (calibrated)
+	seq                              atomic.Int64
+	loads                            sync.WaitGroup
+	live                             atomic.Uint64 // peak live heap during the stall window
+	inStall                          atomic.Bool
+	hookMax                          atomic.Int64
+	observeHook                      func(time.Duration) // K10 records both session and R1 drivers
+	bursts                           []*atomic.Int64     // one completed exchange count per scheduled burst
+	largeReq, largeResp, liveStreams atomic.Int64
+	prod                             *prodLoad     // the production-shaped body load, when the scenario has one
+	steadyN                          *atomic.Int64 // envelopes offered by the steady driver, nil when absent
 }
 
 // r1Offered is the load a scenario states it offers while the writer is held, as fixed figures that
@@ -94,21 +91,7 @@ func newR1Run(t *testing.T) *r1Run {
 	r.prefix = "hold" // the holders' own exchanges (holdCapture), outside the manifest
 	// Calibrate a stream exchange's keys, as newStallRun did for the non-stream one.
 	r.stream("cal-s", 3, 0)
-	plugintest.WaitFor(t, "the stream calibration", func() bool { return r.has("ex/cal-s/completion") })
-	rows, err := r.db.Query(`SELECT key FROM envelopes WHERE key LIKE 'ex/cal-s/%'`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for rows.Next() {
-		var k string
-		rows.Scan(&k)
-		r.streamSx = append(r.streamSx, strings.TrimPrefix(k, "ex/cal-s"))
-	}
-	rows.Close()
-	if len(r.streamSx) < 3 {
-		t.Fatalf("stream calibration stored %v", r.streamSx)
-	}
-	r.offered = map[string]bool{}
+	r.streamSx = r.calibrate("cal-s")
 	r.hookMax.Store(0)
 	go r.sampleLive()
 	return r
@@ -143,18 +126,20 @@ func liveHeap() uint64 {
 	return s[0].Value.Uint64()
 }
 
-func (r *r1Run) offer(keys ...string) {
+func (r *r1Run) offer(key string) {
 	r.mu.Lock()
-	for _, k := range keys {
-		r.offered[k] = true
-	}
+	r.offered[key] = true
 	r.mu.Unlock()
 }
 
 func (r *r1Run) call(method string, raw []byte) {
 	start := time.Now()
 	r.h.Plugin.Hook(method, raw)
-	d := int64(time.Since(start))
+	elapsed := time.Since(start)
+	if r.observeHook != nil {
+		r.observeHook(elapsed)
+	}
+	d := int64(elapsed)
 	for {
 		if old := r.hookMax.Load(); d <= old || r.hookMax.CompareAndSwap(old, d) {
 			return
@@ -164,18 +149,21 @@ func (r *r1Run) call(method string, raw []byte) {
 
 // nonStream offers one non-stream exchange and its usage record (5 envelopes). reqText and respText
 // are its texts; distinct per exchange so piece dedupe does not hide bytes.
-func (r *r1Run) nonStream(reqText, respText string) {
+func (r *r1Run) nonStream(reqText, respText string) (requestBytes, responseBytes int) {
 	rid := fmt.Sprintf("r1-%d", r.seq.Add(1))
 	for _, s := range r.suffixes {
 		r.offer("ex/" + rid + s)
 	}
 	r.offer("usage/u-" + rid)
 	meta := plugintest.Meta("/v1/messages")
-	r.call(protocol.MethodRequestInterceptBefore, plugintest.BeforeAuth(rid, "claude", plugintest.ClaudeBody(rid+" "+reqText), nil, meta))
+	req := plugintest.ClaudeBody(rid + " " + reqText)
+	r.call(protocol.MethodRequestInterceptBefore, plugintest.BeforeAuth(rid, "claude", req, nil, meta))
 	r.call(protocol.MethodRequestInterceptAfter, plugintest.AfterAuth(rid))
-	r.call(protocol.MethodResponseInterceptAfter, plugintest.Response(rid, "claude", claudeReply(rid+" "+respText), meta))
+	resp := claudeReply(rid + " " + respText)
+	r.call(protocol.MethodResponseInterceptAfter, plugintest.Response(rid, "claude", resp, meta))
 	r.call(protocol.MethodRequestComplete, plugintest.Complete(rid, "succeeded", meta))
 	r.call(protocol.MethodUsageHandle, plugintest.Usage("u-"+rid, "sk-cpa-synthetic", "synthetic-source", ""))
+	return len(req), len(resp)
 }
 
 // stream offers one Claude stream exchange whose chunks arrive every gap (live across a stall):
@@ -194,10 +182,12 @@ func (r *r1Run) stream(rid string, deltas int, gap time.Duration) {
 	start := append(claudeEvent("message_start", `{"type":"message_start","message":{"id":"msg_`+rid+`","role":"assistant","content":[]}}`),
 		claudeEvent("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)...)
 	r.call(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk(rid, "claude", 0, start, meta))
+	r.liveStreams.Add(1)
 	for i := 1; i <= deltas; i++ {
 		time.Sleep(gap)
 		r.call(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk(rid, "claude", i, claudeDelta(fmt.Sprintf("%s part %d ", rid, i)), meta))
 	}
+	r.liveStreams.Add(-1)
 	r.call(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk(rid, "claude", deltas+1, claudeStop, meta))
 	r.call(protocol.MethodRequestComplete, plugintest.Complete(rid, "succeeded", meta))
 }
@@ -205,14 +195,14 @@ func (r *r1Run) stream(rid string, deltas int, gap time.Duration) {
 // steady offers non-stream exchanges at rate envelopes/s for d, in the background.
 func (r *r1Run) steady(rate float64, d time.Duration) {
 	every := time.Duration(float64(5*time.Second) / rate)
-	l := &steadyLoad{}
+	l := new(atomic.Int64)
 	r.steadyN = l
 	r.loads.Add(1)
 	go func() {
 		defer r.loads.Done()
 		next, end := time.Now(), time.Now().Add(d)
 		for time.Now().Before(end) {
-			l.n.Add(5)
+			l.Add(5)
 			r.nonStream("synthetic steady request", "synthetic steady answer")
 			next = next.Add(every)
 			time.Sleep(time.Until(next))
@@ -223,6 +213,8 @@ func (r *r1Run) steady(rate float64, d time.Duration) {
 // burst offers 640 envelopes (128 non-stream exchanges with their usage records) from 16 goroutines
 // within 2 s, after delay, in the background.
 func (r *r1Run) burst(delay time.Duration) {
+	count := new(atomic.Int64)
+	r.bursts = append(r.bursts, count)
 	r.loads.Add(1)
 	go func() {
 		defer r.loads.Done()
@@ -234,6 +226,7 @@ func (r *r1Run) burst(delay time.Duration) {
 				defer wg.Done()
 				for i := 0; i < 8; i++ {
 					r.nonStream("synthetic burst request", "synthetic burst answer")
+					count.Add(1)
 					time.Sleep(250 * time.Millisecond)
 				}
 			}()
@@ -245,17 +238,19 @@ func (r *r1Run) burst(delay time.Duration) {
 // large offers an exchange with a 4 MiB body every 8 s (0.5 MiB/s of bodies) for d, starting at
 // once, alternately a 4 MiB request and a 4 MiB response, in the background.
 func (r *r1Run) large(d time.Duration) {
-	if r.bigText == "" {
-		r.bigText = strings.Repeat("synthetic large body text ", (4<<20)/26)
-	}
+	bigText := strings.Repeat("synthetic large body text ", (4<<20)/26)
 	r.loads.Add(1)
 	go func() {
 		defer r.loads.Done()
 		for i, end := 0, time.Now().Add(d); time.Now().Before(end); i++ {
 			if i%2 == 0 {
-				r.nonStream(r.bigText, "synthetic small answer")
+				if n, _ := r.nonStream(bigText, "synthetic small answer"); n >= 4<<20 {
+					r.largeReq.Add(1)
+				}
 			} else {
-				r.nonStream("synthetic small request", r.bigText)
+				if _, n := r.nonStream("synthetic small request", bigText); n >= 4<<20 {
+					r.largeResp.Add(1)
+				}
 			}
 			select {
 			case <-time.After(8 * time.Second):
@@ -290,19 +285,18 @@ func (r *r1Run) stored() (int, int) {
 	n := 0
 	for rows.Next() {
 		var k string
-		rows.Scan(&k)
+		if err := rows.Scan(&k); err != nil {
+			r.t.Fatal(err)
+		}
 		if !r.offered[k] {
 			r.t.Fatalf("stored key %s was never offered", k)
 		}
 		n++
 	}
+	if err := rows.Err(); err != nil {
+		r.t.Fatal(err)
+	}
 	return n, len(r.offered)
-}
-
-// wholeLossR1 is every counter that stands for a whole envelope not stored.
-func (r *r1Run) wholeLossR1() int {
-	d := r.h.Plugin.Engine().Stats.Dropped()
-	return int(d["disk_hard"] + d["stopped"] + d["control_full"] + d["duplicate_key"] + d["encode_error"] + d["hold_oversize"] + d["metadata_budget"])
 }
 
 // settleR1 waits until every offered key is stored or counted, exactly.
@@ -312,7 +306,7 @@ func (r *r1Run) settleR1() (stored, offered int) {
 	deadline := time.Now().Add(120 * time.Second)
 	for time.Now().Before(deadline) {
 		n, off := r.stored()
-		switch c := r.wholeLossR1(); {
+		switch c := r.wholeLoss(); {
 		case n+c == off:
 			return n, off
 		case n+c > off:
@@ -321,7 +315,7 @@ func (r *r1Run) settleR1() (stored, offered int) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	n, off := r.stored()
-	r.t.Fatalf("not every offered envelope was stored or counted: stored %d, counted %d, offered %d, dropped %v", n, r.wholeLossR1(), off, r.h.Plugin.Engine().Stats.Dropped())
+	r.t.Fatalf("not every offered envelope was stored or counted: stored %d, counted %d, offered %d, dropped %v", n, r.wholeLoss(), off, r.h.Plugin.Engine().Stats.Dropped())
 	return 0, 0
 }
 
@@ -380,29 +374,26 @@ func TestStallR1(t *testing.T) {
 			// The load starts before the timers, so the release reads the drivers' counters.
 			loadStart := time.Now()
 			sc.load(r)
-			if sc.want != nil && (r.steadyN == nil || r.prod == nil) {
+			if r.steadyN == nil || sc.want != nil && r.prod == nil {
 				t.Fatalf("scenario %s states its offered load but is missing a driver (steady %t, production-shaped bodies %t)", sc.name, r.steadyN != nil, r.prod != nil)
 			}
-			var alerted atomic.Bool
-			time.AfterFunc(stall-time.Second, func() { alerted.Store(e.Stats.HasFault("write_unavailable")) })
-			released := make(chan struct{})
-			var poolAtRelease int64
-			var releasedAt time.Time
-			var steadyAtRelease, prodAtRelease int64
-			time.AfterFunc(stall, func() {
-				poolAtRelease = e.Pool.Used()
-				releasedAt = time.Now()
-				if r.steadyN != nil {
-					steadyAtRelease = r.steadyN.n.Load()
-				}
-				if r.prod != nil {
-					prodAtRelease = r.prod.bytes.Load()
-				}
-				r.inStall.Store(false)
-				release()
-				close(released)
-			})
-			<-released
+			time.Sleep(time.Until(loadStart.Add(stall - time.Second)))
+			alerted := e.Stats.HasFault("write_unavailable")
+			time.Sleep(time.Until(loadStart.Add(stall)))
+			releasedAt := time.Now()
+			poolAtRelease := e.Pool.Used()
+			steadyAtRelease := r.steadyN.Load()
+			var prodAtRelease int64
+			if r.prod != nil {
+				prodAtRelease = r.prod.bytes.Load()
+			}
+			var bursts []int64
+			for _, b := range r.bursts {
+				bursts = append(bursts, b.Load())
+			}
+			req, resp, active := r.largeReq.Load(), r.largeResp.Load(), r.liveStreams.Load()
+			r.inStall.Store(false)
+			release()
 			stored, offered := r.settleR1()
 			_, _, rt := r.h.Plugin.Runtime()
 			metaPeak, queuePeak := r1Gauges(rt)
@@ -414,11 +405,28 @@ func TestStallR1(t *testing.T) {
 			if r.prod != nil {
 				t.Logf("scenario=%s production-shaped load: %s", sc.name, r.prod.summary())
 			}
+			switch sc.name {
+			case "bursts":
+				if len(bursts) != 2 || bursts[0] != 128 || bursts[1] != 128 {
+					t.Fatalf("burst exchanges during hold %v, want two bursts of 128", bursts)
+				}
+			case "large_bodies":
+				count := int64((stall + 8*time.Second - 1) / (8 * time.Second))
+				if req != (count+1)/2 || resp != count/2 {
+					t.Fatalf("4 MiB exchanges during hold: %d requests, %d responses, want %d alternating", req, resp, count)
+				}
+			case "live_streams":
+				if active != 16 {
+					t.Fatalf("active streams at release %d, want 16", active)
+				}
+			}
 			if w := sc.want; w != nil {
 				// Zero loss proves something only at the load the scenario states: the envelopes
 				// and body bytes offered while the writer was held meet its fixed rates.
 				checkOfferedRate(t, "envelopes", steadyAtRelease, w.envelopesPerSec, loadStart, releasedAt)
 				checkOfferedRate(t, "request-body bytes", prodAtRelease, w.bodyMiBPerMin*(1<<20)/60, loadStart, releasedAt)
+			} else {
+				checkOfferedRate(t, "envelopes", steadyAtRelease, 90, loadStart, releasedAt)
 			}
 			if stored != offered || len(res.Dropped) != 0 {
 				t.Fatalf("lost %d of %d envelopes, dropped %v", offered-stored, offered, res.Dropped)
@@ -430,7 +438,7 @@ func TestStallR1(t *testing.T) {
 			} else if res.Rule.MaxWait < stall-100*time.Millisecond {
 				t.Fatalf("the stall lasted %v, want %v", res.Rule.MaxWait, stall)
 			}
-			if !alerted.Load() {
+			if !alerted {
 				t.Fatal("write_unavailable was not raised during the stall")
 			}
 			if e.Stats.HasFault("write_unavailable") {

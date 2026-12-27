@@ -136,7 +136,12 @@ func TestFallbackWithoutQuotaCacheState(t *testing.T) {
 		t.Fatal("the fixture has no anthropic-api entry; the test asserts nothing")
 	}
 	published := fixtureCredits(t, "seven-credentials")
-	for cause, sentence := range fallbackIssues {
+	messages := map[string]string{
+		CreditsMissing:    "Quota Cache has not published this organization's credit. Update Quota Cache to 0.2.0 or newer and check that it is enabled.",
+		CreditsUnreadable: "Quota Glance cannot read Quota Cache's published credit state; check Quota Cache's page.",
+		CreditsAbandoned:  "Quota Cache is running but no longer publishes API credit figures. Update it to 0.2.0 or newer, or check its page.",
+	}
+	for cause, sentence := range messages {
 		in := Input{
 			Snapshot: snapshot, Identities: fixtureRoster(), StaleAfter: 45 * time.Minute,
 			CreditsError: cause,
@@ -150,7 +155,7 @@ func TestFallbackWithoutQuotaCacheState(t *testing.T) {
 		if card == nil {
 			t.Fatalf("%s: apiCredits is null", cause)
 		}
-		if card.Title != apiCreditsTitle || card.Currency != "USD" || card.Pricing != (APICreditPricing{}) || card.Meter != nil ||
+		if card.Title != "Monthly API Credit" || card.Currency != "USD" || card.Pricing != (APICreditPricing{}) || card.Meter != nil ||
 			card.Editing != (APICreditEditing{Reason: qc.CreditEditingQuotaCache}) ||
 			card.Pool != (APICreditPool{AccountCount: entries, MissingCount: entries}) ||
 			card.Unlinked == nil || len(card.Unlinked) != 0 || card.Orphans == nil || len(card.Orphans) != 0 || len(card.Accounts) != entries {
@@ -182,7 +187,7 @@ func TestFallbackWithoutQuotaCacheState(t *testing.T) {
 	}
 
 	// Nothing at all from Quota Cache reads as missing.
-	if card := Build(Input{Snapshot: snapshot}, at(t, 0)).APICredits; card == nil || card.Accounts[0].Issue != fallbackIssues[CreditsMissing] {
+	if card := Build(Input{Snapshot: snapshot}, at(t, 0)).APICredits; card == nil || len(card.Accounts) != entries || card.Accounts[0].Issue != messages[CreditsMissing] {
 		t.Errorf("no state and no reason: %s", jsonOf(t, card))
 	}
 	// Without an anthropic-api entry there is no card, as before.
@@ -299,6 +304,45 @@ func TestCreditLevelsMatchTheRows(t *testing.T) {
 	}
 }
 
+func checkReadOnlyCard(t *testing.T, state *qc.CreditState, card *APICredits, now time.Time, before string) {
+	t.Helper()
+	judged := qc.CreditsAt(state, now, 45*time.Minute).APICredits
+	if judged == nil || len(card.Accounts) != len(judged.Accounts) {
+		t.Fatal("card membership changed")
+	}
+	if got, want := jsonOf(t, readOnlyMasked(card, judged)), jsonOf(t, judged); got != want {
+		t.Errorf("the card differs from the published state outside the read-only fields:\n got %s\nwant %s", got, want)
+	}
+	if card.Editing != (APICreditEditing{Reason: qc.CreditEditingQuotaCache}) {
+		t.Errorf("editing = %+v", card.Editing)
+	}
+	for _, account := range card.Accounts {
+		if account.Settings.Editable || account.Settings.NotEditableReason != qc.CreditEditingQuotaCache {
+			t.Errorf("%s: editable %v reason %q", account.ID, account.Settings.Editable, account.Settings.NotEditableReason)
+		}
+	}
+	if jsonOf(t, state) != before {
+		t.Error("building the card changed the published state")
+	}
+}
+
+func checkAbsentCard(t *testing.T, doc Document, card *APICredits, key, cause string) {
+	t.Helper()
+	if card != nil {
+		t.Errorf("%q: %s = %s", cause, key, jsonOf(t, card))
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(jsonOf(t, doc)), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if raw, ok := fields[key]; ok {
+		t.Errorf("%q: document carries %s: %s", cause, key, raw)
+	}
+	if doc.APICredits == nil {
+		t.Errorf("%q: the Claude fallback card is gone", cause)
+	}
+}
+
 // The OpenAI API credit card is Quota Cache's published OpenAI state, judged
 // at now with quota-glance's stale-after and marked read-only exactly as the
 // Claude card is, under its own key. Neither card is built from the other's
@@ -312,23 +356,9 @@ func TestOpenAICreditsCardIsQuotaCachesStateReadOnly(t *testing.T) {
 	if card == nil {
 		t.Fatal("openaiApiCredits is absent")
 	}
-	judged := qc.CreditsAt(state, now, 45*time.Minute).APICredits
-	if got, want := jsonOf(t, readOnlyMasked(card, judged)), jsonOf(t, judged); got != want {
-		t.Errorf("the card differs from the published state outside the read-only fields:\n got %s\nwant %s", got, want)
-	}
+	checkReadOnlyCard(t, state, card, now, before)
 	if card.Provider != qc.ProviderOpenAIAPI || card.Title != "Monthly OpenAI API Credit" {
 		t.Errorf("provider %q title %q", card.Provider, card.Title)
-	}
-	if card.Editing != (APICreditEditing{Reason: qc.CreditEditingQuotaCache}) {
-		t.Errorf("editing = %+v", card.Editing)
-	}
-	for _, account := range card.Accounts {
-		if account.Settings.Editable || account.Settings.NotEditableReason != qc.CreditEditingQuotaCache {
-			t.Errorf("%s: editable %v reason %q", account.ID, account.Settings.Editable, account.Settings.NotEditableReason)
-		}
-	}
-	if jsonOf(t, state) != before {
-		t.Error("building the card changed the published state")
 	}
 
 	// The OpenAI state is not the Claude card's, and the Claude state is not
@@ -362,19 +392,7 @@ func TestNoOpenAICardWithoutAUsableState(t *testing.T) {
 			in.OpenAICredits = published
 		}
 		doc := Build(in, at(t, 0))
-		if doc.OpenAIAPICredits != nil {
-			t.Errorf("%q: openaiApiCredits = %s", cause, jsonOf(t, doc.OpenAIAPICredits))
-		}
-		var keys map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(jsonOf(t, doc)), &keys); err != nil {
-			t.Fatal(err)
-		}
-		if _, ok := keys["openaiApiCredits"]; ok {
-			t.Errorf("%q: the document carries openaiApiCredits: %s", cause, keys["openaiApiCredits"])
-		}
-		if doc.APICredits == nil {
-			t.Errorf("%q: the Claude fallback card is gone", cause)
-		}
+		checkAbsentCard(t, doc, doc.OpenAIAPICredits, "openaiApiCredits", cause)
 	}
 
 	// A Quota Cache that lists no OpenAI organization publishes none.
@@ -420,24 +438,10 @@ func TestGoogleCloudCreditsCardIsQuotaCachesStateReadOnly(t *testing.T) {
 	if card == nil {
 		t.Fatal("googleCloudCredits is absent")
 	}
-	judged := qc.CreditsAt(state, now, 45*time.Minute).APICredits
-	if got, want := jsonOf(t, readOnlyMasked(card, judged)), jsonOf(t, judged); got != want {
-		t.Errorf("the card differs from the published state outside the read-only fields:\n got %s\nwant %s", got, want)
-	}
+	checkReadOnlyCard(t, state, card, now, before)
 	if card.Provider != qc.ProviderGoogleCloud || card.Title != "Google Cloud Credit" || card.GrantModel != qc.CreditGrantModelStacking ||
 		card.Pool.Available == nil || card.Pool.AvailableText == "" || card.Pool.FullAtEpoch != nil {
 		t.Errorf("provider %q title %q grant model %q pool %s", card.Provider, card.Title, card.GrantModel, jsonOf(t, card.Pool))
-	}
-	if card.Editing != (APICreditEditing{Reason: qc.CreditEditingQuotaCache}) {
-		t.Errorf("editing = %+v", card.Editing)
-	}
-	for _, account := range card.Accounts {
-		if account.Settings.Editable || account.Settings.NotEditableReason != qc.CreditEditingQuotaCache {
-			t.Errorf("%s: editable %v reason %q", account.ID, account.Settings.Editable, account.Settings.NotEditableReason)
-		}
-	}
-	if jsonOf(t, state) != before {
-		t.Error("building the card changed the published state")
 	}
 
 	// The Google state is neither the Claude nor the OpenAI card's, and
@@ -498,19 +502,7 @@ func TestNoGoogleCloudCardWithoutAUsableState(t *testing.T) {
 			in.GoogleCredits = published
 		}
 		doc := Build(in, at(t, 0))
-		if doc.GoogleCloudCredits != nil {
-			t.Errorf("%q: googleCloudCredits = %s", cause, jsonOf(t, doc.GoogleCloudCredits))
-		}
-		var keys map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(jsonOf(t, doc)), &keys); err != nil {
-			t.Fatal(err)
-		}
-		if _, ok := keys["googleCloudCredits"]; ok {
-			t.Errorf("%q: the document carries googleCloudCredits: %s", cause, keys["googleCloudCredits"])
-		}
-		if doc.APICredits == nil {
-			t.Errorf("%q: the Claude fallback card is gone", cause)
-		}
+		checkAbsentCard(t, doc, doc.GoogleCloudCredits, "googleCloudCredits", cause)
 	}
 
 	// A Quota Cache that lists no Cloud Billing account publishes none.

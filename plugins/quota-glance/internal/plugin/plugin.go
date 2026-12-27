@@ -17,10 +17,8 @@
 // constructed.
 //
 // After a press that spent, or may have spent, a reset, it asks Quota Cache to
-// poll that account now, then every other one, so the card catches up as soon
-// as Quota Cache can poll, usually within a minute. CPA gives plugins no way
-// to call one another, so the request is a small file beside the snapshot,
-// and it is the one file in Quota Cache's directory this plugin writes.
+// prioritize that account. Since CPA has no direct plugin-to-plugin calls,
+// Glance writes a small request file beside the snapshot.
 //
 // API credit amounts, refill dates and Console readings, and Claude renewal
 // dates, are Quota Cache's: it keeps them, edits them on its own page, works
@@ -63,7 +61,7 @@ const ID = "quota-glance"
 // route and data-directory name.
 const PluginName = "Quota Glance"
 
-var Version = "0.16.0"
+var Version = "0.17.0"
 
 // rawManagementSchema is the first RPC schema at which CPA hands this plugin's
 // management JSON to the browser as it is. Below it, CPA HTML-escapes every
@@ -76,9 +74,6 @@ const (
 	defaultStaleAfter = 45 * time.Minute
 	defaultDataDir    = "plugins/data/quota-glance"
 	tokenFile         = "web-token"
-	// defaultWarnBelow is the OpenRouter balance, in dollars, below which its
-	// card turns amber.
-	defaultWarnBelow = 5.0
 )
 
 type Host interface {
@@ -97,7 +92,6 @@ type Host interface {
 
 type settings struct {
 	cachePath  string
-	dataDir    string
 	staleAfter time.Duration
 	planLabels map[string]string
 	// allowRedeem gates the whole redeem path. When false the redeemer is never
@@ -177,36 +171,35 @@ type Plugin struct {
 	terminal bool
 	notice   sync.Once
 
-	// configMu guards what a rebuild reads. It is held only for the assignment
-	// itself, never across a watcher close.
-	configMu sync.RWMutex
-	api      *api.API
-	watcher  *watch.Watcher
-	store    *store.Store
-	settings settings
+	// New installs this API once. It synchronizes its own mutable state.
+	api *api.API
 
-	// rebuildMu serializes Rebuild end to end, from reading its inputs to
-	// publishing, so documents are published, and history appended, in the
-	// order their inputs were read, whoever calls it. Nothing that holds
-	// configMu or stateMu ever takes it, and Rebuild never takes mu, so it
-	// cannot deadlock a close.
+	// configMu guards settings, store and watcher. Release it before closing
+	// a watcher, since closing waits for the current rebuild.
+	configMu     sync.RWMutex
+	watcher      *watch.Watcher
+	startWatcher func(watch.Options) (*watch.Watcher, error)
+	store        *store.Store
+	settings     settings
+
+	// rebuildMu orders reads, history appends, publication and store changes.
+	// Acquire it before configMu and release both before closing a watcher.
+	// Rebuild never takes the lifecycle lock.
 	rebuildMu sync.Mutex
 	// rebuildWarned is set once a rebuild that panicked has been logged, and
 	// cleared by each configure that starts a watcher.
 	rebuildWarned atomic.Bool
 
+	// rebuildMu guards the last good snapshot, document and timestamps.
 	// lastGood is the most recent document built from a readable snapshot. It
 	// is what gets re-served, marked stale, when the snapshot goes away: an
 	// empty response is indistinguishable from a broken install. goodInput is
 	// the snapshot and roster it was built from, so the parts Quota Cache's
 	// credit state decides can be rebuilt over it while it is re-served.
-	stateMu   sync.Mutex
-	lastGood  *aggregate.Document
-	goodInput aggregate.Input
-	lastError string
-	builtAt   time.Time
-	written   time.Time
-	nextReq   time.Time
+	lastGood     *aggregate.Document
+	goodInput    aggregate.Input
+	sampledAt    time.Time // snapshot timestamp already recorded in memory
+	historyDirty bool      // the last history write failed
 
 	// redeemer is built the first time redemption is configured on and kept
 	// for the life of this Plugin, guarded by mu. Its journal holds the claims
@@ -225,7 +218,7 @@ type Plugin struct {
 }
 
 func New(host Host) *Plugin {
-	p := &Plugin{host: host, api: api.New(ID, "")}
+	p := &Plugin{host: host, api: api.New(ID, ""), startWatcher: watch.Start}
 	p.api.SetRefresher(quotaCacheRefresh{p})
 	return p
 }
@@ -284,9 +277,7 @@ func (p *Plugin) Handle(method string, raw []byte) (any, error) {
 		if json.Unmarshal(raw, &req) != nil {
 			return nil, errors.New("invalid management request")
 		}
-		p.configMu.RLock()
 		served := p.api
-		p.configMu.RUnlock()
 		return served.Handle(req, time.Now().UTC()), nil
 	default:
 		return nil, fmt.Errorf("unknown method: %s", method)
@@ -315,7 +306,7 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 	}
 	// Absent, or saved empty by the panel, means the default rather than zero:
 	// zero is a real choice — warn only once the balance has run out.
-	warnBelow := defaultWarnBelow
+	warnBelow := aggregate.DefaultBalanceWarnBelow
 	if cfg.WarnBelow.set {
 		warnBelow = cfg.WarnBelow.value
 	}
@@ -347,9 +338,7 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 		p.stopWatcher()
 		// Close the routes too. A disabled plugin that keeps serving its last
 		// document is indistinguishable from one that is still running.
-		p.configMu.RLock()
 		served := p.api
-		p.configMu.RUnlock()
 		served.Disable()
 		p.warnIgnored(cfg)
 		served.SetStringsEscaped(schema < rawManagementSchema)
@@ -361,23 +350,49 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 		return protocol.Registration{}, errors.New("quota-cache snapshot is unreadable at cache-path; check that quota-cache is installed and that cache-path matches its own")
 	}
 
-	token, generated, err := resolveToken(cfg.WebToken, dataDir)
+	// Stage a paused watcher. A rejected configure must keep the old
+	// subscription, token, redeemer and history writer working together.
+	watcher, err := p.startWatcher(watch.Options{
+		Path:              cachePath,
+		CreditsPath:       qc.CreditsPath(cachePath),
+		OpenAICreditsPath: qc.OpenAICreditsPath(cachePath),
+		GoogleCreditsPath: qc.GoogleCreditsPath(cachePath),
+		WarmupPath:        qc.WarmupPath(cachePath),
+		OnChange:          p.Rebuild,
+		Logf:              func(message string) { p.log("warn", message, nil) },
+	})
 	if err != nil {
 		return protocol.Registration{}, err
 	}
-	// Stop the old watcher before opening the store: otherwise two stores hold
-	// the same history file for as long as the close takes, and whichever
-	// writes last wins with a staler view.
-	p.stopWatcher()
+	token, generated, err := resolveToken(cfg.WebToken, dataDir)
+	if err != nil {
+		watcher.Close()
+		return protocol.Registration{}, err
+	}
+
+	// No rebuild can append between loading history and switching writers.
+	// A queued event will read only the new configuration after this point.
+	p.rebuildMu.Lock()
 	current, err := store.Open(dataDir)
 	if err != nil {
+		p.rebuildMu.Unlock()
+		watcher.Close()
 		return protocol.Registration{}, err
 	}
 	p.configMu.Lock()
+	previous := p.watcher
+	p.watcher = watcher
+	// The directory passed validation, but its file may lack the latest
+	// samples. Keep the pending writer for a retry on the startup rebuild.
+	if p.historyDirty && current.SamePath(p.store) {
+		current = p.store
+	} else {
+		p.historyDirty = false
+	}
 	p.store = current
 	allowRedeem := cfg.AllowRedeem == nil || *cfg.AllowRedeem
 	p.settings = settings{
-		cachePath: cachePath, dataDir: dataDir, staleAfter: staleAfter,
+		cachePath: cachePath, staleAfter: staleAfter,
 		planLabels: aggregate.NormalizePlanLabels(cfg.PlanLabels), allowRedeem: allowRedeem,
 		warnBelow: warnBelow,
 	}
@@ -387,7 +402,6 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 	// Last, after everything that can fail. A rejected reconfigure must leave
 	// the running configuration — including the token the operator's dashboard
 	// may be using — exactly as it was.
-	served.Enable()
 	served.SetToken(token)
 	// Nil when redemption is off, which closes the route rather than leaving it
 	// open behind a flag: with no redeemer there is no code path from a request
@@ -401,28 +415,21 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 	} else {
 		served.SetRedeemer(nil)
 	}
+	served.SetStringsEscaped(schema < rawManagementSchema)
+	served.Enable()
+	p.rebuildWarned.Store(false)
+	p.rebuildMu.Unlock()
+
+	// Close waits for callbacks, which require both locks above.
+	if previous != nil {
+		previous.Close()
+	}
 	if generated {
 		// Logged once, when it is first minted, because the operator has no
 		// other way to learn it. It is persisted, so a restart reuses it.
 		p.log("warn", "quota-glance generated a fallback web token; set web-token in plugin configuration to choose your own", map[string]any{"web_token": token})
 	}
 
-	p.rebuildWarned.Store(false)
-	watcher, err := watch.Start(watch.Options{
-		Path:              cachePath,
-		CreditsPath:       qc.CreditsPath(cachePath),
-		OpenAICreditsPath: qc.OpenAICreditsPath(cachePath),
-		GoogleCreditsPath: qc.GoogleCreditsPath(cachePath),
-		WarmupPath:        qc.WarmupPath(cachePath),
-		OnChange:          p.Rebuild,
-		Logf:              func(message string) { p.log("warn", message, nil) },
-	})
-	if err != nil {
-		return protocol.Registration{}, err
-	}
-	p.configMu.Lock()
-	p.watcher = watcher
-	p.configMu.Unlock()
 	// Released only now that the watcher is reachable, so the first document
 	// already reports the watcher state that health serves.
 	watcher.Begin()
@@ -435,9 +442,6 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 		p.log("info", "quota-glance is serving; if the app route returns 404, CPA's home page is enabled and resource routes are disabled", nil)
 	})
 	p.warnIgnored(cfg)
-	// Last, as the configure is accepted: the page decodes the summary's
-	// strings only while it says CPA escaped them.
-	served.SetStringsEscaped(schema < rawManagementSchema)
 	return registration(schema), nil
 }
 
@@ -499,9 +503,7 @@ func (p *Plugin) Rebuild() {
 // document still served, and in the log once per configure, so a fault that
 // recurs on every heartbeat is said once rather than once a minute.
 func (p *Plugin) rebuildFailed() {
-	p.configMu.RLock()
 	served := p.api
-	p.configMu.RUnlock()
 	served.BuildFailed(errRebuildFailed)
 	if p.rebuildWarned.CompareAndSwap(false, true) {
 		p.log("warn", logRebuildFailed, nil)
@@ -517,10 +519,12 @@ func (p *Plugin) rebuild() {
 	if settings.cachePath == "" || current == nil {
 		return
 	}
-	now := time.Now().UTC()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	result := source.Read(ctx, hostSource{p.host}, settings.cachePath)
+	// A credit file can be published while the source is being read. Judge
+	// all cards at the same instant after the files and roster have arrived.
+	now := time.Now().UTC()
 	in := aggregate.Input{
 		Warmup:       result.Warmup,
 		Snapshot:     result.Snapshot,
@@ -540,8 +544,6 @@ func (p *Plugin) rebuild() {
 		GoogleCreditsError: result.GoogleCreditsError,
 	}
 
-	p.stateMu.Lock()
-	defer p.stateMu.Unlock()
 	var historyErr error
 	var doc aggregate.Document
 	switch {
@@ -564,39 +566,35 @@ func (p *Plugin) rebuild() {
 		if result.Reason == "" {
 			good := doc
 			p.lastGood = &good
+			// A schedule change can publish even before admission in the
+			// same Cache step. Its timestamp also matches the final result.
+			polled := result.Snapshot.Totals.Successes > p.goodInput.Snapshot.Totals.Successes
 			p.goodInput = aggregate.Input{Snapshot: result.Snapshot, Identities: result.Identities}
-			// History records observations, and a rebuild is not one. Rebuilds
-			// now run on a timer as well as on a write — request activity moves
-			// while the snapshot sits still — and sampling each of those would
-			// store the same reading sixty times an hour, inflate the ring
-			// fifteenfold, and change nothing about the trend it feeds.
-			fresh := !result.Snapshot.WrittenAt.Equal(p.written)
-			p.written, p.nextReq = result.Snapshot.WrittenAt, result.Snapshot.NextRequest
-			if fresh {
+			// A heartbeat may retry a failed save, but must never append
+			// another copy of a reading already recorded in memory.
+			if (polled || !result.Snapshot.WrittenAt.Equal(p.sampledAt)) && readyForHistory(result.Snapshot) {
 				historyErr = current.Append(aggregate.SamplesFrom(doc, now), now)
+				p.sampledAt = result.Snapshot.WrittenAt
+			} else if p.historyDirty {
+				historyErr = current.Append(nil, now)
 			}
+			p.historyDirty = historyErr != nil
 		}
 	}
-	p.builtAt = now
-	switch {
-	case result.Reason != "":
-		p.lastError = result.Reason
-	case historyErr != nil:
-		// Losing history costs the trend arrows, not the numbers — but it has
-		// to be visible somewhere, and health is the only place it can appear.
-		p.lastError = historyErr.Error()
-	default:
-		p.lastError = ""
+	lastError := result.Reason
+	if historyErr != nil {
+		// The quota document is still usable. Report the failed write in health.
+		lastError = historyErr.Error()
 	}
 
 	health := api.Health{
 		Version:             Version,
 		CachePath:           settings.cachePath,
 		StaleAfter:          settings.staleAfter.String(),
-		SnapshotWrittenAt:   p.written,
-		SnapshotNextRequest: p.nextReq,
-		BuiltAt:             p.builtAt,
-		LastError:           p.lastError,
+		SnapshotWrittenAt:   p.goodInput.Snapshot.WrittenAt,
+		SnapshotNextRequest: p.goodInput.Snapshot.NextRequest,
+		BuiltAt:             now,
+		LastError:           lastError,
 		Meter:               meterHealthOf(qc.MeterPath(settings.cachePath), result.Credits, result.CreditsError),
 		CreditState:         creditStateHealthOf(qc.CreditsPath(settings.cachePath), result.Credits, result.CreditsError),
 		OpenAIMeter:         meterHealthOf(qc.OpenAIMeterPath(settings.cachePath), result.OpenAICredits, result.OpenAICreditsError),
@@ -605,15 +603,26 @@ func (p *Plugin) rebuild() {
 		GoogleCreditState:   creditStateHealthOf(qc.GoogleCreditsPath(settings.cachePath), result.GoogleCredits, result.GoogleCreditsError),
 	}
 	if watcher != nil {
-		state := watcher.State()
-		health.Watcher = api.WatcherState{
-			Watching: state.Watching, Directory: state.Directory,
-			LastEvent: state.LastEvent, LastError: state.LastError,
-			Reloads: state.Reloads, Backstops: state.Backstops,
-			Heartbeats: state.Heartbeats,
-		}
+		health.Watcher = api.WatcherState(watcher.State())
 	}
 	served.Publish(doc, health)
+}
+
+// Quota Cache publishes admission and completion with the same WrittenAt.
+// A pending or failed attempt carries the previous reading. Wait for a
+// successful observation, preserving the old behavior for snapshot writes
+// without a matching attempt.
+func readyForHistory(snapshot qc.Snapshot) bool {
+	attempted := false
+	for _, entry := range snapshot.Entries {
+		if entry.LastAttempt.Equal(snapshot.WrittenAt) {
+			if entry.LastError == "" {
+				return true
+			}
+			attempted = true
+		}
+	}
+	return !attempted
 }
 
 // meterHealthOf is one of quota-cache's meters, at path, as the credit state
@@ -715,10 +724,7 @@ func resolveToken(configured, dataDir string) (token string, generated bool, err
 			return stored, false, nil
 		}
 	}
-	token, err = api.NewToken()
-	if err != nil {
-		return "", false, errors.New("web token cannot be generated")
-	}
+	token = api.NewToken()
 	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
 		// A token that cannot be persisted would be reminted on every
 		// reconfigure, invalidating the operator's dashboard each time and
@@ -754,12 +760,9 @@ func (h hostRedeem) ResetCooldown(ctx context.Context, authIndex string) (protoc
 	return h.host.ResetCooldown(ctx, authIndex)
 }
 
-// quotaCacheRefresh asks Quota Cache to poll a credential now, then every other
-// one, by adding a request to the refresh request file beside the snapshot at
-// cache-path. Quota Cache creates that directory and owns everything else in
-// it; this writes that one file, atomically, and never creates the directory.
-// A Quota Cache older than 0.2.0 never reads it, and the file stays at a few
-// hundred bytes however many presses add to it.
+// quotaCacheRefresh appends an atomic request beside the snapshot. It
+// writes no other file there and never creates Quota Cache's directory.
+// Quota Cache versions before 0.2.0 ignore these requests.
 type quotaCacheRefresh struct{ p *Plugin }
 
 // refreshReaderMaxAge is how old Quota Cache's credit state may be for the
@@ -806,7 +809,10 @@ func (r quotaCacheRefresh) RequestRefresh(provider, authIndex string) (time.Time
 	// or rolled back below 0.2.0, is no longer renewed, so within three
 	// minutes it is too old to count.
 	state, err := qc.LoadCredits(qc.CreditsPath(cachePath))
-	if err != nil || now.Sub(state.ComputedAt) > refreshReaderMaxAge {
+	// Judge the heartbeat after loading it. A future timestamp after a clock
+	// correction cannot establish liveness. Keep now as the request instant.
+	checkedAt := time.Now().UTC()
+	if err != nil || checkedAt.Before(state.ComputedAt) || checkedAt.Sub(state.ComputedAt) > refreshReaderMaxAge {
 		return time.Time{}, false
 	}
 	// The snapshot too, as the last rebuild may predate the poll that just

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -86,26 +87,33 @@ func TestReplacementContinuesOpenExchanges(t *testing.T) {
 
 	// The update: quiesce the old instance while the stream keeps streaming to it.
 	const during = 25
-	start := time.Now()
-	done := make(chan struct{})
+	type timing struct {
+		start, end time.Time
+		err        error
+	}
+	done := make(chan timing, 1)
 	go func() {
-		p1.Handle(protocol.MethodPluginQuiesce, nil)
-		close(done)
+		start := time.Now()
+		_, err := p1.Handle(protocol.MethodPluginQuiesce, nil)
+		done <- timing{start, time.Now(), err}
 	}()
 	plugintest.WaitFor(t, "drain started", func() bool { st, why := p1.State(); return st == plugin.StateStopping && why == "draining" })
-	var sentAll atomic.Bool
+	var lastChunk time.Time
 	for i := 1; i <= during; i++ {
 		p1.Hook(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk("rp-st", "claude", i, claudeDelta("m"), meta))
+		lastChunk = time.Now()
 		time.Sleep(10 * time.Millisecond)
 	}
-	sentAll.Store(true)
 	select {
-	case <-done:
+	case call := <-done:
+		if call.err != nil {
+			t.Fatal(call.err)
+		}
+		if d := call.end.Sub(call.start); call.end.Before(lastChunk) || d < plugin.StopDrainTimeout {
+			t.Fatalf("quiesce returned after %v, last chunk at %v, drain bound %v", d, lastChunk.Sub(call.start), plugin.StopDrainTimeout)
+		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("quiesce did not return")
-	}
-	if !sentAll.Load() || time.Since(start) < plugin.StopDrainTimeout {
-		t.Fatalf("quiesce returned after %v, before the drain bound with both exchanges open", time.Since(start))
 	}
 	if d := p1.Engine().Stats.Dropped(); d["stopped"] != 0 || d["duplicate_key"] != 0 {
 		t.Fatalf("old instance dropped = %v", d)
@@ -255,6 +263,8 @@ func TestDrainWaitsOnlyForRequestsOpenAtStart(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	}()
+	stopTraffic := sync.OnceFunc(func() { close(stop); <-traffic })
+	t.Cleanup(stopTraffic)
 	time.Sleep(50 * time.Millisecond)
 	start := time.Now()
 	done := make(chan struct{})
@@ -272,37 +282,38 @@ func TestDrainWaitsOnlyForRequestsOpenAtStart(t *testing.T) {
 	case <-time.After(8 * time.Second):
 		t.Fatal("the drain waited for exchanges begun after it started")
 	}
-	close(stop)
-	<-traffic
+	stopTraffic()
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("quiesce took %v under traffic", d)
 	}
 	p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML))
 	plugintest.WaitFor(t, "the exchange open at the stop archived", func() bool {
-		rs, cs, _ := archived(h)
+		rs, cs := archived(h)
 		_, ok := rs[wire.ExchangeResponseKey("dw-old", 0)]
 		return ok && cs["dw-old"].Responses == 1
 	})
+}
+
+func shortStopBudget(t *testing.T) {
+	setStopDrain(t, 15*time.Second)
+	setVar(t, &plugin.StopTimeout, 2500*time.Millisecond)
+	setVar(t, &plugin.StopAfterDrain, time.Second)
+	setVar(t, &plugin.CaptureStopMin, 300*time.Millisecond)
+	setVar(t, &plugin.FinalSaveTimeout, 200*time.Millisecond)
 }
 
 // TestStopWithinOneDeadline: the drain, the uploader stop (here stuck in a held commit, which
 // alone would take uploader.StopDeadline plus FinalHeartbeat), the capture drain and the final
 // saves all end by one deadline, StopTimeout after the stop began.
 func TestStopWithinOneDeadline(t *testing.T) {
-	setStopDrain(t, 15*time.Second)
-	setVar(t, &plugin.StopTimeout, 2500*time.Millisecond)
-	setVar(t, &plugin.StopAfterDrain, time.Second)
-	setVar(t, &plugin.CaptureStopMin, 300*time.Millisecond)
-	setVar(t, &plugin.FinalSaveTimeout, 200*time.Millisecond)
+	shortStopBudget(t)
 	h := plugintest.New(t, nil, "")
 	p := h.Plugin
 	release := h.Srv.Hold("POST " + wire.PathCommit)
 	defer release()
 	meta := plugintest.Meta("/v1/messages")
 	p.Hook(protocol.MethodRequestInterceptBefore, plugintest.BeforeAuth("dl-open", "claude", plugintest.ClaudeBody("x"), nil, meta))
-	ob, _, _ := p.Runtime()
-	plugintest.WaitFor(t, "the uploader inside the held commit", func() bool { return ob.Meta().NextSeq > 1 })
-	time.Sleep(300 * time.Millisecond)
+	plugintest.WaitFor(t, "archive holding commit", func() bool { return h.Srv.Holding("POST " + wire.PathCommit) })
 	start := time.Now()
 	p.Handle(protocol.MethodPluginQuiesce, nil)
 	d := time.Since(start)
@@ -320,11 +331,7 @@ func TestStopWithinOneDeadline(t *testing.T) {
 // context lets it, up to outbox.CloseTimeout) does not extend the stop past the deadline plus
 // StopCloseMargin, and the next runtime still opens the outbox.
 func TestStopWithSlowOutboxClose(t *testing.T) {
-	setStopDrain(t, 15*time.Second)
-	setVar(t, &plugin.StopTimeout, 2500*time.Millisecond)
-	setVar(t, &plugin.StopAfterDrain, time.Second)
-	setVar(t, &plugin.CaptureStopMin, 300*time.Millisecond)
-	setVar(t, &plugin.FinalSaveTimeout, 200*time.Millisecond)
+	shortStopBudget(t)
 	h := plugintest.New(t, nil, "")
 	// Set after New, so the harness's final shutdown closes the outbox normally.
 	var closeBy atomic.Int64
@@ -343,8 +350,7 @@ func TestStopWithSlowOutboxClose(t *testing.T) {
 	defer release()
 	meta := plugintest.Meta("/v1/messages")
 	p.Hook(protocol.MethodRequestInterceptBefore, plugintest.BeforeAuth("sc-open", "claude", plugintest.ClaudeBody("x"), nil, meta))
-	ob, _, _ := p.Runtime()
-	plugintest.WaitFor(t, "the uploader inside the held commit", func() bool { return ob.Meta().NextSeq > 1 })
+	plugintest.WaitFor(t, "archive holding commit", func() bool { return h.Srv.Holding("POST " + wire.PathCommit) })
 	start := time.Now()
 	p.Handle(protocol.MethodPluginQuiesce, nil)
 	d := time.Since(start)
@@ -352,7 +358,7 @@ func TestStopWithSlowOutboxClose(t *testing.T) {
 	if plugin.StopCloseMargin > time.Second || d > limit {
 		t.Fatalf("quiesce with a slow outbox close took %v (StopTimeout %v, margin %v)", d, plugin.StopTimeout, plugin.StopCloseMargin)
 	}
-	if by := time.Unix(0, closeBy.Load()); by.Sub(start) > plugin.StopTimeout+plugin.StopCloseMargin+100*time.Millisecond {
+	if by := time.Unix(0, closeBy.Load()); by.Before(start) || by.Sub(start) > plugin.StopTimeout+plugin.StopCloseMargin+100*time.Millisecond {
 		t.Fatalf("the close's bound ends %v after the stop began", by.Sub(start))
 	}
 	t.Logf("quiesce with a held commit and a slow outbox close took %v (StopTimeout %v, margin %v)", d, plugin.StopTimeout, plugin.StopCloseMargin)

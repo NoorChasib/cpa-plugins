@@ -6,7 +6,7 @@ CPA built from the pinned source (pins.sh) runs in a --network none container wi
 mock upstream (mockup.py) and the clienttest fake archive (fakearchive). Every value is
 synthetic. Output holds case names, counts, sizes, timings and canary ids only.
 
-  acceptance.py --cpa CPA [--failover-cpa CPA-v8.0.76] --library PROD.so --reload-library PROD-0.1.1.so
+  acceptance.py --cpa CPA [--failover-cpa CPA-v8.0.76] --library PROD.so --reload-library chat-archive-reload.so
                 --fixture-library FIX.so --reject-library reject-fixture.so --fakearchive BIN [--only PHASE,...]
 
 The failover phase runs on the --failover-cpa binary (CPA v8.0.76, pins.sh CPA_FAILOVER_PIN); every
@@ -14,6 +14,8 @@ other phase runs on --cpa.
 """
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
@@ -47,19 +49,17 @@ def run_case(name, fn, *args):
     try:
         detail = fn(*args)
         record(name, True, detail or "")
-        return True
     except Exception as error:  # every failure is reported, the run continues
         msg = str(error) if isinstance(error, H.Failure) else type(error).__name__ + ": " + str(error)[:300]
         record(name, False, msg)
         if not isinstance(error, H.Failure):
             traceback.print_exc(limit=4)
-        return False
 
 
 class Run:
     """One CPA configuration with its directory, fake archive and expectations."""
 
-    def __init__(self, args, c, mock_state, mock_url, name, library, plugin_overrides=None, reject=False, steering=False,
+    def __init__(self, args, c, mock_state, mock_url, name, library, reject=False, steering=False,
                  archive_url=None, plugins=True, cpa=None, codex_extra=None):
         self.args, self.c, self.mock, self.name = args, c, mock_state, name
         self.dir = Path(tempfile.mkdtemp(prefix="ca-" + name + "-", dir="/tmp"))
@@ -76,14 +76,10 @@ class Run:
         if reject:
             shutil.copy2(args.reject_library, self.dir / "plugins" / "reject-fixture.so")
             extra = {"reject-fixture": {"enabled": True, "priority": 200}}
-        self.config = H.cpa_config(self.dir, H.free_port(), mock_url, c, archive_url or self.fake.url, extra, plugin_overrides,
-                                   steering, plugins, codex_extra)
+        self.config = H.cpa_config(self.dir, H.free_port(), mock_url, c, archive_url or self.fake.url, extra,
+                                   steering=steering, plugins=plugins, codex_extra=codex_extra)
         self.cpa = H.CPA(cpa or args.cpa, self.dir, self.config, c)
         self.mgmt_outputs = []  # every management/public response body, scanned at the end
-
-    def start(self, wait_plugin=True):
-        self.cpa.start(wait_plugin)
-        return self
 
     @property
     def base(self):
@@ -161,11 +157,14 @@ class View:
     def __init__(self, fake):
         self.rows = fake.envelopes()
         self.by_kind = {}
-        for status, reason, env in self.rows:
-            self.by_kind.setdefault(env["kind"], []).append((status, reason, env))
+        # Each fixture uses a fresh archive. Keep every attempt for diagnostics,
+        # but only an OK proves that this run stored the submitted body.
+        for status, _, env in self.rows:
+            if status == "ok":
+                self.by_kind.setdefault(env["kind"], []).append(env)
 
     def kind(self, kind):
-        return [env for _, _, env in self.by_kind.get(kind, [])]
+        return self.by_kind.get(kind, [])
 
     def begins(self, model, stream=None):
         return [e for e in self.kind("exchange.begin") if e["body"].get("requested_model") == model
@@ -179,35 +178,33 @@ class View:
                 and (stream is None or e["body"].get("stream") == stream)]
 
 
-def exchange(view, model, stream, outcome="succeeded", need_response=True):
+def ordinary_begin(view, model, stream):
     begins = view.begins(model, stream)
-    H.check(begins, "no begin for", model, "stream" if stream else "nonstream")
-    rid = begins[-1]["body"]["request_id"]
+    if model == "ca-claude" and not stream:
+        begins = [e for e in begins if b"application/pdf" not in H.body_text(e)]
+    H.check(len(begins) == 1, "expected one ordinary begin for", model, "stream" if stream else "nonstream", len(begins))
+    return begins[0]["body"]
+
+
+def exchange(view, model, stream):
+    begin = ordinary_begin(view, model, stream)
+    rid = begin["request_id"]
     comps = view.of("exchange.completion", rid)
     H.check(comps, "no completion for", model)
     comp = comps[-1]["body"]
-    H.check(comp["outcome"] == outcome, model, "outcome", comp["outcome"], "want", outcome)
+    H.check(comp["outcome"] == "succeeded", model, "outcome", comp["outcome"], "want succeeded")
     H.check(comp["begin_written"] is True, model, "begin_written false")
     responses = view.of("exchange.response", rid)
-    if need_response:
-        H.check(responses, "no response for", model)
+    H.check(responses, "no response for", model)
     attempts = view.of("exchange.attempt", rid)
     H.check(attempts, "no attempt for", model)
-    begin = begins[-1]["body"]
     H.check(not begin["body"].get("dropped"), model, "begin dropped", begin["body"].get("dropped"))
     H.check(begin["body"].get("n", 0) > 0 and (begin["body"].get("items") or begin["body"].get("base")), model, "begin has no items")
     return begin, [r["body"] for r in responses], comp, [a["body"] for a in attempts]
 
 
 def piece_text(fake, hashes):
-    out = b""
-    for h in hashes:
-        try:
-            p = fake.get("/piece?h=" + h)
-            out += base64.b64decode(p["raw"]) + b"\n"
-        except Exception:
-            pass
-    return out
+    return b"\n".join(base64.b64decode(fake.get("/piece?h=" + h)["raw"], validate=True) for h in hashes)
 
 
 def refs_of(env):
@@ -236,16 +233,14 @@ def settle(run, expect_quiet=2.0, timeout=90):
 def phase_main(args, c, mock_state, mock_url, rules):
     run = Run(args, c, mock_state, mock_url, "main", args.library, reject=True)
     try:
-        run.start()
+        run.cpa.start()
         H.wait_until(lambda: run.status().get("uploader", {}).get("archive_id"), 30, "first sources/self sync")
         time.sleep(0.5)  # masker rebuild with the server exact set happens in the same sync
         run_case("auth: private routes 401/403 without or with a wrong key; public shell fixed", auth_checks, run)
         run_case("keyed model-list and model-detail GETs ignored by both hooks (counter only)", model_lists, run)
-        sent = {}
 
         def send(name, fn, *a):
-            code, raw = fn(run, *a)
-            sent[name] = code
+            code, _ = fn(run, *a)
             H.check(code == 200, name, "HTTP", code)
         for model, stream in (("ca-claude", False), ("ca-claude", True)):
             run_case(f"send claude {'stream' if stream else 'non-stream'}", send, f"claude-{stream}", send_claude, model, stream)
@@ -278,12 +273,11 @@ def phase_main(args, c, mock_state, mock_url, rules):
         run_case("canaries: X-Archive-* never reached the mock upstream (any format)", lambda: H.check(not mock_state.archive_headers, "x-archive headers upstream", sorted(set(mock_state.archive_headers))) or "requests=%d" % len(mock_state.seen))
         run_case("outbox while CPA runs: live copy with a non-empty -wal, secrets absent raw and decoded, markers present", scan_outbox_live, run, c)
         run_case("reload: new version file while a stream is open", reload_case, run)
-        before = len(run.fake.get("/envelopes"))
         code = run.cpa.stop(check_exit=False)
         record("clean exit 0 (SIGTERM)", code == 0, "exit=%s" % code)
         run_case("outbox: secrets absent, markers present, modes 0700/0600, integrity_check", scan_outbox, run, c)
         run_case("canaries: CPA log, management and status responses hold no secret and no marker", scan_logs_mgmt, run, c)
-        run_case("restart with no duplicate envelope (have/need confirms)", restart_case, run, before)
+        run_case("restart with no duplicate envelope (have/need confirms)", restart_case, run)
         dump_meta(run)
     finally:
         run.close()
@@ -316,7 +310,7 @@ def auth_checks(run):
     for _ in range(2):
         H.check(H.request(base, H.STATUS, key=run.c.management_key)[0] == 200, "valid status")
         for key in (None, "ca-wrong-key"):
-            code, _, raw = H.request(base, H.STATUS, key=key)
+            code, _, raw = H.request(base, H.STATUS, key=key, expect_refusal=True)
             H.check(code in (401, 403), "unauthenticated status", code)
             run.mgmt_outputs.append(raw)
     H.check(H.request(base, H.STATUS, key=run.c.management_key)[0] == 200, "valid status after negatives")
@@ -329,13 +323,18 @@ def auth_checks(run):
     for path in ("/v0/resource/plugins/chat-archive/other", "/v0/resource/chat-archive/status"):
         H.check(H.request(base, path)[0] == 404, "public path", path)
     run.mgmt_outputs.append(shell)
-    run.shell = shell
+    requeue_checks(run)
+    return "shell %d bytes, CSP hashes match served bytes" % len(shell)
+
+
+def requeue_checks(run):
+    base = run.base
     code, _, raw = H.request(base, H.REQUEUE + "?reason=mask_violation&remask=1", key=run.c.management_key, method="POST", raw_body=b"")
     H.check(code == 202 and b'"job"' in raw, "requeue answers 202", code)
     run.mgmt_outputs.append(raw)
     code, _, raw = H.request(base, H.REQUEUE + "?reason=mask_violation&full=1", key=run.c.management_key, method="POST", raw_body=b"")
     H.check(code in (400, 409), "requeue full=1", code)
-    return "shell %d bytes, CSP hashes match served bytes" % len(shell)
+    run.mgmt_outputs.append(raw)
 
 
 def model_lists(run):
@@ -474,6 +473,95 @@ def media_speech(run):
 # Verification of captured envelopes
 
 
+def check_websocket(view, model, turns, duplex=False):
+    begins = view.begins(model)
+    H.check(len(begins) == turns, model, "begins", len(begins), "expected", turns)
+    inputs = {}
+    sessions = set()
+    for env in begins:
+        b = env["body"]
+        H.check(b.get("transport") == "ws" and b.get("exec_session_id"), model, "transport/exec_session_id")
+        inputs.setdefault(b["request_id"], []).append(b["input_seq"])
+        sessions.add(b["exec_session_id"])
+    H.check(len(sessions) == 1 and len(inputs) == (1 if duplex else turns), model, "unexpected socket/request grouping")
+    count = turns if duplex else 1
+    expected = list(range(count))
+    for rid, seqs in inputs.items():
+        H.check(sorted(seqs) == expected, model, "input_seq", seqs)
+        replies = [r["body"] for r in view.of("exchange.response", rid)]
+        H.check(sorted(r["index"] for r in replies) == expected, model, "response indexes per request")
+        H.check(all(r.get("terminal_status") == "completed" and not r.get("truncated") for r in replies),
+                model, "incomplete WebSocket response")
+        completions = [c["body"] for c in view.of("exchange.completion", rid)]
+        H.check(len(completions) == 1 and completions[0]["outcome"] == "succeeded" and completions[0]["responses"] == count,
+                model, "expected one successful completion for", count, "response(s)")
+    based = sum(bool(b["body"]["body"].get("base")) for b in begins)
+    return f"archived turns={turns}, successful completions={len(inputs)}, prefix-delta bases={based}"
+
+
+def check_callers(view, c):
+    scope1, scope2 = canarylib.caller_scope(c.client_key), canarylib.caller_scope(c.client_key_2)
+    begins = view.kind("exchange.begin")
+    usage = view.kind("usage.attempt")
+    H.check(begins and all(b["body"].get("caller_fp") in (scope1, scope2) for b in begins), "begin caller_fp")
+    H.check(usage and all(u["body"].get("caller_fp") in (scope1, scope2, "") for u in usage), "usage caller_fp")
+    for model, expected in (("ca-claude", scope2), ("ca-openai", scope1)):
+        for rows, field in ((begins, "requested_model"), (usage, "model")):
+            selected = [e["body"] for e in rows if e["body"].get(field) == model]
+            H.check(selected and all(b.get("caller_fp") == expected for b in selected), model, field, "wrong caller")
+    return "caller_fp checked for both clients across %d usage records" % len(usage)
+
+
+def check_thinking(view, fake, c):
+    # Nonstream and stream signatures are distinct in the Claude and
+    # Interactions fixtures. Hash and length must describe the same field.
+    formats = {
+        "ca-claude": (("S1_thinking_signature", "S1_redacted_thinking"), ("S1_signature_delta",)),
+        "ca-openai": (("S2_reasoning_encrypted",),) * 2,
+        "ca-codex": (("S2_encrypted_content",),) * 2,
+        "ca-gemini": (("S2_thought_signature",),) * 2,
+        "ca-interactions": (("S2_interactions_signature",), ("S2_interactions_signature_delta",)),
+    }
+    for model, cases in formats.items():
+        for stream, names in zip((False, True), cases):
+            begin = ordinary_begin(view, model, stream)
+            replies = view.of("exchange.response", begin["request_id"])
+            H.check(len(replies) == 1, model, "expected one thinking response")
+            response = replies[0]
+            content = H.body_text(response) + b"\n" + piece_text(fake, refs_of(response))
+            H.check(c.markers["thinking"].encode() in content, model, "thinking text missing", stream)
+            for name in names:
+                raw = c.secret[name].encode()
+                stub = {"$opaque": {"len": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}}
+                H.check(json.dumps(stub, separators=(",", ":")).encode() in content, model, "opaque stub missing", name)
+    return "thinking text and opaque stub hash/length checked in ten responses"
+
+
+def check_fetches(view, fake):
+    expected = {"image": "https://imgen.x.ai/xai-imgen/ca-image.jpeg",
+                "video_poll": "https://vidgen.x.ai/ca-ca-video-1.mp4"}
+    by_id = {}
+    for kind, url in expected.items():
+        ids = [e["body"]["request_id"] for e in view.kind("exchange.begin") if e["body"].get("kind") == kind]
+        H.check(len(ids) == 1, "expected one media begin", kind)
+        by_id[ids[0]] = url
+    H.check(len(by_id) == 2, "image and video poll shared a request")
+
+    def received():
+        rows = fake.get("/media") or []
+        return rows if set(by_id) <= {f["request_id"] for f in rows} else None
+
+    fetches = H.wait_until(received, 30, "both image and video fetches")
+    for rid, url in by_id.items():
+        matches = [f for f in fetches if f["request_id"] == rid]
+        H.check(len(matches) == 1 and matches[0]["masked_url"] == url and matches[0]["url"].startswith(url + "?"),
+                "wrong media fetch URL or request")
+        responses = view.of("exchange.response", rid)
+        H.check(len(responses) == 1 and url.encode() in piece_text(fake, refs_of(responses[0])),
+                "stripped URL missing from corresponding response")
+    return len(fetches)
+
+
 def verify_cases(run, view, c):
     fake = run.fake
     status = run.status()
@@ -505,20 +593,7 @@ def verify_cases(run, view, c):
         for stream in (False, True):
             run_case(f"{label} {'stream' if stream else 'non-stream'}: begin/attempt/response/completion, headers, hints", fmt_case(model, stream, label))
 
-    def thinking():
-        found = {}
-        for name in ("S1_thinking_signature", "S1_signature_delta", "S1_redacted_thinking", "S2_encrypted_content",
-                     "S2_thought_signature", "S2_reasoning_encrypted", "S2_interactions_signature",
-                     "S2_interactions_signature_delta"):
-            digest = hashlib.sha256(c.secret[name].encode()).hexdigest()
-            hits = fake.scan({"d": digest})["d"]
-            found[name] = hits["bodies"] + hits["pieces"]
-        missing = [k for k, v in found.items() if not v]
-        H.check(not missing, "opaque stub sha256 missing for", missing)
-        hits = fake.scan({"t": c.markers["thinking"]})["t"]
-        H.check(hits["pieces"] + hits["bodies"], "thinking text missing")
-        return "opaque sha256 present for %d signature fields; thinking text kept (Claude, OpenAI chat, Responses, Gemini, Interactions)" % len(found)
-    run_case("thinking fixtures per format: signatures dropped, sha256 and len kept", thinking)
+    run_case("thinking fixtures per format: signatures dropped, sha256 and len kept", check_thinking, view, fake, c)
 
     def interactions():
         out = []
@@ -563,15 +638,7 @@ def verify_cases(run, view, c):
         return "fps=%d labels=%d, Source hashed" % (len(fps), len(labels))
     run_case("U11 two Claude API keys -> two labels and two fingerprints; U2 Source hashed", u11)
 
-    def u1():
-        scope1, scope2 = canarylib.caller_scope(c.client_key), canarylib.caller_scope(c.client_key_2)
-        begins = view.kind("exchange.begin")
-        H.check(begins and all(b["body"].get("caller_fp") in (scope1, scope2) for b in begins), "begin caller_fp")
-        usage = view.kind("usage.attempt")
-        H.check(usage and all(u["body"].get("caller_fp") in (scope1, scope2, "") for u in usage), "usage caller_fp")
-        H.check(any(u["body"].get("caller_fp") for u in usage), "no usage caller_fp")
-        return "caller_fp = CallerScope(APIKey) on %d usage records" % len(usage)
-    run_case("U1 APIKey only as caller_fp equal to the hook CallerScope", u1)
+    run_case("U1 APIKey only as caller_fp equal to the hook CallerScope", check_callers, view, c)
 
     def u3_u10():
         usage = [e["body"] for e in view.kind("usage.attempt")]
@@ -624,38 +691,20 @@ def verify_cases(run, view, c):
         return "outcome rejected, begin_written=false"
     run_case("rejected by a higher-priority test plugin", reject)
 
-    def ws(model, label):
-        def check():
-            begins = view.begins(model)
-            H.check(len(begins) >= 2, label, "begins", len(begins))
-            H.check(all(b["body"].get("transport") == "ws" and b["body"].get("exec_session_id") for b in begins), label, "transport/exec_session_id")
-            responses = [r for b in begins for r in view.of("exchange.response", b["body"]["request_id"])]
-            H.check(len(responses) >= 2, label, "responses", len(responses))
-            # The client closes the socket right after the last response.completed; that turn is
-            # still succeeded, not canceled (CPA may cancel it while it reads the upstream close).
-            outcomes = [c["body"]["outcome"] for b in begins for c in view.of("exchange.completion", b["body"]["request_id"])]
-            H.check(len(outcomes) == len(begins) and set(outcomes) == {"succeeded"}, label, "completion outcomes", outcomes)
-            based = [b for b in begins if b["body"]["body"].get("base")]
-            return "begins=%d responses=%d completions succeeded=%d prefix-delta bases=%d" % (len(begins), len(responses), len(outcomes), len(based))
-        return check
-    run_case("Responses WebSocket merged", ws("ca-codex-merged", "merged"))
-    run_case("Responses WebSocket native", ws("ca-codex-ws", "native"))
+    run_case("Responses WebSocket merged", check_websocket, view, "ca-codex-merged", 2)
+    run_case("Responses WebSocket native", check_websocket, view, "ca-codex-ws", 2)
 
     def media():
         kinds = {b["body"].get("kind") for b in view.kind("exchange.begin")}
         for k in ("image", "video_create", "video_poll", "speech"):
             H.check(k in kinds, "media kind missing", k)
-        fetches = run.fake.get("/media") or []
-        H.check(fetches, "no POST /v1/media-fetch reached the fake archive")
-        stripped = [f for f in fetches if "?" not in f["masked_url"] and f["masked_url"].startswith("https://")]
-        H.check(stripped, "masked_url not stripped")
-        hits = run.fake.scan({"u": stripped[0]["masked_url"]})["u"]
-        H.check(hits["bodies"] + hits["pieces"] > 0, "stripped URL not in stored response")
+        fetch_count = check_fetches(view, fake)
         sig = run.fake.scan({"s": c.secret["M1_url_signature"]})["s"]
         H.check(sig["media_bodies"] > 0 and sig["bodies"] == 0 and sig["pieces"] == 0 and sig["heartbeats"] == 0, "M1 surfaces", sig)
         pdf = [b for b in view.kind("exchange.begin") if b["body"].get("requested_model") == "ca-claude" and b"application/pdf" in H.body_text(b)]
-        H.check(pdf, "PDF attachment stub missing")
-        return "image, video create/poll (%d media fetch), speech, PDF stub" % len(fetches)
+        ordinary = ordinary_begin(view, "ca-claude", False)
+        H.check(len(pdf) == 1 and pdf[0]["body"]["request_id"] != ordinary["request_id"], "independent PDF attachment missing")
+        return "image, video create/poll (%d media fetch), speech, PDF stub" % fetch_count
     run_case("media: image, video (media-fetch + stripped URL), PDF, speech", media)
 
     def counters():
@@ -684,20 +733,24 @@ def scan_uploads(run, c, rules):
     return "%d secrets x encodings absent; %d markers and %d placeholder rule ids present" % (len(secrets), len(markers), len(rules))
 
 
+def check_outbox_bytes(raw, decoded, c, source):
+    leaks = {}
+    for name, value in c.all_secrets().items():
+        found = canarylib.contains_any(raw, value) + canarylib.contains_any(decoded, value)
+        if found:
+            leaks[name] = sorted(set(found))
+    H.check(not leaks, "secret in", source + ":", leaks)
+    missing = [k for k, v in c.markers.items() if k != "media" and v.encode() not in decoded]
+    H.check(not missing, "markers missing from decoded", source + ":", missing)
+
+
 def scan_outbox(run, c):
     data = run.data_dir()
     raw, decoded, modes, integrity = H.decoded_outbox(data, run.fake)
     H.check(integrity == "ok", "integrity_check", integrity)
     bad = [(p, oct(m)) for p, m, d in modes if (d and m != 0o700) or (not d and m != 0o600)]
     H.check(not bad, "modes", bad[:5])
-    leaks = {}
-    for name, value in c.all_secrets().items():
-        found = canarylib.contains_any(raw, value) + canarylib.contains_any(decoded, value)
-        if found:
-            leaks[name] = sorted(set(found))
-    H.check(not leaks, "secret in outbox:", leaks)
-    missing = [k for k, v in c.markers.items() if k != "media" and v.encode() not in decoded]
-    H.check(not missing, "markers missing from decoded outbox:", missing)
+    check_outbox_bytes(raw, decoded, c, "stopped outbox")
     return "%d files, %d decoded bytes; integrity ok; modes 0700/0600" % (sum(1 for _, _, d in modes if not d), len(decoded))
 
 
@@ -721,14 +774,7 @@ def scan_outbox_live(run, c):
     try:
         wal_size = (snap / "data" / "outbox.sqlite-wal").stat().st_size
         raw, decoded, _, _ = H.decoded_outbox(snap / "data", run.fake)
-        leaks = {}
-        for name, value in c.all_secrets().items():
-            found = canarylib.contains_any(raw, value) + canarylib.contains_any(decoded, value)
-            if found:
-                leaks[name] = sorted(set(found))
-        H.check(not leaks, "secret in the live outbox copy:", leaks)
-        missing = [k for k, v in c.markers.items() if k != "media" and v.encode() not in decoded]
-        H.check(not missing, "markers missing from the decoded live copy:", missing)
+        check_outbox_bytes(raw, decoded, c, "live outbox copy")
         return "-wal %d bytes; %d raw and %d decoded bytes scanned" % (wal_size, len(raw), len(decoded))
     finally:
         shutil.rmtree(snap, ignore_errors=True)
@@ -738,11 +784,11 @@ CPA_OWN_LOG = set()
 
 
 def cpa_own_logging(args, c, mock_state, mock_url):
-    """Which canaries CPA v8.0.60 itself writes to its log with no plugin loaded (upstream error
+    """Which canaries the primary CPA v8.0.73 pin writes to its log with no plugin loaded (upstream error
     text it logs on its own). Those are attributed to CPA, not to the plugin."""
     run = Run(args, c, mock_state, mock_url, "cpa-own-log", args.library, plugins=False)
     try:
-        run.start(wait_plugin=False)
+        run.cpa.start(wait_plugin=False)
         send_claude(run, "ca-claude-midstream", True)
         send_claude(run, "ca-claude-failover", False)
         send_claude(run, "ca-claude", True)
@@ -837,8 +883,10 @@ def reload_to_new_version(run):
             gap["polls"] += 1
             if gap["since"] is None:
                 gap["since"] = now
+        if gap["since"] is not None:
             H.check(now - gap["since"] <= RELOAD_GAP_LIMIT, "status route gap during reload longer than %d s" % RELOAD_GAP_LIMIT,
                     gap["polls"])
+        if code != 200:
             return False
         close_gap(now)
         return json.loads(raw).get("version") == "9.9.9"
@@ -939,7 +987,7 @@ def reload_websocket_case(run, model):
             % (switch, responses[1].get("truncated")))
 
 
-def restart_case(run, before):
+def restart_case(run):
     stats0 = run.fake.get("/stats")
     run.cpa.start()
     code, raw = send_claude(run, "ca-claude", False, text="after restart " + run.c.markers["request"])
@@ -956,32 +1004,15 @@ def restart_case(run, before):
 def phase_duplex(args, c, mock_state, mock_url):
     run = Run(args, c, mock_state, mock_url, "duplex", args.library, steering=True)
     try:
-        run.start()
+        run.cpa.start()
         H.wait_until(lambda: run.status().get("uploader", {}).get("archive_id"), 30, "sync")
         detail = websocket(run, "ca-codex-ws", 3)
         settle(run)
         view = View(run.fake)
-        begins = view.begins("ca-codex-ws")
-        by_rid = {}
-        for b in begins:
-            by_rid.setdefault(b["body"]["request_id"], []).append(b["body"].get("input_seq", 0))
         dump_meta(run)
         run_case("duplex: Responses WebSocket open across a reload keeps both turns", reload_websocket_case, run, "ca-codex-ws")
         run.cpa.stop()
-        H.check(begins, "no duplex begins")
-        multi = {rid: seqs for rid, seqs in by_rid.items() if len(seqs) > 1}
-        H.check(multi, "no RequestID carried duplex follow-ups (input_seq)", {k[:8]: v for k, v in by_rid.items()})
-        for seqs in multi.values():
-            H.check(sorted(seqs) == list(range(len(seqs))), "input_seq not in call order", seqs)
-        # A duplex RequestID ends only with the socket, so CPA always reports the client's close
-        # after the last response.completed as canceled; every response completed, so the
-        # completion records succeeded.
-        for rid in multi:
-            terminals = [r["body"].get("terminal_status") for r in view.of("exchange.response", rid)]
-            outcomes = [c["body"]["outcome"] for c in view.of("exchange.completion", rid)]
-            H.check(terminals and set(terminals) == {"completed"}, "duplex terminal statuses", terminals)
-            H.check(outcomes == ["succeeded"], "duplex completion outcome", outcomes)
-        return detail + "; input_seq per RequestID " + str(sorted(multi.values())) + "; completion succeeded"
+        return detail + "; " + check_websocket(view, "ca-codex-ws", 3, duplex=True)
     finally:
         run.close()
 
@@ -1009,7 +1040,7 @@ def phase_failover(args, c, mock_state, mock_url):
               "keys": [{"api-key": c.codex_key, "websockets": True}, {"api-key": c.codex_key_b, "websockets": True}]}]
     run = Run(args, c, mock_state, mock_url, "failover", args.library, cpa=args.failover_cpa, codex_extra=extra)
     try:
-        run.start()
+        run.cpa.start()
         H.wait_until(lambda: run.status().get("uploader", {}).get("archive_id"), 30, "sync")
         conn = ws_connect(run)
         try:
@@ -1064,19 +1095,28 @@ def phase_failover(args, c, mock_state, mock_url):
 # Phase: nativefixture library (sanitized hook trace)
 
 
+def fixture_openai(run):
+    before = run.status()
+    code, _ = send_openai(run, "ca-openai", True)
+    H.check(code == 200, "OpenAI fixture send", code)
+    after = run.status()
+    # The record ring can already be full. Check the trace and the monotone
+    # counts independently, with no other client running during this send.
+    H.check(after.get("fixture_records") and after["fixture_records"] != before.get("fixture_records"),
+            "OpenAI fixture did not advance the trace")
+    for hook in ("before_auth", "stream_chunk"):
+        H.check(after["calls"][hook] > before["calls"][hook], "OpenAI fixture missing hook", hook)
+    return after
+
+
 def phase_fixture(args, c, mock_state, mock_url):
     run = Run(args, c, mock_state, mock_url, "fixture", args.fixture_library)
     try:
-        run.start()
+        run.cpa.start()
         for stream in (False, True):
             code, _ = send_claude(run, "ca-claude", stream)
             H.check(code == 200, "fixture send", code)
-        code, _ = send_openai(run, "ca-openai", True)
-
-        def records():
-            st = run.status()
-            return st if st.get("fixture_records") else None
-        st = H.wait_until(records, 20, "fixture records")
+        st = fixture_openai(run)
         raw = json.dumps(st).encode()
         leaks = [n for n, v in c.all_secrets().items() if canarylib.contains_any(raw, v)]
         marks = [n for n, v in c.markers.items() if v.encode() in raw]
@@ -1101,27 +1141,85 @@ def big_text(c, size):
     return (unit * (size // len(unit) + 1))[:size].decode()
 
 
+def runtime_bytes(status):
+    runtime = status.get("runtime", {})
+    used = runtime.get("sys")
+    H.check(type(used) is int and used > 0, "missing runtime.sys measurement")
+    H.check(runtime.get("mem_limit") == DEFAULT_MEMORY_LIMIT_MIB << 20, "unexpected applied memory limit")
+    return used
+
+
+def sample_memory(cpa, active, stop, samples):
+    while not stop.is_set():
+        during_load = active.is_set()
+        status, _ = cpa.status()
+        samples.append((during_load, runtime_bytes(status)))
+        stop.wait(0.25)
+
+
+def memory_peaks(samples, heartbeats):
+    H.check(any(active for active, _ in samples), "no runtime measurements during load")
+    H.check(heartbeats, "no heartbeat memory measurements")
+    return max(used for _, used in samples), max(runtime_bytes(h) for h in heartbeats)
+
+
+def check_prompts(view, previous, sizes, budget, image=False):
+    begins = [e for e in view.begins("ca-claude-big", False) if e["key"] not in previous]
+    H.check(len(begins) == len(sizes) == len({b["body"]["request_id"] for b in begins}),
+            "expected fresh prompt exchanges", len(sizes), "got", len(begins))
+    markers = 0
+    for env, size in zip(sorted(begins, key=lambda b: b["body"]["body"]["raw_len"]), sorted(sizes)):
+        rid = env["body"]["request_id"]
+        replies = view.of("exchange.response", rid)
+        completions = view.of("exchange.completion", rid)
+        H.check(len(replies) == len(completions) == 1 and view.of("exchange.attempt", rid),
+                "incomplete large prompt exchange")
+        done = completions[0]["body"]
+        H.check(done["outcome"] == "succeeded" and done["responses"] == 1 and done["begin_written"],
+                "large prompt completion did not account for the exchange")
+        body = env["body"]["body"]
+        # The JSON wrapper adds a few hundred bytes to the target payload.
+        H.check(size <= body["raw_len"] < size + 4096, "unexpected prompt size", body["raw_len"], size)
+        for item in (env, replies[0]):
+            data = item["body"]["body"]
+            if data.get("dropped"):
+                H.check(data["dropped"] == "body_budget" and not refs_of(item), "unexpected prompt fallback")
+                markers += 1
+            else:
+                H.check(data.get("n") and (data.get("items") or data.get("base")), "missing captured content")
+        if body.get("dropped"):
+            continue
+        items = body.get("items", [])
+        if image:
+            images = [i["f"]["source"]["data"]["$att"] for i in items if i.get("f", {}).get("type") == "image"]
+            H.check(len(images) == 1 and images[0]["mime"] == "image/png" and images[0]["len"] == size * 3 // 4
+                    and images[0]["sha256"] in refs_of(env), "missing large image attachment")
+        else:
+            H.check(any(i.get("f", {}).get("type") == "text" and i.get("p") in refs_of(env) for i in items)
+                    or body.get("base", {}).get("kept") == body["n"], "missing large text or complete prefix")
+    H.check(markers == budget, "body_budget markers", markers, "counted", budget)
+
+
 def phase_memory(args, c, mock_state, mock_url):
     run = Run(args, c, mock_state, mock_url, "memory", args.library)
-    peak = {"sys": 0, "status_polls": 0}
-    stop = threading.Event()
+    samples = []
+    stop, active = threading.Event(), threading.Event()
+    sampler = ThreadPoolExecutor(max_workers=1)
 
-    def poll():
-        while not stop.is_set():
-            try:
-                st = run.status()
-                run.mgmt_outputs.pop()
-                peak["sys"] = max(peak["sys"], st.get("runtime", {}).get("sys", 0))
-                peak["status_polls"] += 1
-            except Exception:
-                pass
-            time.sleep(0.25)
+    def during_load(fn, *args):
+        active.set()
+        try:
+            return fn(*args)
+        finally:
+            active.clear()
+
+    def prior_keys():
+        return {e["key"] for e in View(run.fake).begins("ca-claude-big", False)}
+
     try:
-        run.start()
+        run.cpa.start()
         H.wait_until(lambda: run.status().get("uploader", {}).get("archive_id"), 30, "sync")
-        poller = threading.Thread(target=poll, daemon=True)
-        poller.start()
-        results = {}
+        poller = sampler.submit(sample_memory, run.cpa, active, stop, samples)
 
         def prompt(size, image=False):
             if image:
@@ -1132,14 +1230,16 @@ def phase_memory(args, c, mock_state, mock_url):
 
         def single(label, size, image=False):
             def check():
+                previous = prior_keys()
                 before = run.status()["dropped"]
-                code, _ = prompt(size, image)
+                code, _ = during_load(prompt, size, image)
                 H.check(code == 200, label, code)
                 settle(run, timeout=240)
                 after = run.status()["dropped"]
                 delta = {k: after[k] - before.get(k, 0) for k in after if after[k] != before.get(k, 0)}
                 H.check(not delta, label, "drops", delta)
-                return "no drops; peak runtime.sys so far %d MiB" % (peak["sys"] >> 20)
+                check_prompts(View(run.fake), previous, [size], 0, image)
+                return "accepted exchange, no drops"
             return check
         run_case("10 MB text prompt, no drops", single("10MB text", 10 << 20))
         run_case("10 MB base64-image prompt, no drops", single("10MB image", 10 << 20, True))
@@ -1147,21 +1247,21 @@ def phase_memory(args, c, mock_state, mock_url):
         run_case("50 MB base64-image prompt, no drops", single("50MB image", 50 << 20, True))
 
         def concurrent():
+            sizes = [int(8.5 * (1 << 20))] * 8 + [50 << 20]
+            previous = prior_keys()
             before = run.status()["dropped"]
-            threads, codes = [], []
-            for i in range(8):
-                threads.append(threading.Thread(target=lambda: codes.append(prompt(int(8.5 * (1 << 20)))[0])))
-            threads.append(threading.Thread(target=lambda: codes.append(prompt(50 << 20)[0])))
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(600)
-            H.check(codes.count(200) == 9, "concurrent codes", codes)
+
+            def send_all():
+                with ThreadPoolExecutor(max_workers=len(sizes)) as workers:
+                    return [code for code, _ in workers.map(prompt, sizes, timeout=600)]
+
+            codes = during_load(send_all)
+            H.check(codes.count(200) == len(sizes), "concurrent codes", codes)
             settle(run, timeout=300)
             after = run.status()["dropped"]
             delta = {k: after[k] - before.get(k, 0) for k in after if after[k] != before.get(k, 0)}
             H.check(set(delta) <= {"body_budget"}, "concurrent drops other than body_budget", delta)
-            results["concurrent_body_budget"] = delta.get("body_budget", 0)
+            check_prompts(View(run.fake), previous, sizes, delta.get("body_budget", 0))
             return "body_budget=%d" % delta.get("body_budget", 0)
         run_case("memory: 8 concurrent 8.5 MB + one 50 MB (shortfall only as body_budget)", concurrent)
 
@@ -1187,22 +1287,21 @@ def phase_memory(args, c, mock_state, mock_url):
                 conn.close()
             settle(run, timeout=240)
             return "%d responses on one socket" % done
-        run_case("memory: long multi-response Responses WebSocket stream", long_ws)
+        run_case("memory: long multi-response Responses WebSocket stream", during_load, long_ws)
         stop.set()
-        poller.join(5)
-        hb = run.fake.get("/heartbeats") or []
-        hb_peak = max([h["runtime"]["sys"] for h in hb] or [0])
-        # The harness leaves memory-limit-mib unset, so this checks the shipped default. The bound
-        # is the limit the plugin reports it applied, and the peak must stay strictly below it.
-        limit_mib = run.status()["config"]["memory_limit_mib"]
-        limit = limit_mib << 20
+        poller.result(timeout=25)
+        status = run.status()
+        peak, hb_peak = memory_peaks(samples, run.fake.get("/heartbeats"))
+        peak = max(peak, runtime_bytes(status))
+        limit_mib = status["config"]["memory_limit_mib"]
         record("memory: peak plugin runtime.sys under memory-limit-mib (default %d MiB)" % DEFAULT_MEMORY_LIMIT_MIB,
-               limit_mib == DEFAULT_MEMORY_LIMIT_MIB and max(peak["sys"], hb_peak) < limit,
-               "limit %d MiB; peak status %d MiB over %d polls, heartbeat peak %d MiB" % (limit_mib, peak["sys"] >> 20, peak["status_polls"], hb_peak >> 20))
-        RESULTS[-1]["peak_sys_bytes"] = max(peak["sys"], hb_peak)
+               limit_mib == DEFAULT_MEMORY_LIMIT_MIB and max(peak, hb_peak) < (limit_mib << 20),
+               "limit %d MiB; peak status %d MiB over %d polls, heartbeat peak %d MiB" % (limit_mib, peak >> 20, len(samples), hb_peak >> 20))
+        RESULTS[-1]["peak_sys_bytes"] = max(peak, hb_peak)
         run.cpa.stop()
     finally:
         stop.set()
+        sampler.shutdown(wait=True)
         run.close()
 
 
@@ -1215,25 +1314,26 @@ def chunk_gaps(base, c, n=5):
     gaps = []
     host, port = base.split("//")[1].split(":")
     for _ in range(n):
-        conn = http.client.HTTPConnection(host, int(port), timeout=60)
-        raw = json.dumps(claude_body(c, "ca-claude-latency", True, text="latency " + c.markers["request"])).encode()
-        conn.request("POST", "/v1/messages", body=raw, headers={**H.client_headers(c, "x-api-key"), "Content-Type": "application/json"})
-        resp = conn.getresponse()
-        last = time.perf_counter()
-        while True:
-            chunk = resp.read1(65536)
-            if not chunk:
-                break
-            now = time.perf_counter()
-            gaps.append(now - last)
-            last = now
-        conn.close()
+        with closing(http.client.HTTPConnection(host, int(port), timeout=60)) as conn:
+            raw = json.dumps(claude_body(c, "ca-claude-latency", True, text="latency " + c.markers["request"])).encode()
+            conn.request("POST", "/v1/messages", body=raw, headers={**H.client_headers(c, "x-api-key"), "Content-Type": "application/json"})
+            resp = conn.getresponse()
+            H.check(resp.status == 200 and resp.getheader("Content-Type", "").startswith("text/event-stream"),
+                    "invalid latency stream", resp.status)
+            last = time.perf_counter()
+            start = len(gaps)
+            while resp.read1(65536):
+                now = time.perf_counter()
+                gaps.append(now - last)
+                last = now
+            H.check(len(gaps) > start, "empty latency stream")
     gaps.sort()
     return gaps
 
 
 def pct(values, p):
-    return values[min(len(values) - 1, int(len(values) * p))] if values else 0.0
+    H.check(values, "no percentile samples")
+    return values[min(len(values) - 1, int(len(values) * p))]
 
 
 # Time to first byte A/B: streaming requests with these prompt sizes, sent while the writer is
@@ -1267,21 +1367,51 @@ def ttfb(base, c, size, n=TTFB_SAMPLES):
 
 def under_load(run, c, measure):
     """measure() while three 4 MiB requests keep the capture workers and writer busy."""
-    load = threading.Event()
+    stop, measuring = threading.Event(), threading.Event()
 
-    def saturate():
-        while not load.is_set():
-            send_claude(run, "ca-claude-big", False, text=big_text(c, 4 << 20))
-    workers = [threading.Thread(target=saturate, daemon=True) for _ in range(3)]
-    for w in workers:
-        w.start()
-    time.sleep(2)
-    try:
-        return measure()
-    finally:
-        load.set()
-        for w in workers:
-            w.join(120)
+    def saturate(ready):
+        overlap = 0
+        while not stop.is_set():
+            started = measuring.is_set()
+            code, _ = send_claude(run, "ca-claude-big", False, text=big_text(c, 4 << 20))
+            H.check(code == 200, "background load request", code)
+            ready.set()
+            if started and measuring.is_set():
+                overlap += 1
+        return overlap
+
+    ready = [threading.Event() for _ in range(3)]
+    with ThreadPoolExecutor(max_workers=len(ready)) as pool:
+        workers = [pool.submit(saturate, event) for event in ready]
+        try:
+            # Preserve the warm-up and require all three drivers to make
+            # progress before and inside the measured interval.
+            time.sleep(2)
+            H.wait_until(lambda: all(event.is_set() or worker.done() for event, worker in zip(ready, workers)),
+                         125, "successful load warm-up")
+            for worker in workers:
+                if worker.done():
+                    worker.result()
+            measuring.set()
+            result = measure()
+        finally:
+            measuring.clear()
+            stop.set()
+        overlap = [worker.result(timeout=125) for worker in workers]
+        H.check(all(overlap), "load worker made no progress during measurement", overlap)
+        return result
+
+
+def measured_hooks(completions):
+    samples = []
+    for env in completions:
+        timings = env["body"].get("hook_micros")
+        if timings:
+            H.check(isinstance(timings, dict) and all(type(v) is int and v > 0 for v in timings.values()),
+                    "invalid hook timings")
+            samples.append(sum(timings.values()))
+    H.check(len(samples) >= len(TTFB_SIZES) * TTFB_SAMPLES, "completions with hook_micros", len(samples))
+    return sorted(samples), len(completions) - len(samples)
 
 
 def loaded_measurements(run, c):
@@ -1292,7 +1422,7 @@ def loaded_measurements(run, c):
 def phase_latency(args, c, mock_state, mock_url):
     base_run = Run(args, c, mock_state, mock_url, "baseline", args.library, plugins=False)
     try:
-        base_run.start(wait_plugin=False)
+        base_run.cpa.start(wait_plugin=False)
         idle_base = chunk_gaps(base_run.base, c)
         baseline, ttfb_base = loaded_measurements(base_run, c)
         base_run.cpa.stop()
@@ -1300,12 +1430,12 @@ def phase_latency(args, c, mock_state, mock_url):
         base_run.close()
     run = Run(args, c, mock_state, mock_url, "latency", args.library)
     try:
-        run.start()
+        run.cpa.start()
         idle_plugin = chunk_gaps(run.base, c)
         loaded, ttfb_plugin = loaded_measurements(run, c)
         st = run.status()
         settle(run, timeout=600)
-        hooks = sorted(sum(e["body"].get("hook_micros", {}).values()) for e in View(run.fake).completions_for("ca-claude-latency", True))
+        hooks, missing = measured_hooks(View(run.fake).completions_for("ca-claude-latency", True))
         run.cpa.stop()
     finally:
         run.close()
@@ -1323,13 +1453,12 @@ def phase_latency(args, c, mock_state, mock_url):
         b, p = ttfb_base[label], ttfb_plugin[label]
         parts.append("%s: no plugin %.1f/%.1f, plugin %.1f/%.1f" % (label, ms(b, .5), ms(b, .99), ms(p, .5), ms(p, .99)))
         values[label] = {"baseline_p50_ms": ms(b, .5), "baseline_p99_ms": ms(b, .99), "plugin_p50_ms": ms(p, .5), "plugin_p99_ms": ms(p, .99)}
-    H.check(len(hooks) >= 2 * TTFB_SAMPLES, "completions with hook_micros", len(hooks))
     detail = ("time to first byte p50/p99 ms over %d streaming requests each, writer saturated (3 x 4 MiB bodies in flight): %s; "
               "plugin hook_micros per completion (all sync hooks) p50/p99 %d/%d us over %d completions") % (
         TTFB_SAMPLES, "; ".join(parts), pct(hooks, .5), pct(hooks, .99), len(hooks))
     record("time to first byte, 1 MB and 8.5 MB prompts, writer saturated (recorded, A/B against no plugin)", True, detail)
     RESULTS[-1].update({"ttfb": values, "hook_micros_p50_us": pct(hooks, .5), "hook_micros_p99_us": pct(hooks, .99),
-                        "hook_micros_completions": len(hooks)})
+                        "hook_micros_completions": len(hooks), "missing_hook_micros": missing})
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1343,6 +1472,29 @@ ARCHIVE_ROUTES = ["POST /v1/heartbeat", "POST /v1/ingest/need", "POST /v1/ingest
 HEARTBEAT_EVERY = 60  # the plugin's heartbeat interval (internal/uploader HeartbeatEvery)
 
 
+def fresh_empty_snapshot(run, after_ns):
+    def drained():
+        status = run.status()
+        at = status.get("snapshot_at")
+        if at and rfc3339_ns(at) > after_ns and status["outbox"]["pending"] == 0:
+            return status
+
+    return H.wait_until(drained, 30, "fresh empty baseline outbox snapshot")
+
+
+def blackhole_measurements(baseline, held, held_since):
+    H.check(rfc3339_ns(held["snapshot_at"]) > max(held_since, rfc3339_ns(baseline["snapshot_at"])),
+            "stale held outbox snapshot")
+    pending = held["outbox"]["pending"]
+    H.check(baseline["outbox"]["pending"] == 0 and pending > 0, "no new held backlog")
+    H.check(held["calls"]["before_auth"] > baseline["calls"]["before_auth"] > 0, "before_auth did not advance")
+    for status in (baseline, held):
+        for metric in ("hook_p50_us", "hook_p99_us"):
+            value = status.get(metric, {}).get("before_auth")
+            H.check(type(value) is int and value >= 0, "missing before_auth measurement", metric)
+    return pending
+
+
 def phase_blackhole(args, c, mock_state, mock_url):
     """An unreachable archive must not slow CPA down. Heartbeats first reach the fake archive; then
     every archive route is held for longer than one heartbeat interval while CPA serves requests:
@@ -1351,7 +1503,7 @@ def phase_blackhole(args, c, mock_state, mock_url):
     shows the plugin kept trying. An unroutable archive address is also served."""
     run = Run(args, c, mock_state, mock_url, "blackhole", args.library)
     try:
-        run.start()
+        run.cpa.start()
         H.wait_until(lambda: run.fake.get("/heartbeats"), 30, "first heartbeat at the fake archive")
         settle(run)
 
@@ -1364,9 +1516,11 @@ def phase_blackhole(args, c, mock_state, mock_url):
                 H.check(code == 200, "request", code)
             return out
         base = sorted(timed(10))
-        st0 = run.status()
+        settle(run)
+        st0 = fresh_empty_snapshot(run, time.time_ns())
         for route in ARCHIVE_ROUTES:
             run.fake.post("/hold", {"route": route})
+        held_since = time.time_ns()
         time.sleep(1)  # a heartbeat already past the hold check has been recorded by now
         hb0 = len(run.fake.get("/heartbeats"))
         start = time.monotonic()
@@ -1377,21 +1531,21 @@ def phase_blackhole(args, c, mock_state, mock_url):
         held.sort()
         st1 = run.status()
         hb1 = len(run.fake.get("/heartbeats"))
-        pending = st1.get("outbox", {}).get("pending", 0)
         run.fake.post("/release", {})
+        pending = blackhole_measurements(st0, st1, held_since)
         H.wait_until(lambda: len(run.fake.get("/heartbeats")) > hb1, HEARTBEAT_EVERY + 15, "a heartbeat after the release")
         run.cpa.stop()
         unroutable = Run(args, c, mock_state, mock_url, "unroutable", args.library, archive_url="http://10.255.255.1:8790")
         try:
-            unroutable.start()
+            unroutable.cpa.start()
             code, _ = send_claude(unroutable, "ca-claude", False)
             H.check(code == 200, "unroutable request", code)
             unroutable.cpa.stop()
         finally:
             unroutable.close()
         b50, h50 = base[len(base) // 2], held[len(held) // 2]
-        p50_0, p50_1 = st0["hook_p50_us"].get("before_auth", 0), st1["hook_p50_us"].get("before_auth", 0)
-        p99_0, p99_1 = st0["hook_p99_us"].get("before_auth", 0), st1["hook_p99_us"].get("before_auth", 0)
+        p50_0, p50_1 = st0["hook_p50_us"]["before_auth"], st1["hook_p50_us"]["before_auth"]
+        p99_0, p99_1 = st0["hook_p99_us"]["before_auth"], st1["hook_p99_us"]["before_auth"]
         detail = ("%d requests ok while held %.0f s; heartbeats %d before, %d during, more after the release; outbox pending %d; "
                   "request p50 %.1f ms reachable vs %.1f ms held; before_auth hook p50 %s -> %s us (p99 %s -> %s us, recorded); "
                   "unroutable address also served") % (
@@ -1414,10 +1568,21 @@ def maskcheck(args, c):
     values = list(c.body.values())
     q = {"values": values, "exact": [c.ops_password, c.hmac_key], "callers": [c.client_key]}
     out = json.loads(subprocess.run([str(args.fakearchive), "maskcheck"], input=json.dumps(q).encode(), capture_output=True, check=True).stdout)
-    unmasked = [name for name, r in zip(c.body, out) if not r["changed"]]
+    H.check(isinstance(out, list) and len(out) == len(values), "maskcheck result count does not match input")
+    unmasked = [name for name, r in zip(c.body, out) if r.get("changed") is not True]
     H.check(not unmasked, "harness canaries the masker does not catch:", unmasked)
     rules = sorted({rule for r in out for rule in r["rules"]})
     return rules
+
+
+PHASES = "main,duplex,failover,fixture,memory,latency,blackhole"
+
+
+def select_phases(value):
+    names = set(value.split(","))
+    if not names <= set(PHASES.split(",")):
+        raise argparse.ArgumentTypeError("expected a nonempty selection from " + PHASES)
+    return names
 
 
 def main():
@@ -1425,10 +1590,10 @@ def main():
     for name in ("cpa", "library", "reload_library", "fixture_library", "reject_library", "fakearchive"):
         parser.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
     parser.add_argument("--failover-cpa", type=Path, help="CPA v8.0.76, for the failover phase")
-    parser.add_argument("--only", default="main,duplex,failover,fixture,memory,latency,blackhole")
+    parser.add_argument("--only", type=select_phases, default=PHASES)
     parser.add_argument("--results", type=Path, default=Path("/tmp/chat-archive-native-results.json"))
     args = parser.parse_args()
-    phases = set(args.only.split(","))
+    phases = args.only
     c = canarylib.Canaries()
     rules = maskcheck(args, c)
     mock_state, server, thread = mockup.start(c)
@@ -1458,7 +1623,7 @@ def main():
     args.results.write_text(json.dumps({"results": RESULTS, "mock_requests": len(mock_state.seen), "unknown_routes": unknown}, indent=2))
     failed = [r for r in RESULTS if r["result"] == "FAIL"]
     print("SUMMARY: %d passed, %d failed" % (len(RESULTS) - len(failed), len(failed)), flush=True)
-    sys.exit(1 if failed else 0)
+    sys.exit(1 if failed or not RESULTS else 0)
 
 
 if __name__ == "__main__":

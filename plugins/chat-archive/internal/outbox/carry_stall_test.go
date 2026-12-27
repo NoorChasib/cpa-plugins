@@ -60,7 +60,7 @@ func TestCarryStampPrecedesStalledCommit(t *testing.T) {
 	if err := <-saved; err != nil {
 		t.Fatal(err)
 	}
-	nums, err := o.TakeNumbering(context.Background(), 2*time.Minute)
+	_, nums, err := o.TakeCarry(context.Background(), 2*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,14 +77,7 @@ func TestCarryStampPrecedesStalledCommit(t *testing.T) {
 func TestCarryAdoptableAcrossInterveningRun(t *testing.T) {
 	ctx := context.Background()
 	c := &lockedClock{t: time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)}
-	dir := filepath.Join(t.TempDir(), "data")
-	open := func() *Outbox {
-		o, err := Open(Options{Dir: dir, CapBytes: 1 << 40, Retention: 168 * time.Hour, Now: c.now})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return o
-	}
+	open := carryOpener(t, c.now)
 	first := open()
 	if _, err := first.SaveCarry(ctx, []OpenRequest{{RequestID: "carry-chain", NextInputSeq: 1, NextResponse: 1}},
 		[]Numbering{{RequestID: "carry-chain", NextInputSeq: 1, NextResponse: 1}}); err != nil {
@@ -97,11 +90,7 @@ func TestCarryAdoptableAcrossInterveningRun(t *testing.T) {
 	c.add(10 * time.Second)
 	third := open()
 	defer third.Close()
-	reqs, err := third.TakeOpenRequests(ctx, 2*time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nums, err := third.TakeNumbering(ctx, 2*time.Minute)
+	reqs, nums, err := third.TakeCarry(ctx, 2*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

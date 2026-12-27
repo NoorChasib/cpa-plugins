@@ -9,7 +9,6 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -86,44 +85,27 @@ type acc struct {
 
 func (b *builder) newAcc() *acc { return &acc{b: b, seen: map[wire.Hash]bool{}} }
 
-func (a *acc) ref(h wire.Hash) {
-	if !a.seen[h] {
-		a.seen[h] = true
-		a.refs = append(a.refs, h)
-	}
-}
-
 func (a *acc) addPiece(p canon.Piece) wire.Hash {
 	if !a.seen[p.Hash] {
 		a.pieces = append(a.pieces, p)
-		a.ref(p.Hash)
+		a.seen[p.Hash] = true
+		a.refs = append(a.refs, p.Hash)
 	}
 	return p.Hash
 }
 
-// addSplit appends a split's items, pieces and refs (Refs(0) covers $att stubs nested in json pieces).
+// SplitMessages orders pieces by first reference, including nested attachments.
 func (a *acc) addSplit(sp *canon.Split) {
 	a.items = append(a.items, sp.Items...)
-	byHash := make(map[wire.Hash]canon.Piece, len(sp.Pieces))
 	for _, p := range sp.Pieces {
-		byHash[p.Hash] = p
-	}
-	for _, h := range sp.Refs(0) {
-		if p, ok := byHash[h]; ok {
-			a.addPiece(p)
-		}
+		a.addPiece(p)
 	}
 	a.b.stats.addHits(sp.Hits)
 }
 
-// maskString masks one string through the per-run memo.
-func (b *builder) maskString(s string) (string, error) {
-	return b.memo.mask(b.ctx, b.m, s, b.stats)
-}
-
 // textPiece returns the masked text piece of s.
 func (b *builder) textPiece(s string) (canon.Piece, error) {
-	out, err := b.maskString(s)
+	out, err := b.memo.mask(b.ctx, b.m, s, b.stats)
 	if err != nil {
 		return canon.Piece{}, err
 	}
@@ -250,11 +232,8 @@ func (a *acc) extractLeaves(v any, path []string) (any, error) {
 		}
 		return x, nil
 	case map[string]any:
-		keys := make([]string, 0, len(x))
-		for k := range x {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
+		keys := slices.AppendSeq(make([]string, 0, len(x)), maps.Keys(x))
+		slices.Sort(keys)
 		for _, k := range keys {
 			if s, ok := x[k].(string); ok && len(s) >= leafMin {
 				if ptr := a.b.pointer(append(path, k)...); a.b.cleanPointer(ptr) {
@@ -299,14 +278,14 @@ func decodeAny(raw []byte) (any, error) {
 // metadataOnly turns a, built for a full record, into its metadata form (frames, timings, ids and
 // steering; no content items or extra pieces): every item keeps M and F, loses
 // P and V, and refs keep only attachments referenced by $att stubs in the kept frames. It reports
-// whether anything was dropped; when nothing was, the record stays full, so one key always has one body.
+// whether a payload was dropped. V alone does not participate in the key,
+// so a record with no P must keep its full representation across coverage changes.
 func (a *acc) metadataOnly() bool {
-	dropped := false
+	if !slices.ContainsFunc(a.items, func(it wire.Item) bool { return it.P != nil }) {
+		return false
+	}
 	keep := map[wire.Hash]bool{}
 	for i := range a.items {
-		if a.items[i].P != nil || len(a.items[i].V) > 0 {
-			dropped = true
-		}
 		a.items[i].P, a.items[i].V = nil, nil
 		for _, raw := range [][]byte{a.items[i].M, a.items[i].F} {
 			for _, h := range attRefs(raw) {
@@ -314,19 +293,12 @@ func (a *acc) metadataOnly() bool {
 			}
 		}
 	}
-	if !dropped {
-		return false
-	}
 	var pieces []canon.Piece
 	var refs []wire.Hash
-	for _, h := range a.refs {
-		if keep[h] {
-			refs = append(refs, h)
-		}
-	}
 	for _, p := range a.pieces {
 		if keep[p.Hash] {
 			pieces = append(pieces, p)
+			refs = append(refs, p.Hash)
 		}
 	}
 	a.refs, a.pieces = refs, pieces
@@ -409,9 +381,15 @@ func (b *builder) encodeRecord(rec wire.ImportRecord, a *acc, key keyFunc, creat
 	out := &built{kind: wire.KindImportRecord, key: k, body: body, refs: a.refs, pieces: a.pieces, createdAt: createdAt}
 	if legacy != k {
 		out.aliases = []string{legacy}
-		if !masked {
+		if !masked && wire.ValidKey(legacy) {
 			out.prior = legacy
 		}
+	}
+	// Three individually valid journal segments can exceed the total
+	// wire limit. Only a local dead row can refer to that spelling.
+	if !wire.ValidKey(k) {
+		out.aliases = append(out.aliases, k)
+		out.key = key(hashSeg, sha)
 	}
 	return out, nil
 }
@@ -445,7 +423,7 @@ func (b *builder) recordKey(key keyFunc, sha string) (k, legacy string) {
 // keySeg is keyPart(s), or hashSeg(s) when the masker would change s or keyPart(s).
 func (b *builder) keySeg(s string) string {
 	p := keyPart(s)
-	if len(s) <= 64 && (b.changes(s) || b.changes(p)) {
+	if len(s) <= 64 && (b.changes(s) || p != s && b.changes(p)) {
 		return hashSeg(s)
 	}
 	return p
@@ -490,7 +468,7 @@ func (b *builder) outPath(p string) string {
 // when that is not enough. Keys built here are clean already; this covers a tombstone queued by importer
 // 0.1.1 and not yet sent.
 func (b *builder) cleanKey(key string) string {
-	if !b.changes(key) {
+	if wire.ValidKey(key) && !b.changes(key) {
 		return key
 	}
 	segs := strings.Split(key, "/")
@@ -499,7 +477,7 @@ func (b *builder) cleanKey(key string) string {
 			segs[i] = hashSeg(s)
 		}
 	}
-	if out := strings.Join(segs, "/"); !b.changes(out) {
+	if out := strings.Join(segs, "/"); wire.ValidKey(out) && !b.changes(out) {
 		return out
 	}
 	return hashSeg(key)
@@ -641,11 +619,8 @@ func heaviest(n any, at []string, clean func([]string) bool) (seg string, child 
 	}
 	switch x := n.(type) {
 	case map[string]any:
-		keys := make([]string, 0, len(x))
-		for k := range x {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
+		keys := slices.AppendSeq(make([]string, 0, len(x)), maps.Keys(x))
+		slices.Sort(keys)
 		for _, k := range keys {
 			if err := consider(k, x[k]); err != nil {
 				return "", nil, 0, err
@@ -709,22 +684,22 @@ func keyPart(s string) string {
 	if s == "" {
 		return "-"
 	}
-	ok := len(s) <= 64
-	for i := 0; ok && i < len(s); i++ {
-		c := s[i]
-		ok = 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || strings.IndexByte("_.:@-", c) >= 0
-	}
-	if ok {
-		return s
-	}
 	if len(s) > 64 {
 		return hashSeg(s)
 	}
-	bs := []byte(s)
-	for i, c := range bs {
-		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || strings.IndexByte("_.:@-", c) >= 0) {
-			bs[i] = '_'
+	var bs []byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || strings.IndexByte("_.:@-", c) >= 0 {
+			continue
 		}
+		if bs == nil {
+			bs = []byte(s)
+		}
+		bs[i] = '_'
+	}
+	if bs == nil {
+		return s
 	}
 	return string(bs)
 }

@@ -36,8 +36,6 @@ const (
 
 var alphaAccount = client.APICreditOrgAccount(fakeOrgA)
 
-// routeHost lists one Claude credential, disabled so that it is never polled,
-// and keeps every log line.
 type routeHost struct {
 	*meterHost
 	roster []protocol.HostAuthFileEntry
@@ -94,15 +92,20 @@ func newRoutePluginListing(t *testing.T, roster []protocol.HostAuthFileEntry, se
 // revision 1.
 func (p *meterPlugin) writeOrganizations(organizations ...[2]string) {
 	p.t.Helper()
+	p.writeOrganizationsTo(client.OrganizationsPath(p.path), organizations...)
+}
+
+func (p *meterPlugin) writeOrganizationsTo(path string, organizations ...[2]string) {
+	p.t.Helper()
 	items := []any{}
 	for _, o := range organizations {
 		items = append(items, map[string]any{"label": o[0], "organization_id": o[1], "rev": "1", "updated_at": "2026-10-01T00:00:00Z"})
 	}
 	raw, _ := json.Marshal(map[string]any{"schema": 1, "revision": "1", "organizations": items})
-	if err := os.MkdirAll(filepath.Dir(p.path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		p.t.Fatal(err)
 	}
-	writeFile(p.t, client.OrganizationsPath(p.path), raw)
+	writeFile(p.t, path, raw)
 }
 
 // writeSettings writes the settings file beside the snapshot.
@@ -736,8 +739,12 @@ func TestAFullSettingsFileKeepsTheDatesOfListedCredentials(t *testing.T) {
 func TestOrganizationsBatchThroughTheRoute(t *testing.T) {
 	p := newRoutePlugin(t)
 	read := p.organizationsRevision()
-	saved := organizationsAfter(t, read, 1)
+	before := time.Now().Unix()
 	body := p.organizationOps(addOp(" bravo ", strings.ToUpper(fakeOrgB)), map[string]any{"op": settings.OpRename, "id": alphaAccount, "label": "alpha-one"})
+	saved := p.organizationsRevision()
+	if revision, err := strconv.ParseInt(saved, 10, 64); err != nil || revision < before || revision > time.Now().Unix() {
+		t.Fatalf("first commit after opening used revision %q", saved)
+	}
 	items, _ := body["organizations"].([]any)
 	if body["revision"] != saved || body["unchanged"] != false || len(items) != 2 {
 		t.Fatalf("%v", body)
@@ -789,6 +796,9 @@ func TestOrganizationsBatchThroughTheRoute(t *testing.T) {
 		t.Fatalf("logged %d changes", changed)
 	}
 	p.noValueLogged("bravo", "alpha-one", fakeOrgB, fakeOrgA)
+	if next := p.organizationOps(removeOp(fakeOrgB)); next["revision"] != organizationsAfter(t, saved, 1) {
+		t.Fatalf("next revision: %v", next)
+	}
 
 	// An organizations file that cannot be read refuses the card's batch, and
 	// no organization is listed meanwhile, though the configuration lists
@@ -1024,7 +1034,7 @@ func TestAFileABatchReadAgainIsFollowed(t *testing.T) {
 func (p *meterPlugin) wantFollowed(state string, listed []string) {
 	p.t.Helper()
 	items := []string{}
-	for _, item := range *p.claude.apiCredits.Load() {
+	for _, item := range p.claude.apiCredits.Load().items {
 		items = append(items, item.id)
 	}
 	if !slices.Equal(items, listed) {
@@ -1281,5 +1291,33 @@ func TestConcurrentSavesTicksAndConfiguresComplete(t *testing.T) {
 	}
 	if state := p.published(); state.Settings.State != client.CreditSettingsOK {
 		t.Fatalf("published after: %+v", state.Settings)
+	}
+}
+
+func TestCommittedSettingsSurviveAFailedCreditPublication(t *testing.T) {
+	p := newRoutePlugin(t)
+	pub := p.claude.publisher
+	prior := p.creditsFile().Settings.Revision
+	pub.publishMu.Lock()
+	write := pub.write
+	pub.write = func(string, []byte) error { return errors.New("synthetic publication failure") }
+	pub.publishMu.Unlock()
+	code, body, _ := p.post(batchOf(settings.KindAPICredits, creditRow(alphaAccount, "", "275", nil, nil)))
+	committed := settings.RevisionText(p.revision())
+	if code != http.StatusOK || committed == prior || body["revision"] != committed {
+		t.Fatalf("committed save: %d %v", code, body)
+	}
+	status := p.statusOf()["credit_state"].(map[string]any)
+	if status["settings"].(map[string]any)["revision"] != committed || accountIn(t, pub.LastState(), alphaAccount).Settings.MonthlyUSD != "275" {
+		t.Fatal("in-memory status missed the save")
+	}
+	if p.creditsFile().Settings.Revision != prior || p.said("quota-cache could not publish its credit state") != 1 {
+		t.Fatal("failed publication replaced the file or omitted its warning")
+	}
+	pub.publishMu.Lock()
+	pub.write = write
+	pub.publishMu.Unlock()
+	if state := p.published(); state.Settings.Revision != committed || accountIn(t, state, alphaAccount).Settings.MonthlyUSD != "275" {
+		t.Fatal("publication did not catch up")
 	}
 }

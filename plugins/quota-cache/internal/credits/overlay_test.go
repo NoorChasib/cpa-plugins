@@ -60,23 +60,16 @@ func overlayCases(t *testing.T) []overlayCase {
 			c.boundaries = append(c.boundaries, in.Meter.StoppedAt.Add(client.MeterBriefGap))
 		}
 		for _, item := range in.Items {
-			renews := []string{}
-			if item.Credit != nil && item.Credit.Renews != "" {
-				renews = append(renews, item.Credit.Renews)
+			stored := in.Settings.APICredits[item.ID]
+			if r := stored.Reading; r != nil {
+				c.boundaries = append(c.boundaries, r.At, r.At.Add(readingWithoutCycle))
 			}
-			if stored, ok := in.Settings.APICredits[item.ID]; ok {
-				if stored.Renews != "" {
-					renews = append(renews, stored.Renews)
-				}
-				if r := stored.Reading; r != nil {
-					c.boundaries = append(c.boundaries, r.At, r.At.Add(readingWithoutCycle))
-				}
+			if stored.Renews == "" {
+				continue
 			}
-			for _, date := range renews {
-				for months := range 3 {
-					if cycle, err := client.CreditCycleAt(date, c.floor.AddDate(0, months, 0)); err == nil {
-						c.boundaries = append(c.boundaries, cycle.End)
-					}
+			for months := range 3 {
+				if cycle, err := client.CreditCycleAt(stored.Renews, c.floor.AddDate(0, months, 0)); err == nil {
+					c.boundaries = append(c.boundaries, cycle.End)
 				}
 			}
 		}
@@ -231,5 +224,46 @@ func TestValidUntilIsWhereTheOverlayStops(t *testing.T) {
 		if reflect.DeepEqual(client.CreditsAt(published, vu, 0).APICredits.Accounts, Compute(in).APICredits.Accounts) {
 			t.Errorf("%s: nothing changes at valid_until %s", c.name, vu)
 		}
+	}
+}
+
+func checkProviderOverlay(t *testing.T, label string, in Input) {
+	t.Helper()
+	stopped := *in.Meter
+	stoppedAt := stopped.FlushedAt
+	stopped.StoppedAt, stopped.StopReason = &stoppedAt, client.MeterStopQuiesce
+	checked := 0
+	for name, meter := range map[string]*client.APIMeter{label: in.Meter, label + " stopped": &stopped} {
+		c := overlayCase{name: name, in: in, floor: meter.FlushedAt}
+		c.in.Meter = meter
+		boundaries := []time.Time{c.floor, c.floor.Add(client.MeterBriefGap)}
+		for _, sa := range overlayStaleAfters {
+			boundaries = append(boundaries, c.floor.Add(sa))
+		}
+		for _, stored := range in.Settings.APICredits {
+			for months := range 3 {
+				if cycle, err := client.CreditCycleAt(stored.Renews, c.floor.AddDate(0, months, 0)); err == nil {
+					boundaries = append(boundaries, cycle.End)
+				}
+			}
+			if r := stored.Reading; in.Provider == Google && r != nil {
+				boundaries = append(boundaries, r.At.Add(stackingReadingMaxAge))
+			}
+		}
+		for _, b := range boundaries {
+			for _, t1 := range []time.Time{b.Add(-time.Second), b, b.Add(time.Second), b.Add(time.Hour)} {
+				for _, sa := range overlayStaleAfters {
+					if ok, _ := checkOverlay(t, c, c.floor, t1, sa); ok {
+						checked++
+					}
+					if ok, _ := checkOverlay(t, c, c.floor.Add(time.Minute), t1, sa); ok {
+						checked++
+					}
+				}
+			}
+		}
+	}
+	if checked < 100 {
+		t.Fatalf("%s: only %d instants could be checked", label, checked)
 	}
 }

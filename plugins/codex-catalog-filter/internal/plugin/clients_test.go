@@ -26,26 +26,6 @@ const claudeListBody = `{"data":[{"id":"claude-opus-5-5","display_name":"Claude 
 
 const otherKey = "Bearer other-key"
 
-// newGateway stands in for CPA: /v1beta/models answers geminiList and
-// /v1/models the Codex catalog, both only to clientKey.
-func newGateway(t *testing.T) *fakeCPA {
-	t.Helper()
-	f := newFakeCPA(t)
-	f.set(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != clientKey {
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":"Invalid API key"}`))
-			return
-		}
-		if r.URL.Path == "/v1beta/models" {
-			_, _ = w.Write([]byte(geminiList))
-			return
-		}
-		_, _ = w.Write([]byte(codexCatalog))
-	})
-	return f
-}
-
 func agyRequest(authorization string) protocol.ManagementRequest {
 	headers := http.Header{
 		"User-Agent": {"antigravity/cli/1.5.12 (aidev_client; os_type=linux; arch=amd64; auth_method=gateway)"},
@@ -89,7 +69,7 @@ func agyConfig(cpa *fakeCPA, dir, extra string) string {
 }
 
 func TestAgyRouteBuildsTheCatalogWithTheCallersKeyOnly(t *testing.T) {
-	cpa := newGateway(t)
+	cpa := newFakeCPA(t)
 	p := configured(t, agyConfig(cpa, t.TempDir(), "antigravity:\n  models: {gpt-6-sol: true, grok-4.7: true, gemini-4-argon-high: true}\n  default-model: gemini-4-argon-high\n"))
 	out := serve(t, p, agyRequest(clientKey))
 	if got := agyIDs(t, out); !slices.Equal(got, []string{"gemini-4-argon-high", "gpt-6-sol", "grok-4.7"}) {
@@ -111,7 +91,7 @@ func TestAgyRouteBuildsTheCatalogWithTheCallersKeyOnly(t *testing.T) {
 }
 
 func TestAgyRoutePassesCPAsClientErrors(t *testing.T) {
-	cpa := newGateway(t)
+	cpa := newFakeCPA(t)
 	p := configured(t, agyConfig(cpa, t.TempDir(), ""))
 	for name, key := range map[string]string{"missing key": "", "wrong key": "Bearer nope"} {
 		if out := serve(t, p, agyRequest(key)); out.StatusCode != http.StatusUnauthorized || string(out.Body) != `{"error":"Invalid API key"}` {
@@ -132,7 +112,7 @@ func TestAgyRoutePassesCPAsClientErrors(t *testing.T) {
 	}
 }
 
-func cpaDown(cpa *fakeCPA) []func(http.ResponseWriter, *http.Request) {
+func cpaDown() []func(http.ResponseWriter, *http.Request) {
 	return []func(http.ResponseWriter, *http.Request){
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) },
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) },
@@ -151,7 +131,7 @@ func cpaDown(cpa *fakeCPA) []func(http.ResponseWriter, *http.Request) {
 // The route is unauthenticated by CPA, so the last good list goes only to a
 // key CPA accepted with a 200 in the last 24 hours, never without one.
 func TestAgyLastGoodListGoesOnlyToARecentlyAcceptedKey(t *testing.T) {
-	cpa := newGateway(t)
+	cpa := newFakeCPA(t)
 	dir := t.TempDir()
 	p := configured(t, agyConfig(cpa, dir, "antigravity: {models: {gpt-6-sol: true}}\n"))
 	p.client.Timeout = 200 * time.Millisecond
@@ -160,7 +140,7 @@ func TestAgyLastGoodListGoesOnlyToARecentlyAcceptedKey(t *testing.T) {
 	if got := agyIDs(t, serve(t, p, agyRequest(clientKey))); !slices.Equal(got, []string{"gpt-6-sol"}) {
 		t.Fatalf("live = %v", got)
 	}
-	for i, respond := range cpaDown(cpa) {
+	for i, respond := range cpaDown() {
 		cpa.set(respond)
 		if got := agyIDs(t, serve(t, p, agyRequest(clientKey))); !slices.Equal(got, []string{"gpt-6-sol"}) {
 			t.Fatalf("case %d: last good = %v", i, got)
@@ -189,7 +169,7 @@ func TestAgyLastGoodListGoesOnlyToARecentlyAcceptedKey(t *testing.T) {
 // models, say) is not kept as the last good list, and the last good list is
 // served instead of a 502.
 func TestAgyListWithoutTextModelsKeepsTheLastGoodList(t *testing.T) {
-	cpa := newGateway(t)
+	cpa := newFakeCPA(t)
 	p := configured(t, agyConfig(cpa, t.TempDir(), "antigravity: {models: {gpt-6-sol: true}}\n"))
 	if got := agyIDs(t, serve(t, p, agyRequest(clientKey))); !slices.Equal(got, []string{"gpt-6-sol"}) {
 		t.Fatalf("live = %v", got)
@@ -206,7 +186,7 @@ func TestAgyListWithoutTextModelsKeepsTheLastGoodList(t *testing.T) {
 			t.Fatalf("no text models = %v", got)
 		}
 	}
-	a := readFullState(t, p).Antigravity
+	a := readState(t, p).Antigravity
 	if a.LastError != "no_text_models" || a.ServedFrom != "last-good" || len(a.Models) != 5 {
 		t.Fatalf("state = %s %s, %d models", a.LastError, a.ServedFrom, len(a.Models))
 	}
@@ -230,7 +210,7 @@ func TestAgyListWithoutTextModelsKeepsTheLastGoodList(t *testing.T) {
 }
 
 func TestAgyKeyRejectedByCPALosesTheLastGoodList(t *testing.T) {
-	cpa := newGateway(t)
+	cpa := newFakeCPA(t)
 	p := configured(t, agyConfig(cpa, t.TempDir(), ""))
 	agyIDs(t, serve(t, p, agyRequest(clientKey)))
 	cpa.set(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) })
@@ -244,7 +224,7 @@ func TestAgyKeyRejectedByCPALosesTheLastGoodList(t *testing.T) {
 }
 
 func TestAgyLastGoodSurvivesARestartWithoutStoringTheKey(t *testing.T) {
-	cpa := newGateway(t)
+	cpa := newFakeCPA(t)
 	dir := t.TempDir()
 	cfg := agyConfig(cpa, dir, "antigravity: {models: {gpt-6-sol: true, grok-4.7: true}}\n")
 	agyIDs(t, serve(t, configured(t, cfg), agyRequest(clientKey)))
@@ -269,7 +249,7 @@ func TestAgyLastGoodSurvivesARestartWithoutStoringTheKey(t *testing.T) {
 }
 
 func TestAgyRouteDuringShutdownAnswersAcceptedKeysFromMemory(t *testing.T) {
-	cpa := newGateway(t)
+	cpa := newFakeCPA(t)
 	p := configured(t, agyConfig(cpa, t.TempDir(), "antigravity: {models: {grok-4.7: true}}\n"))
 	agyIDs(t, serve(t, p, agyRequest(clientKey)))
 	p.Shutdown()
@@ -289,7 +269,7 @@ func TestAgyRouteDuringShutdownAnswersAcceptedKeysFromMemory(t *testing.T) {
 }
 
 func TestAgyRouteAnswersOnlyExactGETs(t *testing.T) {
-	cpa := newGateway(t)
+	cpa := newFakeCPA(t)
 	p := configured(t, agyConfig(cpa, t.TempDir(), ""))
 	for name, mutate := range map[string]func(*protocol.ManagementRequest){
 		"post":           func(r *protocol.ManagementRequest) { r.Method = http.MethodPost },
@@ -311,7 +291,7 @@ func TestAgyRouteAnswersOnlyExactGETs(t *testing.T) {
 // A bad client subtree must not deactivate the plugin: Codex keeps working,
 // the client keeps its last valid settings (or its defaults), and /state says why.
 func TestBadClientSubtreeDisablesOnlyThatClient(t *testing.T) {
-	cpa := newGateway(t)
+	cpa := newFakeCPA(t)
 	dir := t.TempDir()
 	good := agyConfig(cpa, dir, "models: {claude-fable-5-1: false}\nantigravity: {models: {grok-4.7: true}}\nclaude-code: {models: {gpt-6-sol: false}}\n")
 	bad := agyConfig(cpa, dir, "models: {claude-fable-5-1: false}\nantigravity: {models: {grok-4.7: maybe}}\nclaude-code: {filter: sometimes}\n")
@@ -326,26 +306,30 @@ func TestBadClientSubtreeDisablesOnlyThatClient(t *testing.T) {
 	if got := agyIDs(t, serve(t, p, agyRequest(clientKey))); !slices.Equal(got, []string{"grok-4.7"}) {
 		t.Fatalf("agy = %v", got)
 	}
-	s := readFullState(t, p)
+	s := readState(t, p)
 	if s.Antigravity.Error == "" || s.Antigravity.Using != "last-good" || !s.Antigravity.Configured || s.Antigravity.Switches["grok-4.7"] != true {
 		t.Fatalf("antigravity state = %+v", s.Antigravity.clientState)
 	}
-	if s.ClaudeCode.Error == "" || s.ClaudeCode.Using != "last-good" || s.ClaudeCode.Switches["gpt-6-sol"] != false {
+	if on, ok := s.ClaudeCode.Switches["gpt-6-sol"]; !ok || on || s.ClaudeCode.Error == "" || s.ClaudeCode.Using != "last-good" {
 		t.Fatalf("claude state = %+v", s.ClaudeCode.clientState)
+	}
+	got := interceptBody(t, p, interceptRequest(t, "claude", "claude-code/2.1.327", "", claudeListBody))
+	if !strings.Contains(got, "claude-opus-5-5") || !strings.Contains(got, "7.4-korg") || strings.Contains(got, "los-6-tpg") {
+		t.Fatalf("last-good Claude filter not applied: %s", got)
 	}
 	// Without a previous valid subtree, the client's defaults apply.
 	fresh := configured(t, bad)
 	if got := agyIDs(t, serve(t, fresh, agyRequest(clientKey))); !slices.Equal(got, []string{"gemini-3.1-flash-lite", "gemini-4-argon-high"}) {
 		t.Fatalf("defaults = %v", got)
 	}
-	if s := readFullState(t, fresh); s.Antigravity.Using != "defaults" || s.ClaudeCode.Using != "defaults" || !s.ClaudeCode.Filter {
+	if s := readState(t, fresh); s.Antigravity.Using != "defaults" || s.ClaudeCode.Using != "defaults" || !s.ClaudeCode.Filter {
 		t.Fatalf("fresh state = %+v %+v", s.Antigravity.clientState, s.ClaudeCode.clientState)
 	}
 	// Fixing the value applies it.
 	if _, err := p.Handle(protocol.MethodPluginReconfigure, lifecycle(t, agyConfig(cpa, dir, "antigravity: {models: {gpt-6-sol: true}}\n"), protocol.SchemaVersion)); err != nil {
 		t.Fatal(err)
 	}
-	if s := readFullState(t, p); s.Antigravity.Error != "" || s.Antigravity.Using != "config" {
+	if s := readState(t, p); s.Antigravity.Error != "" || s.Antigravity.Using != "config" {
 		t.Fatalf("fixed = %+v", s.Antigravity.clientState)
 	}
 }
@@ -386,7 +370,7 @@ func TestInterceptRewritesClaudeCodesListAndRecordsIt(t *testing.T) {
 	if got != want {
 		t.Fatalf("rewrite = %s", got)
 	}
-	s := readFullState(t, p)
+	s := readState(t, p)
 	c := s.ClaudeCode
 	if c.SeenAt == nil || c.Lists != 1 || c.Rewritten != 1 || c.ModelsSource != "client" || len(c.Models) != 3 {
 		t.Fatalf("claude state = %+v", c)
@@ -398,7 +382,7 @@ func TestInterceptRewritesClaudeCodesListAndRecordsIt(t *testing.T) {
 		t.Fatalf("model = %+v", m)
 	}
 	// The list survives a restart.
-	if s := readFullState(t, configured(t, cfg)); len(s.ClaudeCode.Models) != 3 || s.ClaudeCode.SeenAt == nil {
+	if s := readState(t, configured(t, cfg)); len(s.ClaudeCode.Models) != 3 || s.ClaudeCode.SeenAt == nil {
 		t.Fatalf("after restart = %+v", s.ClaudeCode)
 	}
 }
@@ -436,24 +420,11 @@ type fullState struct {
 	ClaudeCode  claudeCodeState  `json:"claude_code"`
 }
 
-func readFullState(t *testing.T, p *Plugin) fullState {
-	t.Helper()
-	out := serve(t, p, stateRequest())
-	if out.StatusCode != http.StatusOK {
-		t.Fatalf("state = %d %s", out.StatusCode, out.Body)
-	}
-	var s fullState
-	if err := json.Unmarshal(out.Body, &s); err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
-
 func TestStateReportsEachClient(t *testing.T) {
-	cpa := newGateway(t)
+	cpa := newFakeCPA(t)
 	dir := t.TempDir()
 	p := configured(t, agyConfig(cpa, dir, "antigravity:\n  models: {grok-4.7: true, gpt-image-2: true}\n  default-model: gpt-6-sol\n  title-model: gemini-3.1-flash-lite\n"))
-	s := readFullState(t, p)
+	s := readState(t, p)
 	if s.Version != Version || s.CatalogPath != CatalogPath || len(s.Models) != 0 {
 		t.Fatalf("codex = %+v", s.state)
 	}
@@ -468,12 +439,12 @@ func TestStateReportsEachClient(t *testing.T) {
 	}
 	// Before agy fetches, its section lists the models Codex was offered.
 	serve(t, p, codexRequest())
-	if s := readFullState(t, p); s.Antigravity.ModelsSource != "codex" || len(s.Antigravity.Models) != 6 || s.ClaudeCode.ModelsSource != "codex" {
+	if s := readState(t, p); s.Antigravity.ModelsSource != "codex" || len(s.Antigravity.Models) != 6 || s.ClaudeCode.ModelsSource != "codex" {
 		t.Fatalf("universe = %s %d %s", s.Antigravity.ModelsSource, len(s.Antigravity.Models), s.ClaudeCode.ModelsSource)
 	}
 	p.now = func() time.Time { return time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC) }
 	agyIDs(t, serve(t, p, agyRequest(clientKey)))
-	a = readFullState(t, p).Antigravity
+	a = readState(t, p).Antigravity
 	if a.ModelsSource != "client" || a.FetchedAt == nil || a.ServedFrom != "cpa" || a.ServedAt == nil || a.Preview == nil || len(a.Models) != 5 {
 		t.Fatalf("antigravity after fetch = %+v", a)
 	}
@@ -500,7 +471,7 @@ func TestStateReportsEachClient(t *testing.T) {
 	}
 	cpa.set(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) })
 	serve(t, p, agyRequest(clientKey))
-	if a := readFullState(t, p).Antigravity; a.ServedFrom != "last-good" || a.LastError != "cpa_unavailable" || a.LastErrorAt == nil {
+	if a := readState(t, p).Antigravity; a.ServedFrom != "last-good" || a.LastError != "cpa_unavailable" || a.LastErrorAt == nil {
 		t.Fatalf("after failure = %+v", a)
 	}
 }
@@ -514,7 +485,7 @@ func TestStateReadsTheRealCPAList(t *testing.T) {
 	cpa.set(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(raw) })
 	p := configured(t, agyConfig(cpa, t.TempDir(), "antigravity: {new-models: enabled}\n"))
 	agyIDs(t, serve(t, p, agyRequest(clientKey)))
-	a := readFullState(t, p).Antigravity
+	a := readState(t, p).Antigravity
 	if len(a.Models) != 89 || a.Preview.SlotsUsed != 32 || len(a.Preview.Skipped) != 29 || len(a.Preview.Entries) != 42 {
 		t.Fatalf("preview: %d models, %d slots, %d skipped, %d entries", len(a.Models), a.Preview.SlotsUsed, len(a.Preview.Skipped), len(a.Preview.Entries))
 	}
@@ -540,7 +511,7 @@ func TestStateReadsTheRealCPAList(t *testing.T) {
 }
 
 func TestConcurrentAgyInterceptStateAndReconfigure(t *testing.T) {
-	cpa := newGateway(t)
+	cpa := newFakeCPA(t)
 	dir := t.TempDir()
 	cfg := agyConfig(cpa, dir, "antigravity: {models: {grok-4.7: true}}\nclaude-code: {models: {gpt-6-sol: false}}\n")
 	p := configured(t, cfg)
@@ -555,7 +526,10 @@ func TestConcurrentAgyInterceptStateAndReconfigure(t *testing.T) {
 			for range 30 {
 				switch i % 4 {
 				case 0:
-					_, _ = p.Handle(protocol.MethodPluginReconfigure, other)
+					if _, err := p.Handle(protocol.MethodPluginReconfigure, other); err != nil {
+						t.Errorf("reconfigure: %v", err)
+						return
+					}
 				case 1:
 					if result, _ := p.Handle(protocol.MethodManagementHandle, stateRaw); result.(protocol.ManagementResponse).StatusCode != http.StatusOK {
 						t.Error("state failed")
@@ -578,4 +552,147 @@ func TestConcurrentAgyInterceptStateAndReconfigure(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	if got := agyIDs(t, serve(t, p, agyRequest(clientKey))); !slices.Equal(got, []string{"gpt-6-sol", "grok-4.7"}) {
+		t.Errorf("reconfigured agy list = %v", got)
+	}
+}
+
+func TestAgyMalformedSuffixKeepsLastGoodSnapshot(t *testing.T) {
+	cpa := newFakeCPA(t)
+	dir := t.TempDir()
+	cfg := agyConfig(cpa, dir, "antigravity: {new-models: enabled}\n")
+	p := configured(t, cfg)
+	prefix := strings.Repeat("a", 1023)
+	cpa.set(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"models":[{"name":"models/first","displayName":"` + prefix + `é","description":"` + prefix + `é"}]}`))
+	})
+	if got := agyIDs(t, serve(t, p, agyRequest(clientKey))); !slices.Equal(got, []string{"first"}) {
+		t.Fatalf("initial list = %v", got)
+	}
+	cpa.set(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"models":[{"name":"models/bad"}]}x`))
+	})
+	if got := agyIDs(t, serve(t, p, agyRequest(clientKey))); !slices.Equal(got, []string{"first"}) {
+		t.Errorf("malformed reply replaced live list: %v", got)
+	}
+	if a := readState(t, p).Antigravity; a.LastError != "cpa_invalid_list" || a.ServedFrom != "last-good" {
+		t.Errorf("last error = %q, served from %q", a.LastError, a.ServedFrom)
+	}
+	if out := serve(t, p, agyRequest(otherKey)); out.StatusCode != http.StatusBadGateway {
+		t.Errorf("accepted a new key on malformed reply: %d", out.StatusCode)
+	}
+	saved, err := readClients(filepath.Join(dir, clientsFile))
+	if err != nil || saved.Gemini == nil || len(saved.Gemini.Models) != 1 {
+		t.Fatalf("missing Gemini snapshot: %v", err)
+	}
+	if m := saved.Gemini.Models[0]; m.ID != "first" || m.DisplayName != prefix || m.Description != prefix {
+		t.Error("snapshot lost the previous list or split a UTF-8 character")
+	}
+}
+
+func TestAgyStateKeepsBaseLabelsForLiveOrdering(t *testing.T) {
+	cpa := newFakeCPA(t)
+	cpa.set(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"models":[{"name":"a","displayName":"Shared (c)"},{"name":"b","displayName":"Shared"},{"name":"c","displayName":"Shared"}]}`))
+	})
+	dir := t.TempDir()
+	p := configured(t, agyConfig(cpa, dir, "antigravity: {new-models: enabled}\n"))
+	agyIDs(t, serve(t, p, agyRequest(clientKey)))
+	for _, tc := range []struct {
+		def           string
+		labels, bases []string
+	}{
+		{"", []string{"Shared (c)", "Shared", "Shared (c) (2)"}, []string{"", "", "Shared"}},
+		{"c", []string{"Shared (c)", "Shared (b)", "Shared"}, []string{"", "Shared", ""}},
+	} {
+		register(t, p, protocol.MethodPluginReconfigure, agyConfig(cpa, dir, "antigravity: {new-models: enabled, default-model: '"+tc.def+"'}\n"))
+		a := readState(t, p).Antigravity
+		if len(a.Models) != 3 || a.Preview == nil || len(a.Preview.Entries) != 3 {
+			t.Fatalf("incomplete state: %+v", a)
+		}
+		for i, m := range a.Models {
+			if m.Label != tc.labels[i] || m.BaseLabel != tc.bases[i] || !m.InList || m.Position < 1 || m.Position > 3 {
+				t.Fatalf("model %d: %+v", i, m)
+			}
+			entry := a.Preview.Entries[m.Position-1]
+			if entry.ID != m.ID || entry.DisplayName != m.Label || m.Placeholder != entry.Placeholder || m.Slot != entry.Slot {
+				t.Fatalf("model %+v, preview %+v", m, entry)
+			}
+		}
+	}
+}
+
+func TestInterceptMalformedEnvelopeCannotRecordOrFilterList(t *testing.T) {
+	p := configured(t, "data-dir: "+t.TempDir()+"\nclaude-code: {models: {gpt-6-sol: false}}\n")
+	for _, body := range []string{claudeListBody, `{"data":[{"id":"a"}],"has_more":false,"first_id":"a","last_id":"a"}`} {
+		req := string(interceptRequest(t, "claude", "claude-code/2.1.327", "", body))
+		for _, malformed := range []string{req[:len(req)-1], req[:len(req)-1] + "]", req + " {}", req + "x"} {
+			if out := interceptBody(t, p, []byte(malformed)); out != "" {
+				t.Errorf("malformed request with %q got a replacement body", malformed[len(req)-1:])
+			}
+		}
+	}
+	if c := readState(t, p).ClaudeCode; c.Lists != 0 || c.Rewritten != 0 || c.SeenAt != nil || len(c.Models) != 0 {
+		t.Fatalf("recorded %d lists and rewrote %d", c.Lists, c.Rewritten)
+	}
+}
+
+func TestRawDuplicateClientSwitchesReportTheKeyAndRetainEffectiveSettings(t *testing.T) {
+	dir := t.TempDir()
+	id := strings.Repeat("k", 90)
+	bad := "data-dir: " + dir + "\nantigravity: {models: {x: true, x: false}}\nclaude-code: {models: {" + id + ": true, " + id + ": false}}\n"
+	p := configured(t, bad)
+	check := func(source string) fullState {
+		t.Helper()
+		s := readState(t, p)
+		if s.Antigravity.Error != `antigravity: models: duplicate key "x"` || s.ClaudeCode.Error != `claude-code: models: duplicate key "`+id[:64]+`"...` ||
+			s.Antigravity.Using != source || s.ClaudeCode.Using != source {
+			t.Fatalf("raw YAML diagnostics: %+v / %+v", s.Antigravity.clientState, s.ClaudeCode.clientState)
+		}
+		return s
+	}
+	if s := check("defaults"); len(s.Antigravity.Switches) != 0 || len(s.ClaudeCode.Switches) != 0 || !s.ClaudeCode.Filter {
+		t.Fatal("invalid raw subtrees changed the defaults")
+	}
+	register(t, p, protocol.MethodPluginReconfigure, "data-dir: "+dir+"\nantigravity: {models: {good: true}}\nclaude-code: {filter: false}\n")
+	reg := register(t, p, protocol.MethodPluginReconfigure, bad)
+	if s := check("last-good"); !s.Antigravity.Switches["good"] || s.ClaudeCode.Filter || reg.Capabilities["response_interceptor"] {
+		t.Fatal("invalid raw subtrees replaced the last-good settings")
+	}
+}
+
+func TestSelectedNonTextModelCanReplaceTheLastGoodList(t *testing.T) {
+	for _, setting := range []string{"models: {grok-tts: true}", "default-model: grok-tts", "title-model: grok-tts"} {
+		cpa := newFakeCPA(t)
+		cfg := agyConfig(cpa, t.TempDir(), "antigravity: {"+setting+"}\n")
+		p := configured(t, cfg)
+		if got := agyIDs(t, serve(t, p, agyRequest(clientKey))); !slices.Equal(got, []string{"gemini-3.1-flash-lite", "gemini-4-argon-high"}) {
+			t.Fatalf("%s: initial text list = %v", setting, got)
+		}
+		cpa.set(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"models":[{"name":"models/grok-tts"}]}`))
+		})
+		if got := agyIDs(t, serve(t, p, agyRequest(clientKey))); !slices.Equal(got, []string{"grok-tts"}) {
+			t.Fatalf("%s: live selection = %v", setting, got)
+		}
+		cpa.set(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) })
+		if got := agyIDs(t, serve(t, configured(t, cfg), agyRequest(clientKey))); !slices.Equal(got, []string{"grok-tts"}) {
+			t.Fatalf("%s: restored selection = %v", setting, got)
+		}
+	}
+}
+
+func TestOnlyNestedSectionsBorrowOtherClientsLists(t *testing.T) {
+	cpa := newFakeCPA(t)
+	p := configured(t, agyConfig(cpa, t.TempDir(), ""))
+	agyIDs(t, serve(t, p, agyRequest(clientKey)))
+	s := readState(t, p)
+	if s.SeenAt != nil || len(s.Models) != 0 || s.ClaudeCode.ModelsSource != "antigravity" || len(s.ClaudeCode.Models) != 5 {
+		t.Fatalf("after agy fetch: Codex %d, Claude %d from %s", len(s.Models), len(s.ClaudeCode.Models), s.ClaudeCode.ModelsSource)
+	}
+	serve(t, p, codexRequest())
+	s = readState(t, p)
+	if len(s.Models) != 6 || s.Antigravity.ModelsSource != "client" || s.ClaudeCode.ModelsSource != "codex" {
+		t.Fatalf("after Codex fetch: Codex %d, agy from %s, Claude from %s", len(s.Models), s.Antigravity.ModelsSource, s.ClaudeCode.ModelsSource)
+	}
 }

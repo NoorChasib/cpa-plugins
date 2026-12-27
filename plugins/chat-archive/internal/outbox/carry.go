@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"sort"
 	"time"
+
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/carry"
 )
 
 // openRequestsTable holds the open requests a stopping plugin instance saved for the next one. Open
@@ -33,29 +35,14 @@ const completionNumberingTable = `CREATE TABLE IF NOT EXISTS completion_numberin
 
 // Numbering is one RequestID's lifecycle evidence as a stopping plugin instance saved it. Times are
 // unix nanoseconds; ClosedAt is 0 for a request that was still open. No content is stored.
-type Numbering struct {
-	RequestID                               string
-	NextInputSeq, NextOrdinal, NextResponse uint32
-	FirstHookAt, LastHookAt                 int64
-	BareStart, TakenEnd                     int64
-	ClosedAt                                int64
-}
+type Numbering = carry.Numbering
 
 // MaxNumbering bounds the rows one save keeps (the engine holds at most 16,384 tombstones).
 const MaxNumbering = 32768
 
 // OpenRequest is one open request's numbering and progress as a stopping plugin instance saved it
 // (hooks.Carried). Request ids are CPA's; no content is stored.
-type OpenRequest struct {
-	RequestID    string
-	NextInputSeq uint32
-	NextOrdinal  uint32
-	NextResponse uint32
-	Responses    uint32
-	BeforeAuth   bool
-	BeginWritten bool
-	TouchedAt    time.Time
-}
+type OpenRequest = carry.OpenRequest
 
 // MaxOpenRequests bounds the requests one save keeps: past it, the least recently touched are left out.
 const MaxOpenRequests = 16384
@@ -143,18 +130,33 @@ first_hook_at,last_hook_at,bare_start,taken_end,closed_at,saved_at) VALUES(?,?,?
 	})
 }
 
-// TakeNumbering returns the completion numbering saved within maxAge of now and deletes every saved
-// row, in one transaction, so a later boot never adopts it again.
-func (o *Outbox) TakeNumbering(ctx context.Context, maxAge time.Duration) ([]Numbering, error) {
+// TakeCarry reads the two halves of a saved handoff at one cutoff and
+// consumes both in the same transaction. Expired rows are discarded too.
+func (o *Outbox) TakeCarry(ctx context.Context, maxAge time.Duration) ([]OpenRequest, []Numbering, error) {
 	if o.closed.Load() {
-		return nil, ErrClosed
+		return nil, nil, ErrClosed
 	}
 	since := o.opts.Now().Add(-maxAge).UTC().UnixNano()
 	tx, err := o.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer tx.Rollback()
+	open, err := takeOpenRequests(ctx, tx, since)
+	if err != nil {
+		return nil, nil, err
+	}
+	nums, err := takeNumbering(ctx, tx, since)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return open, nums, nil
+}
+
+func takeNumbering(ctx context.Context, tx *sql.Tx, since int64) ([]Numbering, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT request_id,next_input_seq,next_ordinal,next_response,first_hook_at,last_hook_at,bare_start,
 taken_end,closed_at FROM completion_numbering WHERE saved_at>=?`, since)
 	if err != nil {
@@ -179,24 +181,10 @@ taken_end,closed_at FROM completion_numbering WHERE saved_at>=?`, since)
 	if _, err = tx.ExecContext(ctx, "DELETE FROM completion_numbering"); err != nil {
 		return nil, err
 	}
-	if err = tx.Commit(); err != nil {
-		return nil, err
-	}
 	return out, nil
 }
 
-// TakeOpenRequests returns the open requests saved within maxAge of now and deletes every saved
-// one, in one transaction, so a later boot never adopts them again.
-func (o *Outbox) TakeOpenRequests(ctx context.Context, maxAge time.Duration) ([]OpenRequest, error) {
-	if o.closed.Load() {
-		return nil, ErrClosed
-	}
-	since := o.opts.Now().Add(-maxAge).UTC().UnixNano()
-	tx, err := o.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
+func takeOpenRequests(ctx context.Context, tx *sql.Tx, since int64) ([]OpenRequest, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT request_id,next_input_seq,next_ordinal,next_response,responses,before_auth_seen,
 begin_written,touched_at FROM open_requests WHERE saved_at>=?`, since)
 	if err != nil {
@@ -221,9 +209,6 @@ begin_written,touched_at FROM open_requests WHERE saved_at>=?`, since)
 		return nil, err
 	}
 	if _, err = tx.ExecContext(ctx, "DELETE FROM open_requests"); err != nil {
-		return nil, err
-	}
-	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
 	return out, nil

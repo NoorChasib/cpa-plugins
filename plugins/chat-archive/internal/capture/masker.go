@@ -122,9 +122,6 @@ func (m *Memo) add(k wire.Hash, v string, hits mask.Hits, owner *mask.Masker) {
 	m.bytes += size
 	for m.bytes > m.max {
 		e := m.l.Back()
-		if e == nil {
-			break
-		}
 		me := e.Value.(*memoEntry)
 		m.l.Remove(e)
 		delete(m.m, me.k)

@@ -11,21 +11,19 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import argparse
-from plugin_release import load_catalog, released_library
+from plugin_release import LIBRARIES, load_catalog, released_library
+from smoke_support import TRANSIENT_ERRORS, check_management_status, require_assertions
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = 'eceasy/cli-proxy-api@sha256:72205ea2dff7e3e3ef23b03de4e17b169ff7449c02b12f2924a3d4d3eee68b7d'
-PLUGINS = {
-    'quota-cache': 'dist/quota-cache.so',
-    'account-health-pushover': 'dist/account-health-pushover.so',
-    'reset-priority': 'reset-priority.so',
-    'auto-baseline': 'auto-baseline.so',
-    'token-usage': 'dist/token-usage.so',
-    'quota-glance': 'dist/quota-glance.so',
-    'codex-catalog-filter': 'dist/codex-catalog-filter.so',
-}
+# Only peers compatible with this image. Chat Archive requires RPC schema 7.
+PLUGINS = (
+    'quota-cache', 'account-health-pushover', 'reset-priority', 'auto-baseline',
+    'token-usage', 'quota-glance', 'codex-catalog-filter',
+)
 
 def run(*args):
     return subprocess.check_output(args, text=True).strip()
@@ -81,30 +79,52 @@ def commit(path, document):
     temporary.chmod(0o600)
     temporary.replace(path)
 
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--candidate', choices=PLUGINS, help='Test one local build with the other published plugins')
-args = parser.parse_args()
-published = {p['id']: p for p in load_catalog()['plugins']} if args.candidate else {}
-# A peer that has never been released has no download yet. Skip it rather than
-# fail every other plugin's release until its first publication lands.
-LOADED = [plugin for plugin in PLUGINS if not args.candidate or plugin == args.candidate or plugin in published]
 
-with tempfile.TemporaryDirectory(prefix='cpa-suite-smoke-') as tmp:
-    work = Path(tmp)
+def published_credits(path):
+    state = json.loads(path.read_text()) if path.is_file() else None
+    return state if state and state.get('api_credits') else None
+
+
+def set_cache_mode(config, enabled):
+    # CPA may have reformatted the YAML during the schedule edits.
+    text, count = re.subn(r'(?m)^([ \t]*use-quota-cache:[ \t]*)(?:true|false)(?=[ \t]*(?:#.*)?$)',
+                          lambda match: match[1] + str(enabled).lower(), config.read_text())
+    if count != 2:
+        raise AssertionError(f'expected two use-quota-cache switches, found {count}')
+    config.write_text(text)
+
+
+def checked_cache_mode(get, enabled):
+    # Read the preserved plugin configuration from CPA, independently of the edit.
+    for consumer in ('account-health-pushover', 'reset-priority'):
+        actual = get(f'plugins/{consumer}/config').get('use-quota-cache')
+        if actual is not enabled:
+            raise AssertionError(f'{consumer}: expected use-quota-cache={enabled}, got {actual!r}')
+    return 'missing-cache-wait' if enabled else 'standalone'
+
+
+def write_evidence(path, evidence, candidate, metered):
+    if candidate:
+        evidence['candidate'] = candidate
+    evidence['api_meter'] = 'file, shutdown stop and gap verified' if metered else 'not configured'
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(evidence, indent=2) + '\n')
+
+
+def checks(work, candidate):
+    published_peers = {p['id']: p for p in load_catalog()['plugins']} if candidate else {}
+    # Skip a peer awaiting its first publication. It has no download yet.
+    loaded = [p for p in PLUGINS if not candidate or p == candidate or p in published_peers]
     plugins, auth = work/'plugins', work/'auth'
     plugins.mkdir(); auth.mkdir()
-    for plugin in LOADED:
-        library = PLUGINS[plugin]
-        if args.candidate and plugin != args.candidate:
-            (plugins/(plugin+'.so')).write_bytes(released_library(published[plugin]))
+    for plugin in loaded:
+        if candidate and plugin != candidate:
+            (plugins/(plugin+'.so')).write_bytes(released_library(published_peers[plugin]))
         else:
-            shutil.copy2(ROOT/'plugins'/plugin/library, plugins/(plugin+'.so'))
-    # quota-glance refuses to start if it cannot read a snapshot, so seed a
-    # valid empty one — the state a real install reaches as soon as quota-cache
-    # has polled once. It is a standalone file under /work rather than the one
-    # quota-cache writes: this test is about six plugins coexisting in one
-    # process, and quota-cache's own cache-path is reconfigured further down.
-    # The data path between the two is covered by quota-glance-smoke.py.
+            shutil.copy2(ROOT/'plugins'/plugin/LIBRARIES[plugin], plugins/(plugin+'.so'))
+    # Glance needs a readable snapshot at startup. Seed an independent
+    # synthetic file because we reconfigure the writer's cache-path below.
+    # The dedicated Glance smoke also supplies its own fixture snapshots.
     # /work, not the plugins mount: CPA scans that directory for shared
     # libraries and a stray subdirectory stops every plugin loading.
     snapshot = work/'quota-cache-snapshot.json'
@@ -120,13 +140,13 @@ with tempfile.TemporaryDirectory(prefix='cpa-suite-smoke-') as tmp:
     # produces none. The item is configured, and the organizations added,
     # only when the local build is the one loaded, so a peer smoke runs the
     # published quota-cache as it is.
-    METERED = not args.candidate or args.candidate == 'quota-cache'
+    check_meter = not candidate or candidate == 'quota-cache'
     credits = '''      claude-api-credits:
         - label: smoke
           organization-id: ''' + ORG + '''
           monthly-usd: "200"
           renews: "2026-10-29"
-''' if METERED else ''
+''' if check_meter else ''
     config = work/'config.yaml'
     config.write_text('''host: 0.0.0.0
 port: 8317
@@ -177,8 +197,16 @@ plugins:
         def get(path, authenticated=True):
             req = urllib.request.Request(origin+'/v0/management/'+path)
             if authenticated: req.add_header('Authorization','Bearer synthetic-local-smoke-key')
-            with urllib.request.urlopen(req,timeout=5) as response:
-                return json.load(response)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as response:
+                    if authenticated:
+                        check_management_status(response.status)
+                    return json.load(response)
+            except urllib.error.HTTPError as error:
+                with error:
+                    if authenticated:
+                        check_management_status(error.code)
+                    raise
         def request(path, method='GET', body=None, headers=None):
             # Always with the management key: an answer of any status, as
             # (status, body, headers), never a retry.
@@ -188,7 +216,8 @@ plugins:
                 with urllib.request.urlopen(req,timeout=10) as response:
                     status, raw, got = response.status, response.read(), response.headers
             except urllib.error.HTTPError as err:
-                status, raw, got = err.code, err.read(), err.headers
+                with err:
+                    status, raw, got = err.code, err.read(), err.headers
             if (got.get('Content-Encoding') or '').lower() == 'gzip':
                 raw = gzip.decompress(raw)
             return status, raw, got
@@ -202,7 +231,9 @@ plugins:
                 try:
                     data=get('plugins/quota-cache/status')
                     if data['schema']==1: return data
-                except Exception: time.sleep(.1)
+                except TRANSIENT_ERRORS:
+                    pass
+                time.sleep(.1)
             raise AssertionError('quota-cache did not become available')
         def wait_until(check, seconds, what):
             # check answers a value once the condition holds, else None or raises.
@@ -211,7 +242,7 @@ plugins:
                 try:
                     value=check()
                     if value is not None: return value
-                except Exception: pass
+                except TRANSIENT_ERRORS: pass
                 if time.monotonic()>deadline: raise AssertionError(what)
                 time.sleep(.5)
         ready()
@@ -222,12 +253,12 @@ plugins:
         # meter running below, which quota-cache starts only on the path that
         # answers usage_plugin: true, is the evidence that CPA holds
         # quota-cache as a usage plugin.
-        metered = METERED and tuple(map(int, records['quota-cache']['metadata']['version'].split('.'))) >= (0, 1, 14)
-        for plugin in LOADED:
+        metered = check_meter and tuple(map(int, records['quota-cache']['metadata']['version'].split('.'))) >= (0, 1, 14)
+        for plugin in loaded:
             assert records[plugin]['registered'] and records[plugin]['effective_enabled'], 'plugin inactive: '+plugin
             assert records[plugin]['metadata']['github_repository'] == 'https://github.com/NoorChasib/cpa-plugins', 'legacy repository metadata: '+plugin
-            if args.candidate and plugin != args.candidate:
-                assert records[plugin]['metadata']['version'] == published[plugin]['version'], 'published peer version mismatch: '+plugin
+            if candidate and plugin != candidate:
+                assert records[plugin]['metadata']['version'] == published_peers[plugin]['version'], 'published peer version mismatch: '+plugin
         for plugin in ('account-health-pushover','reset-priority','auto-baseline','token-usage'):
             get('plugins/'+plugin+'/status')
         # The deployed config editor rewrites the relative cache default as an
@@ -244,7 +275,7 @@ plugins:
                     assert rows['quota-cache']['registered'] and rows['quota-cache']['effective_enabled']
                     assert get('plugins/quota-cache/status')['cache_path']=='/CLIProxyAPI/plugins/data/quota-cache/snapshot.json'
                     break
-                except Exception:
+                except (*TRANSIENT_ERRORS, AssertionError):
                     if time.monotonic()>deadline: raise
                     time.sleep(.1)
             with urllib.request.urlopen(origin+'/v0/resource/plugins/quota-cache/status',timeout=5) as response:
@@ -266,7 +297,7 @@ plugins:
                         assert data['poll_interval']==interval+'0s' and data['request_spacing']==spacing
                         assert rows['quota-cache']['menus'], 'schedule edit removed sidebar'
                         break
-                    except Exception:
+                    except (*TRANSIENT_ERRORS, AssertionError):
                         if time.monotonic()>deadline: raise
                         time.sleep(.1)
         try:
@@ -413,11 +444,8 @@ plugins:
                                  'ops': [{'op': 'add', 'label': 'smoke-openai', 'organizationId': OPENAI_ORG}]})
             assert code not in (401, 403), f'the management key was refused ({code}); not retried'
             assert code == 200 and answer['ok'] and answer['organizations'][0]['id'] == openai_account_of(OPENAI_ORG), (code, answer)
-            def openai_published():
-                path = data/'snapshot.openai-credits.json'
-                state = json.loads(path.read_text()) if path.is_file() else None
-                return state if state and state.get('api_credits') else None
-            state = wait_until(openai_published, 15, 'the OpenAI credit state was not published')
+            state = wait_until(lambda: published_credits(data/'snapshot.openai-credits.json'), 15,
+                               'the OpenAI credit state was not published')
             assert state['api_credits']['provider'] == 'openai-api', state['api_credits']
             assert list(accounts_of(state)) == [openai_account_of(OPENAI_ORG)], accounts_of(state)
             # Claude's state is as it was: no provider and no OpenAI account.
@@ -458,11 +486,8 @@ plugins:
             assert code == 200 and answer['ok'] and answer['organizations'] == [{'id': gcb, 'label': 'smoke-google', 'organization_id': GOOGLE_BILLING, 'credentials': []}], (code, answer)
             organizations = json.loads((data/'snapshot.google-organizations.json').read_text())
             assert [(o['label'], o['organization_id'], o['credentials']) for o in organizations['organizations']] == [('smoke-google', GOOGLE_BILLING, [])], organizations
-            def google_published():
-                path = data/'snapshot.google-credits.json'
-                state = json.loads(path.read_text()) if path.is_file() else None
-                return state if state and state.get('api_credits') else None
-            state = wait_until(google_published, 15, 'the Google credit state was not published')
+            state = wait_until(lambda: published_credits(data/'snapshot.google-credits.json'), 15,
+                               'the Google credit state was not published')
             assert (state['api_credits']['provider'], state['api_credits']['grantModel']) == ('google-cloud', 'stacking'), state['api_credits']
             listed = accounts_of(state)
             assert list(listed) == [gcb] and listed[gcb]['state'] == 'pending' and 'needsCredentials' in listed[gcb]['dataIssues'], listed
@@ -570,7 +595,7 @@ plugins:
                        60, 'the placeholder credentials were not dropped')
             print(f'  refresh       the requested credential polled {waited:.1f}s after the request ({spacing}s spacing), '
                   f'then the other {len(others)} in order; no request sent')
-        evidence = {'image':IMAGE,'code_commit':run('git','-C',str(ROOT),'rev-parse','HEAD'),'libraries':{plugin:{'sha256':hashlib.sha256((plugins/(plugin+'.so')).read_bytes()).hexdigest(),'version':records[plugin]['metadata']['version']} for plugin in LOADED}}
+        evidence = {'image':IMAGE,'code_commit':run('git','-C',str(ROOT),'rev-parse','HEAD'),'libraries':{plugin:{'sha256':hashlib.sha256((plugins/(plugin+'.so')).read_bytes()).hexdigest(),'version':records[plugin]['metadata']['version']} for plugin in loaded}}
         # Prove the other four register without the cache library or snapshot.
         # Test both opted-in waiting and explicitly standalone configuration.
         run('docker','stop',container)
@@ -589,8 +614,9 @@ plugins:
             assert stopped['stoppedAtEpoch'] and stopped['stopReason'] == 'shutdown', stopped
         (plugins/'quota-cache.so').unlink()
         shutil.rmtree(plugins/'data/quota-cache')
+        evidence['optional_cache_modes'] = []
         for mode in (True, False):
-            config.write_text(config.read_text().replace('use-quota-cache: true', 'use-quota-cache: '+str(mode).lower()))
+            set_cache_mode(config, mode)
             run('docker','start',container)
             origin = 'http://'+run('docker','port',container,'8317/tcp').splitlines()[0]
             deadline=time.monotonic()+45
@@ -602,20 +628,25 @@ plugins:
                         assert absent[plugin]['registered'] and absent[plugin]['effective_enabled']
                         get('plugins/'+plugin+'/status')
                     break
-                except Exception:
+                except (*TRANSIENT_ERRORS, AssertionError):
                     if time.monotonic()>deadline: raise
                     time.sleep(.1)
+            evidence['optional_cache_modes'].append(checked_cache_mode(get, mode))
             run('docker','stop',container)
-        evidence['optional_cache_modes'] = ['missing-cache-wait', 'standalone']
-        if args.candidate:
-            evidence['candidate'] = args.candidate
-        (ROOT/'dist').mkdir(exist_ok=True)
-        (ROOT/'dist'/'quota-preview-evidence.json').write_text(json.dumps(evidence,indent=2)+'\n')
-        evidence['api_meter'] = 'file, shutdown stop and gap verified' if metered else 'not configured'
-        print('PASS: pinned CPA v8.0.4 loads every native plugin; authenticated status routes, cache reads, default-volume SQLite/cache, restart' + (', the API meter file with its shutdown gap' if metered else '') + (', organizations, save route and published credit state' if publishing else '') + (', the OpenAI API credit\'s organizations and published state' if openai else '') + (', the Google Cloud credit\'s billing accounts and published state' if google else '') + ' verified with an empty synthetic roster' + ('; the refresh after a banked reset with three tokenless placeholder credentials' if refreshing else ''))
+        write_evidence(ROOT/'dist'/'quota-preview-evidence.json', evidence, candidate, metered)
+        print('PASS: pinned CPA v8.0.4 loads the selected suite; authenticated status routes, cache reads, default-volume SQLite/cache, restart' + (', the API meter file with its shutdown gap' if metered else '') + (', organizations, save route and published credit state' if publishing else '') + (', the OpenAI API credit\'s organizations and published state' if openai else '') + (', the Google Cloud credit\'s billing accounts and published state' if google else '') + ' verified with an empty synthetic roster' + ('; the refresh after a banked reset with three tokenless placeholder credentials' if refreshing else ''))
     except Exception:
         # This container uses only synthetic configuration and an empty auth directory.
         print(run('docker','logs',container)[-6000:])
         raise
     finally:
         subprocess.run(['docker','rm','-f',container],check=True,stdout=subprocess.DEVNULL)
+
+
+if __name__ == '__main__':
+    require_assertions()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--candidate', choices=PLUGINS, help='Test one local build with the other published plugins')
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix='cpa-suite-smoke-') as tmp:
+        checks(Path(tmp), args.candidate)

@@ -21,7 +21,7 @@ import (
 
 const ID = "token-usage"
 
-var Version = "0.1.4"
+var Version = "0.2.0"
 
 type Plugin struct {
 	lifecycle                   sync.Mutex
@@ -229,7 +229,7 @@ func (p *Plugin) management(raw []byte) protocol.ManagementResponse {
 	return jsonResponse(200, value)
 }
 func parseQuery(q url.Values, models bool, cfg config.Config, now time.Time) (store.Filter, error) {
-	f := store.Filter{Models: models, Limit: 100}
+	f := store.Filter{Models: models, SkipTotals: models, Limit: 100}
 	invalid := errors.New("invalid query")
 	allowed := map[string]bool{"from": true, "to": true, "provider": true, "model": true}
 	if models {

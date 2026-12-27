@@ -1,9 +1,12 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -23,14 +26,14 @@ func richDoc(name string) map[string]any {
 		"expired":       "2026-09-08T00:00:00Z",
 		"priority":      "250", // string form: host parses trimmed decimals
 		"custom_note":   "do not touch",
-		"nested":        map[string]any{"keep": []any{1, 2, 3}, "flag": true},
+		"nested":        map[string]any{"keep": []any{1, 2, 3}, "flag": true, "note": "A & B"},
 		"account_uuid":  "uuid-" + name,
 	}
 }
 
-func TestWritebackMutatesOnlyPriority(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	original := richDoc("a")
+// The listed priority is independent of the physical JSON. In particular,
+// an omitted list value is ambiguous even when the file already matches.
+func (env *testEnv) setWritebackDoc(doc map[string]any, listed int) {
 	env.host.setEntry(hostapi.AuthEntry{
 		AuthIndex: "idx-a",
 		Name:      "a.json",
@@ -38,9 +41,25 @@ func TestWritebackMutatesOnlyPriority(t *testing.T) {
 		Status:    "active",
 		Source:    "file",
 		Path:      "/auth/a.json",
-		Priority:  250,
-	}, original)
+		Priority:  listed,
+	}, doc)
 	env.claude.setReset(token("a"), day(1))
+}
+
+func TestWritebackMutatesOnlyPriority(t *testing.T) {
+	env := newTestEnv(t, defaultConfig())
+	original := richDoc("a")
+	env.setWritebackDoc(original, 250)
+	// Start from a physical representation that differs from json.Marshal's
+	// compact, HTML-escaped output. The contract is decoded value equality.
+	var physical bytes.Buffer
+	encoder := json.NewEncoder(&physical)
+	encoder.SetIndent("", "  ")
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(original); err != nil {
+		t.Fatal(err)
+	}
+	env.host.docs["idx-a"] = physical.Bytes()
 	env.reconcile()
 
 	saves := env.host.savesFor("a.json")
@@ -61,8 +80,13 @@ func TestWritebackMutatesOnlyPriority(t *testing.T) {
 			t.Fatalf("saved doc missing field %q", key)
 		}
 		var wantNorm any
-		wantRaw, _ := json.Marshal(wantVal)
-		_ = json.Unmarshal(wantRaw, &wantNorm)
+		wantRaw, err := json.Marshal(wantVal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(wantRaw, &wantNorm); err != nil {
+			t.Fatal(err)
+		}
 		if !reflect.DeepEqual(gotVal, wantNorm) {
 			t.Errorf("field %q changed: got %v, want %v", key, gotVal, wantNorm)
 		}
@@ -72,20 +96,77 @@ func TestWritebackMutatesOnlyPriority(t *testing.T) {
 	}
 }
 
+func TestWritebackReplacesNullWithNumericSentinelOnce(t *testing.T) {
+	env := newTestEnv(t, defaultConfig())
+	doc := richDoc("a")
+	doc["priority"] = nil
+	env.host.setEntry(hostapi.AuthEntry{
+		AuthIndex: "idx-a", Name: "a.json", Provider: "claude", Disabled: true,
+		Source: "file", Path: "/auth/a.json",
+	}, doc)
+	env.reconcile()
+	env.reconcile()
+	saves := env.host.savesFor("a.json")
+	if len(saves) != 1 || string(saves[0].Doc["priority"]) != "0" {
+		t.Fatalf("expected one numeric zero save for null, got %d saves", len(saves))
+	}
+}
+
+func TestWritebackComparesLargeIntegersExactly(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("priorities above 2^53 require a 64-bit int")
+	}
+	lower := int64(1) << 53
+	for _, tc := range []struct {
+		name          string
+		listed, floor int64
+		saves         int
+	}{
+		{"rounded list", lower, lower + 1, 0},
+		{"omitted list", 0, lower, 1},
+		{"rounded match", lower, lower, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			cfg.PriorityFloor = int(tc.floor)
+			env := newTestEnv(t, cfg)
+			doc := richDoc("a")
+			doc["priority"] = lower + 1
+			env.setWritebackDoc(doc, int(tc.listed))
+			env.reconcile()
+			env.reconcile()
+			if n := env.host.saveCount(); n != tc.saves {
+				t.Errorf("saves = %d, want %d", n, tc.saves)
+			}
+			var got map[string]json.RawMessage
+			if err := json.Unmarshal(env.host.docs["idx-a"], &got); err != nil {
+				t.Fatal(err)
+			}
+			if raw := string(got["priority"]); raw != strconv.Itoa(cfg.PriorityFloor) {
+				t.Errorf("physical priority = %s, want %d", raw, cfg.PriorityFloor)
+			}
+		})
+	}
+}
+
+func TestPriorityNumberCompatibility(t *testing.T) {
+	for _, raw := range []string{"100", "100.0", "1e2", "100.9", `" 100 "`} {
+		if got, ok := parsePriorityRaw(json.RawMessage(raw)); !ok || got != 100 {
+			t.Errorf("parsePriorityRaw(%s) = %d, %t, want 100, true", raw, got, ok)
+		}
+	}
+	for _, raw := range []string{"", "null", " true ", "[]", "{}", `"bad"`} {
+		if _, ok := parsePriorityRaw(json.RawMessage(raw)); ok {
+			t.Errorf("accepted invalid priority %q", raw)
+		}
+	}
+}
+
 func TestWritebackNoWriteWhenPriorityAlreadyMatches(t *testing.T) {
 	env := newTestEnv(t, defaultConfig())
 	doc := richDoc("a")
 	doc["priority"] = 100
-	env.host.setEntry(hostapi.AuthEntry{
-		AuthIndex: "idx-a",
-		Name:      "a.json",
-		Provider:  "claude",
-		Status:    "active",
-		Source:    "file",
-		Path:      "/auth/a.json",
-		Priority:  100,
-	}, doc)
-	env.claude.setReset(token("a"), day(1))
+	env.setWritebackDoc(doc, 100)
 	env.reconcile()
 	if got := env.host.saveCount(); got != 0 {
 		t.Errorf("saves = %d, want 0 (priority already matches)", got)
@@ -104,19 +185,22 @@ func TestWritebackAmbiguousListPriorityVerifiedByGetWithoutSave(t *testing.T) {
 	env := newTestEnv(t, defaultConfig())
 	doc := richDoc("a")
 	doc["priority"] = 100
-	env.host.setEntry(hostapi.AuthEntry{
-		AuthIndex: "idx-a",
-		Name:      "a.json",
-		Provider:  "claude",
-		Status:    "active",
-		Source:    "file",
-		Path:      "/auth/a.json",
-		// Priority omitted (zero): ambiguous.
-	}, doc)
-	env.claude.setReset(token("a"), day(1))
+	env.setWritebackDoc(doc, 0)
 	env.reconcile()
+	assertPhysicalMatchVerified(t, env)
 	if got := env.host.saveCount(); got != 0 {
 		t.Errorf("saves = %d, want 0 (latest physical value already matches)", got)
+	}
+}
+
+func assertPhysicalMatchVerified(t *testing.T, env *testEnv) {
+	t.Helper()
+	if got := env.host.getCalls; !slices.Equal(got, []string{"idx-a", "idx-a", "idx-a"}) {
+		t.Fatalf("reads = %v, want validation, credential and physical verification", got)
+	}
+	row, ok := env.statusRow("a")
+	if !ok || row.CurrentPriority == nil || *row.CurrentPriority != 100 || row.WriteError != "" {
+		t.Fatalf("physical match was not verified in status: %+v", row)
 	}
 }
 
@@ -126,16 +210,32 @@ func TestWritebackReReadsLatestAndPreservesConcurrentChanges(t *testing.T) {
 	// only priority).
 	env := newTestEnv(t, defaultConfig())
 	env.addAccount("claude", "a", day(1))
+	reads := 0
 	env.host.beforeGet = func(authIndex string) {
+		if authIndex != "idx-a" {
+			return
+		}
+		reads++
+		if reads != 3 {
+			return
+		}
 		env.host.mu.Lock()
 		defer env.host.mu.Unlock()
 		var doc map[string]json.RawMessage
-		_ = json.Unmarshal(env.host.docs["idx-a"], &doc)
+		if err := json.Unmarshal(env.host.docs[authIndex], &doc); err != nil {
+			t.Fatal(err)
+		}
 		doc["refresh_token"] = json.RawMessage(`"rotated-by-concurrent-refresh"`)
-		raw, _ := json.Marshal(doc)
-		env.host.docs["idx-a"] = raw
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.host.docs[authIndex] = raw
 	}
 	env.reconcile()
+	if reads != 3 || env.claude.callCount(token("a")) != 1 {
+		t.Fatalf("expected rotation at the read after quota acquisition, got %d reads", reads)
+	}
 
 	saves := env.host.savesFor("a.json")
 	if len(saves) == 0 {
@@ -208,7 +308,7 @@ func TestWritebackOneFailedSaveDoesNotAbortOthers(t *testing.T) {
 	env.assertPhysical(map[string]int{"a": 300, "b": 200, "c": 100})
 }
 
-func TestWritebackAuthDisappearsBetweenDiscoveryAndSave(t *testing.T) {
+func TestDiscoverySkipsNewUnreadableAuth(t *testing.T) {
 	env := newTestEnv(t, defaultConfig())
 	env.addAccount("claude", "a", day(1))
 	env.addAccount("claude", "b", day(2))
@@ -221,6 +321,33 @@ func TestWritebackAuthDisappearsBetweenDiscoveryAndSave(t *testing.T) {
 	if saves := env.host.savesFor("a.json"); len(saves) != 0 {
 		t.Errorf("unreadable auth a was saved")
 	}
+	if _, ok := env.statusRow("a"); ok || env.claude.callCount(token("a")) != 0 {
+		t.Error("new unreadable auth was admitted")
+	}
+}
+
+func TestWritebackAuthDisappearsBetweenDiscoveryAndSave(t *testing.T) {
+	env := newTestEnv(t, defaultConfig())
+	env.addAccount("claude", "a", day(1))
+	env.addAccount("claude", "b", day(2))
+	reads := 0
+	env.host.beforeGet = func(index string) {
+		if index == "idx-a" {
+			reads++
+			if reads == 3 {
+				env.host.removeEntry(index)
+			}
+		}
+	}
+	env.reconcile()
+	if reads != 3 || env.claude.callCount(token("a")) != 1 {
+		t.Fatalf("expected disappearance after quota acquisition, got %d reads", reads)
+	}
+	row, ok := env.statusRow("a")
+	if !ok || !strings.Contains(row.WriteError, "read-before-write failed") || len(env.host.savesFor("a.json")) != 0 {
+		t.Fatalf("missing auth should have a write error and no saves: %+v", row)
+	}
+	env.assertPhysical(map[string]int{"b": 100})
 }
 
 func TestDryRunPerformsZeroSaves(t *testing.T) {
@@ -251,7 +378,10 @@ func TestDryRunPerformsZeroSaves(t *testing.T) {
 	}
 }
 
-func TestDryRunReconfigureBlocksSaveAfterReadBeforeWrite(t *testing.T) {
+// blockedWriteRead holds the verification read after discovery and quota
+// acquisition. The cleanup also releases it if an assertion fails.
+func blockedWriteRead(t *testing.T) (*testEnv, chan<- struct{}, <-chan struct{}) {
+	t.Helper()
 	env := newTestEnv(t, defaultConfig())
 	env.addAccount("claude", "a", day(1))
 
@@ -277,16 +407,13 @@ func TestDryRunReconfigureBlocksSaveAfterReadBeforeWrite(t *testing.T) {
 		<-releaseWriteRead
 	}
 
-	reconciled := make(chan struct{})
-	go func() {
-		env.eng.Reconcile(context.Background())
-		close(reconciled)
-	}()
-	select {
-	case <-writeReadStarted:
-	case <-time.After(time.Second):
-		t.Fatal("reconcile did not reach the blocked read-before-write")
-	}
+	reconciled := env.startReconcile()
+	waitForSignal(t, writeReadStarted, "reconcile did not reach the blocked read-before-write")
+	return env, releaseWriteRead, reconciled
+}
+
+func TestDryRunReconfigureBlocksSaveAfterReadBeforeWrite(t *testing.T) {
+	env, releaseWriteRead, reconciled := blockedWriteRead(t)
 
 	dryRun := defaultConfig()
 	dryRun.DryRun = true
@@ -295,69 +422,23 @@ func TestDryRunReconfigureBlocksSaveAfterReadBeforeWrite(t *testing.T) {
 		env.eng.Reconfigure(dryRun)
 		close(reconfigured)
 	}()
-	select {
-	case <-reconfigured:
-	case <-time.After(time.Second):
-		t.Fatal("dry-run reconfiguration did not return while a write read was blocked")
-	}
+	waitForSignal(t, reconfigured, "dry-run reconfiguration did not return while a write read was blocked")
 
 	close(releaseWriteRead)
-	select {
-	case <-reconciled:
-	case <-time.After(time.Second):
-		t.Fatal("reconcile did not finish after the write read was released")
-	}
+	waitForSignal(t, reconciled, "reconcile did not finish after the write read was released")
 	if got := env.host.saveCount(); got != 0 {
 		t.Fatalf("dry-run reconfiguration allowed %d save(s) after it returned, want 0", got)
 	}
 }
 
 func TestProviderOptOutInvalidatesWriteBlockedBeforeSaveAdmission(t *testing.T) {
-	env := newTestEnv(t, defaultConfig())
-	env.addAccount("claude", "a", day(1))
-
-	writeReadStarted := make(chan struct{})
-	releaseWriteRead := make(chan struct{})
-	t.Cleanup(func() {
-		select {
-		case <-releaseWriteRead:
-		default:
-			close(releaseWriteRead)
-		}
-	})
-	getCalls := 0
-	env.host.beforeGet = func(authIndex string) {
-		if authIndex != "idx-a" {
-			return
-		}
-		getCalls++
-		if getCalls != 3 { // validation, provider fetch, then read-before-write
-			return
-		}
-		close(writeReadStarted)
-		<-releaseWriteRead
-	}
-
-	reconciled := make(chan struct{})
-	go func() {
-		env.eng.Reconcile(context.Background())
-		close(reconciled)
-	}()
-	select {
-	case <-writeReadStarted:
-	case <-time.After(time.Second):
-		t.Fatal("reconcile did not reach the blocked read-before-write")
-	}
+	env, releaseWriteRead, reconciled := blockedWriteRead(t)
 
 	cfg := defaultConfig()
 	cfg.ManageClaude = false
 	env.eng.Reconfigure(cfg)
 	close(releaseWriteRead)
-	select {
-	case <-reconciled:
-	case <-time.After(time.Second):
-		t.Fatal("reconcile did not finish after the write read was released")
-	}
+	waitForSignal(t, reconciled, "reconcile did not finish after the write read was released")
 	if got := env.host.saveCount(); got != 0 {
 		t.Fatalf("provider opt-out allowed %d stale save(s), want 0", got)
 	}
@@ -391,21 +472,13 @@ func TestProviderOptOutStopsFetchBlockedBeforeProviderAdmission(t *testing.T) {
 		env.eng.fetchOne(context.Background(), "idx-a")
 		close(fetchDone)
 	}()
-	select {
-	case <-readStarted:
-	case <-time.After(time.Second):
-		t.Fatal("fetch did not reach the blocked credential read")
-	}
+	waitForSignal(t, readStarted, "fetch did not reach the blocked credential read")
 
 	cfg := defaultConfig()
 	cfg.ManageClaude = false
 	env.eng.Reconfigure(cfg)
 	close(releaseRead)
-	select {
-	case <-fetchDone:
-	case <-time.After(time.Second):
-		t.Fatal("fetch did not finish after credential read release")
-	}
+	waitForSignal(t, fetchDone, "fetch did not finish after credential read release")
 	if got := env.claude.callCount(token("a")); got != before {
 		t.Fatalf("provider opt-out allowed %d new provider call(s), want 0", got-before)
 	}
@@ -416,15 +489,11 @@ func TestProviderOptOutWaitsForAlreadyAdmittedProviderCall(t *testing.T) {
 	env.addAccount("claude", "a", day(1))
 	env.reconcile()
 
-	call := &controlledFetch{
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-		obs: providers.Observation{
-			HasWeekly:  true,
-			ResetAt:    day(2),
-			ObservedAt: env.clk.Now(),
-		},
-	}
+	call := newControlledFetch(providers.Observation{
+		HasWeekly:  true,
+		ResetAt:    day(2),
+		ObservedAt: env.clk.Now(),
+	})
 	controlled := &controlledProvider{id: "claude", calls: []*controlledFetch{call}}
 	env.eng.providers = map[string]providers.Provider{"claude": controlled}
 
@@ -433,11 +502,7 @@ func TestProviderOptOutWaitsForAlreadyAdmittedProviderCall(t *testing.T) {
 		env.eng.fetchOne(context.Background(), "idx-a")
 		close(fetchDone)
 	}()
-	select {
-	case <-call.started:
-	case <-time.After(time.Second):
-		t.Fatal("provider call did not start")
-	}
+	waitForSignal(t, call.started, "provider call did not start")
 
 	cfg := defaultConfig()
 	cfg.ManageClaude = false
@@ -453,16 +518,8 @@ func TestProviderOptOutWaitsForAlreadyAdmittedProviderCall(t *testing.T) {
 	}
 
 	close(call.release)
-	select {
-	case <-fetchDone:
-	case <-time.After(time.Second):
-		t.Fatal("provider fetch did not finish after release")
-	}
-	select {
-	case <-reconfigured:
-	case <-time.After(time.Second):
-		t.Fatal("provider opt-out did not return after admitted call completed")
-	}
+	waitForSignal(t, fetchDone, "provider fetch did not finish after release")
+	waitForSignal(t, reconfigured, "provider opt-out did not return after admitted call completed")
 }
 
 func TestDryRunReconfigureWaitsForAlreadyAuthorizedSave(t *testing.T) {
@@ -486,16 +543,8 @@ func TestDryRunReconfigureWaitsForAlreadyAuthorizedSave(t *testing.T) {
 		<-releaseSave
 	}
 
-	reconciled := make(chan struct{})
-	go func() {
-		env.eng.Reconcile(context.Background())
-		close(reconciled)
-	}()
-	select {
-	case <-saveStarted:
-	case <-time.After(time.Second):
-		t.Fatal("reconcile did not reach the blocked authorized save")
-	}
+	reconciled := env.startReconcile()
+	waitForSignal(t, saveStarted, "reconcile did not reach the blocked authorized save")
 
 	dryRun := defaultConfig()
 	dryRun.DryRun = true
@@ -511,16 +560,8 @@ func TestDryRunReconfigureWaitsForAlreadyAuthorizedSave(t *testing.T) {
 	}
 
 	close(releaseSave)
-	select {
-	case <-reconfigured:
-	case <-time.After(time.Second):
-		t.Fatal("dry-run reconfiguration did not return after the authorized save completed")
-	}
-	select {
-	case <-reconciled:
-	case <-time.After(time.Second):
-		t.Fatal("reconcile did not finish after the authorized save completed")
-	}
+	waitForSignal(t, reconfigured, "dry-run reconfiguration did not return after the authorized save completed")
+	waitForSignal(t, reconciled, "reconcile did not finish after the authorized save completed")
 	if got := env.host.saveCount(); got != 1 {
 		t.Fatalf("save count = %d, want the one already-authorized save", got)
 	}
@@ -531,16 +572,9 @@ func TestWritebackStringPriorityComparedNumerically(t *testing.T) {
 	env := newTestEnv(t, defaultConfig())
 	doc := richDoc("a")
 	doc["priority"] = "100"
-	env.host.setEntry(hostapi.AuthEntry{
-		AuthIndex: "idx-a",
-		Name:      "a.json",
-		Provider:  "claude",
-		Status:    "active",
-		Source:    "file",
-		Path:      "/auth/a.json",
-	}, doc)
-	env.claude.setReset(token("a"), day(1))
+	env.setWritebackDoc(doc, 0)
 	env.reconcile()
+	assertPhysicalMatchVerified(t, env)
 	if got := env.host.saveCount(); got != 0 {
 		t.Errorf("saves = %d, want 0 (string \"100\" == 100)", got)
 	}

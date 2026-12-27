@@ -5,12 +5,9 @@ const plural = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`
 /**
  * The pool in one line, and what the hatched stretch of a bar means.
  *
- * Straight from `counters`, which reports exactly three numbers: how many
- * credentials there are, how many polled cleanly, and how many failed. The
- * remainder — pending, unsupported, disabled, unavailable — is deliberately not
- * reconstructed here by subtraction. Four different situations share that gap
- * and a single invented label for all of them would be wrong for at least
- * three.
+ * The counters report all credentials, successful observations and failed
+ * polls. The gap counts credentials with no observation. Routing status alone
+ * cannot tell us which credentials are in that gap.
  */
 export function Footer({ counters }: { counters: Counters }) {
   const parts = [plural(counters.credentials, "credential"), `${counters.observedOK} observed`]

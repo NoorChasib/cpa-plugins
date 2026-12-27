@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"sync"
 	"testing"
@@ -95,11 +96,7 @@ func TestShedSwapKeepsOrder(t *testing.T) {
 	waitUntil(t, "the writer holding the first group", 5*time.Second, func() bool { return rec.calls.Load() == 1 })
 	hold := e.Metadata.Cap() * 8 / 10
 	e.Metadata.Adjust(hold)
-	type body struct {
-		env  outbox.NewEnvelope
-		kind hooks.MetaKind
-	}
-	var bodies []body
+	var bodies []outbox.NewEnvelope
 	for i := 1; i <= 6; i++ {
 		if i%2 == 1 {
 			env := pieceEnv(i, 4096)
@@ -114,7 +111,7 @@ func TestShedSwapKeepsOrder(t *testing.T) {
 				continue
 			}
 			queueBody(t, rt, env, fallbackOf(env), hooks.MetaBegin, cs.fn(env.Key))
-			bodies = append(bodies, body{env, hooks.MetaBegin})
+			bodies = append(bodies, env)
 			want = append(want, env.Key)
 		} else {
 			queueEnv(rt, metaEnv(i))
@@ -129,6 +126,7 @@ func TestShedSwapKeepsOrder(t *testing.T) {
 	}
 	close(rec.gate)
 	waitUntil(t, "every envelope written", 5*time.Second, func() bool { k, _ := rec.written(); return len(k) == len(want) })
+	waitWriterPublished(t, rt)
 	keys, groups := rec.written()
 	if !slices.Equal(keys, want) {
 		t.Fatalf("written %v, want %v", keys, want)
@@ -140,13 +138,13 @@ func TestShedSwapKeepsOrder(t *testing.T) {
 		}
 	}
 	for _, b := range bodies {
-		got := byKey[b.env.Key]
-		ins, called := cs.get(b.env.Key)
-		if len(got.Pieces) != 0 || len(got.Refs) != 0 || string(got.Body) != string(fallbackOf(b.env).Body) {
-			t.Fatalf("%s not written as its fallback: pieces %d body %s", b.env.Key, len(got.Pieces), got.Body)
+		got := byKey[b.Key]
+		ins, called := cs.get(b.Key)
+		if len(got.Pieces) != 0 || len(got.Refs) != 0 || string(got.Body) != string(fallbackOf(b).Body) {
+			t.Fatalf("%s not written as its fallback: pieces %d body %s", b.Key, len(got.Pieces), got.Body)
 		}
 		if called {
-			t.Fatalf("%s: a shed body's commit callback ran (inserted %v)", b.env.Key, ins)
+			t.Fatalf("%s: a shed body's commit callback ran (inserted %v)", b.Key, ins)
 		}
 	}
 	if n := e.Stats.Dropped()["write_shed"]; n != 2 {
@@ -219,6 +217,7 @@ func TestShedBeginNeverPrefixBase(t *testing.T) {
 	k1 := wire.ExchangeBeginKey("rid-shed-1", 0)
 	r.ba("rid-shed-1", "turn")
 	g := r.waitKeys(k1)
+	waitWriterPublished(t, r.rt)
 	if b := g.begin[k1]; b.Body.Dropped != wire.DroppedBodyBudget || b.Body.Base != nil || len(g.env[k1].Refs) != 0 {
 		t.Fatalf("shed begin: dropped %q base %v refs %d", b.Body.Dropped, b.Body.Base, len(g.env[k1].Refs))
 	}
@@ -377,7 +376,7 @@ func TestFallbackRefusedNeverUnsheddable(t *testing.T) {
 func TestFallbackIsTheEnvelopeMetadataOnly(t *testing.T) {
 	rt, _ := queueRuntime(t, 1)
 	ms := rt.opts.Masker.Get()
-	h := http.Header{"X-Synthetic": {"value"}}
+	h := http.Header{"X-Request-Id": {"value"}}
 	kept, hints, _ := headers.FilterRequest(h, ms.Masker, rt.opts.HMACKeyID, rt.opts.HMACKey)
 	body := []byte(`{"model":"m","max_tokens":1,"messages":[{"role":"user","content":"synthetic question"}]}`)
 	b := &hooks.Begin{Req: protocol.BeforeAuth{RequestID: "fb-1", SourceFormat: "claude", Body: body, BodyLen: len(body), Headers: h}, InputSeq: 1, ObservedAt: time.Now()}
@@ -390,11 +389,20 @@ func TestFallbackIsTheEnvelopeMetadataOnly(t *testing.T) {
 		t.Fatalf("begin: err %v fallback %v pieces %d", err, fb != nil, len(env.Pieces))
 	}
 	var full, meta wire.ExchangeBegin
-	json.Unmarshal(env.Body, &full)
-	json.Unmarshal(fb.Body, &meta)
-	if fb.Key != env.Key || fb.Kind != env.Kind || len(fb.Refs)+len(fb.Pieces) != 0 || meta.Body.Dropped != wire.DroppedBodyBudget ||
-		meta.Body.RawLen != int64(len(body)) || meta.RequestID != full.RequestID || len(meta.Headers) != len(full.Headers) || meta.Kind != full.Kind {
+	if err := json.Unmarshal(env.Body, &full); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(fb.Body, &meta); err != nil {
+		t.Fatal(err)
+	}
+	wantHeaders := []wire.Header{{Name: "x-request-id", Values: []string{"value"}}}
+	if full.InputSeq != 1 || !reflect.DeepEqual(full.Headers, wantHeaders) || fb.Key != env.Key || fb.Kind != env.Kind ||
+		len(fb.Refs)+len(fb.Pieces) != 0 || meta.Body.Dropped != wire.DroppedBodyBudget || meta.Body.RawLen != int64(len(body)) {
 		t.Fatalf("begin fallback %+v of %+v", meta, full)
+	}
+	full.Body = meta.Body
+	if !reflect.DeepEqual(meta, full) {
+		t.Fatal("begin fallback changed metadata")
 	}
 	if _, fb2, _, _ := rt.buildBeginFB(b, splitResult{dropped: "metadata"}, kept, hints, true); fb2 != nil {
 		t.Fatal("a metadata-only begin got a fallback")
@@ -410,11 +418,19 @@ func TestFallbackIsTheEnvelopeMetadataOnly(t *testing.T) {
 		t.Fatalf("response: err %v fallback %v pieces %d", err, rfb != nil, len(renv.Pieces))
 	}
 	var rfull, rmeta wire.ExchangeResponse
-	json.Unmarshal(renv.Body, &rfull)
-	json.Unmarshal(rfb.Body, &rmeta)
-	if rfb.Key != renv.Key || len(rfb.Refs)+len(rfb.Pieces) != 0 || rmeta.Body.Dropped != wire.DroppedBodyBudget || rmeta.ResponseID != "resp_fb" ||
-		rmeta.ResponseID != rfull.ResponseID || rmeta.TerminalStatus != rfull.TerminalStatus || rmeta.Body.RawLen != int64(len(rbody)) {
+	if err := json.Unmarshal(renv.Body, &rfull); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(rfb.Body, &rmeta); err != nil {
+		t.Fatal(err)
+	}
+	if rfb.Kind != renv.Kind || rfb.Key != renv.Key || len(rfb.Refs)+len(rfb.Pieces) != 0 ||
+		rmeta.Body.Dropped != wire.DroppedBodyBudget || rmeta.Body.RawLen != int64(len(rbody)) || rmeta.ResponseID != "resp_fb" || rmeta.StatusCode != 200 {
 		t.Fatalf("response fallback %+v of %+v", rmeta, rfull)
+	}
+	rfull.Body = rmeta.Body
+	if !reflect.DeepEqual(rmeta, rfull) {
+		t.Fatal("response fallback changed metadata")
 	}
 }
 

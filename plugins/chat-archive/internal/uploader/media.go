@@ -3,6 +3,7 @@ package uploader
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,8 +21,8 @@ const MediaQueueSize = 256
 // backoff until 202 or expiry. Shutdown and a full queue drop and count media_fetch. URLs are
 // never logged, persisted or put in status.
 type Media struct {
-	u  *Uploader
-	in chan wire.MediaFetch
+	u    *Uploader
+	wake chan struct{}
 
 	mu      sync.Mutex
 	pending []mediaItem
@@ -34,50 +35,39 @@ type mediaItem struct {
 }
 
 func newMedia(u *Uploader) *Media {
-	return &Media{u: u, in: make(chan wire.MediaFetch, MediaQueueSize)}
+	return &Media{u: u, wake: make(chan struct{}, 1)}
 }
 
 // Enqueue queues one fetch without blocking; false when the queue is full.
 func (m *Media) Enqueue(mf wire.MediaFetch) bool {
-	if m.u.stopping() {
-		return false
-	}
 	m.mu.Lock()
-	n := len(m.pending)
-	m.mu.Unlock()
-	if n+len(m.in) >= MediaQueueSize {
+	defer m.mu.Unlock()
+	if m.u.stopping() || len(m.pending) >= MediaQueueSize {
 		return false
 	}
+	m.pending = append(m.pending, mediaItem{mf: mf})
 	select {
-	case m.in <- mf:
-		return true
+	case m.wake <- struct{}{}:
 	default:
-		return false
 	}
+	return true
 }
 
-// Len returns the queued fetches.
+// Len includes queued, retrying and in-flight fetches.
 func (m *Media) Len() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.pending) + len(m.in)
+	return len(m.pending)
 }
 
+// Stop closes u.stop and joins the sender before draining. Under this lock
+// an enqueue either precedes the drain or observes that admission stopped.
 func (m *Media) dropAll() {
 	m.mu.Lock()
 	n := len(m.pending)
 	m.pending = nil
 	m.mu.Unlock()
-	for {
-		select {
-		case <-m.in:
-			n++
-			continue
-		default:
-		}
-		break
-	}
-	for i := 0; i < n; i++ {
+	for range n {
 		m.u.opts.Stats.Drop("media_fetch")
 	}
 }
@@ -85,61 +75,78 @@ func (m *Media) dropAll() {
 func (m *Media) run(ctx context.Context) {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
+	retry := t.C
 	for {
 		safego.Checkpoint("media_fetch")
+		// New work wakes the select directly. Only retries need a clock,
+		// including any left in pending when this loop was restarted.
+		pending := m.Len() > 0
+		if !pending && retry != nil {
+			t.Stop()
+			retry = nil
+		} else if pending && retry == nil {
+			t.Reset(time.Second)
+			retry = t.C
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-m.u.stop:
 			return
-		case mf := <-m.in:
-			m.mu.Lock()
-			m.pending = append(m.pending, mediaItem{mf: mf})
-			m.mu.Unlock()
-		case <-t.C:
+		case <-m.wake:
+		case <-retry:
 		}
 		m.sendDue(ctx)
 	}
 }
 
 func (m *Media) sendDue(ctx context.Context) {
-	now := time.Now()
-	m.mu.Lock()
-	items := m.pending
-	m.pending = nil
-	m.mu.Unlock()
-	var keep []mediaItem
-	for i, it := range items {
+	// Only this sender removes entries. Producers append and wake the next
+	// pass. Keep the current slot reserved while the network call runs.
+	for i, n := 0, m.Len(); i < n; {
 		if m.u.stopping() || ctx.Err() != nil {
-			keep = append(keep, items[i:]...)
-			break
+			return
 		}
-		if it.mf.ExpiresAt != nil && now.After(*it.mf.ExpiresAt) {
-			m.u.opts.Stats.Drop("media_fetch")
-			continue
+		m.mu.Lock()
+		it := m.pending[i]
+		m.mu.Unlock()
+		retry := m.send(ctx, &it)
+		m.mu.Lock()
+		if retry {
+			m.pending[i] = it
+			i++
+		} else {
+			m.pending = slices.Delete(m.pending, i, i+1)
+			n--
 		}
-		if now.Before(it.next) || m.u.authPaused() {
-			keep = append(keep, it)
-			continue
-		}
-		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := m.u.cl.MediaFetch(cctx, it.mf)
-		cancel()
-		if err == nil {
-			continue
-		}
-		if errors.Is(err, client.ErrUnauthorized) {
-			m.u.fail(err)
-		}
-		if errors.Is(err, client.ErrMalformed) || errors.Is(err, client.ErrTooLarge) {
-			m.u.opts.Stats.Drop("media_fetch")
-			continue
-		}
-		it.attempts++
-		it.next = now.Add(backoff(it.attempts))
-		keep = append(keep, it)
+		m.mu.Unlock()
 	}
-	m.mu.Lock()
-	m.pending = append(keep, m.pending...)
-	m.mu.Unlock()
+}
+
+// send returns whether to keep the fetch for a later pass.
+func (m *Media) send(ctx context.Context, it *mediaItem) bool {
+	now := time.Now()
+	if it.mf.ExpiresAt != nil && !now.Before(*it.mf.ExpiresAt) {
+		m.u.opts.Stats.Drop("media_fetch")
+		return false
+	}
+	if now.Before(it.next) || m.u.authPaused() {
+		return true
+	}
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	err := m.u.cl.MediaFetch(cctx, it.mf)
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, client.ErrUnauthorized) {
+		m.u.fail(err)
+	}
+	if errors.Is(err, client.ErrMalformed) || errors.Is(err, client.ErrTooLarge) {
+		m.u.opts.Stats.Drop("media_fetch")
+		return false
+	}
+	it.attempts++
+	it.next = time.Now().Add(retryDelay(err, it.attempts))
+	return true
 }

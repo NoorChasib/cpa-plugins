@@ -1,11 +1,10 @@
 // Package quota reads each OAuth account's regular weekly usage window
 // directly from the provider usage endpoint that the provider's own CLI uses.
 //
-// Only the credential fields required to authenticate one usage request are
-// decoded from the physical auth JSON, and only the weekly percentage plus
-// its reset instant are decoded from the response. Tokens, response bodies,
-// and provider error text are never logged, persisted, rendered, or copied
-// into notifications: every error returned here is a static string.
+// The credential document and usage response are decoded into temporary maps.
+// Only authentication and routing fields feed the request. Observations keep
+// weekly usage and reset time. Never log or retain raw documents or tokens.
+// Fetch propagates host transport errors. The monitor sanitizes them for status.
 //
 // Verified against live accounts on 2026-09-04:
 //
@@ -25,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -100,7 +100,7 @@ func Supported(provider string) bool {
 }
 
 // Fetch reads the weekly window for one credential. rawAuth is the physical
-// auth JSON from host.auth.get; only the token fields are extracted.
+// auth JSON from host.auth.get. Transport errors are returned to the caller.
 func Fetch(ctx context.Context, doer Doer, provider string, rawAuth []byte, now time.Time) (Observation, error) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if !Supported(provider) {
@@ -172,7 +172,7 @@ type credentials struct {
 	userID      string // xAI OpenID subject
 }
 
-// extractCredentials decodes the minimum fields for one usage request.
+// extractCredentials selects authentication and routing fields for one request.
 // Supported shapes: top-level access_token/account_id/chatgpt_account_id/sub,
 // a nested Codex CLI-style "tokens" object, and (Codex only) the ChatGPT
 // account ID claim inside the unverified id_token payload, which is used
@@ -260,28 +260,36 @@ func decodeObject(body []byte) (map[string]any, error) {
 		return nil, ErrInvalidResponse
 	}
 	var trailing any
-	if err := decoder.Decode(&trailing); err == nil {
+	if err := decoder.Decode(&trailing); err != io.EOF {
 		return nil, ErrInvalidResponse
 	}
 	return root, nil
 }
 
-// parseClaude reads the account-wide seven_day window. Model-scoped windows
-// (seven_day_opus, ...) and five_hour are deliberately ignored.
+// Prefer a usable flat account-wide window, including explicit zero.
+// Structured responses can leave seven_day null and move it into limits.
+// Session and model-scoped allowances never stand in for the weekly total.
 func parseClaude(root map[string]any) (Observation, error) {
-	window, ok := root["seven_day"].(map[string]any)
-	if !ok {
-		return Observation{}, ErrNoWeeklyWindow
-	}
+	window, _ := root["seven_day"].(map[string]any)
 	percent, ok := numberField(window, "utilization")
 	if !ok {
+		limits, _ := root["limits"].([]any)
+		for _, item := range limits {
+			entry, _ := item.(map[string]any)
+			if entry["kind"] != "weekly_all" {
+				continue
+			}
+			if percent, ok = numberField(entry, "percent", "utilization"); ok {
+				window = entry
+				break
+			}
+		}
+	}
+	if !ok {
 		return Observation{}, ErrNoWeeklyWindow
 	}
-	observation := Observation{Percent: clampPercent(percent)}
-	if reset, ok := rfc3339Field(window, "resets_at"); ok {
-		observation.ResetAt = reset
-	}
-	return observation, nil
+	reset, _ := rfc3339Field(window, "resets_at")
+	return Observation{Percent: clampPercent(percent), ResetAt: reset}, nil
 }
 
 // parseCodex locates the window whose declared duration is exactly one week
@@ -375,19 +383,13 @@ func parseXAI(root map[string]any) (Observation, error) {
 		return Observation{}, ErrNoWeeklyWindow
 	}
 	observation := Observation{Percent: clampPercent(percent)}
-	if period, ok := cfg["currentPeriod"].(map[string]any); ok {
-		if reset, ok := rfc3339Field(period, "end"); ok {
-			observation.ResetAt = reset
-		}
-	} else if period, ok := cfg["current_period"].(map[string]any); ok {
-		if reset, ok := rfc3339Field(period, "end"); ok {
-			observation.ResetAt = reset
-		}
+	period, ok := cfg["currentPeriod"].(map[string]any)
+	if !ok {
+		period, _ = cfg["current_period"].(map[string]any)
 	}
+	observation.ResetAt, _ = rfc3339Field(period, "end")
 	if observation.ResetAt.IsZero() {
-		if reset, ok := rfc3339Field(cfg, "billingPeriodEnd", "billing_period_end"); ok {
-			observation.ResetAt = reset
-		}
+		observation.ResetAt, _ = rfc3339Field(cfg, "billingPeriodEnd", "billing_period_end")
 	}
 	return observation, nil
 }
@@ -420,14 +422,9 @@ func firstStringField(obj map[string]any, keys ...string) string {
 
 func numberField(obj map[string]any, keys ...string) (float64, bool) {
 	for _, key := range keys {
-		switch value := obj[key].(type) {
-		case json.Number:
+		if value, ok := obj[key].(json.Number); ok {
 			if f, err := value.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 				return f, true
-			}
-		case float64:
-			if !math.IsNaN(value) && !math.IsInf(value, 0) {
-				return value, true
 			}
 		}
 	}

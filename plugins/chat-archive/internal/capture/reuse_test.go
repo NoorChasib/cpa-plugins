@@ -38,15 +38,14 @@ func completeAt(rid, outcome string, status int, started, completed time.Time, m
 }
 
 type stored struct {
-	keys  map[string]bool
-	comp  map[string]wire.ExchangeCompletion // by key
-	resp  map[string]wire.ExchangeResponse   // by key
-	begin map[string]wire.ExchangeBegin      // by key
+	keys map[string]bool
+	refs map[string][]wire.Hash
+	comp map[string]wire.ExchangeCompletion // by key
+	resp map[string]wire.ExchangeResponse   // by key
 }
 
 func storedFor(h *plugintest.Harness, rid string) stored {
-	s := stored{keys: map[string]bool{}, comp: map[string]wire.ExchangeCompletion{}, resp: map[string]wire.ExchangeResponse{},
-		begin: map[string]wire.ExchangeBegin{}}
+	s := stored{refs: map[string][]wire.Hash{}, keys: map[string]bool{}, comp: map[string]wire.ExchangeCompletion{}, resp: map[string]wire.ExchangeResponse{}}
 	for _, r := range h.Srv.Envelopes(h.SourceID) {
 		k := r.Envelope.Key
 		if !strings.HasPrefix(k, "ex/"+rid+"/") {
@@ -62,10 +61,8 @@ func storedFor(h *plugintest.Harness, rid string) stored {
 			var x wire.ExchangeResponse
 			json.Unmarshal(r.Envelope.Body, &x)
 			s.resp[k] = x
-		case wire.KindExchangeBegin:
-			var x wire.ExchangeBegin
-			json.Unmarshal(r.Envelope.Body, &x)
-			s.begin[k] = x
+			s.refs[k] = r.Envelope.Refs
+
 		}
 	}
 	return s
@@ -205,23 +202,13 @@ func TestReusedRequestIDLateCompletionAfterRetry(t *testing.T) {
 	checkReuse(t, h, rid, s1, s2, 1)
 }
 
-// streamL1 runs a failed attempt's hooks: before-auth, after-auth, header-init and one bootstrap
-// event that never reached the client.
-func streamL1(h *plugintest.Harness, rid string) {
+// streamStart sends one lifecycle's before-auth, after-auth, header-init and created event.
+func streamStart(h *plugintest.Harness, rid, first string) {
 	p, m := h.Plugin, wsMeta(rid)
 	p.Hook(protocol.MethodRequestInterceptBefore, plugintest.BeforeAuth(rid, "openai-response", wsCreate("turn-one"), nil, m))
 	p.Hook(protocol.MethodRequestInterceptAfter, plugintest.AfterAuth(rid))
 	p.Hook(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk(rid, "openai-response", -1, nil, m))
-	p.Hook(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk(rid, "openai-response", 0, []byte(wsCreated), m))
-}
-
-// streamL2 runs the retry's before-auth, after-auth, header-init and first events.
-func streamL2Start(h *plugintest.Harness, rid string) {
-	p, m := h.Plugin, wsMeta(rid)
-	p.Hook(protocol.MethodRequestInterceptBefore, plugintest.BeforeAuth(rid, "openai-response", wsCreate("turn-one"), nil, m))
-	p.Hook(protocol.MethodRequestInterceptAfter, plugintest.AfterAuth(rid))
-	p.Hook(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk(rid, "openai-response", -1, nil, m))
-	p.Hook(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk(rid, "openai-response", 0, []byte(wsCreated2), m))
+	p.Hook(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk(rid, "openai-response", 0, []byte(first), m))
 }
 
 func streamL2End(h *plugintest.Harness, rid string) {
@@ -231,10 +218,10 @@ func streamL2End(h *plugintest.Harness, rid string) {
 }
 
 // checkStreams requires the failed attempt's buffered event and the retry's answer, each stored once.
-func checkStreams(t *testing.T, s stored) {
+func checkStreams(t *testing.T, h *plugintest.Harness, s stored) {
 	t.Helper()
 	var l1, l2 int
-	for _, r := range s.resp {
+	for key, r := range s.resp {
 		switch r.ResponseID {
 		case "resp_l1":
 			l1++
@@ -243,6 +230,19 @@ func checkStreams(t *testing.T, s stored) {
 			}
 		case "resp_l2":
 			l2++
+			found := false
+			for _, ref := range s.refs[key] {
+				_, raw, ok := h.Srv.Piece(ref)
+				if !ok {
+					t.Fatalf("missing piece on retry %s", key)
+				}
+				if strings.Contains(string(raw), "retry-answer-marker") {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("retry answer missing from %s pieces", key)
+			}
 			if r.TerminalStatus != "completed" {
 				t.Errorf("retry response: terminal_status %q, want completed", r.TerminalStatus)
 			}
@@ -260,16 +260,16 @@ func TestReusedRequestIDStreamCompletionWhileRetryStreams(t *testing.T) {
 	h := plugintest.New(t, nil, "")
 	rid := "reuse-o4"
 	s1 := stamp()
-	streamL1(h, rid)
+	streamStart(h, rid, wsCreated)
 	c1 := stamp()
 	s2 := stamp()
-	streamL2Start(h, rid)
+	streamStart(h, rid, wsCreated2)
 	h.Plugin.Hook(protocol.MethodRequestComplete, completeAt(rid, "failed", 429, s1, c1, wsMeta(rid)))
 	waitKey(t, h, wire.ExchangeCompletionKey(rid))
 	streamL2End(h, rid)
 	c2 := stamp()
 	h.Plugin.Hook(protocol.MethodRequestComplete, completeAt(rid, "succeeded", 200, s2, c2, wsMeta(rid)))
-	checkStreams(t, checkReuse(t, h, rid, s1, s2, 2))
+	checkStreams(t, h, checkReuse(t, h, rid, s1, s2, 2))
 }
 
 // TestReusedRequestIDStreamRetryCompletesFirst (O6, stream): the retry finishes and completes before
@@ -278,16 +278,16 @@ func TestReusedRequestIDStreamRetryCompletesFirst(t *testing.T) {
 	h := plugintest.New(t, nil, "")
 	rid := "reuse-o6s"
 	s1 := stamp()
-	streamL1(h, rid)
+	streamStart(h, rid, wsCreated)
 	c1 := stamp()
 	s2 := stamp()
-	streamL2Start(h, rid)
+	streamStart(h, rid, wsCreated2)
 	streamL2End(h, rid)
 	c2 := stamp()
 	h.Plugin.Hook(protocol.MethodRequestComplete, completeAt(rid, "succeeded", 200, s2, c2, wsMeta(rid)))
 	waitKey(t, h, wire.ExchangeCompletionKeyAt(rid, s2))
 	h.Plugin.Hook(protocol.MethodRequestComplete, completeAt(rid, "failed", 429, s1, c1, wsMeta(rid)))
-	checkStreams(t, checkReuse(t, h, rid, s1, s2, 2))
+	checkStreams(t, h, checkReuse(t, h, rid, s1, s2, 2))
 }
 
 // TestReusedRequestIDStreamRace (O7, F4): the failed attempt's lifecycle completes only after the
@@ -297,16 +297,16 @@ func TestReusedRequestIDStreamRace(t *testing.T) {
 	h := plugintest.New(t, nil, "")
 	rid := "reuse-o7"
 	s1 := stamp()
-	streamL1(h, rid)
+	streamStart(h, rid, wsCreated)
 	s2 := stamp()
-	streamL2Start(h, rid)
+	streamStart(h, rid, wsCreated2)
 	c1 := stamp()
 	h.Plugin.Hook(protocol.MethodRequestComplete, completeAt(rid, "failed", 429, s1, c1, wsMeta(rid)))
 	streamL2End(h, rid)
 	waitKey(t, h, wire.ExchangeCompletionKey(rid))
 	c2 := stamp()
 	h.Plugin.Hook(protocol.MethodRequestComplete, completeAt(rid, "succeeded", 200, s2, c2, wsMeta(rid)))
-	checkStreams(t, checkReuse(t, h, rid, s1, s2, 2))
+	checkStreams(t, h, checkReuse(t, h, rid, s1, s2, 2))
 }
 
 // TestSingleLifecycleKeysUnchanged: an exchange whose RequestID is never reused keeps 0.1.4's keys,

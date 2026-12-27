@@ -3,7 +3,7 @@ package plugin_test
 // More K10 harness pins, for design revision 3: the pool accounting the reference workload W is
 // stated in, the public reconfigure path and the open retry's start under the lifecycle lock (R3),
 // and a writer stalled before COMMIT, waiting for the outbox's write mutex (the stop's in-flight
-// group). Each pins plugin 0.1.5's behaviour; the 0.1.6 tests named in the design flip them.
+// group). These scenarios exercise the linked plugin.
 
 import (
 	"context"
@@ -210,20 +210,17 @@ func TestStallHarnessReconfigureWaitsForStalledOpen(t *testing.T) {
 }
 
 // TestStallHarnessShutdownWaitsForRetryStartup pins the open retry's start: once a retried open
-// succeeds, the loop takes the lifecycle lock and runs startWith, whose carry takes are SQLite
-// transactions. With the numbering take stalled in its commit, a shutdown waits for the lifecycle
+// succeeds, the loop takes the lifecycle lock and runs startWith, whose carry take is a SQLite
+// transaction. With the combined take stalled in its commit, a shutdown waits for the lifecycle
 // lock for the whole stall: the stop cannot even cancel anything until the start's I/O returns.
 func TestStallHarnessShutdownWaitsForRetryStartup(t *testing.T) {
 	setStopTimeout(t, 2*time.Second)
 	setVar(t, &plugin.OpenRetryMin, 20*time.Millisecond)
 	r := newStallRun(t) // two closed exchanges: the quiesce below saves their numbering
-	p := r.h.Plugin
-	data := filepath.Join(r.h.Dir, "data")
-	p.Handle(protocol.MethodPluginQuiesce, nil)
-	if err := os.Chmod(data, 0o755); err != nil { // the hardened open refuses a group-readable directory
+	p, data := refuseOutboxOpen(t, r.h)
+	if _, err := p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(r.h.YAML)); err != nil {
 		t.Fatal(err)
 	}
-	p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(r.h.YAML))
 	if st, _ := p.State(); st != plugin.StateUnavailable {
 		t.Fatalf("state %s, want the open retry", st)
 	}
@@ -231,7 +228,7 @@ func TestStallHarnessShutdownWaitsForRetryStartup(t *testing.T) {
 	if err := os.Chmod(data, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	h := steps.step("(*Plugin).startWith", "(*Outbox).TakeNumbering")
+	h := steps.step("(*Plugin).startWith", "(*Outbox).TakeCarry")
 	release := steps.release
 	stallEnd := time.Now().Add(4 * time.Second)
 	time.AfterFunc(time.Until(stallEnd), release)
@@ -264,16 +261,13 @@ func (r *stallRun) holdWriteMu() (*diskstall.Handle, func()) {
 	if !heldIn("(*Outbox).Replay") {
 		r.t.Fatal("the held sync is not the replay's commit")
 	}
-	var once sync.Once
-	release := func() { once.Do(func() { close(hold) }) }
-	r.t.Cleanup(release)
+	release := releaseOnCleanup(r.t, hold)
 	return h, release
 }
 
 // TestStallHarnessStopWaitsForWriterOnWriteMu pins a pre-COMMIT stall: the writer's group waits for
 // the outbox's write mutex, which another transaction holds while stalled in its commit. The wait
-// ignores the write's context, so neither the 10 s write timeout nor the stop's deadline reaches
-// it: the stop lasts the stall. When the mutex comes free past the deadline, the group's BeginTx
+// ignores the write's context, so the stop's deadline cannot interrupt it. When the mutex comes free past the deadline, the group's BeginTx
 // fails on its expired context and the group is counted dropped.stopped, although the disk is
 // back: the outcome is decided by the deadline, not by the disk.
 func TestStallHarnessStopWaitsForWriterOnWriteMu(t *testing.T) {
@@ -288,9 +282,10 @@ func TestStallHarnessStopWaitsForWriterOnWriteMu(t *testing.T) {
 	stallEnd := time.Now().Add(5 * time.Second)
 	time.AfterFunc(time.Until(stallEnd), release)
 	stop := r.shutdown()
+	returned := time.Now() // result waits for the held replay before reading state.
 	res := r.result(h, stop)
 	t.Log(res)
-	if time.Now().Before(stallEnd) || stop < plugin.StopTimeout+plugin.StopCloseMargin+time.Second {
+	if returned.Before(stallEnd) || stop < plugin.StopTimeout+plugin.StopCloseMargin+time.Second {
 		t.Fatalf("the stop returned in %v, before the write-mutex stall ended", stop)
 	}
 	if res.Lost == 0 || uint64(res.Lost) != res.Dropped["stopped"] {

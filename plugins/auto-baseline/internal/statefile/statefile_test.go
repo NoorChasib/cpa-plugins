@@ -1,6 +1,8 @@
 package statefile
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,6 +104,10 @@ func TestHistoryIsBounded(t *testing.T) {
 	if _, ok := st.LastWriteAt[fingerprint.ProviderCodex]; ok {
 		t.Error("dry-run promotion must not record a write time")
 	}
+	st.LastPromotion[fingerprint.ProviderCodex].Observations = 17
+	if st.History[len(st.History)-1].Observations != 0 {
+		t.Error("last promotion aliases history")
+	}
 }
 
 func TestLoadCorruptOrWrongSchemaStartsFresh(t *testing.T) {
@@ -163,6 +169,8 @@ func TestSaveRejectsNilAndUnwritableDir(t *testing.T) {
 func TestCloneIsDeep(t *testing.T) {
 	st := New()
 	st.Counters.RejectReasons["x"] = 1
+	st.Counters.Decisions["y"] = 2
+	st.Baselines[fingerprint.ProviderClaude] = Baseline{UserAgent: "original"}
 	st.Pending = []learner.Pending{{Key: "k", Records: []learner.Record{{SessionID: "s", At: t0}}}}
 	st.RecordPromotion(Promotion{At: t0, Provider: fingerprint.ProviderClaude, AwaitingReload: true})
 	cp := st.Clone()
@@ -170,6 +178,12 @@ func TestCloneIsDeep(t *testing.T) {
 		t.Fatal("Clone dropped AwaitingReload")
 	}
 	cp.Counters.RejectReasons["x"] = 99
+	cp.Counters.Decisions["y"] = 98
+	cp.Baselines[fingerprint.ProviderClaude] = Baseline{UserAgent: "changed"}
+	delete(cp.LastWriteAt, fingerprint.ProviderClaude)
+	if st.Counters.Decisions["y"] != 2 || st.Baselines[fingerprint.ProviderClaude].UserAgent != "original" || !st.LastWriteAt[fingerprint.ProviderClaude].Equal(t0) {
+		t.Fatal("Clone shares a value map")
+	}
 	cp.Pending[0].Records[0].SessionID = "tampered"
 	cp.LastPromotion[fingerprint.ProviderClaude].Observations = 42
 	cp.History[0].Observations = 42
@@ -220,7 +234,68 @@ func TestPauseAndLayoutFieldsRoundTripAndStayOptional(t *testing.T) {
 		t.Errorf("0.1.4 state = %+v (%v)", got, err)
 	}
 	raw, err := os.ReadFile(Path(dir))
-	if err == nil && strings.Contains(string(raw), "paused") {
-		t.Error("fixture unexpectedly carries paused")
+	if err != nil || string(raw) != old {
+		t.Fatalf("Load changed old state: %v", err)
+	}
+	got.RecordPromotion(Promotion{At: t0, Provider: fingerprint.ProviderClaude, Candidate: cand})
+	if err := Save(dir, got, t0); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := doc["paused"]; ok {
+		t.Error("empty paused map serialized")
+	}
+	var history []map[string]json.RawMessage
+	if err := json.Unmarshal(doc["history"], &history); err != nil || len(history) != 1 {
+		t.Fatalf("saved history: %s (%v)", doc["history"], err)
+	}
+	for _, key := range []string{"target", "not_effective_at"} {
+		if _, ok := history[0][key]; ok {
+			t.Errorf("unset %s serialized", key)
+		}
+	}
+}
+
+func TestSaveEnforcesLoadLimitBeforeReplacement(t *testing.T) {
+	dir := t.TempDir()
+	st := New()
+	st.Counters.Requests = 17
+	st.Baselines[fingerprint.ProviderClaude] = Baseline{PackageVersion: "x"}
+	if err := Save(dir, st, t0); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(Path(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := st.Baselines[fingerprint.ProviderClaude]
+	b.PackageVersion = strings.Repeat("1", maxStateBytes-len(raw)+1)
+	st.Baselines[fingerprint.ProviderClaude] = b
+	if err := Save(dir, st, t0); err != nil {
+		t.Fatalf("exact limit: %v", err)
+	}
+	before, err := os.ReadFile(Path(dir))
+	if err != nil || len(before) != maxStateBytes {
+		t.Fatalf("fixture size=%d %v", len(before), err)
+	}
+	b.PackageVersion += "2"
+	st.Baselines[fingerprint.ProviderClaude] = b
+	if err := Save(dir, st, t0); err == nil || !strings.Contains(err.Error(), "4194304") {
+		t.Errorf("oversize save should report limit, got %v", err)
+	}
+	after, err := os.ReadFile(Path(dir))
+	if err != nil || !bytes.Equal(before, after) {
+		t.Errorf("previous state changed: %v", err)
+	}
+	got, err := Load(dir)
+	if err != nil || got.Counters.Requests != 17 || len(mustReadDir(t, dir)) != 1 {
+		t.Errorf("cannot reload original state: requests=%d err=%v", got.Counters.Requests, err)
 	}
 }

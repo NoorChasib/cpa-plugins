@@ -51,8 +51,11 @@ final class MenuBarReadoutTests: XCTestCase {
         XCTAssertEqual(value.badge, .always)
         XCTAssertFalse(value.showsAppIcon)
         XCTAssertEqual(value.windows, [QuotaSelection(providerID: "claude", rowID: "weekly"), codexWeekly])
-        let empty = try JSONDecoder().decode(MenuBarReadout.self, from: Data("{}".utf8))
-        XCTAssertEqual(empty, MenuBarReadout.newInstall)
+        for fallback in ["{}", #"{"style":null,"badge":null,"showsAppIcon":null}"#,
+                         #"{"style":42,"badge":false,"showsAppIcon":[]}"#] {
+            let empty = try JSONDecoder().decode(MenuBarReadout.self, from: Data(fallback.utf8))
+            XCTAssertEqual(empty, MenuBarReadout.newInstall)
+        }
     }
 
     func testRoundTripUsesTheDocumentedKeys() throws {

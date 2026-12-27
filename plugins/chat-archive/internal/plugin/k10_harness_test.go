@@ -14,7 +14,6 @@ package plugin_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"math/rand"
 	"net/http"
@@ -33,7 +32,9 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/plugin"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/plugin/plugintest"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/client/clienttest"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
+	"github.com/klauspost/compress/zstd"
 )
 
 // k10Long reports whether the long forms run (CA_STALL_LONG=1).
@@ -74,7 +75,6 @@ type k10Opts struct {
 // and the C1 to C5 checks.
 type k10Run struct {
 	*r1Run
-	opts k10Opts
 
 	usagePeak atomic.Int64
 	hist      [32]atomic.Int64 // hook latencies, log2 buckets of microseconds
@@ -91,9 +91,6 @@ type k10Run struct {
 // newK10 sets the seams and starts the plugin.
 func newK10(t *testing.T, o k10Opts) *k10Run {
 	t.Helper()
-	if o.scale < 1 {
-		o.scale = 1
-	}
 	sz := hooks.DefaultSizes()
 	sz.PoolBytes = int64(float64(sz.PoolBytes) / o.scale)
 	sz.StreamTotalBytes = int64(float64(sz.StreamTotalBytes) / o.scale)
@@ -114,8 +111,8 @@ func newK10(t *testing.T, o k10Opts) *k10Run {
 	if o.gcEvery > 0 {
 		setVar(t, &plugin.GCEvery, o.gcEvery)
 	}
-	r := &k10Run{opts: o}
-	r.r1Run = newR1Run(t)
+	r := &k10Run{r1Run: newR1Run(t)}
+	r.observeHook = r.recordHook
 	go r.sampleK10()
 	return r
 }
@@ -153,7 +150,7 @@ func (r *k10Run) sampleK10() {
 			}
 			if strings.Contains(g, "capture.(*writeQueue)") || strings.Contains(g, "capture.(*Runtime)") || strings.Contains(g, "outbox.(*Outbox)") {
 				if r.hookStack.Add(1) == 1 {
-					r.stackWhat.Store(funcsOf(g))
+					r.stackWhat.Store(funcsOf(g, true))
 				}
 			}
 		}
@@ -161,10 +158,14 @@ func (r *k10Run) sampleK10() {
 }
 
 // funcsOf lists a goroutine stack's function names (no paths or arguments), innermost first.
-func funcsOf(g string) string {
+// heldStacks already follows the creator, so it can omit the creation line.
+func funcsOf(g string, includeCreator bool) string {
 	var fns []string
 	for _, l := range strings.Split(g, "\n") {
 		if l == "" || strings.HasPrefix(l, "\t") || strings.HasPrefix(l, "goroutine ") {
+			continue
+		}
+		if !includeCreator && strings.HasPrefix(l, "created by ") {
 			continue
 		}
 		if i := strings.LastIndexByte(l, '('); i > 0 {
@@ -178,17 +179,37 @@ func funcsOf(g string) string {
 	return strings.Join(fns, " < ")
 }
 
-// call is r1Run.call that also records the latency histogram.
-func (r *k10Run) call(method string, raw []byte) {
-	start := time.Now()
-	r.r1Run.call(method, raw)
-	us := time.Since(start).Microseconds()
+// recordHook covers the same calls as hookMax, including warm-up and
+// production bodies. Calibration and the separate stall holder are excluded.
+func (r *k10Run) recordHook(d time.Duration) {
+	us := d.Microseconds()
 	b := 0
 	for us > 0 && b < len(r.hist)-1 {
 		us >>= 1
 		b++
 	}
 	r.hist[b].Add(1)
+}
+
+func TestMixedHookMeasurements(t *testing.T) {
+	r := newK10(t, k10Opts{scale: 1})
+	p := pW2Meta
+	p.streamShare = 0
+	r.exchange(p, r.newConv(p, rand.New(rand.NewSource(11))))
+	n, _ := r.nonStream("production-shaped request", "synthetic answer")
+	if n != len(plugintest.ClaudeBody("r1-2 production-shaped request")) {
+		t.Fatalf("credited %d request bytes", n)
+	}
+	var calls int64
+	for i := range r.hist {
+		calls += r.hist[i].Load()
+	}
+	if calls != 10 {
+		t.Fatalf("measured %d hooks, want 5 session and 5 R1", calls)
+	}
+	if stored, offered := r.settleR1(); stored != 10 || offered != 10 {
+		t.Fatalf("stored %d of %d", stored, offered)
+	}
 }
 
 // hookQuantile returns the latency under which a fraction q of the hook calls fell (a power-of-two
@@ -255,7 +276,11 @@ type k10Conv struct {
 }
 
 func (r *k10Run) newConv(p k10Profile, rng *rand.Rand) *k10Conv {
-	return &k10Conv{id: r.nConv.Add(1), hist: p.histMin + rng.Intn(p.histSpread+1), rng: rng}
+	// The last message must be from the user, so the generated response
+	// reappears as an assistant message on the next request.
+	first := p.histMin | 1
+	choices := 1 + (p.histMin+p.histSpread-first)/2
+	return &k10Conv{id: r.nConv.Add(1), hist: first + 2*rng.Intn(choices), rng: rng}
 }
 
 // message writes message i of conversation c: a tag naming it and size bytes of random letters
@@ -338,13 +363,73 @@ func (r *k10Run) streamReply(rid, text string, n int, gap time.Duration) {
 		claudeEvent("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)...)
 	r.call(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk(rid, "claude", 0, start, meta))
 	deltas := max(n-2, 1)
-	per := max(len(text)/deltas, 1)
 	for i := 1; i <= deltas; i++ {
 		time.Sleep(gap)
-		part := text[min((i-1)*per, len(text)):min(i*per, len(text))]
+		part := text[(i-1)*len(text)/deltas : i*len(text)/deltas]
 		r.call(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk(rid, "claude", i, claudeDelta(part), meta))
 	}
 	r.call(protocol.MethodResponseInterceptStreamChunk, plugintest.Chunk(rid, "claude", deltas+1, claudeStop, meta))
+}
+
+// The reply sent through the stream hooks must be the complete assistant
+// message in the next request, even for a stream with more deltas than bytes.
+func TestK10SessionReplay(t *testing.T) {
+	r := newK10(t, k10Opts{scale: 1})
+	for _, tc := range []struct{ chunks, size int }{{150, 1792}, {226, 1792}, {245, 1792}, {245, 64}} {
+		p := pW2
+		p.streamShare, p.chunkGap, p.chunksMin, p.chunksMax = 1, 0, tc.chunks, tc.chunks
+		p.pieceBytes, p.histMin, p.histSpread, p.histMax = tc.size, 4, 2, 7
+		c := r.newConv(p, rand.New(rand.NewSource(int64(tc.chunks))))
+		if c.hist != 5 {
+			t.Fatalf("initial history %d, want 5", c.hist)
+		}
+		id := c.id
+		r.exchange(p, c)
+		rid := fmt.Sprintf("r1-%d", r.seq.Load())
+		if n, ok := r.chunks.Load(rid); !ok || n != tc.chunks+1 {
+			t.Fatalf("%s chunk calls %v", rid, n)
+		}
+		type message struct {
+			Role    string
+			Content []struct{ Text string }
+		}
+		next := decode[struct{ Messages []message }](t, request(c.id, c.hist, p.pieceBytes)).Messages
+		if len(next) != 7 || next[4].Role != "user" || next[5].Role != "assistant" || next[6].Role != "user" || len(next[5].Content) != 1 {
+			t.Fatal("incorrect roles or content after streamed exchange")
+		}
+		want := next[5].Content[0].Text
+		if len(want) != tc.size {
+			t.Fatalf("history text length %d", len(want))
+		}
+		r.exchange(p, c)
+		if c.id == id || c.hist != 5 {
+			t.Fatal("rollover failed to start a new user-ended history")
+		}
+		r.settleR1()
+		arch := r.archive()
+		r.checkBases(arch)
+		if budget, truncated := r.markers(arch); budget != 0 || truncated != 0 {
+			t.Fatalf("unexpected fallback or truncation: %d, %d", budget, truncated)
+		}
+		key := wire.ExchangeResponseKey(rid, 0)
+		if x := arch[key]; x.Truncated || int(x.Chunks) != tc.chunks {
+			t.Fatalf("%s truncated=%t chunks=%d", key, x.Truncated, x.Chunks)
+		}
+		found := false
+		for _, rec := range r.h.Srv.Envelopes(r.h.SourceID) {
+			if rec.Envelope.Key != key {
+				continue
+			}
+			for _, ref := range rec.Envelope.Refs {
+				if _, raw, ok := r.h.Srv.Piece(ref); ok && string(raw) == want {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("%s: missing complete %d-byte answer for %d chunks", rid, tc.size, tc.chunks)
+		}
+	}
 }
 
 // k10Driver is a running session driver.
@@ -436,7 +521,6 @@ type k10Throttle struct {
 	bps     float64
 	on      atomic.Bool
 	written atomic.Int64 // envelope bytes throttled so far
-	pieces  atomic.Int64 // of them, piece (body content) bytes
 	writes  atomic.Int64
 }
 
@@ -465,7 +549,6 @@ func (th *k10Throttle) wrap(next capture.WriteFunc) capture.WriteFunc {
 					return outbox.WriteResult{}, err
 				}
 				th.written.Add(n + pn)
-				th.pieces.Add(pn)
 			}
 			th.writes.Add(1)
 		}
@@ -509,12 +592,6 @@ func fillPool(e *hooks.Engine) func() {
 
 // ---- accounting and checks ----
 
-// k10Counted is every counter that stands for a whole envelope not stored (wholeLossR1's). usage_queue
-// is not one: it counts a usage record that lost its failure body or headers as well as one refused
-// whole, so a run that fills the usage budget cannot be accounted exactly; every scenario keeps it at 0
-// (S6 checks it).
-func (r *k10Run) k10Counted() int { return r.wholeLossR1() }
-
 // settleK10 waits for the loads, then until every offered key is stored or counted, exactly (C2).
 func (r *k10Run) settleK10(limit time.Duration) (stored, offered int) {
 	r.t.Helper()
@@ -522,7 +599,7 @@ func (r *k10Run) settleK10(limit time.Duration) (stored, offered int) {
 	deadline := time.Now().Add(limit)
 	for time.Now().Before(deadline) {
 		n, off := r.stored()
-		switch c := r.k10Counted(); {
+		switch c := r.wholeLoss(); {
 		case n+c == off:
 			return n, off
 		case n+c > off:
@@ -532,7 +609,7 @@ func (r *k10Run) settleK10(limit time.Duration) (stored, offered int) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	n, off := r.stored()
-	r.t.Fatalf("C2: not every offered envelope was stored or counted: stored %d, counted %d, offered %d, dropped %v", n, r.k10Counted(), off, nonZero(r.h.Plugin.Engine().Stats.Dropped()))
+	r.t.Fatalf("C2: not every offered envelope was stored or counted: stored %d, counted %d, offered %d, dropped %v", n, r.wholeLoss(), off, nonZero(r.h.Plugin.Engine().Stats.Dropped()))
 	return 0, 0
 }
 
@@ -542,13 +619,18 @@ func (r *k10Run) missing() map[string]int {
 	if err != nil {
 		r.t.Fatal(err)
 	}
+	defer rows.Close()
 	have := map[string]bool{}
 	for rows.Next() {
 		var k string
-		rows.Scan(&k)
+		if err := rows.Scan(&k); err != nil {
+			r.t.Fatal(err)
+		}
 		have[k] = true
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		r.t.Fatal(err)
+	}
 	out := map[string]int{}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -631,6 +713,9 @@ func (r *k10Run) checkOrder() k10Order {
 			x.completion = seq
 		}
 	}
+	if err := rows.Err(); err != nil {
+		r.t.Fatal(err)
+	}
 	o := k10Order{rows: int(n), exchanges: len(byRID)}
 	bad := 0
 	for rid, x := range byRID {
@@ -661,29 +746,74 @@ func (r *k10Run) checkOrder() k10Order {
 
 // archivedBody is what C3 and the marker checks read of an uploaded begin or response.
 type archivedBody struct {
+	kind         wire.Kind
+	seq          uint64
+	outboxID     string
 	HeaderInitAt *time.Time `json:"header_init_at"`
 	Truncated    bool       `json:"truncated"`
 	Chunks       uint32     `json:"chunks"`
 	Body         wire.Body  `json:"body"`
 }
 
-// archive waits until the uploader acked every stored envelope and returns the archived begins and
-// responses by key (the last record of each key).
+// visitStored reads the canonical bytes from the disposable outbox, even
+// after the writer has stopped. Only compressed rows need a zstd decoder.
+func (r *k10Run) visitStored(visit func(seq uint64, key string, state int, raw []byte)) {
+	r.t.Helper()
+	rows, err := r.db.Query(`SELECT seq,key,state,body,body_len FROM envelopes ORDER BY seq`)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer rows.Close()
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer dec.Close()
+	for rows.Next() {
+		var seq uint64
+		var key string
+		var state, size int
+		var raw []byte
+		if err := rows.Scan(&seq, &key, &state, &raw, &size); err != nil {
+			r.t.Fatal(err)
+		}
+		if len(raw) != size {
+			raw, err = dec.DecodeAll(raw, nil)
+			if err != nil || len(raw) != size {
+				r.t.Fatalf("read stored %s: %d of %d bytes, err %v", key, len(raw), size, err)
+			}
+		}
+		visit(seq, key, state, raw)
+	}
+	if err := rows.Err(); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// archive requires every local row to have an acknowledgment for the same
+// bytes. The final result may follow retries. A conflict is a receipt for
+// a different body, and a dead letter can also leave the pending set empty.
 func (r *k10Run) archive() map[string]archivedBody {
 	r.t.Helper()
 	r.quiet()
-	out := map[string]archivedBody{}
+	last := map[uint64]clienttest.Received{}
 	for _, rec := range r.h.Srv.Envelopes(r.h.SourceID) {
-		k := rec.Envelope.Key
-		if kind := keyKind(k); kind != "begin" && kind != "response" {
-			continue
-		}
-		var b archivedBody
-		if err := json.Unmarshal(rec.Envelope.Body, &b); err != nil {
-			r.t.Fatalf("archived %s: %v", k, err)
-		}
-		out[k] = b
+		last[rec.Envelope.Seq] = rec
 	}
+	out := map[string]archivedBody{}
+	r.visitStored(func(seq uint64, k string, state int, raw []byte) {
+		rec, ok := last[seq]
+		if state != 2 || !ok || rec.Envelope.Key != k || (rec.Status != wire.StatusOK && rec.Status != wire.StatusDuplicate) || !bytes.Equal(rec.Raw, raw) {
+			r.t.Fatalf("unacknowledged archive row %s seq %d state %d status %q", k, seq, state, rec.Status)
+		}
+		env := rec.Envelope
+		if env.Kind != wire.KindExchangeBegin && env.Kind != wire.KindExchangeResponse {
+			return
+		}
+		b := decode[archivedBody](r.t, env.Body)
+		b.kind, b.seq, b.outboxID = env.Kind, seq, env.OutboxID
+		out[k] = b
+	})
 	return out
 }
 
@@ -692,7 +822,7 @@ func (r *k10Run) archive() map[string]archivedBody {
 func (r *k10Run) checkBases(arch map[string]archivedBody) (keyframes, deltas int) {
 	r.t.Helper()
 	for k, b := range arch {
-		if keyKind(k) != "begin" {
+		if b.kind != wire.KindExchangeBegin {
 			continue
 		}
 		if b.Body.Base == nil {
@@ -703,6 +833,9 @@ func (r *k10Run) checkBases(arch map[string]archivedBody) (keyframes, deltas int
 		base, ok := arch[b.Body.Base.Key]
 		if !ok {
 			r.t.Fatalf("C3: begin %s names base %s, which was not archived", k, b.Body.Base.Key)
+		}
+		if base.kind != wire.KindExchangeBegin || base.outboxID != b.outboxID || base.seq >= b.seq {
+			r.t.Fatalf("C3: %s base %s is not an earlier begin in the same outbox", k, b.Body.Base.Key)
 		}
 		if base.Body.Dropped != "" {
 			r.t.Fatalf("C3: begin %s names base %s, stored without its body (%s)", k, b.Body.Base.Key, base.Body.Dropped)
@@ -720,7 +853,7 @@ func (r *k10Run) markers(arch map[string]archivedBody) (bodyBudget, truncated in
 		case b.Body.Dropped == wire.DroppedBodyBudget:
 			bodyBudget++
 		case b.Body.Dropped != "":
-		case b.Body.N == 0 && len(b.Body.Items) == 0 && b.Body.Base == nil && keyKind(k) == "begin":
+		case b.Body.N == 0 && len(b.Body.Items) == 0 && b.Body.Base == nil && (b.kind == wire.KindExchangeBegin || !b.Truncated):
 			r.t.Fatalf("%s stored with neither its body nor a marker", k)
 		}
 		if b.Truncated {
@@ -735,10 +868,12 @@ func (r *k10Run) markers(arch map[string]archivedBody) (bodyBudget, truncated in
 // the overshoot is logged and bounded at 1%), and the live heap's growth since the window began
 // within the budgets' peaks plus r1Slack, plus what the in-process fake archive retained of the uploads
 // meanwhile (it only grows, so its size at the end bounds its size at the heap's peak).
-func (r *k10Run) checkMemory() string {
+func (r *k10Run) checkMemory(rt *capture.Runtime) string {
 	r.t.Helper()
 	e := r.h.Plugin.Engine()
-	_, _, rt := r.h.Plugin.Runtime()
+	if rt == nil {
+		r.t.Fatal("C4: missing measured runtime")
+	}
 	metaPeak, queuePeak := r1Gauges(rt)
 	poolPeak, usagePeak := e.Pool.Peak(), r.usagePeak.Load()
 	live := int64(r.live.Load()) - int64(r.base)
@@ -793,8 +928,8 @@ func (r *k10Run) checkHooks() string {
 	r.t.Helper()
 	maxd := time.Duration(r.hookMax.Load())
 	msg := fmt.Sprintf("hook_p50<=%v hook_p99<=%v hook_max=%v", r.hookQuantile(0.5), r.hookQuantile(0.99), maxd.Round(time.Microsecond))
-	if r.hookQuantile(1) == 0 { // only the 0.1.6 drivers ran (S1): they record the maximum only
-		msg = fmt.Sprintf("hook_p50=n/a hook_p99=n/a hook_max=%v", maxd.Round(time.Microsecond))
+	if r.hookQuantile(1) == 0 {
+		r.t.Fatal("C1: no hook samples")
 	}
 	if n := r.hookStack.Load(); n > 0 {
 		r.t.Fatalf("C1: %d hook goroutines sampled inside the write path, first: %v", n, r.stackWhat.Load())
@@ -805,24 +940,22 @@ func (r *k10Run) checkHooks() string {
 	return msg
 }
 
-// finish runs C1 to C5 after the run settled (C2 is settleK10's) and logs one result line. withArchive
-// also checks the bases and markers on the archive (the uploader must be running).
-func (r *k10Run) finish(name string, stored, offered int, withArchive bool) (arch map[string]archivedBody) {
+// finish checks the write path and acknowledged bases after settleK10.
+// Callers use the archive for scenario-specific marker and truncation checks.
+func (r *k10Run) finish(name string, stored, offered int) map[string]archivedBody {
 	r.t.Helper()
 	ord := r.checkOrder()
 	r.checkSettled()
 	hooksMsg := r.checkHooks()
-	memMsg := r.checkMemory()
-	kf, dl := -1, -1
-	if withArchive {
-		arch = r.archive()
-		kf, dl = r.checkBases(arch)
-	}
+	_, _, rt := r.h.Plugin.Runtime()
+	memMsg := r.checkMemory(rt)
+	arch := r.archive()
+	kf, dl := r.checkBases(arch)
 	other := r.h.Plugin.Engine().Stats.Other()
 	enc := fmt.Sprintf("begin_delta=%d begin_keyframe{no_base=%d interval=%d short_prefix=%d dropped=%d}", other["begin_delta"],
 		other["begin_keyframe.no_base"], other["begin_keyframe.interval"], other["begin_keyframe.short_prefix"], other["begin_keyframe.dropped"])
 	r.t.Logf("%s: offered=%d stored=%d counted=%d rows=%d response_before_begin=%d/%d attempt_before_begin=%d (%s) dropped=%v %s %s %s archived_keyframes=%d archived_deltas=%d exchanges=%d conversations=%d body_mib=%.1f",
-		name, offered, stored, r.k10Counted(), ord.rows, ord.respFirst, ord.exchanges, ord.attemptFirst, ord.example, nonZero(r.h.Plugin.Engine().Stats.Dropped()), hooksMsg, memMsg, enc, kf, dl,
+		name, offered, stored, r.wholeLoss(), ord.rows, ord.respFirst, ord.exchanges, ord.attemptFirst, ord.example, nonZero(r.h.Plugin.Engine().Stats.Dropped()), hooksMsg, memMsg, enc, kf, dl,
 		r.exOffered.Load(), r.nConv.Load(), mib(r.bodyBytes.Load()))
 	return arch
 }
@@ -834,10 +967,4 @@ func (r *k10Run) startWindow() {
 	r.base = liveHeap()
 	r.live.Store(0)
 	r.inStall.Store(true)
-}
-
-// checkRate fails when the session driver offered fewer exchanges than rate a second since start.
-func (r *k10Run) checkRate(p k10Profile, n int64, start, at time.Time) {
-	r.t.Helper()
-	checkOfferedRate(r.t, p.name+" exchanges", n, p.rate, start, at)
 }

@@ -28,9 +28,10 @@ type providerHost struct {
 	mu sync.Mutex
 	// consumes is the scripted answer to each consume, oldest first; once it
 	// runs out every consume is a reset.
-	consumes    []protocol.HostHTTPResponse
-	consumeErrs []error
-	cooldownErr error
+	inventoryStatus int
+	consumes        []protocol.HostHTTPResponse
+	consumeErr      error
+	cooldownErr     error
 
 	spent   map[string]int
 	cleared map[string]int
@@ -53,15 +54,15 @@ func (h *providerHost) HTTPDo(_ context.Context, request protocol.HostHTTPReques
 	defer h.mu.Unlock()
 	switch request.URL {
 	case codexCreditsURL:
+		if h.inventoryStatus != 0 {
+			return protocol.HostHTTPResponse{StatusCode: h.inventoryStatus}, nil
+		}
 		return protocol.HostHTTPResponse{StatusCode: 200, Body: []byte(`{"credits":[{"id":"credit-a","status":"available"},{"id":"credit-b","status":"available"}]}`)}, nil
 	case codexConsumeURL:
 		h.spent[h.current]++
-		if len(h.consumeErrs) > 0 {
-			err := h.consumeErrs[0]
-			h.consumeErrs = h.consumeErrs[1:]
-			if err != nil {
-				return protocol.HostHTTPResponse{}, err
-			}
+		if err := h.consumeErr; err != nil {
+			h.consumeErr = nil
+			return protocol.HostHTTPResponse{}, err
 		}
 		if len(h.consumes) > 0 {
 			next := h.consumes[0]
@@ -97,6 +98,23 @@ func realRedeemAPI(t *testing.T) (*API, *providerHost) {
 	host := newProviderHost()
 	a.SetRedeemer(redeem.New(host))
 	return a, host
+}
+
+func TestCodexInventoryRefusalsDoNotSpend(t *testing.T) {
+	for status, want := range map[int]string{401: "provider_refused", 429: "provider_rate_limited"} {
+		a, host := realRedeemAPI(t)
+		host.inventoryStatus = status
+		refresh := &fakeRefresher{ok: true}
+		a.SetRefresher(refresh)
+		res := spendGET(a, spendHeaders(confirmedPress(codexID, pressID(1))))
+		body := decodeBody(t, res)
+		if res.StatusCode != http.StatusBadGateway || body["error"] != want || body["refreshRequested"] != false {
+			t.Errorf("inventory %d: %d %v, want %s", status, res.StatusCode, body, want)
+		}
+		if spent, cleared := host.counts(codexID); spent != 0 || cleared != 0 || len(refresh.requests()) != 0 {
+			t.Fatalf("inventory %d: %d spends, %d clears, %d refreshes", status, spent, cleared, len(refresh.requests()))
+		}
+	}
 }
 
 // A confirmed reset, by either door, answers with the cooldown cleared, and
@@ -177,7 +195,7 @@ func TestConcurrentCopiesOfAPressClearOnce(t *testing.T) {
 // still no second credit is spent.
 func TestAnUnknownOutcomeClearsNothingUntilItsRepeatConfirms(t *testing.T) {
 	a, host := realRedeemAPI(t)
-	host.consumeErrs = []error{errors.New("context deadline exceeded")}
+	host.consumeErr = errors.New("context deadline exceeded")
 	host.consumes = []protocol.HostHTTPResponse{{StatusCode: 200, Body: []byte(`{"code":"already_redeemed"}`)}}
 
 	first := spendGET(a, spendHeaders(confirmedPress(codexID, pressID(1))))

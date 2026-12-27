@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	_ "modernc.org/sqlite" // pure-Go driver "sqlite", so the importer builds with CGO_ENABLED=0
@@ -217,13 +218,27 @@ func (s *State) cursors() (map[string]Cursor, error) {
 }
 
 func putCursor(t *sql.Tx, c Cursor) error {
-	_, err := t.Exec(`INSERT INTO cursors(file_key, inode, size, mtime_ns, end_offset, line_ordinal, head_sha256, scan_gen, last_seq, outbox_id)
-VALUES(?,?,?,?,?,?,?,?,?,?)
-ON CONFLICT(file_key) DO UPDATE SET inode=excluded.inode, size=excluded.size, mtime_ns=excluded.mtime_ns,
+	return putCursors(t, []Cursor{c})
+}
+
+func putCursors(t *sql.Tx, cursors []Cursor) error {
+	const insert = `INSERT INTO cursors(file_key, inode, size, mtime_ns, end_offset, line_ordinal, head_sha256, scan_gen, last_seq, outbox_id)
+VALUES(?,?,?,?,?,?,?,?,?,?)`
+	const update = ` ON CONFLICT(file_key) DO UPDATE SET inode=excluded.inode, size=excluded.size, mtime_ns=excluded.mtime_ns,
   end_offset=excluded.end_offset, line_ordinal=excluded.line_ordinal, head_sha256=excluded.head_sha256,
-  scan_gen=excluded.scan_gen, last_seq=excluded.last_seq, outbox_id=excluded.outbox_id`,
-		c.FileKey, int64(c.Inode), c.Size, c.MtimeNS, c.EndOffset, c.LineOrdinal, c.HeadSHA, c.ScanGen, c.LastSeq, c.OutboxID)
-	return err
+  scan_gen=excluded.scan_gen, last_seq=excluded.last_seq, outbox_id=excluded.outbox_id`
+	for group := range slices.Chunk(cursors, 64) {
+		args := make([]any, 0, 10*len(group))
+		for _, c := range group {
+			args = append(args, c.FileKey, int64(c.Inode), c.Size, c.MtimeNS, c.EndOffset,
+				c.LineOrdinal, c.HeadSHA, c.ScanGen, c.LastSeq, c.OutboxID)
+		}
+		query := insert + strings.Repeat(",(?,?,?,?,?,?,?,?,?,?)", len(group)-1) + update
+		if _, err := t.Exec(query, args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func putDead(t *sql.Tx, d Dead) error {
@@ -297,10 +312,10 @@ func (s *State) pendingTombstones() ([]TombRow, error) {
 	return out, rows.Err()
 }
 
-// counts returns small aggregate counts for status and heartbeats.
-func (s *State) count(query string, args ...any) (int64, error) {
+// count reads a single aggregate value.
+func (s *State) count(query string) (int64, error) {
 	var n int64
-	err := s.db.QueryRow(query, args...).Scan(&n)
+	err := s.db.QueryRow(query).Scan(&n)
 	return n, err
 }
 
@@ -323,11 +338,4 @@ func (s *State) deadByReason() (map[string]map[string]int64, error) {
 		out[st][r] = n
 	}
 	return out, rows.Err()
-}
-
-func splitFaults(s string) []string {
-	if s == "" {
-		return nil
-	}
-	return strings.Split(s, ",")
 }

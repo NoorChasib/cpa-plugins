@@ -20,22 +20,27 @@ import Foundation
 public enum ReadoutLetters {
     private static let kinds: [String: String] = ["session": "S", "weekly": "W", "weekly_fable": "F", "credits": "C", "monthly": "M"]
     private static let modelKinds: [String: String] = ["model_session": "S", "model_weekly": "W"]
-    private static let taken: Set<String> = ["S", "W", "F", "C", "M"]
+    private static let taken = Set(kinds.values)
     private static let digitLike: Set<String> = ["O", "Q", "I"]
 
     /// The short form, and the long form used when another row of the same provider shares the short one.
     public static func forms(rowID: String) -> (short: String, long: String) {
         let (kind, name) = parse(rowID)
         if let letter = kinds[kind] { return (letter, letter) }
-        if let letter = modelKinds[kind] { return (letter + small(name, 1), letter + small(name, 2)) }
+        func asciiLetters(_ text: String) -> String { text.filter { $0.isASCII && $0.isLetter } }
+        let letters = asciiLetters(name)
+        if let letter = modelKinds[kind] {
+            let suffix = letters.lowercased().filter { $0 != "l" }
+            return (letter + suffix.prefix(1), letter + suffix.prefix(2))
+        }
         // Unknown shapes the board does not draw: fall back to the kind's letters
         // rather than drawing nothing.
-        let source = letters(in: name).isEmpty && kind != "raw" ? kind : name
-        guard !letters(in: source).isEmpty else { return ("?", "?") }
-        let one = initials(source, 1)
-        return taken.contains(one) || digitLike.contains(one)
-            ? (initials(source, 2), initials(source, 3))
-            : (one, initials(source, 2))
+        let source = letters.isEmpty && kind != "raw" ? asciiLetters(kind) : letters
+        guard let first = source.first else { return ("?", "?") }
+        let one = first.uppercased()
+        let length = taken.contains(one) || digitLike.contains(one) ? 2 : 1
+        let full = one + source.dropFirst().prefix(2).lowercased()
+        return (String(full.prefix(length)), String(full.prefix(length + 1)))
     }
 
     /// The letter for `selection` among the summary's rows (`rows` may omit it,
@@ -69,7 +74,7 @@ public enum ReadoutLetters {
         clash(windows, letters: letters, badges: Array(repeating: badgeVisible, count: windows.count))
     }
 
-    private static func parse(_ rowID: String) -> (kind: String, name: String) {
+    static func parse(_ rowID: String) -> (kind: String, name: String) {
         if rowID.hasPrefix("raw:") {
             let rest = rowID.dropFirst(4)
             if let colon = rest.firstIndex(of: ":") { return ("raw", String(rest[rest.index(after: colon)...])) }
@@ -79,19 +84,5 @@ public enum ReadoutLetters {
             return (String(rowID[..<colon]), String(rowID[rowID.index(after: colon)...]))
         }
         return (rowID, "")
-    }
-
-    private static func letters(in name: String) -> [Character] {
-        name.filter { $0.isASCII && $0.isLetter }.map { $0 }
-    }
-
-    private static func small(_ name: String, _ count: Int) -> String {
-        String(letters(in: name).map { Character($0.lowercased()) }.filter { $0 != "l" }.prefix(count))
-    }
-
-    private static func initials(_ name: String, _ count: Int) -> String {
-        let all = letters(in: name)
-        guard let first = all.first else { return "" }
-        return first.uppercased() + String(all.dropFirst().prefix(count - 1)).lowercased()
     }
 }

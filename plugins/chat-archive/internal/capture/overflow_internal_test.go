@@ -49,7 +49,7 @@ func (r *rig) seqOrder(keys ...string) {
 // body_budget) between its begin and its completion, counted once.
 func TestStreamOverflowPerResponseHTTP(t *testing.T) {
 	t.Run("partial", func(t *testing.T) {
-		r := newRig(t, rigOpts{})
+		r := newRig(t, rigOpts{httpStream: true})
 		const id = "ov-http-1"
 		s := r.clk.step()
 		r.ba(id, "turn")
@@ -66,6 +66,9 @@ func TestStreamOverflowPerResponseHTTP(t *testing.T) {
 		r.feedDone(s)
 		done := wire.ExchangeCompletionKey(id)
 		g := r.waitKeys(wire.ExchangeResponseKey(id, 0), done)
+		if begin := g.begin[wire.ExchangeBeginKey(id, 0)]; begin.Transport != "http" || begin.ExecSessionID != "" || !begin.Stream {
+			t.Fatalf("expected an HTTP stream, got transport %q session %q stream %t", begin.Transport, begin.ExecSessionID, begin.Stream)
+		}
 		if resp, chunks := r.overflowCounts(); resp != 1 || chunks != 3 {
 			t.Fatalf("stream_overflow %d (want 1), stream_overflow_chunks %d (want 3)", resp, chunks)
 		}
@@ -77,7 +80,7 @@ func TestStreamOverflowPerResponseHTTP(t *testing.T) {
 		r.noDuplicates()
 	})
 	t.Run("lost_everything", func(t *testing.T) {
-		r := newRig(t, rigOpts{})
+		r := newRig(t, rigOpts{httpStream: true})
 		const id = "ov-http-2"
 		s := r.clk.step()
 		r.ba(id, "turn")
@@ -93,6 +96,9 @@ func TestStreamOverflowPerResponseHTTP(t *testing.T) {
 		r.feedDone(s)
 		done := wire.ExchangeCompletionKey(id)
 		g := r.waitKeys(wire.ExchangeResponseKey(id, 0), done)
+		if begin := g.begin[wire.ExchangeBeginKey(id, 0)]; begin.Transport != "http" || begin.ExecSessionID != "" || !begin.Stream {
+			t.Fatalf("expected an HTTP stream, got transport %q session %q stream %t", begin.Transport, begin.ExecSessionID, begin.Stream)
+		}
 		if resp, chunks := r.overflowCounts(); resp != 1 || chunks != 3 {
 			t.Fatalf("stream_overflow %d (want 1), stream_overflow_chunks %d (want 3)", resp, chunks)
 		}
@@ -149,6 +155,7 @@ func TestStreamOverflowPerResponseDuplex(t *testing.T) {
 		if len(g.resp) != 2 || g.comp[done].Responses != 2 {
 			t.Fatalf("responses stored %d, completion responses %d", len(g.resp), g.comp[done].Responses)
 		}
+		r.seqOrder(wire.ExchangeBeginKey(id, 0), wire.ExchangeResponseKey(id, 0), done)
 		r.seqOrder(wire.ExchangeBeginKey(id, 0), wire.ExchangeResponseKey(id, 1), done)
 	})
 	t.Run("lost_turns_after_first", func(t *testing.T) {
@@ -332,8 +339,8 @@ func TestStreamOverflowCanceledHiddenTurn(t *testing.T) {
 		return g.comp[done]
 	}
 	t.Run("hidden_turn", func(t *testing.T) {
-		if c := run(t, true); c.Outcome != "canceled" || c.StatusCode == 200 || c.Responses != 2 {
-			t.Fatalf("completion outcome %q status %d responses %d; want canceled, not 200, 2", c.Outcome, c.StatusCode, c.Responses)
+		if c := run(t, true); c.Outcome != "canceled" || c.StatusCode != 0 || c.Responses != 2 {
+			t.Fatalf("completion outcome %q status %d responses %d; want canceled, 0, 2", c.Outcome, c.StatusCode, c.Responses)
 		}
 	})
 	t.Run("delivered", func(t *testing.T) {
@@ -368,21 +375,9 @@ func TestStreamOverflowRetryCompletesFirst(t *testing.T) {
 	// The retry's response is written and its worker done, so the retry's completion is taken at
 	// once, before the first lifecycle's (deferred completions are taken in started_at order).
 	r.waitFor("the retry's response", func(g got) bool { return len(g.respByID("resp_l2")) == 1 })
-	for end := time.Now().Add(5 * time.Second); ; {
-		var pending int32
-		r.e.With(rid, false, func(en *hooks.Entry) { pending = en.Pending })
-		if pending == 0 {
-			break
-		}
-		if time.Now().After(end) {
-			t.Fatalf("%d handoff items still pending", pending)
-		}
-		time.Sleep(time.Millisecond)
-	}
+	r.beginsWritten(rid)
 	r.feedDone(s2)
-	if _, ok := r.read().comp[wire.ExchangeCompletionKeyAt(rid, s2)]; !ok {
-		r.waitFor("the retry's completion", func(g got) bool { _, ok := g.comp[wire.ExchangeCompletionKeyAt(rid, s2)]; return ok })
-	}
+	r.waitFor("the retry's completion", func(g got) bool { _, ok := g.comp[wire.ExchangeCompletionKeyAt(rid, s2)]; return ok })
 	r.feedDone(s1)
 	bare, at2 := wire.ExchangeCompletionKey(rid), wire.ExchangeCompletionKeyAt(rid, s2)
 	g := r.waitFor("both completions", func(g got) bool {

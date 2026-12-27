@@ -31,8 +31,11 @@ https://raw.githubusercontent.com/NoorChasib/cpa-plugins/main/registry.json
 
 All catalog entries, download assets, and current native repository links use **NoorChasib/cpa-plugins**. Current packages target Linux amd64/glibc and include the optional [quota-cache preview](docs/quota-cache-preview.md). `preview/registry.json` is a compatibility alias with the same entries; if you already added that URL, keep it to avoid changing CPA's installed source identity.
 
-Each plugin works independently. Account Health and Reset Priority use Quota Cache for quota observations only when you opt in with `use-quota-cache: true`; unavailable cache data then waits without direct-provider fallback. Reset Priority's optional API credit routing (`route-api-credits: true`) also reads Quota Cache, whatever `use-quota-cache` says: it needs Quota Cache 0.2.0 or newer, and leaves every request to CPA while Quota Cache's credit data is missing or stale. Auto Baseline, Chat Archive and Token Usage do not consume provider quotas. Quota Glance reads the same cache and makes no scheduled provider requests of its own; it contacts Codex or Claude only to spend a banked reset you confirm, and the routing activity it shows comes from CPA's own request counter, in-process.
+**For Quota Glance, enable Quota Cache first and let it poll once.** An enabled Quota Glance needs a readable snapshot at its `cache-path` to register. It makes no scheduled provider requests of its own. It contacts Codex or Claude only to spend a banked reset you confirm, and reads routing activity from CPA's in-process request counter.
 
+Account Health and Reset Priority poll independently by default. Set `use-quota-cache: true` to share observations. A nonempty `quota-cache-path` also opts in if the switch is omitted. Both consumers wait for fresh data in cache mode. Set `use-quota-cache: false` to restore standalone polling even with a path configured.
+
+Reset Priority's optional API credit routing (`route-api-credits: true`) reads Quota Cache 0.2.0 or newer independently of that switch. Missing or stale credit data leaves routing to CPA. Auto Baseline, Chat Archive and Token Usage do not consume provider quotas.
 
 Publish updates independently with a tag such as `quota-cache/v0.1.1`. The root workflow verifies that plugin, publishes its Linux amd64 package, and updates only its catalog entry in both source aliases. CPA then offers that plugin's update; installation/restarts remain under your control. See [release commands and recovery](docs/releases.md).
 

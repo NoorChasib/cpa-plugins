@@ -57,9 +57,7 @@ func canonJSON(t testing.TB, v any) []byte {
 	return bytes.TrimSuffix(out.Bytes(), []byte("\n"))
 }
 
-func sum(s string) wire.Hash    { return sha256.Sum256([]byte(s)) }
-func hp(h wire.Hash) *wire.Hash { return &h }
-func tp(t time.Time) *time.Time { return &t }
+func sum(s string) wire.Hash { return sha256.Sum256([]byte(s)) }
 func ts(s string) time.Time {
 	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil {
@@ -145,7 +143,7 @@ func envelopeFixtures(t testing.TB) []envFixture {
 		pieceImage.Hash.String() + `"}},"media_type":"image/png","type":"base64"},"type":"image"}`)
 	beginItems := []wire.Item{
 		{M: json.RawMessage(`{"role":"user"}`)},
-		{F: json.RawMessage(`{"type":"text"}`), P: hp(pieceUser.Hash), V: json.RawMessage(`{"cache_control":{"type":"ephemeral"}}`)},
+		{F: json.RawMessage(`{"type":"text"}`), P: new(pieceUser.Hash), V: json.RawMessage(`{"cache_control":{"type":"ephemeral"}}`)},
 		{F: imageFrame},
 	}
 	beginIDs := itemIDs(t, beginItems)
@@ -171,15 +169,15 @@ func envelopeFixtures(t testing.TB) []envFixture {
 		Headers: []wire.Header{
 			{Name: "anthropic-version", Values: []string{"2023-06-01"}},
 			{Name: "chatgpt-account-id", FP: "k1:" + sum("account-test").String()},
-			{Name: "x-codex-turn-state", SHA256: hp(sum("turn-state-test")), Len: 40},
+			{Name: "x-codex-turn-state", SHA256: new(sum("turn-state-test")), Len: 40},
 		},
 		Body: wire.Body{
 			Format:   "claude.messages",
 			RawLen:   2345,
-			Skeleton: hp(pieceSkeleton.Hash),
-			Tools:    hp(pieceTools.Hash),
+			Skeleton: new(pieceSkeleton.Hash),
+			Tools:    new(pieceTools.Hash),
 			ToolsV:   json.RawMessage(`[{"i":0,"v":{"cache_control":{"type":"ephemeral"}}}]`),
-			System:   []wire.Item{{F: json.RawMessage(`{"type":"text"}`), P: hp(pieceSystem.Hash)}},
+			System:   []wire.Item{{F: json.RawMessage(`{"type":"text"}`), P: new(pieceSystem.Hash)}},
 			Items:    beginItems,
 			N:        uint32(len(beginItems)),
 			ListSHA:  listSHA(beginIDs),
@@ -190,11 +188,11 @@ func envelopeFixtures(t testing.TB) []envFixture {
 
 	answerItems := []wire.Item{
 		{M: json.RawMessage(`{"role":"assistant"}`)},
-		{F: json.RawMessage(`{"type":"text"}`), P: hp(pieceAnswer.Hash)},
+		{F: json.RawMessage(`{"type":"text"}`), P: new(pieceAnswer.Hash)},
 	}
 	deltaItems := []wire.Item{
 		{M: json.RawMessage(`{"role":"user"}`)},
-		{F: json.RawMessage(`{"type":"text"}`), P: hp(pieceRecord.Hash)},
+		{F: json.RawMessage(`{"type":"text"}`), P: new(pieceRecord.Hash)},
 	}
 	var fullIDs []wire.Hash
 	fullIDs = append(fullIDs, beginIDs...)
@@ -216,9 +214,9 @@ func envelopeFixtures(t testing.TB) []envFixture {
 		Body: wire.Body{
 			Format:   "claude.messages",
 			RawLen:   3456,
-			Skeleton: hp(pieceSkeleton.Hash),
-			Tools:    hp(pieceTools.Hash),
-			System:   []wire.Item{{F: json.RawMessage(`{"type":"text"}`), P: hp(pieceSystem.Hash)}},
+			Skeleton: new(pieceSkeleton.Hash),
+			Tools:    new(pieceTools.Hash),
+			System:   []wire.Item{{F: json.RawMessage(`{"type":"text"}`), P: new(pieceSystem.Hash)}},
 			Base:     &wire.Base{Key: wire.ExchangeBeginKey(requestID, 0), Resp: 0, Kept: uint32(len(beginIDs) + len(answerItems))},
 			Items:    deltaItems,
 			N:        uint32(len(fullIDs)),
@@ -244,9 +242,9 @@ func envelopeFixtures(t testing.TB) []envFixture {
 		Index:          0,
 		ResponseID:     "msg_test0001",
 		ObservedAt:     created.Add(2 * time.Second),
-		HeaderInitAt:   tp(created.Add(300 * time.Millisecond)),
-		FirstChunkAt:   tp(created.Add(400 * time.Millisecond)),
-		TerminalAt:     tp(created.Add(2 * time.Second)),
+		HeaderInitAt:   new(created.Add(300 * time.Millisecond)),
+		FirstChunkAt:   new(created.Add(400 * time.Millisecond)),
+		TerminalAt:     new(created.Add(2 * time.Second)),
 		StatusCode:     200,
 		Stream:         true,
 		TerminalStatus: "completed",
@@ -285,7 +283,6 @@ func envelopeFixtures(t testing.TB) []envFixture {
 	// The retry of an in-place WebSocket failover: CPA reused the RequestID, so the completion is
 	// keyed by its started_at, and it names the begin that replayed the turn.
 	retried := *completion
-	retried.Outcome, retried.StatusCode = "succeeded", 200
 	retried.StartedAt, retried.CompletedAt = created.Add(3*time.Second), created.Add(5*time.Second)
 	retried.HookMicros = map[string]uint32{"request.intercept_before": 90}
 	retried.LifecycleInputSeq = 1
@@ -314,7 +311,7 @@ func envelopeFixtures(t testing.TB) []envFixture {
 		TTFTMS:          400,
 		Failed:          true,
 		FailureStatus:   529,
-		FailureBody:     hp(pieceFailure.Hash),
+		FailureBody:     new(pieceFailure.Hash),
 		Tokens:          wire.Tokens{Input: 100, Output: 20, Reasoning: 5, CacheRead: 80, CacheCreation: 10, Total: 120},
 		ResponseHeaders: []wire.Header{{Name: "retry-after", Values: []string{"5"}}},
 	}
@@ -322,7 +319,7 @@ func envelopeFixtures(t testing.TB) []envFixture {
 	recFrame := json.RawMessage(`{"isSidechain":false,"type":"assistant","uuid":"` + recordID + `"}`)
 	recItems := []wire.Item{
 		{M: json.RawMessage(`{"role":"assistant"}`)},
-		{F: json.RawMessage(`{"type":"text"}`), P: hp(pieceRecord.Hash)},
+		{F: json.RawMessage(`{"type":"text"}`), P: new(pieceRecord.Hash)},
 	}
 	record := &wire.ImportRecord{
 		Client:     "claude-code",
@@ -330,11 +327,11 @@ func envelopeFixtures(t testing.TB) []envFixture {
 		SessionID:  sessionID,
 		RecordUUID: recordID,
 		RecordType: "assistant",
-		RecordTS:   tp(created),
+		RecordTS:   new(created),
 		Mode:       "full",
 		Frame:      recFrame,
 		Items:      recItems,
-		Extra:      hp(pieceExtra.Hash),
+		Extra:      new(pieceExtra.Hash),
 	}
 	recKey := wire.ClaudeUUIDKey(sessionID, recordID, wire.RecordKeyHash(recFrame, itemIDs(t, recItems), record.Extra))
 	transcriptKey := "claude-projects/-synthetic-project/" + sessionID + ".jsonl"
@@ -361,7 +358,7 @@ func envelopeFixtures(t testing.TB) []envFixture {
 	recB.Loc = &wire.Locator{MachineID: "test-machine-b", FileKey: transcriptKey, ScanGen: 1, LineOrdinal: 3, ByteOffset: 1024, ByteLen: 512, EndOffset: 1536}
 	fileEnv := base(wire.KindImportFile, 2, wire.ImportFileKey(file.Client, file.FileKey, file.Content), []wire.Hash{pieceFile.Hash}, file)
 	fileEnv.OutboxID = outboxB
-	fileEnv.Loc = &wire.Locator{MachineID: "test-machine-a", FileKey: file.FileKey, Size: int64(len(pieceFile.Raw)), ModTime: tp(created.Add(-time.Hour))}
+	fileEnv.Loc = &wire.Locator{MachineID: "test-machine-a", FileKey: file.FileKey, Size: int64(len(pieceFile.Raw)), ModTime: new(created.Add(-time.Hour))}
 
 	return []envFixture{
 		{"exchange.begin.json", base(wire.KindExchangeBegin, 1, wire.ExchangeBeginKey(requestID, 0), beginRefs, begin), begin},
@@ -392,7 +389,7 @@ func heartbeatFixture() wire.Heartbeat {
 		LastHookAt: map[string]time.Time{
 			"before_auth": at.Add(-3 * time.Second), "usage": at.Add(-time.Second), "stream_chunk": at.Add(-2 * time.Second),
 		},
-		LastUsageAt: tp(at.Add(-time.Second)),
+		LastUsageAt: new(at.Add(-time.Second)),
 		Calls:       map[string]uint64{"before_auth": 100, "usage": 98},
 		HookErrors:  map[string]uint64{"response": 1},
 		Panics:      map[string]uint64{},
@@ -538,7 +535,7 @@ type manifestEntry struct {
 	BodySHA256 wire.Hash `json:"body_sha256"`
 }
 
-func readGolden(t *testing.T, parts ...string) []byte {
+func readGolden(t testing.TB, parts ...string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(append([]string{goldenDir}, parts...)...))
 	if err != nil {

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Verify a CPA Plugin Store release bundle.
+# Verify locally packaged archives in the historical single-library format.
 #
-# Default (full) mode enforces the complete publishable contract:
+# Default (full) mode checks the historical five-platform bundle.
 #   - all five mandatory platform archives are present
 #     (linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64);
 #   - every archive has exactly one root entry with the platform library name;

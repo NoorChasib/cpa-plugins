@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,10 +10,12 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	qc "github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-glance/internal/protocol"
+	"github.com/NoorChasib/cpa-plugins/plugins/quota-glance/internal/store"
 )
 
 // API credit amounts, refill dates, Console readings and Claude renewal dates
@@ -34,10 +37,9 @@ func publishedState(t *testing.T) []byte {
 	return raw
 }
 
-// newPublishedPlugin is newFixturePlugin with Quota Cache's credit state
-// beside the snapshot, configured with extra appended. The data directory is
-// quota-glance's default beside quota-cache's, plugins/data/quota-glance.
-func newPublishedPlugin(t *testing.T, extra string) (p *Plugin, host *fakeHost, cachePath, dataDir string) {
+// Serve a fixture with the published credit state and the usual sibling
+// data directories for Quota Cache and Glance.
+func newPublishedPlugin(t *testing.T) (p *Plugin, host *fakeHost, cachePath, dataDir string) {
 	t.Helper()
 	root := filepath.Join(t.TempDir(), "plugins", "data")
 	cachePath, dataDir = filepath.Join(root, "quota-cache", "snapshot.json"), filepath.Join(root, "quota-glance")
@@ -57,7 +59,7 @@ func newPublishedPlugin(t *testing.T, extra string) (p *Plugin, host *fakeHost, 
 	}}
 	p = New(host)
 	t.Cleanup(p.Shutdown)
-	if _, err := configure(t, p, publishedConfig(cachePath, dataDir)+extra); err != nil {
+	if _, err := configure(t, p, publishedConfig(cachePath, dataDir)); err != nil {
 		t.Fatal(err)
 	}
 	return p, host, cachePath, dataDir
@@ -125,20 +127,109 @@ func editState(t *testing.T, cachePath string, edit func(state map[string]any)) 
 	if raw, err = json.Marshal(state); err != nil {
 		t.Fatal(err)
 	}
-	temp := qc.CreditsPath(cachePath) + ".tmp"
-	if err := os.WriteFile(temp, raw, 0o600); err != nil {
+	commitState(t, qc.CreditsPath(cachePath), raw)
+}
+
+// Replace the state atomically, as Quota Cache does.
+func commitState(t *testing.T, path string, raw []byte) {
+	t.Helper()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(temp, qc.CreditsPath(cachePath)); err != nil {
+	if err := os.Rename(tmp, path); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type delayedRoster struct{ *fakeHost }
+
+func (h delayedRoster) ListAuth(ctx context.Context) ([]protocol.HostAuthFileEntry, error) {
+	time.Sleep(2 * time.Second) // virtual time inside synctest
+	return h.fakeHost.ListAuth(ctx)
+}
+
+func TestRebuildJudgesCreditsAfterReadingTheSource(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "snapshot.json")
+		writeRefreshSnapshot(t, path, refreshAuth, -time.Minute, -50*time.Second)
+		host := &fakeHost{files: []protocol.HostAuthFileEntry{{Provider: "codex", AuthIndex: refreshAuth}}}
+		p := New(delayedRoster{host})
+		p.settings = settings{cachePath: path, staleAfter: 45 * time.Minute}
+		history, err := store.Open(filepath.Join(dir, "history"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.store = history
+
+		// Model a publication across the second boundary during a rebuild.
+		// The first load succeeds. The next must update credits on the last
+		// good document without sampling the same quota observation again.
+		firstBuild := time.Now().UTC().Add(2 * time.Second)
+		for _, failed := range []bool{false, true} {
+			if failed {
+				host.err = errors.New("roster unavailable")
+			}
+			start := time.Now().UTC()
+			since := start.Add(-time.Hour).Unix()
+			publish := func(file, provider string, after time.Duration) {
+				t.Helper()
+				raw, err := json.Marshal(qc.CreditState{
+					Schema: qc.CreditsSchema, ComputedAt: start.Add(after),
+					APICredits: &qc.CreditDocument{Provider: provider, Accounts: []qc.CreditAccount{
+						{ID: provider, State: qc.CreditStateOK, SpentSinceEpoch: &since, Counted: true},
+					}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				commitState(t, file, raw)
+			}
+			// Exchange the early and future dates on the failed read so
+			// serving the old credit cards unchanged cannot pass.
+			claude, google := time.Second, 3*time.Second
+			if failed {
+				claude, google = google, claude
+			}
+			publish(qc.CreditsPath(path), qc.ProviderAnthropicAPI, claude)
+			publish(qc.OpenAICreditsPath(path), qc.ProviderOpenAIAPI, 2*time.Second)
+			publish(qc.GoogleCreditsPath(path), qc.ProviderGoogleCloud, google)
+			p.Rebuild()
+			doc := decode(t, summary(t, p))
+			if doc["stale"] != failed || (failed && doc["staleReason"] != "rosterUnavailable") {
+				t.Fatalf("roster failure=%t: stale=%v reason=%v", failed, doc["stale"], doc["staleReason"])
+			}
+			for card, after := range map[string]time.Duration{
+				"apiCredits": claude, "openaiApiCredits": 2 * time.Second, "googleCloudCredits": google,
+			} {
+				account := doc[card].(map[string]any)["accounts"].([]any)[0].(map[string]any)
+				future := after > 2*time.Second
+				want := "ok"
+				if future {
+					want = "stale"
+				}
+				if account["state"] != want || account["lowerBound"] != future {
+					t.Errorf("roster failure=%t: %s state=%v lowerBound=%v, future=%t", failed, card, account["state"], account["lowerBound"], future)
+				}
+			}
+			_, health := healthOf(t, p)
+			now := time.Now().UTC()
+			if doc["generatedAtEpoch"] != float64(now.Unix()) || health["built_at"] != now.Format(time.RFC3339) {
+				t.Errorf("roster failure=%t: generated=%v built=%v, want %v", failed, doc["generatedAtEpoch"], health["built_at"], now)
+			}
+			if samples := history.Samples(); len(samples) != 1 || !samples[0].At.Equal(firstBuild) {
+				t.Errorf("roster failure=%t: history=%v, want one reading at %v", failed, samples, firstBuild)
+			}
+		}
+	})
 }
 
 // The card is Quota Cache's, read-only: its figures, its renewal dates, and
 // nothing editable. Showing it writes no settings file and reaches no
 // provider.
 func TestThePublishedStateIsShownReadOnly(t *testing.T) {
-	p, host, _, dataDir := newPublishedPlugin(t, "")
+	p, host, _, dataDir := newPublishedPlugin(t)
 	doc := waitForDocument(t, p, publishedDocument)
 	credits, _ := creditsOf(doc)
 	if editing := credits["editing"].(map[string]any); len(editing) != 2 || editing["available"] != false || editing["reason"] != "quotaCache" {
@@ -165,7 +256,7 @@ func TestThePublishedStateIsShownReadOnly(t *testing.T) {
 // accepted it, and refused otherwise, as 0.7 refused it. Its value changes
 // nothing, and a configure that sets it says so once.
 func TestAllowEditIsAcceptedAndIgnored(t *testing.T) {
-	p, host, cachePath, dataDir := newPublishedPlugin(t, "")
+	p, host, cachePath, dataDir := newPublishedPlugin(t)
 	ignored := func() int {
 		count := 0
 		for _, line := range host.logged() {
@@ -185,23 +276,24 @@ func TestAllowEditIsAcceptedAndIgnored(t *testing.T) {
 		value string
 		warns int
 	}{{"true", 1}, {"false", 2}, {"", 2}} {
-		if _, err := configure(t, p, publishedConfig(cachePath, dataDir)+"allow-edit: "+tc.value+"\n"); err != nil {
+		if _, err := reconfigure(t, p, publishedConfig(cachePath, dataDir)+"allow-edit: "+tc.value+"\n"); err != nil {
 			t.Fatalf("allow-edit: %q: %v", tc.value, err)
 		}
 		if got := ignored(); got != tc.warns {
 			t.Fatalf("after configure %d (allow-edit: %q) warned %d times, want %d", i+1, tc.value, got, tc.warns)
 		}
+		p.Rebuild()
 		doc := waitForDocument(t, p, publishedDocument)
 		credits, _ := creditsOf(doc)
 		if credits["editing"].(map[string]any)["reason"] != "quotaCache" {
 			t.Fatalf("allow-edit: %q changed editing: %v", tc.value, credits["editing"])
 		}
 	}
-	if _, err := configure(t, p, publishedConfig(cachePath, dataDir)+"allow-edit: sometimes\n"); err == nil {
+	if _, err := reconfigure(t, p, publishedConfig(cachePath, dataDir)+"allow-edit: sometimes\n"); err == nil {
 		t.Fatal("allow-edit: sometimes was accepted")
 	}
 	// Disabled with it set still says so: the warning is about the key.
-	if _, err := configure(t, p, publishedConfig(cachePath, dataDir)+"enabled: false\nallow-edit: false\n"); err != nil {
+	if _, err := reconfigure(t, p, publishedConfig(cachePath, dataDir)+"enabled: false\nallow-edit: false\n"); err != nil {
 		t.Fatal(err)
 	}
 	if got := ignored(); got != 3 {
@@ -212,9 +304,9 @@ func TestAllowEditIsAcceptedAndIgnored(t *testing.T) {
 // route-api-credits was never released by quota-glance: API credit routing is
 // Reset Priority's. The strict decode refuses it, as 0.7.2 does.
 func TestRouteAPICreditsIsRefused(t *testing.T) {
-	p, _, cachePath, dataDir := newPublishedPlugin(t, "")
+	p, _, cachePath, dataDir := newPublishedPlugin(t)
 	for _, value := range []string{"true", "false"} {
-		if _, err := configure(t, p, publishedConfig(cachePath, dataDir)+"route-api-credits: "+value+"\n"); err == nil {
+		if _, err := reconfigure(t, p, publishedConfig(cachePath, dataDir)+"route-api-credits: "+value+"\n"); err == nil {
 			t.Fatalf("route-api-credits: %s was accepted", value)
 		}
 	}
@@ -275,21 +367,25 @@ func TestConfigFieldsCoverEveryKey(t *testing.T) {
 	}
 }
 
-// health is the parts of /health these tests read.
+// Expected wire types stay independent of the serving package.
+type meterFields struct {
+	Path      string    `json:"path"`
+	FlushedAt time.Time `json:"flushed_at"`
+	LastError string    `json:"last_error"`
+}
+
+type creditStateFields struct {
+	Path              string     `json:"path"`
+	LastError         string     `json:"last_error"`
+	ComputedAt        *time.Time `json:"computed_at"`
+	ValidUntil        *time.Time `json:"valid_until"`
+	SettingsState     string     `json:"settings_state"`
+	QuotaCacheVersion string     `json:"quota_cache_version"`
+}
+
 type health struct {
-	Meter struct {
-		Path      string    `json:"path"`
-		FlushedAt time.Time `json:"flushed_at"`
-		LastError string    `json:"last_error"`
-	} `json:"meter"`
-	CreditState struct {
-		Path              string     `json:"path"`
-		LastError         string     `json:"last_error"`
-		ComputedAt        *time.Time `json:"computed_at"`
-		ValidUntil        *time.Time `json:"valid_until"`
-		SettingsState     string     `json:"settings_state"`
-		QuotaCacheVersion string     `json:"quota_cache_version"`
-	} `json:"credit_state"`
+	Meter       meterFields       `json:"meter"`
+	CreditState creditStateFields `json:"credit_state"`
 }
 
 func healthOf(t *testing.T, p *Plugin) (health, map[string]any) {
@@ -306,7 +402,7 @@ func healthOf(t *testing.T, p *Plugin) (health, map[string]any) {
 // itself, each with why not. There is no router, routing being Reset
 // Priority's, and no settings: the values are Quota Cache's.
 func TestHealthReportsCreditState(t *testing.T) {
-	p, _, cachePath, _ := newPublishedPlugin(t, "")
+	p, _, cachePath, _ := newPublishedPlugin(t)
 	waitForDocument(t, p, publishedDocument)
 	h, raw := healthOf(t, p)
 	for _, gone := range []string{"router", "settings"} {
@@ -350,7 +446,7 @@ func TestHealthReportsCreditState(t *testing.T) {
 // the card lists the organizations without figures and says why, and health
 // still shows how old the ignored state is.
 func TestAnAbandonedStateFallsBack(t *testing.T) {
-	p, _, cachePath, _ := newPublishedPlugin(t, "")
+	p, _, cachePath, _ := newPublishedPlugin(t)
 	waitForDocument(t, p, publishedDocument)
 	editState(t, cachePath, func(state map[string]any) {
 		state["computed_at"] = "2026-09-10T03:49:59Z" // the snapshot was written at 03:55:00
@@ -378,7 +474,7 @@ func TestAnAbandonedStateFallsBack(t *testing.T) {
 // alone rebuilds the document, and adds no history: history samples follow
 // the snapshot's writes.
 func TestACreditStateWriteRebuildsWithoutAddingHistory(t *testing.T) {
-	p, _, cachePath, dataDir := newPublishedPlugin(t, "")
+	p, _, cachePath, dataDir := newPublishedPlugin(t)
 	waitForDocument(t, p, publishedDocument)
 	before := samplesOn(t, dataDir)
 	editState(t, cachePath, func(state map[string]any) {
@@ -397,7 +493,7 @@ func TestACreditStateWriteRebuildsWithoutAddingHistory(t *testing.T) {
 // stale. What Quota Cache's state decides in it follows the state as it is
 // now, so a value entered on Quota Cache's page meanwhile shows at once.
 func TestWithCreditsReServes(t *testing.T) {
-	p, host, cachePath, _ := newPublishedPlugin(t, "")
+	p, host, cachePath, _ := newPublishedPlugin(t)
 	waitForDocument(t, p, publishedDocument)
 	host.mu.Lock()
 	host.err = errors.New("host unavailable")
@@ -413,7 +509,9 @@ func TestWithCreditsReServes(t *testing.T) {
 				a["leftText"] = "$123.45"
 			}
 		}
-		state["renewals"].(map[string]any)["5f2b8c41d09e7a36"] = map[string]any{"date": "2026-10-29", "revision": "4", "updatedAtEpoch": 1789012000}
+		renewals := state["renewals"].(map[string]any)
+		renewals["5f2b8c41d09e7a36"] = map[string]any{"date": "2026-10-29", "revision": "4", "updatedAtEpoch": 1789012000}
+		renewals["aaaaaaaaaaaaaaaa"] = map[string]any{"date": "2026-10-20", "revision": "2", "updatedAtEpoch": 1789011000}
 	})
 	p.Rebuild()
 	doc := decode(t, summary(t, p))
@@ -427,22 +525,22 @@ func TestWithCreditsReServes(t *testing.T) {
 	if renewal["renewalSource"] != "dashboard" || renewal["renewalSetting"].(map[string]any)["date"] != "2026-10-29" {
 		t.Fatalf("served credential: %v", renewal)
 	}
+	orphans, _ := doc["renewalOrphans"].([]any)
+	for _, raw := range orphans {
+		one := raw.(map[string]any)
+		if one["id"] == "aaaaaaaaaaaaaaaa" && one["date"] == "2026-10-20" {
+			return
+		}
+	}
+	t.Fatalf("new renewal missing against the cached roster: %v", orphans)
 }
 
 // quota-glance 0.7's settings routes are still registered, and through the
 // plugin they answer settings_moved.
 func TestTheRetiredSettingsRoutesAnswerThroughThePlugin(t *testing.T) {
-	p, _, _, _ := newPublishedPlugin(t, "")
-	raw, err := json.Marshal(protocol.ManagementRequest{Method: "POST", Path: "/v0/management/plugins/quota-glance/settings",
-		Headers: http.Header{"Content-Type": {"application/json"}}, Body: []byte(`{"kind":"apiCredits","items":[]}`)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := p.Handle(protocol.MethodManagementHandle, raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res := result.(protocol.ManagementResponse); res.StatusCode != http.StatusGone || !strings.Contains(string(res.Body), `"settings_moved"`) {
+	p, _, _, _ := newPublishedPlugin(t)
+	res := postJSON(t, p, "/v0/management/plugins/quota-glance/settings", []byte(`{"kind":"apiCredits","items":[]}`))
+	if res.StatusCode != http.StatusGone || !strings.Contains(string(res.Body), `"settings_moved"`) {
 		t.Fatalf("POST settings: %d %s", res.StatusCode, res.Body)
 	}
 	if res := resource(t, p, "/save-settings", http.Header{"Authorization": {"Bearer test-token"}}); res.StatusCode != http.StatusGone {

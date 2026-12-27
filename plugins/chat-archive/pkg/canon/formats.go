@@ -65,8 +65,7 @@ func (s *splitter) claudeRequest(body *node) {
 			s.claudeMessage(&s.items, m)
 		}
 	}
-	s.toolsFrom(body, "tools")
-	s.startUnit()
+	s.toolsFrom(body)
 	s.skeletonPiece(body)
 }
 
@@ -80,16 +79,10 @@ func (s *splitter) claudeResponse(body *node) {
 		msg.set("content", body.del("content"))
 		s.claudeMessage(&s.items, msg)
 	}
-	s.startUnit()
 	s.skeletonPiece(body)
 }
 
 func (s *splitter) claudeMessage(l *itemList, m *node) {
-	s.startUnit()
-	if !m.isObject() {
-		s.msgItem(l, m)
-		return
-	}
 	blocks := contentBlocks(m, "text")
 	s.msgItem(l, m)
 	for _, b := range blocks {
@@ -98,7 +91,6 @@ func (s *splitter) claudeMessage(l *itemList, m *node) {
 }
 
 func (s *splitter) claudeBlock(l *itemList, b *node) {
-	s.startUnit()
 	if !b.isObject() {
 		s.frameOnly(l, b)
 		return
@@ -190,8 +182,7 @@ func (s *splitter) chatRequest(body *node) {
 			s.chatMessage(&s.items, m)
 		}
 	}
-	s.toolsFrom(body, "tools")
-	s.startUnit()
+	s.toolsFrom(body)
 	s.skeletonPiece(body)
 }
 
@@ -203,18 +194,12 @@ func (s *splitter) chatResponse(body *node) {
 			s.chatMessage(&s.items, m)
 		}
 	}
-	s.startUnit()
 	s.skeletonPiece(body)
 }
 
 // chatMessage emits the message frame, then reasoning_content, reasoning, reasoning_details, the
 // content parts and the tool calls, one item each.
 func (s *splitter) chatMessage(l *itemList, m *node) {
-	s.startUnit()
-	if !m.isObject() {
-		s.msgItem(l, m)
-		return
-	}
 	rc := m.takeString("reasoning_content")
 	rs := m.takeString("reasoning")
 	rd := m.get("reasoning_details")
@@ -236,15 +221,12 @@ func (s *splitter) chatMessage(l *itemList, m *node) {
 	}
 	s.msgItem(l, m)
 	if rc != nil {
-		s.startUnit()
 		s.finishBlock(l, typeNode("reasoning_content"), rc, nil, nil)
 	}
 	if rs != nil {
-		s.startUnit()
 		s.finishBlock(l, typeNode("reasoning"), rs, nil, nil)
 	}
 	if rd != nil {
-		s.startUnit()
 		entries := []*node{rd}
 		if rd.isArray() {
 			entries = rd.elems
@@ -274,7 +256,6 @@ func typeNode(t string) *node {
 }
 
 func (s *splitter) chatPart(l *itemList, p *node) {
-	s.startUnit()
 	if !p.isObject() {
 		s.frameOnly(l, p)
 		return
@@ -295,7 +276,7 @@ func (s *splitter) chatVisit(o *node) {
 		stubField(iu, "url", s.dataURLStub)
 	}
 	if f := o.get("file"); f.isObject() {
-		stubField(f, "file_data", func(x string) (*node, bool) { return s.dataOrB64Stub(x, "") })
+		stubField(f, "file_data", s.dataOrB64Stub)
 	}
 	if a := o.get("input_audio"); a.isObject() {
 		mime := ""
@@ -307,7 +288,6 @@ func (s *splitter) chatVisit(o *node) {
 }
 
 func (s *splitter) chatToolCall(l *itemList, tc *node) {
-	s.startUnit()
 	if !tc.isObject() {
 		s.frameOnly(l, tc)
 		return
@@ -354,7 +334,6 @@ func (s *splitter) arguments(x string) (*string, *node) {
 func (s *splitter) responsesTop(body *node, itemsKey string) {
 	if ins := body.get("instructions"); ins != nil && ins.kind != kNull {
 		body.del("instructions")
-		s.startUnit()
 		var text *string
 		var js *node
 		if ins.isString() {
@@ -376,13 +355,11 @@ func (s *splitter) responsesTop(body *node, itemsKey string) {
 			s.responsesItem(&s.items, it)
 		}
 	}
-	s.toolsFrom(body, "tools")
-	s.startUnit()
+	s.toolsFrom(body)
 	s.skeletonPiece(body)
 }
 
 func (s *splitter) responsesItem(l *itemList, it *node) {
-	s.startUnit()
 	if !it.isObject() {
 		s.frameOnly(l, it)
 		return
@@ -433,7 +410,6 @@ func (s *splitter) responsesItem(l *itemList, it *node) {
 }
 
 func (s *splitter) responsesMessage(l *itemList, m *node) {
-	s.startUnit()
 	parts := contentBlocks(m, "input_text")
 	s.msgItem(l, m)
 	for _, p := range parts {
@@ -442,7 +418,6 @@ func (s *splitter) responsesMessage(l *itemList, m *node) {
 }
 
 func (s *splitter) responsesPart(l *itemList, p *node) {
-	s.startUnit()
 	if !p.isObject() {
 		s.frameOnly(l, p)
 		return
@@ -468,7 +443,7 @@ func (s *splitter) responsesPart(l *itemList, p *node) {
 // items is stubbed on the item itself (responsesItem).
 func (s *splitter) responsesVisit(o *node) {
 	stubField(o, "image_url", s.dataURLStub)
-	stubField(o, "file_data", func(x string) (*node, bool) { return s.dataOrB64Stub(x, "") })
+	stubField(o, "file_data", s.dataOrB64Stub)
 	if o.strField("type") == "image_generation_call" {
 		stubField(o, "result", func(x string) (*node, bool) { return s.b64Stub(x, "") })
 	}
@@ -499,8 +474,7 @@ func (s *splitter) geminiRequest(body *node) {
 			s.geminiContent(&s.items, c)
 		}
 	}
-	s.toolsFrom(body, "tools")
-	s.startUnit()
+	s.toolsFrom(body)
 	s.skeletonPiece(body)
 }
 
@@ -511,16 +485,10 @@ func (s *splitter) geminiResponse(body *node) {
 			s.geminiContent(&s.items, c)
 		}
 	}
-	s.startUnit()
 	s.skeletonPiece(body)
 }
 
 func (s *splitter) geminiContent(l *itemList, c *node) {
-	s.startUnit()
-	if !c.isObject() {
-		s.msgItem(l, c)
-		return
-	}
 	var parts []*node
 	if p := c.get("parts"); p.isArray() {
 		c.del("parts")
@@ -536,7 +504,6 @@ func (s *splitter) geminiContent(l *itemList, c *node) {
 // code part's object is a json payload and the frame records the field name as "type"; inlineData is
 // stubbed in place; any other part is kept whole as its frame.
 func (s *splitter) geminiPart(l *itemList, p *node) {
-	s.startUnit()
 	if !p.isObject() {
 		s.frameOnly(l, p)
 		return
@@ -576,7 +543,6 @@ func (s *splitter) geminiVisit(o *node) {
 func (s *splitter) interactionsRequest(body *node) {
 	if si := body.get("system_instruction"); si != nil && si.kind != kNull {
 		body.del("system_instruction")
-		s.startUnit()
 		s.interactionsWalk(si)
 		var text *string
 		var js *node
@@ -590,7 +556,6 @@ func (s *splitter) interactionsRequest(body *node) {
 	switch in := body.get("input"); {
 	case in.isString():
 		body.del("input")
-		s.startUnit()
 		s.finishBlock(&s.items, typeNode("text"), &in.s, nil, nil)
 	case in.isArray():
 		body.del("input")
@@ -601,14 +566,12 @@ func (s *splitter) interactionsRequest(body *node) {
 		body.del("input")
 		s.interactionsElem(&s.items, in)
 	}
-	s.toolsFrom(body, "tools")
-	s.startUnit()
+	s.toolsFrom(body)
 	s.skeletonPiece(body)
 }
 
 // interactionsElem: one json piece per input element; the frame keeps its type.
 func (s *splitter) interactionsElem(l *itemList, el *node) {
-	s.startUnit()
 	if !el.isObject() {
 		s.frameOnly(l, el)
 		return
@@ -620,7 +583,6 @@ func (s *splitter) interactionsElem(l *itemList, el *node) {
 
 // interactionsResponse: the final interaction is one json piece with thought signatures stubbed.
 func (s *splitter) interactionsResponse(body *node) {
-	s.startUnit()
 	s.interactionsWalk(body)
 	s.finishBlock(&s.items, typeNode("interaction"), nil, body, nil)
 }
@@ -634,13 +596,7 @@ func (s *splitter) interactionsWalk(n *node) {
 		if n.strField("type") == "thought" {
 			s.opaqueField(n, "signature")
 		}
-		mime := n.strField("mime_type")
-		if mime == "" {
-			mime = n.strField("mimeType")
-		}
-		if mime != "" {
-			stubField(n, "data", func(x string) (*node, bool) { return s.b64Stub(x, mime) })
-		}
+		s.interactionsAttVisit(n)
 		for _, m := range n.members {
 			if m.key == "arguments" || m.key == "result" {
 				walk(m.val, s.interactionsAttVisit)
@@ -655,7 +611,7 @@ func (s *splitter) interactionsWalk(n *node) {
 	}
 }
 
-// interactionsAttVisit stubs base64 data with a mime_type inside a tool payload (attachments only).
+// interactionsAttVisit stubs MIME-typed attachments, including those in tool payloads.
 func (s *splitter) interactionsAttVisit(o *node) {
 	mime := o.strField("mime_type")
 	if mime == "" {
@@ -674,7 +630,6 @@ func (s *splitter) media(body *node, response bool) {
 	if response {
 		s.mediaURLs = stripURLs(body, s.stripURL, s.mediaURLs)
 	}
-	s.startUnit()
 	s.mediaWalk(body)
 	s.skeletonPiece(body)
 }

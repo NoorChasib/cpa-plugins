@@ -7,15 +7,19 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func repositoryRoot(t *testing.T) string {
@@ -223,7 +227,7 @@ func TestRegistryValidationRejectsWhatUpstreamRejects(t *testing.T) {
 			r.Plugins[0].Repository = "https://gitlab.com/NoorChasib/cpa-plugins"
 		}, "repository must be"},
 		{"repository http scheme", func(r *storeRegistry) {
-			r.Plugins[0].Repository = "http://github.com/NoorChasib/cpa-plugins/plugins/account-health-pushover"
+			r.Plugins[0].Repository = strings.Replace(r.Plugins[0].Repository, "https://", "http://", 1)
 		}, "repository must be"},
 		{"repository extra path segment", func(r *storeRegistry) {
 			r.Plugins[0].Repository = "https://github.com/NoorChasib/cpa-plugins/tree/main/plugins/account-health-pushover"
@@ -247,31 +251,58 @@ func TestRegistryValidationRejectsWhatUpstreamRejects(t *testing.T) {
 	}
 }
 
-func TestRequiredReleaseAssetNames(t *testing.T) {
-	workflow, err := os.ReadFile(filepath.Join(repositoryRoot(t), ".github", "workflows", "release.yml"))
+// These plugin-local workflows are historical contract fixtures. The
+// monorepo's active release jobs use a separate, single-platform packager.
+type workflowPlatform struct{ Name, GOOS, GOARCH, Extension string }
+
+type workflowJob struct {
+	Uses     string
+	If       string
+	Needs    yaml.Node
+	Strategy struct {
+		Matrix struct {
+			Include []workflowPlatform
+		}
+	}
+	Steps []struct {
+		Uses, Run, If   string
+		Env             map[string]string
+		ContinueOnError bool `yaml:"continue-on-error"`
+	}
+}
+
+func workflowFixture(t *testing.T, name string) (string, map[string]workflowJob) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(repositoryRoot(t), ".github", "workflows", name))
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := string(workflow)
-	platforms := []struct {
-		name, goos, goarch, extension string
-	}{
+	var doc struct{ Jobs map[string]workflowJob }
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Jobs) == 0 {
+		t.Fatalf("missing jobs in %s", name)
+	}
+	return string(raw), doc.Jobs
+}
+
+func TestRequiredReleaseAssetNames(t *testing.T) {
+	text, jobs := workflowFixture(t, "release.yml")
+	got := jobs["build"].Strategy.Matrix.Include
+	want := []workflowPlatform{
 		{"linux-amd64", "linux", "amd64", "so"},
 		{"linux-arm64", "linux", "arm64", "so"},
 		{"darwin-amd64", "darwin", "amd64", "dylib"},
 		{"darwin-arm64", "darwin", "arm64", "dylib"},
 		{"windows-amd64", "windows", "amd64", "dll"},
 	}
-	for _, platform := range platforms {
-		for _, required := range []string{
-			"name: " + platform.name,
-			"goos: " + platform.goos,
-			"goarch: " + platform.goarch,
-			"extension: " + platform.extension,
-		} {
-			if !strings.Contains(text, required) {
-				t.Fatalf("release workflow is missing %q for %s", required, platform.name)
-			}
+	if len(got) != len(want) {
+		t.Fatalf("got %d release rows, want %d", len(got), len(want))
+	}
+	for _, platform := range want {
+		if !slices.Contains(got, platform) {
+			t.Fatalf("missing complete build tuple %+v", platform)
 		}
 	}
 	for _, required := range []string{
@@ -287,48 +318,52 @@ func TestRequiredReleaseAssetNames(t *testing.T) {
 }
 
 func TestWorkflowsPinActionsAndReleaseOnlyStableTags(t *testing.T) {
-	root := repositoryRoot(t)
+	pinned := regexp.MustCompile(`^[^@[:space:]]+@[0-9a-fA-F]{40}$`)
 	for _, name := range []string{"ci.yml", "release.yml"} {
-		raw, err := os.ReadFile(filepath.Join(root, ".github", "workflows", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		text := string(raw)
-		for _, mutable := range []string{"actions/checkout@v", "actions/setup-go@v", "actions/upload-artifact@v", "actions/download-artifact@v"} {
-			if strings.Contains(text, mutable) {
-				t.Fatalf("%s contains mutable action reference %q", name, mutable)
+		text, jobs := workflowFixture(t, name)
+		check := func(ref string) {
+			t.Helper()
+			if ref != "" && !strings.HasPrefix(ref, "./") && !pinned.MatchString(ref) {
+				t.Errorf("%s unpinned action %q", name, ref)
 			}
 		}
-	}
-	release, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "release.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(release), `^[0-9]+\.[0-9]+\.[0-9]+$`) {
-		t.Fatal("release workflow does not enforce stable X.Y.Z versions")
+		for _, job := range jobs {
+			check(job.Uses)
+			for _, step := range job.Steps {
+				check(step.Uses)
+			}
+		}
+		if name == "release.yml" && !strings.Contains(text, `^[0-9]+\.[0-9]+\.[0-9]+$`) {
+			t.Fatal("release workflow does not enforce stable X.Y.Z versions")
+		}
 	}
 }
 
-func TestWorkflowHardeningContract(t *testing.T) {
-	root := repositoryRoot(t)
-	ci, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "ci.yml"))
-	if err != nil {
-		t.Fatal(err)
+func requireSmokeStep(t *testing.T, name string, job workflowJob) {
+	t.Helper()
+	for _, step := range job.Steps {
+		if strings.TrimSpace(step.Run) == "make smoke" && step.Env["CPA_SMOKE_REQUIRE_DOCKER"] == "1" && step.If == "" && !step.ContinueOnError {
+			return
+		}
 	}
+	t.Fatalf("%s missing required Docker smoke step in test job", name)
+}
+
+func TestWorkflowHardeningContract(t *testing.T) {
+	ci, ciJobs := workflowFixture(t, "ci.yml")
+	requireSmokeStep(t, "ci.yml", ciJobs["test"])
 	for _, required := range []string{
 		"concurrency:",
 		"timeout-minutes:",
 		`CPA_SMOKE_REQUIRE_DOCKER: "1"`,
 		"verify-release",
 	} {
-		if !strings.Contains(string(ci), required) {
+		if !strings.Contains(ci, required) {
 			t.Fatalf("ci.yml is missing hardening contract text %q", required)
 		}
 	}
-	release, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "release.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	release, jobs := workflowFixture(t, "release.yml")
+	requireSmokeStep(t, "release.yml", jobs["test"])
 	for _, required := range []string{
 		"workflow_dispatch:",
 		"inputs.version",
@@ -339,14 +374,49 @@ func TestWorkflowHardeningContract(t *testing.T) {
 		`CPA_SMOKE_REQUIRE_DOCKER: "1"`,
 		"timeout-minutes:",
 	} {
-		if !strings.Contains(string(release), required) {
+		if !strings.Contains(release, required) {
 			t.Fatalf("release.yml is missing hardening contract text %q", required)
 		}
 	}
-	// The rehearsal must never publish: the publish job stays tag-push gated
-	// and must depend on the full-bundle verification job.
-	if !strings.Contains(string(release), "needs: [build, verify-bundle]") {
-		t.Fatal("release.yml publish job does not depend on verify-bundle")
+	// The historical workflow permits tag dispatch, but a branch rehearsal
+	// must never enter publish. Both build and verification must succeed.
+	publish := jobs["publish"]
+	const condition = "github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')"
+	var needs []string
+	if err := publish.Needs.Decode(&needs); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(needs)
+	if publish.If != condition || !slices.Equal(needs, []string{"build", "verify-bundle"}) {
+		t.Fatalf("unexpected publish guards: if=%q needs=%v", publish.If, needs)
+	}
+}
+
+func TestChecksumsRejectMissingArchives(t *testing.T) {
+	dir := t.TempDir()
+	dist := filepath.Join(dir, "dist")
+	if err := os.Mkdir(dist, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := func() error {
+		cmd := exec.Command("make", "-f", filepath.Join(repositoryRoot(t), "Makefile"), "checksums")
+		cmd.Dir = dir
+		return cmd.Run()
+	}
+	if err := run(); err == nil {
+		t.Fatal("checksums succeeded with no matching archives")
+	}
+	const name = "account-health-pushover_0.1.0_linux_amd64.zip"
+	raw := []byte("synthetic archive")
+	if err := os.WriteFile(filepath.Join(dist, name), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dist, "checksums.txt"))
+	if err != nil || string(got) != fmt.Sprintf("%x  %s\n", sha256.Sum256(raw), name) {
+		t.Fatalf("invalid checksum output %q: %v", got, err)
 	}
 }
 
@@ -355,17 +425,22 @@ func TestPackageScriptCreatesSingleRootLibraryAndChecksum(t *testing.T) {
 	temp := t.TempDir()
 	library := filepath.Join(temp, "account-health-pushover.so")
 	archive := filepath.Join(temp, "account-health-pushover_0.1.0_linux_amd64.zip")
-	if err := os.WriteFile(library, []byte("test-shared-library"), 0o700); err != nil {
+	original := []byte("test-shared-library\x00\xff")
+	if err := os.WriteFile(library, original, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	command := exec.Command("python3", filepath.Join(root, "scripts", "package-release.py"),
-		"--library", library,
-		"--archive", archive,
-		"--entry", "account-health-pushover.so",
-	)
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("package script failed: %v\n%s", err, output)
+	packageTo := func(path string) {
+		t.Helper()
+		command := exec.Command("python3", filepath.Join(root, "scripts", "package-release.py"),
+			"--library", library,
+			"--archive", path,
+			"--entry", "account-health-pushover.so",
+		)
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("package %s: %v\n%s", path, err, output)
+		}
 	}
+	packageTo(archive)
 	bundle, err := zip.OpenReader(archive)
 	if err != nil {
 		t.Fatal(err)
@@ -373,6 +448,17 @@ func TestPackageScriptCreatesSingleRootLibraryAndChecksum(t *testing.T) {
 	defer bundle.Close()
 	if len(bundle.File) != 1 || bundle.File[0].Name != "account-health-pushover.so" {
 		t.Fatalf("ZIP entries=%v", bundle.File)
+	}
+	entry, err := bundle.File[0].Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents, readErr := io.ReadAll(entry)
+	if err := entry.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if readErr != nil || !bytes.Equal(contents, original) {
+		t.Fatalf("packaged library differs from input: %v", readErr)
 	}
 	archiveRaw, err := os.ReadFile(archive)
 	if err != nil {
@@ -393,14 +479,7 @@ func TestPackageScriptCreatesSingleRootLibraryAndChecksum(t *testing.T) {
 	if err := os.Chtimes(library, future, future); err != nil {
 		t.Fatal(err)
 	}
-	second := exec.Command("python3", filepath.Join(root, "scripts", "package-release.py"),
-		"--library", library,
-		"--archive", secondArchive,
-		"--entry", "account-health-pushover.so",
-	)
-	if output, err := second.CombinedOutput(); err != nil {
-		t.Fatalf("second package script failed: %v\n%s", err, output)
-	}
+	packageTo(secondArchive)
 	secondRaw, err := os.ReadFile(secondArchive)
 	if err != nil {
 		t.Fatal(err)

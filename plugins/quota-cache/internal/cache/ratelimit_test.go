@@ -35,21 +35,21 @@ func TestOneRepeatedlyRateLimitedCredentialPausesItsProviderOneIntervalAtATime(t
 	f.accounts = []Account{{Provider: "claude", AuthIndex: "bad"}, {Provider: "claude", AuthIndex: "one"}, {Provider: "claude", AuthIndex: "two"}}
 	f.failures = map[string]error{"bad": RateLimited{}}
 	bad, end := client.Key("claude", "bad"), f.now.Add(12*time.Hour)
-	lastRead := map[string]time.Time{}
+	lastRead := map[string]time.Time{"one": f.now, "two": f.now}
 	var limits uint64
 	for at := f.now; at.Before(end); at = at.Add(time.Minute) {
 		step(t, c, at)
 		s := load(t, opts.Path)
 		for _, id := range []string{"one", "two"} {
 			entry := s.Entries[client.Key("claude", id)]
-			if entry.LastError != "" || entry.LastAttempt.Equal(lastRead[id]) {
-				continue
+			// Check every tick, including before the first success and after
+			// the last one, even if this sibling has disappeared entirely.
+			if gap := at.Sub(lastRead[id]); gap > 2*opts.Interval+3*time.Minute {
+				t.Fatalf("claude:%s went %s without a reading", id, gap)
 			}
-			// A sibling waits out its own interval and at most one pause.
-			if previous := lastRead[id]; !previous.IsZero() && entry.LastAttempt.Sub(previous) > 2*opts.Interval+3*time.Minute {
-				t.Fatalf("claude:%s went %s without a reading", id, entry.LastAttempt.Sub(previous))
+			if entry.LastError == "" && entry.LastAttempt.After(lastRead[id]) {
+				lastRead[id] = entry.LastAttempt
 			}
-			lastRead[id] = entry.LastAttempt
 		}
 		if s.Totals.RateLimits == limits {
 			continue

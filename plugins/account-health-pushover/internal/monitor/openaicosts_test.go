@@ -21,7 +21,7 @@ import (
 func TestOpenAICostsEntryChangesNoAlert(t *testing.T) {
 	now := time.Now().UTC()
 	reset := now.Truncate(time.Hour).Add(72 * time.Hour)
-	run := func(withCosts bool) (string, []AccountStatus) {
+	run := func(withCosts bool) string {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "snapshot.json")
 		entries := map[string]quotaclient.Entry{
@@ -44,27 +44,29 @@ func TestOpenAICostsEntryChangesNoAlert(t *testing.T) {
 		host.set(oauthEntry("one", "claude", "a@example.com", "active", "", false))
 		mock := newMockPushover(t)
 		monitor := newQuotaMonitor(t, host, mock, func(cfg *config.Config) { cfg.QuotaCachePath = path })
+		monitor.now = func() time.Time { return now }
 		ctx := context.Background()
-		if err := monitor.Reconcile(ctx, "test"); err != nil {
-			t.Fatal(err)
+		reconcileAndPoll(t, ctx, monitor)
+		waitForDeliveries(t, monitor)
+		if mock.count() != 1 {
+			t.Fatalf("with costs %t: got %d alerts", withCosts, mock.count())
 		}
-		if err := monitor.PollQuota(ctx, "test"); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, 5*time.Second, func() bool { return mock.count() == 1 })
-		time.Sleep(50 * time.Millisecond)
 		if host.authCalls != 0 || host.requestCount() != 0 {
 			t.Fatal("cache mode read a credential or a provider")
 		}
-		return mock.all(), monitor.Snapshot().Accounts
+		rows := monitor.Snapshot().Accounts
+		if len(rows) != 1 || rows[0].Provider != "claude" || rows[0].AuthIndex != "one" || rows[0].Health != "healthy" || rows[0].Label != "a@example.com" {
+			t.Fatalf("with costs %t: unexpected account rows %+v", withCosts, rows)
+		}
+		q := rows[0].Quota
+		if q == nil || q.Percent == nil || *q.Percent != 96.5 || !q.ResetAt.Equal(reset) || !q.ObservedAt.Equal(now.Add(-time.Minute)) || !q.LastPollAt.Equal(now) || q.WarningSentAt.IsZero() || !q.ExhaustedSentAt.IsZero() || q.LastError != "" {
+			t.Fatalf("with costs %t: unexpected quota %+v", withCosts, q)
+		}
+		return mock.all()
 	}
-	plainAlerts, plainRows := run(false)
-	alerts, rows := run(true)
+	plainAlerts := run(false)
+	alerts := run(true)
 	if alerts != plainAlerts || !strings.Contains(alerts, "Claude weekly limit almost used") || strings.Contains(strings.ToLower(alerts), "openai") {
 		t.Fatalf("alerts with the entry %q, without %q", alerts, plainAlerts)
-	}
-	if len(rows) != 1 || len(plainRows) != 1 || rows[0].AuthIndex != "one" || rows[0].Provider != plainRows[0].Provider ||
-		rows[0].Health != plainRows[0].Health || rows[0].Quota == nil || rows[0].Quota.Percent == nil || *rows[0].Quota.Percent != 96.5 {
-		t.Fatalf("rows with the entry %+v, without %+v", rows, plainRows)
 	}
 }

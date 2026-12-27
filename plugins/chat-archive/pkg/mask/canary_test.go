@@ -7,6 +7,7 @@ package mask_test
 import (
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -163,7 +164,7 @@ func corpus(t testing.TB) ([]canary, *exactSet) {
 	// P25: a secret written with JSON escapes; canon hands String the decoded value.
 	oat := "sk-ant-oat01-" + g.s(alnum, 60)
 	var decoded string
-	escaped := `"key ` + strings.ReplaceAll(oat, "-", `-`) + `"`
+	escaped := `"key ` + strings.ReplaceAll(oat, "-", `\u002d`) + `"`
 	if err := json.Unmarshal([]byte(escaped), &decoded); err != nil {
 		t.Fatal(err)
 	}
@@ -256,6 +257,13 @@ func TestCanaries(t *testing.T) {
 	}
 	for _, c := range cs {
 		out, hits := m.String(c.Text)
+		if c.ID == "P25" {
+			escaped := strings.ReplaceAll(c.Text, "-", `\u002d`)
+			got, counts := m.String(escaped)
+			if escaped == c.Text || got != out || !maps.Equal(hits, counts) {
+				t.Error("P25 escaped token differs from decoded input")
+			}
+		}
 		for _, s := range c.Secrets {
 			if strings.Contains(out, s) {
 				t.Errorf("%s: secret survives masking (hits %v)", c.ID, hits)
@@ -280,17 +288,15 @@ func TestCanaries(t *testing.T) {
 		}
 		// Detect reports exactly what String replaced, with spans only.
 		f := m.Detect(c.Text)
-		var n uint32
-		for _, h := range hits {
-			n += h
-		}
-		if uint32(len(f)) != n {
-			t.Errorf("%s: Detect found %d, String replaced %d", c.ID, len(f), n)
-		}
+		detected := mask.Hits{}
 		for _, x := range f {
-			if x.Span <= 0 || hits[x.RuleID] == 0 {
-				t.Errorf("%s: bad finding %v", c.ID, x)
+			if x.Span <= 0 {
+				t.Errorf("%s: invalid span %d", c.ID, x.Span)
 			}
+			detected[x.RuleID]++
+		}
+		if !maps.Equal(detected, hits) {
+			t.Errorf("%s: Detect counts %v, String counts %v", c.ID, detected, hits)
 		}
 		// The server's re-check of masked content finds nothing; masking is idempotent.
 		if f := m.Detect(out); len(f) != 0 {
@@ -330,10 +336,12 @@ func TestTagsAreDeterministicAcrossRules(t *testing.T) {
 	tok := "ghp_" + g.s(alnum, 36)
 	a, _ := m.String("first " + tok)
 	b, _ := m.String("export GITHUB_TOKEN=" + tok + "\n")
-	tagA := a[strings.Index(a, "[masked:"):]
-	tagB := b[strings.Index(b, "[masked:"):]
-	if !strings.HasPrefix(tagA, "[masked:ca-github:") || tagA[len(tagA)-14:] != tagB[len(tagB)-15:len(tagB)-1] {
-		t.Errorf("same secret, different tags: %q %q", tagA, tagB)
+	tagA, okA := strings.CutPrefix(a, "first [masked:ca-github:")
+	tagB, okB := strings.CutPrefix(b, "export GITHUB_TOKEN=[masked:ca-github:")
+	tagA, endA := strings.CutSuffix(tagA, "]")
+	tagB, endB := strings.CutSuffix(tagB, "]\n")
+	if !okA || !okB || !endA || !endB || len(tagA) != 12 || tagA != tagB {
+		t.Error("the same token produced different tags across contexts")
 	}
 	// Untagged rules never carry a tag.
 	out, _ := m.String(`password = "` + g.generic(24) + `"`)
@@ -374,12 +382,30 @@ func TestExactSubRuns(t *testing.T) {
 		{"https://discord.com/api/webhooks/123456789/" + v, "https://discord.com/api/webhooks/123456789/" + ph},
 		{strings.Repeat("a", 520) + "=" + v, strings.Repeat("a", 520) + "=" + ph},
 	} {
-		want := tc.want
-		if want == "" {
-			want = tc.in
-		}
-		if got, _ := m.String(tc.in); got != want {
+		if got, _ := m.String(tc.in); got != tc.want {
 			t.Errorf("String(%d-byte case) mismatch", len(tc.in))
+		}
+	}
+	// A matching whole run wins over its independently registered suffix.
+	exact := &exactSet{byValue: map[string]string{}}
+	whole := "PREFIX=" + v
+	exact.addExact(v)
+	exact.addExact(whole)
+	for _, length := range []int{20, 512, 513} {
+		exact.addExact(strings.Repeat("Q", length))
+	}
+	bounds := newMasker(t, exact.cfg)
+	if got, _ := bounds.String(whole); got != exact.byValue[whole] {
+		t.Error("whole exact value lost to suffix")
+	}
+	for _, length := range []int{20, 512, 513} {
+		value := strings.Repeat("Q", length)
+		want := exact.byValue[value]
+		if length == 513 {
+			want = value
+		}
+		if got, _ := bounds.String(value); got != want {
+			t.Errorf("exact boundary failed at %d bytes", length)
 		}
 	}
 	// Values under 20 bytes are never candidates, even if registered.

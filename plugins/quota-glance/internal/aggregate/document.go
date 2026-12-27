@@ -88,7 +88,6 @@ const (
 type Identity struct {
 	AuthIndex   string
 	Provider    string
-	Label       string
 	Email       string
 	Disabled    bool
 	Unavailable bool
@@ -103,7 +102,7 @@ type Identity struct {
 //
 // Label is the host's own range in the CPA process's local time, "14:50-15:00".
 // It carries no date and no zone, so it is never parsed into an instant — only
-// the width between its halves is read, which is the same in any zone.
+// the prevailing width across labels is used, so a clock change can be outvoted.
 type RecentRequest struct {
 	Label   string
 	Success int64
@@ -188,16 +187,10 @@ type Document struct {
 type (
 	APICredits        = qc.CreditDocument
 	APICreditPricing  = qc.CreditPricing
-	APICreditMeter    = qc.CreditMeter
-	APICreditGap      = qc.CreditGap
 	APICreditEditing  = qc.CreditEditing
 	APICreditPool     = qc.CreditPool
-	APICreditRefill   = qc.CreditRefill
 	APICreditAccount  = qc.CreditAccount
-	APICreditReading  = qc.CreditReading
-	APICreditRefusals = qc.CreditRefusals
 	APICreditSettings = qc.CreditSettings
-	StoredReading     = qc.StoredReading
 	APICreditUnlinked = qc.CreditUnlinked
 	APICreditOrphan   = qc.CreditOrphan
 	APICreditUnpriced = qc.CreditUnpriced
@@ -374,7 +367,7 @@ type ResetCredits struct {
 	// Redeemable is false when this plugin cannot spend the credit on the
 	// operator's behalf — the provider is not one it knows how to redeem on,
 	// the credential is disabled in CPA, or redemption is switched off in
-	// configuration. The count still shows; only the button goes. Clients must
+	// configuration. The count lasts while the snapshot reports it. Clients must
 	// not offer redemption without it.
 	//
 	// Always false on Claude, whose press must name a kind: there it is each
@@ -532,6 +525,7 @@ type Aggregate struct {
 	// FullAtEpoch is when the row would read 100% if nothing more were used:
 	// the latest reset among the members below full. On Claude's Fable row a
 	// member waits for its weekly's reset as well, when that is below full.
+	// Claude Session also waits for weekly-blocked accounts to return.
 	// Null when every member is already full, when a reset a member below full
 	// waits for has no instant (that window does not refill on a schedule), or
 	// when there is nothing ahead to count down to. It is the far end of the
@@ -543,11 +537,8 @@ type Aggregate struct {
 
 type RowEntry struct {
 	CredentialID string `json:"credentialId"`
-	// HasReading is false when this credential reported no observation for this
-	// window. Everything numeric below is then zero and means nothing: render a
-	// dash, not 0%. Level is "" in that case rather than the level zero would
-	// compute to, so a client that ignores this flag shows a neutral row rather
-	// than a confident red one.
+	// A missing reading has zero quota fields and an empty Level. Render a
+	// dash for quota. The credential can still have a NextAttemptEpoch.
 	HasReading        bool    `json:"hasReading"`
 	RemainingFraction float64 `json:"remainingFraction"`
 	RemainingPercent  int     `json:"remainingPercent"`
@@ -578,12 +569,10 @@ type RowEntry struct {
 	// shares sum to the aggregate's ProjectedGainFraction: the next reset's
 	// return, credential by credential.
 	RecoveryShare float64 `json:"recoveryShare"`
-	// ResetsNext is true for every credential whose window resets at the
-	// row's soonest reset or within the minute after it — on Claude's Fable
-	// row, whose Fable window or weekly does — the ones that recovery is made
-	// of. True even for a credential whose reset returns nothing, full already
-	// or still held down by its weekly: it is still the next thing to happen to
-	// the row.
+	// ResetsNext marks resets in the minute starting at the next event,
+	// including full accounts and Fable refills still capped by weekly.
+	// Claude Session marks only accounts gaining usable capacity, with
+	// RecoveryKind "weekly" for a return and "session" for a refill.
 	ResetsNext       bool     `json:"resetsNext"`
 	RecoveryKind     string   `json:"recoveryKind,omitempty"`
 	ResetAtEpoch     *int64   `json:"resetAtEpoch"`

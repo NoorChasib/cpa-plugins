@@ -118,7 +118,8 @@ func cliproxyPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t,
 		raw = unsafe.Slice((*byte)(unsafe.Pointer(request)), int(requestLen))
 	}
 	result, ok := handleCall(C.GoString(method), raw)
-	if !writeResponse(response, result) || !ok {
+	writeResponse(response, result)
+	if !ok {
 		return 1
 	}
 	return 0
@@ -166,6 +167,11 @@ func dispatch(p nativePlugin, method string, raw []byte) (encoded []byte, ok boo
 		// untrusted wire values or request headers.
 		return errorEnvelope("plugin_error", "plugin request rejected"), false
 	}
+	if method == protocol.MethodResponseInterceptAfter {
+		if _, unchanged := result.(struct{}); unchanged {
+			return interceptPassThrough, true
+		}
+	}
 	encoded, err = okEnvelope(result)
 	if err != nil {
 		return errorEnvelope("encoding_error", "plugin response encoding failed"), false
@@ -206,11 +212,11 @@ func shutdownNative() {
 }
 
 func okEnvelope(result any) ([]byte, error) {
-	raw, err := json.Marshal(result)
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(protocol.Envelope{OK: true, Result: raw})
+	// Encode the response once. Even a nil success has an explicit result.
+	return json.Marshal(struct {
+		OK     bool `json:"ok"`
+		Result any  `json:"result"`
+	}{OK: true, Result: result})
 }
 
 func errorEnvelope(code, message string) []byte {
@@ -218,14 +224,8 @@ func errorEnvelope(code, message string) []byte {
 	return raw
 }
 
-func writeResponse(response *C.cliproxy_buffer, raw []byte) bool {
-	if response == nil || len(raw) == 0 {
-		return false
-	}
-	ptr := C.CBytes(raw)
-	if ptr == nil {
-		return false
-	}
-	response.ptr, response.len = ptr, C.size_t(len(raw))
-	return true
+// cliproxyPluginCall validates response before dispatch. CPA also owns
+// and frees error envelopes returned with a nonzero status.
+func writeResponse(response *C.cliproxy_buffer, raw []byte) {
+	response.ptr, response.len = C.CBytes(raw), C.size_t(len(raw))
 }

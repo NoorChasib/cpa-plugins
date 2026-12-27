@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/token-usage/internal/config"
@@ -46,15 +47,11 @@ func (f *fakeStore) insert(events []usage.Event) store.BatchResult {
 	if f.ids == nil {
 		f.ids = map[string]struct{}{}
 	}
-	n := 0
 	for _, e := range events {
 		f.calls = append(f.calls, e.ID)
-		if _, exists := f.ids[e.ID]; !exists {
-			n++
-			f.ids[e.ID] = struct{}{}
-		}
+		f.ids[e.ID] = struct{}{}
 	}
-	return store.BatchResult{Inserted: n, Committed: fmt.Sprint(len(f.ids)), CoverageStart: clock.UnixNano()}
+	return store.BatchResult{Committed: fmt.Sprint(len(f.ids)), CoverageStart: clock.UnixNano()}
 }
 func (f *fakeStore) SaveDiagnostics(ctx context.Context, v map[string]string, run string, at time.Time, finish bool) error {
 	if f.save != nil {
@@ -182,6 +179,33 @@ func TestStableIDsAcrossRetryAndIdempotentAmbiguousCommit(t *testing.T) {
 		t.Fatal("retry diagnostics")
 	}
 }
+func TestRetryStopsAfterThirdBusyOrFirstPermanentError(t *testing.T) {
+	for _, tc := range []struct {
+		code  sqlite.ErrNo
+		calls int
+	}{{sqlite.ErrBusy, 3}, {sqlite.ErrLocked, 3}, {sqlite.ErrFull, 1}} {
+		synctest.Test(t, func(t *testing.T) {
+			c := manualCollector(&fakeStore{})
+			start := time.Now()
+			calls := 0
+			err := c.retry(func(ctx context.Context) error {
+				calls++
+				deadline, ok := ctx.Deadline()
+				if !ok || time.Until(deadline) != 2*time.Second || calls > tc.calls {
+					t.Fatalf("%v attempt %d: unexpected retry or deadline %v", tc.code, calls, deadline)
+				}
+				if elapsed := time.Since(start); elapsed != []time.Duration{0, 25 * time.Millisecond, 75 * time.Millisecond}[calls-1] {
+					t.Fatalf("%v attempt %d after %s", tc.code, calls, elapsed)
+				}
+				return sqlite.Error{Code: tc.code}
+			})
+			if !errors.Is(err, sqlite.Error{Code: tc.code}) || calls != tc.calls || c.counts.retries.Load() != uint64(calls-1) || c.counts.storageErrors.Load() != uint64(calls) {
+				t.Fatalf("%v: calls=%d err=%v counters=%v", tc.code, calls, err, c.counts.snapshot())
+			}
+		})
+	}
+}
+
 func TestStorageFailureAndDiskBudgetAreVisible(t *testing.T) {
 	f := &fakeStore{write: func(context.Context, []usage.Event, time.Time) (store.BatchResult, error) {
 		return store.BatchResult{}, sqlite.Error{Code: sqlite.ErrFull}
@@ -253,13 +277,18 @@ func TestQueryCannotStallCallbackAndCloseWaitsForReaders(t *testing.T) {
 }
 func TestBatchReferencesClearedBeforeReuse(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		events   int
-		interval time.Duration
-	}{{"full batch", 2, 10 * time.Second}, {"timer", 1, 10 * time.Millisecond}} {
+		name               string
+		events             int
+		flush, maintenance time.Duration
+	}{
+		{"full batch", 2, 10 * time.Second, 10 * time.Second},
+		{"timer", 1, 10 * time.Millisecond, 10 * time.Second},
+		{"maintenance", 1, 10 * time.Second, 10 * time.Millisecond},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testConfig()
-			cfg.QueueCapacity, cfg.BatchSize, cfg.FlushInterval = 2, 2, tc.interval
+			cfg.QueueCapacity, cfg.BatchSize = 2, 2
+			cfg.FlushInterval, cfg.MaintenanceInterval = tc.flush, tc.maintenance
 			var held []usage.Event
 			flushed := make(chan []usage.Event, 1)
 			f := &fakeStore{}

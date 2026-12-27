@@ -28,7 +28,7 @@ var (
 // exactly as sent (body_sha256 is computed over them).
 func DecodeEnvelope(raw []byte) (Envelope, error) {
 	var head struct {
-		V json.Number `json:"v"`
+		V *int64 `json:"v"`
 	}
 	if err := json.Unmarshal(raw, &head); err != nil {
 		return Envelope{}, fmt.Errorf("%w: envelope: %v", ErrSchema, err)
@@ -97,7 +97,7 @@ func DecodeBody(kind Kind, body json.RawMessage) (any, error) {
 // tombstone counterpart of DecodeEnvelope.
 func DecodeTombstone(raw []byte) (Tombstone, error) {
 	var head struct {
-		V json.Number `json:"v"`
+		V *int64 `json:"v"`
 	}
 	if err := json.Unmarshal(raw, &head); err != nil {
 		return Tombstone{}, fmt.Errorf("%w: tombstone: %v", ErrSchema, err)
@@ -124,14 +124,11 @@ func DecodeTombstone(raw []byte) (Tombstone, error) {
 
 // checkVersion applies the protocol version rule to a v field: above ProtocolV1 is ErrUnsupportedProtocol;
 // missing, non-integer or below 1 is ErrSchema.
-func checkVersion(v json.Number) error {
-	if v == "" {
+func checkVersion(v *int64) error {
+	if v == nil {
 		return fmt.Errorf("%w: missing v", ErrSchema)
 	}
-	n, err := v.Int64()
-	if err != nil {
-		return fmt.Errorf("%w: v must be an integer", ErrSchema)
-	}
+	n := *v
 	if n > ProtocolV1 {
 		return fmt.Errorf("%w: v=%d", ErrUnsupportedProtocol, n)
 	}

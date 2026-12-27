@@ -1,7 +1,9 @@
 package catalog
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"reflect"
 	"testing"
 )
@@ -17,18 +19,25 @@ func checkRewrite(t *testing.T, r *Rules, body []byte) {
 	if !json.Valid(out) {
 		t.Fatalf("invalid output %q", out)
 	}
-	var in, got map[string]any
-	if err := json.Unmarshal(body, &in); err != nil {
-		t.Fatalf("rewrote a body Go cannot decode: %q", body)
+	object := func(raw []byte) map[string]any {
+		t.Helper()
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var obj map[string]any
+		if err := dec.Decode(&obj); err != nil || obj == nil {
+			t.Fatalf("expected an object, got %q: %v", raw, err)
+		}
+		if _, err := dec.Token(); err != io.EOF {
+			t.Fatalf("trailing data in %q", raw)
+		}
+		return obj
 	}
-	if err := json.Unmarshal(out, &got); err != nil {
-		t.Fatalf("output is not an object: %q", out)
-	}
+	in, got := object(body), object(out)
 	if len(got) != len(in) {
 		t.Fatalf("top-level members changed: in %q out %q", body, out)
 	}
 	for k, v := range in {
-		if k != "models" && !reflect.DeepEqual(v, got[k]) {
+		if value, present := got[k]; !present || (k != "models" && !reflect.DeepEqual(v, value)) {
 			t.Fatalf("top-level %q changed: in %q out %q", k, body, out)
 		}
 	}
@@ -72,6 +81,8 @@ func checkRewrite(t *testing.T, r *Rules, body []byte) {
 func FuzzRewrite(f *testing.F) {
 	for _, seed := range []string{
 		`{"models":[{"slug":"gpt-6","visibility":"list"},{"slug":"other","visibility":"list"}]}`,
+		`{"nullable":null,"exact":9007199254740992,"models":[{"slug":"gpt-6","visibility":"list","n":9007199254740993},{"slug":"other","visibility":"list"}]}`,
+		`{"large":1e400,"models":[{"slug":"gpt-6","visibility":"list","metadata":[-1e400]},{"slug":"other"}]}`,
 		`{ "etag" : 1 , "models" : [ {"slug":"a","visibility":"list"} , {"visibility":"list","slug":"gpt-1"}, {"slug":"z"} ] , "x":[1,{"y":null}] }`,
 		`{"models":[{"slug":"gpt-6","visibility":"list"},{"slug":"b","visibility":null}]}`,
 		"{\"models\":[\n  {\"slug\": \"gpt-6\" ,\"visibility\" : \"list\"},\n  {\"slug\":\"b\"}\n]}\n",

@@ -38,15 +38,13 @@ func WriteDeterministicZip(w io.Writer, files []ArchiveFile) error {
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 
 	zw := zip.NewWriter(w)
-	seen := make(map[string]bool, len(sorted))
-	for _, f := range sorted {
+	for i, f := range sorted {
 		if f.Name == "" || strings.ContainsAny(f.Name, "/\\") {
 			return fmt.Errorf("entry %q must be a bare root filename", f.Name)
 		}
-		if seen[f.Name] {
+		if i > 0 && f.Name == sorted[i-1].Name {
 			return fmt.Errorf("duplicate entry %q", f.Name)
 		}
-		seen[f.Name] = true
 		header := &zip.FileHeader{
 			Name:     f.Name,
 			Method:   zip.Deflate,
@@ -325,7 +323,7 @@ func verifyReleaseDir(dir, id, version string, required []Platform, requireSidec
 			if !ok {
 				return nil, fmt.Errorf("%s has no entry for bare filename %q", source, name)
 			}
-			if err := requireCanonicalChecksums(sidecarRaw, map[string]string{name: want}, source); err != nil {
+			if err := requireCanonicalChecksums(sidecarRaw, sidecar, source); err != nil {
 				return nil, err
 			}
 			if want != sum {

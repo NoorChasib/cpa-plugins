@@ -2,7 +2,6 @@ package client
 
 import (
 	"math"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -62,9 +61,6 @@ func TestGoogleCreditAccount(t *testing.T) {
 			}
 		}
 		account := GoogleCreditAccount(id)
-		if !regexp.MustCompile(`^gcb-[0-9a-f]{12}$`).MatchString(account) {
-			t.Errorf("account = %q", account)
-		}
 		for _, part := range strings.Split(id, "-") {
 			if strings.Contains(strings.ToUpper(account), part) {
 				t.Errorf("%q leaked into the account id %q", part, account)

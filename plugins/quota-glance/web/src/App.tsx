@@ -6,8 +6,7 @@ import { BalanceSections } from "./components/BalanceSections"
 import { Banners } from "./components/Banner"
 import { Footer } from "./components/Footer"
 import { Header } from "./components/Header"
-import { GoogleCreditsSection } from "./components/GoogleCreditsSection"
-import { OpenAICreditsSection } from "./components/OpenAICreditsSection"
+import { CreditSection } from "./components/CreditSection"
 import { SignIn } from "./components/SignIn"
 import { ProviderSection } from "./components/ProviderSection"
 import { Skeleton } from "./components/Skeleton"
@@ -53,10 +52,8 @@ function Body({
     )
   }
 
-  // Sorted by the server's key. Nothing below this line re-sorts a credential
-  // or an entry: those arrive in one order — soonest weekly reset first — and
-  // every card repeats it, so the top row is always the credential that
-  // recovers next.
+  // Keep credentials and entries in weekly order. Each row separately
+  // identifies its next recovery.
   const providers = [...summary.providers].sort((a, b) => a.order - b.order)
   // The monthly API credit belongs to Claude and is shown in its section. An
   // install that reads Console organizations but has no Claude credential in
@@ -83,36 +80,26 @@ function Body({
   // credit does not cover. Absent from an older plugin and while Quota Cache
   // lists no OpenAI organization.
   const openAICredits = summary.openaiApiCredits ?? null
-  const openAI = <OpenAICreditsSection credits={openAICredits} />
+  const openAI = <CreditSection id="openai-api" credits={openAICredits} />
   // The Google Cloud credit is no provider's either: its own section, after
   // the OpenAI one. Never under a Google provider, whose credentials' quota is
   // not this credit. Absent from an older plugin and while Quota Cache lists
   // no Cloud Billing account.
   const googleCredits = summary.googleCloudCredits ?? null
-  const google = <GoogleCreditsSection credits={googleCredits} />
+  const google = <CreditSection id="google-cloud" credits={googleCredits} />
   // Below the quota providers, and whether or not there are any: a prepaid
   // balance belongs to no CPA credential, so an install with none still has
   // one to show.
   const held = summary.balances ?? []
   const balances = <BalanceSections balances={held} />
-  if (providers.length === 0) {
-    // Not an error, and not a blank page. A pool with no pollable provider in
-    // it is an ordinary state on a fresh install.
-    return (
-      <>
+  return (
+    <>
+      {/* A new install may have credits or balances before its first quota provider. */}
+      {providers.length === 0 && (
         <p className={`qg-empty ${held.length > 0 || creditsOnly || openAICredits || googleCredits ? "mb-[30px]" : ""}`}>
           No credentials with a quota provider yet. Once quota-cache polls one, its windows appear here.
         </p>
-        {creditsOnly}
-        {openAI}
-        {google}
-        {balances}
-      </>
-    )
-  }
-
-  return (
-    <>
+      )}
       {providers.map((provider) => (
         <ProviderSection
           key={provider.id}
@@ -134,7 +121,7 @@ function Body({
 function Dashboard({
   summary,
   offline,
-  refused,
+  sessionLoss,
   unanswered,
   actions,
   onSignIn,
@@ -143,7 +130,7 @@ function Dashboard({
 }: {
   summary: Summary | undefined
   offline: boolean
-  refused: boolean
+  sessionLoss: "refused" | "signedOut" | null
   unanswered: boolean
   actions: React.ReactNode
   onSignIn: () => void
@@ -169,7 +156,7 @@ function Dashboard({
       <Banners
         summary={summary}
         offline={offline}
-        refused={refused}
+        sessionLoss={sessionLoss}
         unanswered={unanswered}
         onSignIn={onSignIn}
         onRetry={onRetry}
@@ -188,7 +175,7 @@ export function App() {
   const access = useAccess()
   // The reader asked for the sign-in screen: from the Access dialog, or from
   // the banner over figures whose credential was refused.
-  const [signingIn, setSigningIn] = useState(false)
+  const [signingIn, setSigningIn] = useState<"initial" | "dashboard" | null>(null)
   // Accounts Quota Cache was asked to poll after a banked reset. Starting one
   // re-renders here, which hands TanStack the faster interval at once.
   const checks = useChecks()
@@ -237,16 +224,12 @@ export function App() {
 
   const refusal = query.error instanceof NoSessionError ? query.error : null
   const unanswered = query.error instanceof ConsoleUnansweredError
-  // With nothing on screen the form already is, and asking for it again must
-  // not keep it up once another tab's sign-in brings the figures in.
-  const signIn = () => {
-    if (query.data) setSigningIn(true)
-  }
+  // Access can open the form before the first summary, even after an
+  // unanswered console request. Once a first summary arrives from another
+  // tab’s sign-in, only a form opened over an existing dashboard stays up.
+  const signIn = () => setSigningIn(query.data ? "dashboard" : "initial")
   const actions = <Access state={access} onSignIn={signIn} />
-
-  // Once a document has loaded, keep its cards mounted during sign-in. Their
-  // in-memory state must survive opening the form and returning from it.
-  const showSignIn = (refusal !== null && !query.data) || signingIn
+  const showSignIn = query.data ? signingIn === "dashboard" : refusal !== null || signingIn !== null
   const reason: Refusal | null =
     refusal?.reason ?? (access.tokenRefused ? "token" : (access.consoleLatch?.reason ?? null))
 
@@ -263,16 +246,16 @@ export function App() {
             // Keep the last document while the new credential reads it. A
             // reset would briefly replace the cards and discard their state.
             void queryClient.invalidateQueries({ queryKey: ["summary"] })
-            setSigningIn(false)
+            setSigningIn(null)
           }}
-          onCancel={query.data ? () => setSigningIn(false) : undefined}
+          onCancel={query.data ? () => setSigningIn(null) : undefined}
         />
       )}
       <div hidden={showSignIn}>
         <Dashboard
           summary={query.data}
           offline={query.isError}
-          refused={!!refusal && refusal.hadCredential && !!query.data}
+          sessionLoss={refusal && query.data ? (refusal.hadCredential ? "refused" : "signedOut") : null}
           unanswered={unanswered}
           actions={actions}
           onSignIn={signIn}

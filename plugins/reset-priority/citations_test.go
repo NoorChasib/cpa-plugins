@@ -30,11 +30,9 @@ func TestNoCitationsOfUncommittedNotes(t *testing.T) {
 // "since" or "before".
 var quotaCacheVersion = regexp.MustCompile(`(?i)\bquota[- ]cache (?:(?:older|newer) than |since |before )?(?:\*\*)?v?([0-9]+\.[0-9]+\.[0-9]+)\b`)
 
-// Every Quota Cache version the module names is one an operator can find:
-// one that shipped, at or below the repository catalog's, or the one Quota
-// Cache builds now. A working version that never shipped, named as a release,
-// sends them looking for it.
-func TestQuotaCacheVersionsNamedShipped(t *testing.T) {
+// Flag citations above the catalog version unless they refer to the current
+// build. The catalog alone cannot establish which earlier versions shipped.
+func TestQuotaCacheVersionsRespectCatalogBoundOrCurrentBuild(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "registry.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +66,7 @@ func TestQuotaCacheVersionsNamedShipped(t *testing.T) {
 		for _, found := range quotaCacheVersion.FindAllStringSubmatch(line, -1) {
 			named++
 			if v := semver(t, found[1]); v != building && !v.atMost(newest) {
-				t.Errorf("%s:%d names Quota Cache %s, which neither shipped (the catalog has %s) nor is the version it builds (%s)", path, n, found[1], released, match[1])
+				t.Errorf("%s:%d names Quota Cache %s, newer than the catalog (%s) and different from the current build (%s)", path, n, found[1], released, match[1])
 			}
 		}
 	})

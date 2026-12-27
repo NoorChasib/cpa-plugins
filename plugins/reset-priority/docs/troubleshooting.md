@@ -41,7 +41,7 @@ The nearest upstream release is `v7.2.146`. Recheck these caveats after changing
      | sort -Vu
    ```
 
-   Official v0.1.0 Linux assets are built in matching-architecture pinned `manylinux2014` containers and are gated at GLIBC `2.17`. If an official asset reports any higher version, treat it as a defective release. A locally compiled Ubuntu binary is not equivalent to the release artifact even if its filename matches.
+   The historical v0.1.0 Linux builds enforced a GLIBC `2.17` ceiling. The [current Linux amd64 release workflow](release.md) runs on Ubuntu and skips that local packaging check. Compare the library's actual symbol requirements with the container's GLIBC version.
 6. Ensure the library is readable/executable and restart CPA.
 7. Inspect sanitized host logs:
 
@@ -64,7 +64,7 @@ Do not post complete debug logs without reviewing them for unrelated secrets.
   ```
 
 - The management routes require CPA management authentication. Refresh POSTs additionally require `X-Reset-Priority-Refresh: 1`. When fetch metadata is present, only `Sec-Fetch-Site: same-origin` or `none` is accepted; `same-site`, `cross-site`, and invalid/empty metadata are rejected. Over plain HTTP on a non-loopback host browsers send no fetch metadata, so an `http://` `Origin` is accepted there and `https://`, `null`, or malformed origins are rejected. Non-browser clients may omit browser metadata.
-- The resource route is a static, account-free readiness shell and is read-only and unauthenticated under CPA's resource model. Its inline script upgrades the view client-side to the authenticated `status/html` page when the browser holds a same-origin management session (a management-console key remembered in localStorage on the same origin, ambient reverse-proxy auth, or cookies); without one it shows the shell plus a note. If the sidebar page stays on the shell, sign in to the management console served from the same origin as CPA with `Remember password` enabled, or check that the console is not hosted on a different origin. The script decodes the console's `enc::v2::` entries (Management Center v1.27.0 and later) and legacy `enc::v1::` entries; a legacy entry stops decoding when the browser's user agent changes (for example after a browser update) until you sign in again.
+- The resource route is a static, account-free readiness shell and is read-only and unauthenticated under CPA's resource model. A remembered management key on the same CPA origin loads the full status automatically. Without a remembered key the page makes no management request. If your proxy supplies management authentication, select **Use reverse proxy sign-in** for one same-origin request. Otherwise, sign in to the management console with **Remember password** enabled and reload. A refusal leaves the public view in place and stops the request. The script decodes the console's `enc::v2::` entries (Management Center v1.27.0 and later) and legacy `enc::v1::` entries; a legacy entry stops decoding when the browser's user agent changes (for example after a browser update) until you sign in again.
 - Restart CPA after first installing a native library.
 
 ## The status route returns 503
@@ -113,7 +113,7 @@ A routine fetch failed, but the last confirmed reset is still in the future. The
 
 The known weekly reset has passed and the provider has not confirmed a fresh future window. The plugin has already demoted the expired timestamp locally and will retry at `+5s`, `+30s`, `+2m`, `+5m`, and `+15m`, followed by normal hourly reconciliation.
 
-This is expected with Codex lazy reset behavior. v0.1.0 performs passive reads only. `codex-reset-window-activation: true` does not send activation traffic; it is ignored with a warning.
+Codex may continue reporting an expired window. Reset Priority retries passive reads only. Setting `codex-reset-window-activation: true` produces a warning and sends no activation traffic.
 
 ## An account is `quarantined`
 
@@ -174,7 +174,7 @@ This is a known, accepted tradeoff at the audited CPA revision.
 `reset-priority` writes the quarantine sentinel `0` into the physical auth JSON anyway, because a sentinel that exists only in plugin status does not demote anything: CPA's selector reads priority from the auth record, so an unwritten sentinel leaves a dead credential competing at its old rank until an operator intervenes. The residual exposure is bounded:
 
 - the write happens **once per quarantine**, not on every reconciliation — the read-latest/no-op-skip rule means a sentinel that is already physical is never re-saved;
-- the document's own fields are preserved byte-for-byte, so any `disabled` key in the file survives for CPA's auth-file watcher to re-establish;
+- unrelated JSON fields keep their values, including any `disabled` flag used by the file watcher. Formatting and escaping can change.
 - the credential is at the sentinel priority, so it is last in selection order even while its runtime record reads active;
 - the plugin records the successful sentinel-write time and refuses to treat the resulting `active` runtime record as recovery unless a later token refresh or physical-file update provides post-write evidence;
 - a revoked or reauthentication-required credential simply fails again on next use, and CPA re-quarantines it, which the one-minute health probe now notices promptly.

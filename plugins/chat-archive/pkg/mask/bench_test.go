@@ -130,8 +130,7 @@ func BenchmarkScanOnePass(b *testing.B) {
 	}
 }
 
-// BenchmarkExactSubRuns is the exact-value pass alone: runs of 20-512 bytes, up to 10 sub-candidate
-// tests each, ExactFP and CallerScope per test.
+// BenchmarkExactSubRuns times the raw exact pass with both fingerprint sets.
 func BenchmarkExactSubRuns(b *testing.B) {
 	_, text := denseTexts()
 	m, err := New(benchExactConfig())
@@ -141,7 +140,7 @@ func BenchmarkExactSubRuns(b *testing.B) {
 	b.SetBytes(int64(len(text)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		m.addExact(text, nil)
+		m.addExact(text, nil, nil)
 	}
 }
 
@@ -155,7 +154,7 @@ func BenchmarkPrefilter(b *testing.B) {
 	b.SetBytes(int64(len(text)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		rs.windows(text)
+		rs.windowsInto(text, nil)
 	}
 }
 
@@ -167,7 +166,7 @@ func BenchmarkPerRule(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	all := rs.windows(text)
+	all := rs.windowsInto(text, nil)
 	for ri := range rs.rules {
 		var wins []scanWin
 		for _, w := range all {

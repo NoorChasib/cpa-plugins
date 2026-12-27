@@ -2,6 +2,7 @@ import copy
 import importlib
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -37,8 +38,8 @@ class ReleaseTests(unittest.TestCase):
         before = copy.deepcopy(self.catalog)
         updated = release.merge_entry(self.catalog, self.entry)
         self.assertEqual(self.catalog, before)
-        for old, new in zip(before['plugins'], updated['plugins']):
-            self.assertEqual(new, self.entry if old['id'] == 'quota-cache' else old)
+        expected = [self.entry if old['id'] == 'quota-cache' else old for old in before['plugins']]
+        self.assertEqual(updated['plugins'], expected)
         self.assertEqual(release.merge_entry(updated, self.entry), updated)
 
     def test_version_order_and_conflicts(self):
@@ -49,7 +50,20 @@ class ReleaseTests(unittest.TestCase):
                 release.merge_entry(updated, entry)
         with self.assertRaisesRegex(ValueError, 'same version'):
             release.merge_entry(updated, dict(self.entry, description='changed bytes'))
-        release.merge_entry(updated, dict(self.entry, version='0.1.10'))
+        nine = dict(self.entry, version='0.1.9')
+        updated = release.merge_entry(updated, nine)
+        upgraded = release.merge_entry(updated, dict(self.entry, version='0.1.10'))
+        self.assertEqual(next(p for p in upgraded['plugins'] if p['id'] == 'quota-cache')['version'], '0.1.10')
+        with self.assertRaisesRegex(ValueError, 'downgrade'):
+            release.merge_entry(upgraded, nine)
+
+    def test_published_plugins_cannot_disappear_from_both_catalogs(self):
+        for entry in self.catalog['plugins']:
+            plugin = entry['id']
+            reduced = dict(self.catalog, plugins=[p for p in self.catalog['plugins'] if p['id'] != plugin])
+            with self.subTest(plugin=plugin), patch.object(Path, 'read_text', return_value=json.dumps(reduced)), \
+                 self.assertRaisesRegex(ValueError, 'published plugin was dropped: .*' + plugin):
+                runpy.run_path(str(release.ROOT / 'scripts/check-catalog.py'))
 
     def test_catalog_alias_divergence_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -85,21 +99,19 @@ class ReleaseTests(unittest.TestCase):
         raw = b'\x7fELF\x02\x01' + b'\0' * 10 + b'\x03\x00\x3e\x00' + b'synthetic-library'
         library.write_bytes(raw)
         (directory / 'LICENSE').write_text('license')
-        if plugin in release.NOTICES:
-            (directory / 'docs').mkdir()
-            (directory / 'docs/third-party-notices.txt').write_text('notices')
+        # Supply notices even for the negative control. ZIP membership is the contract.
+        (directory / 'docs').mkdir()
+        (directory / 'docs/third-party-notices.txt').write_text('notices')
         (root / 'dist').mkdir()
-        if plugin == 'chat-archive':
-            # Chat Archive's own evidence: the v8.0.60 image, no quota-cache modes.
-            evidence = {'image': release.CHAT_ARCHIVE_IMAGE, 'code_commit': 'commit', 'candidate': plugin,
-                        'libraries': {plugin: {'sha256': release.digest(raw), 'version': '0.1.1'}}, 'peers': {}}
-            evidence_path = root / 'dist/chat-archive-evidence.json'
-            evidence_path.write_text(json.dumps(evidence))
-            return library, evidence_path, evidence
-        evidence = {'image': release.IMAGE, 'code_commit': 'commit', 'candidate': plugin,
-                    'optional_cache_modes': ['missing-cache-wait', 'standalone'],
+        evidence = {'code_commit': 'commit', 'candidate': plugin,
                     'libraries': {plugin: {'sha256': release.digest(raw), 'version': '0.1.1'}}}
-        evidence_path = root / 'dist/quota-preview-evidence.json'
+        if plugin == 'chat-archive':
+            # Chat Archive's own evidence uses v8.0.60 and has no optional cache modes.
+            evidence.update(image=release.CHAT_ARCHIVE_IMAGE, peers={})
+            evidence_path = root / 'dist/chat-archive-evidence.json'
+        else:
+            evidence.update(image=release.IMAGE, optional_cache_modes=['missing-cache-wait', 'standalone'])
+            evidence_path = root / 'dist/quota-preview-evidence.json'
         evidence_path.write_text(json.dumps(evidence))
         return library, evidence_path, evidence
 
@@ -118,12 +130,12 @@ class ReleaseTests(unittest.TestCase):
                     archive_path = next(bundle.glob('*.zip'))
                     original = archive_path.read_bytes()
                     with zipfile.ZipFile(archive_path) as archive:
-                        self.assertEqual(archive.read(plugin + '.so'), library.read_bytes())
-                        self.assertIn('LICENSE', archive.namelist())
-                        if plugin in release.NOTICES:
-                            self.assertEqual(archive.read('THIRD-PARTY-NOTICES.txt'), b'notices')
-                        else:
-                            self.assertNotIn('THIRD-PARTY-NOTICES.txt', archive.namelist())
+                        expected = {plugin + '.so': library.read_bytes(), 'LICENSE': b'license'}
+                        if plugin in ('token-usage', 'chat-archive'):
+                            expected['THIRD-PARTY-NOTICES.txt'] = b'notices'
+                        self.assertCountEqual(archive.namelist(), expected)
+                        for name, raw in expected.items():
+                            self.assertEqual(archive.read(name), raw)
                     release.package(tag, bundle)
                     self.assertEqual(archive_path.read_bytes(), original)
                     archive_path.write_bytes(b'corrupt')
@@ -174,10 +186,19 @@ class ReleaseTests(unittest.TestCase):
                     release.package('chat-archive/v0.1.1', root / 'bundle')
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self.package_fixture(root, 'chat-archive')
+            _, shared, _ = self.package_fixture(root)
+            _, archive, _ = self.package_fixture(root / 'other', 'chat-archive')
+            shared.write_bytes(archive.read_bytes())
             with patch.object(release, 'ROOT', root), patch.object(release, 'source_version', return_value='0.1.1'), \
-                 patch.object(release.subprocess, 'check_output', return_value='commit'), self.assertRaises((ValueError, OSError)):
-                release.package('quota-cache/v0.1.1', root / 'bundle')
+                 patch.object(release.subprocess, 'check_output', return_value='commit'):
+                with self.assertRaisesRegex(ValueError, 'wrong runtime/commit evidence'):
+                    release.package('quota-cache/v0.1.1', root / 'bundle')
+                # Missing evidence must fail at the reader, even with the other file present.
+                archive.replace(root / 'dist' / archive.name)
+                shared.unlink()
+                with self.assertRaises(FileNotFoundError) as missing:
+                    release.package('quota-cache/v0.1.1', root / 'bundle')
+                self.assertEqual(Path(missing.exception.filename), shared)
 
     def test_chat_archive_first_release_metadata(self):
         entry = release.first_release_entry('chat-archive')
@@ -212,6 +233,21 @@ class ReleaseTests(unittest.TestCase):
             final = {p['id']: p for p in pushes[-1]['plugins']}
             self.assertEqual(final['auto-baseline']['version'], '0.1.4')
             self.assertEqual(final['quota-cache']['version'], '0.1.1')
+
+    def test_new_release_notes_point_to_the_verified_image(self):
+        for plugin in ('quota-cache', 'chat-archive'):
+            with self.subTest(plugin=plugin), tempfile.TemporaryDirectory() as tmp:
+                tag = plugin + '/v0.1.1'
+                views = [subprocess.CompletedProcess([], 1),
+                         subprocess.CompletedProcess([], 0, json.dumps({'isDraft': True, 'assets': []}))]
+                with patch.object(publisher, 'run') as run, patch.object(publisher.subprocess, 'run', side_effect=views):
+                    publisher.publish_assets(Path(tmp), tag)
+                create, = [call.args for call in run.call_args_list if call.args[:3] == ('gh', 'release', 'create')]
+                self.assertEqual(create[3], tag)
+                notes = create[create.index('--notes') + 1]
+                self.assertIn('verification.json', notes)
+                self.assertIn('checksums.txt', notes)
+                self.assertNotIn('v8.0.4' if plugin == 'chat-archive' else 'v8.0.60', notes)
 
     def test_draft_resume_readback_and_immutable_published_assets(self):
         for draft, mismatch in ((True, False), (False, False), (True, True), (False, True)):

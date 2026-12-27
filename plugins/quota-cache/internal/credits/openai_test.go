@@ -3,6 +3,7 @@ package credits
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -79,31 +80,36 @@ func openAIInputOf(t *testing.T) Input {
 // OpenAI lane. Quota Glance's and Reset Priority's tests read it as published
 // input.
 func TestGoldenOpenAICreditStates(t *testing.T) {
-	raw, err := json.MarshalIndent(Compute(openAIInputOf(t)), "", "  ")
+	checkProviderGolden(t, openAIInputOf, openAIFixtureGolden, `"provider": "openai-api"`)
+}
+
+func checkProviderGolden(t *testing.T, load func(*testing.T) Input, path string, keys ...string) {
+	t.Helper()
+	raw, err := json.MarshalIndent(Compute(load(t)), "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
 	raw = append(raw, '\n')
 	if *update {
-		if err := os.WriteFile(openAIFixtureGolden, raw, 0o644); err != nil {
+		if err := os.WriteFile(path, raw, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		return
 	}
-	want, err := os.ReadFile(openAIFixtureGolden)
+	want, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("%v (run go test ./internal/credits -update to write it)", err)
 	}
 	if !bytes.Equal(raw, want) {
-		t.Errorf("%s differs from the committed state; if the change is intended, rerun with -update and review the diff", openAIFixtureGolden)
+		t.Errorf("%s differs from the committed state; if the change is intended, rerun with -update and review the diff", path)
 	}
-	state, err := client.LoadCredits(openAIFixtureGolden)
-	if err != nil || !reflect.DeepEqual(state, Compute(openAIInputOf(t))) {
-		t.Errorf("%s does not load back to the state it was written from: %v", openAIFixtureGolden, err)
+	state, err := client.LoadCredits(path)
+	if err != nil || !reflect.DeepEqual(state, Compute(load(t))) {
+		t.Errorf("%s does not load back to the state it was written from: %v", path, err)
 	}
-	for _, key := range []string{`"provider": "openai-api"`, `"renewals": {}`, `"config_items_ignored": 0`} {
+	for _, key := range append(keys, `"renewals": {}`, `"config_items_ignored": 0`) {
 		if !bytes.Contains(want, []byte(key)) {
-			t.Errorf("%s has no %s", openAIFixtureGolden, key)
+			t.Errorf("%s has no %s", path, key)
 		}
 	}
 }
@@ -245,9 +251,10 @@ func healthyOpenAIOrg(t *testing.T) client.MeterOrganization {
 // claudeWords are what an OpenAI account's sentence must never say.
 var claudeWords = []string{"Console", "Anthropic", "Claude", "organization-id"}
 
-func namesClaude(sentence string) bool {
-	for _, word := range claudeWords {
-		if strings.Contains(strings.ToLower(sentence), strings.ToLower(word)) {
+func containsProviderWord(sentence string, words []string) bool {
+	lower := strings.ToLower(sentence)
+	for _, word := range words {
+		if strings.Contains(lower, strings.ToLower(word)) {
 			return true
 		}
 	}
@@ -286,6 +293,8 @@ func TestOpenAISentencesNameAPIPlatform(t *testing.T) {
 		name, issue, sentence string
 		c                     openAICase
 	}{
+		{"zero credit", client.CreditIssueZeroCredit, "This organization's monthly credit is set to $0.00.",
+			openAICase{org: client.MeterOrganization{Since: instant(t, "2026-09-01T00:00:00Z")}, stored: openAIStored(t, "0", "2026-10-29")}},
 		{"no meter file", client.CreditIssueMeterMissing,
 			"Quota Cache has not saved its OpenAI API meter yet; counting starts when it next saves.",
 			openAICase{stored: openAIStored(t, "200", "2026-10-29"), noMeter: true}},
@@ -373,7 +382,7 @@ func TestOpenAISentencesNameAPIPlatform(t *testing.T) {
 					if estimate != "" {
 						a.estimate = exactDollars(estimate)
 					}
-					if sentence := a.issueSentenceOf(issue, credit); namesClaude(sentence) {
+					if sentence := a.issueSentenceOf(issue, credit); containsProviderWord(sentence, claudeWords) {
 						t.Errorf("%s (basis %q, reading %q, estimate %q): %q", issue, basis, unused, estimate, sentence)
 					}
 				}
@@ -391,7 +400,7 @@ func TestOpenAISentencesNameAPIPlatform(t *testing.T) {
 		published := Compute(in)
 		for _, later := range []time.Duration{0, time.Hour, 6 * time.Hour} {
 			for _, a := range client.CreditsAt(published, in.Now.Add(later), client.DefaultCreditStaleAfter).APICredits.Accounts {
-				if namesClaude(a.Issue) {
+				if containsProviderWord(a.Issue, claudeWords) {
 					t.Errorf("%s %v later: %q", a.Label, later, a.Issue)
 				}
 			}
@@ -444,10 +453,7 @@ func TestOpenAIStateHasNoClaudeOnlyIssues(t *testing.T) {
 	}
 	nearlySpent := in
 	nearlySpent.Meter = &refused
-	nearlySpent.Settings.APICredits = map[string]settings.APICredit{}
-	for id, stored := range in.Settings.APICredits {
-		nearlySpent.Settings.APICredits[id] = stored
-	}
+	nearlySpent.Settings.APICredits = maps.Clone(in.Settings.APICredits)
 	pro := nearlySpent.Settings.APICredits[client.OpenAICreditOrgAccount(openAIFixtureSlugs[0])]
 	pro.MonthlyUSD = "45"
 	nearlySpent.Settings.APICredits[client.OpenAICreditOrgAccount(openAIFixtureSlugs[0])] = pro
@@ -506,7 +512,7 @@ func TestOpenAIUnpricedSentenceHasOneParenthesis(t *testing.T) {
 		client.MeterUsage{Model: "gpt-5.6-sol", Tier: client.MeterTierUltrafast, Requests: 3, Input: 1_000_000, Output: 200_000}))
 	got := openAICase{org: o, stored: openAIStored(t, "200", "2026-10-29")}.build(t)
 	want := "Some requests used a model with no listed price and are left out: gpt-5.6-sol ultrafast (1.2M tokens)."
-	if got.Issue != want || strings.Count(got.Issue, "(") != 1 || !got.LowerBound || got.SpentText != "$20.00" {
+	if got.Issue != want || !got.LowerBound || got.SpentText != "$20.00" {
 		t.Errorf("%s", jsonOf(t, got))
 	}
 }
@@ -516,41 +522,7 @@ func TestOpenAIUnpricedSentenceHasOneParenthesis(t *testing.T) {
 // Claude one is: with its meter counting and stopped at its last save, at
 // every boundary the overlay or valid_until covers.
 func TestOpenAIOverlayEqualsRecompute(t *testing.T) {
-	in := openAIInputOf(t)
-	stopped := *in.Meter
-	stoppedAt := stopped.FlushedAt
-	stopped.StoppedAt, stopped.StopReason = &stoppedAt, client.MeterStopQuiesce
-	checked := 0
-	for name, meter := range map[string]*client.APIMeter{"openai": in.Meter, "openai stopped": &stopped} {
-		c := overlayCase{name: name, in: in, floor: meter.FlushedAt}
-		c.in.Meter = meter
-		boundaries := []time.Time{c.floor, c.floor.Add(client.MeterBriefGap)}
-		for _, sa := range overlayStaleAfters {
-			boundaries = append(boundaries, c.floor.Add(sa))
-		}
-		for _, stored := range in.Settings.APICredits {
-			for months := range 3 {
-				if cycle, err := client.CreditCycleAt(stored.Renews, c.floor.AddDate(0, months, 0)); err == nil {
-					boundaries = append(boundaries, cycle.End)
-				}
-			}
-		}
-		for _, b := range boundaries {
-			for _, t1 := range []time.Time{b.Add(-time.Second), b, b.Add(time.Second), b.Add(time.Hour)} {
-				for _, sa := range overlayStaleAfters {
-					if ok, _ := checkOverlay(t, c, c.floor, t1, sa); ok {
-						checked++
-					}
-					if ok, _ := checkOverlay(t, c, c.floor.Add(time.Minute), t1, sa); ok {
-						checked++
-					}
-				}
-			}
-		}
-	}
-	if checked < 100 {
-		t.Fatalf("only %d instants could be checked", checked)
-	}
+	checkProviderOverlay(t, "openai", openAIInputOf(t))
 }
 
 // The fixture's OpenAI meter is one the OpenAI meter could have written:
@@ -573,7 +545,6 @@ func TestOpenAIFixtureMeterKeepsTheMetersInvariants(t *testing.T) {
 		}
 		return reflect.DeepEqual(merged, usage)
 	}
-	firstHour := client.MeterHourStart(m.FlushedAt).Add(-client.MeterHours * time.Hour)
 	for slug, org := range m.Organizations {
 		if normalized, ok := client.NormalizeOpenAIOrganization(slug); !ok || normalized != slug {
 			t.Errorf("%q is not a slug as the header names it", slug)
@@ -595,26 +566,7 @@ func TestOpenAIFixtureMeterKeepsTheMetersInvariants(t *testing.T) {
 				}
 			}
 		}
-		for _, hour := range org.Hours {
-			if hour.Start.Before(firstHour) {
-				t.Errorf("%s: hour %s is older than the meter keeps", slug, hour.Start)
-			}
-			day := client.MeterDayStart(hour.Start)
-			inDay := []client.MeterUsage{}
-			for _, d := range org.Days {
-				if d.Start.Equal(day) {
-					inDay = d.Usage
-				}
-			}
-			hours, _ := org.UsageInHours(day, day.Add(24*time.Hour), m.FlushedAt)
-			for _, h := range hours {
-				i := slices.IndexFunc(inDay, func(d client.MeterUsage) bool { return d.Model == h.Model && d.Prompt == h.Prompt && d.Tier == h.Tier })
-				if i < 0 || h.Requests > inDay[i].Requests || h.Failed > inDay[i].Failed || h.Input > inDay[i].Input || h.Output > inDay[i].Output ||
-					h.CacheRead > inDay[i].CacheRead || h.CacheWrite > inDay[i].CacheWrite {
-					t.Errorf("%s: the hours of %s hold more than the day: %+v", slug, day.Format(time.DateOnly), h)
-				}
-			}
-		}
+		checkMeterHours(t, slug, org, m.FlushedAt)
 	}
 	for _, u := range m.Unlinked {
 		if _, linked := m.Organizations[u.OrganizationID]; linked || u.LastSeenAt.Before(u.FirstSeenAt) {
@@ -652,5 +604,30 @@ func TestOpenAISpendIsPricedDayByDay(t *testing.T) {
 		reading.LeftText != "$328.40" || reading.UsedText != "$171.60" || reading.SpentText != "$125.60" ||
 		!reflect.DeepEqual(reading.Unpriced, []client.CreditUnpriced{{Model: "gpt-5.6-sol ultrafast", Tokens: 500_000}}) {
 		t.Errorf("reading: %s", jsonOf(t, reading))
+	}
+}
+
+func checkMeterHours(t *testing.T, id string, org client.MeterOrganization, flushed time.Time) {
+	t.Helper()
+	firstHour := client.MeterHourStart(flushed).Add(-client.MeterHours * time.Hour)
+	for _, hour := range org.Hours {
+		if hour.Start.Before(firstHour) {
+			t.Errorf("%s: hour %s is older than the meter keeps", id, hour.Start)
+		}
+		day := client.MeterDayStart(hour.Start)
+		inDay := []client.MeterUsage{}
+		for _, d := range org.Days {
+			if d.Start.Equal(day) {
+				inDay = d.Usage
+			}
+		}
+		hours, _ := org.UsageInHours(day, day.Add(24*time.Hour), flushed)
+		for _, h := range hours {
+			i := slices.IndexFunc(inDay, func(d client.MeterUsage) bool { return d.Model == h.Model && d.Prompt == h.Prompt && d.Tier == h.Tier })
+			if i < 0 || h.Requests > inDay[i].Requests || h.Failed > inDay[i].Failed || h.Input > inDay[i].Input || h.Output > inDay[i].Output ||
+				h.CacheRead > inDay[i].CacheRead || h.CacheWrite > inDay[i].CacheWrite {
+				t.Errorf("%s: the hours of %s hold more than the day: %+v", id, day.Format(time.DateOnly), h)
+			}
+		}
 	}
 }

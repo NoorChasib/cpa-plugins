@@ -11,6 +11,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,7 +43,6 @@ var (
 // Options configure an uploader.
 type Options struct {
 	BaseURL, Token string
-	HTTPClient     *client.Client // optional; built from BaseURL and Token when nil
 	UserAgent      string
 	Outbox         *outbox.Outbox
 	Stats          *hooks.Stats
@@ -75,10 +75,11 @@ type Uploader struct {
 	synced  bool
 	exactRv atomic.Uint32
 
-	mu       sync.Mutex
-	st       wire.UploaderStats
-	pauseTil time.Time
-	missing  map[uint64]int
+	mu        sync.Mutex
+	st        wire.UploaderStats
+	pauseTil  time.Time
+	authUntil time.Time // shared by upload, heartbeat and media regardless of later results
+	missing   map[uint64]int
 
 	media *Media
 
@@ -101,10 +102,7 @@ func New(opts Options) *Uploader {
 	u := &Uploader{opts: opts, have: newHaveCache(haveCacheEntries), wake: make(chan struct{}, 1), missing: map[uint64]int{}, stop: make(chan struct{})}
 	l := wire.DefaultLimits
 	u.limits.Store(&l)
-	u.cl = opts.HTTPClient
-	if u.cl == nil {
-		u.cl = client.New(opts.BaseURL, opts.Token, client.Options{UserAgent: opts.UserAgent, OnServerState: u.onState})
-	}
+	u.cl = client.New(opts.BaseURL, opts.Token, client.Options{UserAgent: opts.UserAgent, OnServerState: u.onState})
 	m := opts.Outbox.Meta()
 	u.st.EpochSeen, u.st.ArchiveID, u.st.ReplayGapFrom, u.st.ReplayGapTo = m.EpochSeen, m.ArchiveID, m.ReplayGapFrom, m.ReplayGapTo
 	u.st.LastErrorClass = "none"
@@ -162,7 +160,7 @@ func (u *Uploader) StopBy(deadline time.Time) {
 			ctx, cancel := context.WithTimeout(context.Background(), beat)
 			defer cancel()
 			hb := u.heartbeat("stopping")
-			_ = u.SaveDrops(ctx) // the saved n covers this heartbeat before it goes out (heartbeats)
+			_ = u.SaveDrops(ctx)
 			_, _ = u.cl.Heartbeat(ctx, hb)
 		})
 	})
@@ -210,7 +208,7 @@ func (u *Uploader) onState(st wire.ServerState) {
 func (u *Uploader) authPaused() bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return time.Now().Before(u.pauseTil) && u.st.LastErrorClass == "401"
+	return time.Now().Before(u.authUntil)
 }
 
 func (u *Uploader) sleep(ctx context.Context, d time.Duration) {
@@ -346,28 +344,39 @@ func (u *Uploader) fail(err error) {
 	cls := errClass(err)
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	now := time.Now()
+	if now.Before(u.authUntil) {
+		return // another request was already in flight when authentication failed
+	}
 	u.st.LastErrorClass = cls
 	if u.st.ConsecutiveFailures < 1<<31 {
 		u.st.ConsecutiveFailures++
 	}
-	var ra *client.RetryAfterError
 	var ec *client.EpochChangedError
-	now := time.Now()
 	switch {
 	case errors.Is(err, client.ErrUnauthorized):
 		// Never in a loop: stop uploading for 15 minutes.
-		u.pauseTil = now.Add(AuthPause)
+		u.authUntil = now.Add(AuthPause)
+		if u.pauseTil.Before(u.authUntil) {
+			u.pauseTil = u.authUntil
+		}
 		u.opts.Stats.SetFault("auth_failed", true)
 	case errors.Is(err, client.ErrUnsupportedProtocol):
 		u.pauseTil = now.Add(TooOldPause)
 		u.opts.Stats.SetFault("server_too_old", true)
 	case errors.As(err, &ec):
 		u.replay.Store(true)
-	case errors.As(err, &ra) && ra.After > 0:
-		u.pauseTil = now.Add(min(ra.After, MaxBackoff))
 	default:
-		u.pauseTil = now.Add(backoff(u.st.ConsecutiveFailures))
+		u.pauseTil = now.Add(retryDelay(err, u.st.ConsecutiveFailures))
 	}
+}
+
+func retryDelay(err error, attempts uint32) time.Duration {
+	var ra *client.RetryAfterError
+	if errors.As(err, &ra) && ra.After > 0 {
+		return ra.After
+	}
+	return backoff(attempts)
 }
 
 func backoff(n uint32) time.Duration {
@@ -378,10 +387,14 @@ func backoff(n uint32) time.Duration {
 
 func (u *Uploader) succeeded() {
 	u.mu.Lock()
-	u.st.LastSuccessAt = time.Now().UTC()
+	defer u.mu.Unlock()
+	now := time.Now()
+	u.st.LastSuccessAt = now.UTC()
+	if now.Before(u.authUntil) {
+		return
+	}
 	u.st.LastErrorClass = "none"
 	u.st.ConsecutiveFailures = 0
-	u.mu.Unlock()
 	u.opts.Stats.SetFault("auth_failed", false)
 	u.opts.Stats.SetFault("server_too_old", false)
 }
@@ -389,10 +402,13 @@ func (u *Uploader) succeeded() {
 // upload sends one batch, splitting it on 400 and 413 until the item at fault is alone; that
 // item becomes a local dead letter with a tombstone.
 func (u *Uploader) upload(ctx context.Context, items []outbox.Item) error {
-	err := u.commit(ctx, items)
+	items, err := u.commit(ctx, items)
 	if err == nil {
 		u.succeeded()
 		return nil
+	}
+	if len(items) == 0 {
+		return err
 	}
 	if errors.Is(err, client.ErrMalformed) || errors.Is(err, client.ErrTooLarge) {
 		if len(items) > 1 {
@@ -420,13 +436,19 @@ func (u *Uploader) upload(ctx context.Context, items []outbox.Item) error {
 }
 
 func (u *Uploader) dead(it outbox.Item) {
-	if u.opts.OnDead != nil && it.Kind == wire.KindExchangeBegin {
+	// All terminal rejection paths call dead after committing the outcome.
+	u.mu.Lock()
+	delete(u.missing, it.Seq)
+	u.mu.Unlock()
+	if u.opts.OnDead != nil && (it.Kind == wire.KindExchangeBegin || it.Kind == wire.KindExchangeResponse) {
 		u.opts.OnDead(it.Key)
 	}
 }
 
 // commit runs need, PUTs and one commit for items, then applies the per-seq outcomes.
-func (u *Uploader) commit(ctx context.Context, items []outbox.Item) error {
+// A later 400 or 413 may split only the returned items. A rejected piece
+// has already retired every envelope referencing it.
+func (u *Uploader) commit(ctx context.Context, items []outbox.Item) ([]outbox.Item, error) {
 	ob := u.opts.Outbox
 	lim := u.Limits()
 	m := ob.Meta()
@@ -444,9 +466,12 @@ func (u *Uploader) commit(ctx context.Context, items []outbox.Item) error {
 	staged := map[wire.Hash]bool{}
 	for i := 0; i < len(refs); i += lim.NeedHashes {
 		chunk := refs[i:min(i+lim.NeedHashes, len(refs))]
+		if u.authPaused() {
+			return items, client.ErrUnauthorized
+		}
 		n, s, _, err := u.cl.Need(ctx, chunk)
 		if err != nil {
-			return err
+			return items, err
 		}
 		need = append(need, n...)
 		for _, h := range s {
@@ -473,16 +498,20 @@ func (u *Uploader) commit(ctx context.Context, items []outbox.Item) error {
 	inlineLimit := min(lim.CommitRaw-(1<<20), wire.TargetCommitBytes)
 	var pieces []wire.BatchPiece
 	inline := envBytes
+	var putErr error
 	rejected := map[wire.Hash]bool{}
-	for _, h := range need {
-		sp, err := ob.StoredPiece(ctx, h)
-		if err != nil {
-			continue // a lost piece: the commit answers missing_ref for its envelope
-		}
+	// Unreadable pieces stay missing: the commit answers missing_ref for
+	// their envelopes. The outbox releases its reader before each PUT.
+	for h, sp := range ob.StoredPieces(ctx, need) {
 		size := sp.RawLen + wire.CAB1RecordOverhead
 		if sp.RawLen > lim.PieceInline || inline+size > inlineLimit {
 			// A PUT sends the stored bytes as they are: a compressed piece is never decoded and
 			// re-encoded, so a large piece is held once, in its stored form.
+			if u.authPaused() {
+				putErr = client.ErrUnauthorized
+				break
+			}
+			var err error
 			if sp.Zstd {
 				err = u.cl.PutPieceZstd(ctx, h, sp.Kind, sp.ContentType, sp.Data)
 			} else {
@@ -496,7 +525,8 @@ func (u *Uploader) commit(ctx context.Context, items []outbox.Item) error {
 				continue
 			}
 			if err != nil {
-				return err
+				putErr = err
+				break
 			}
 			continue
 		}
@@ -508,13 +538,24 @@ func (u *Uploader) commit(ctx context.Context, items []outbox.Item) error {
 		pieces = append(pieces, wire.BatchPiece{Hash: h, Kind: sp.Kind, ContentType: sp.ContentType, Raw: raw})
 	}
 	if len(rejected) > 0 {
+		// A failure on a different PUT must not undo an earlier refusal.
 		var err error
 		if items, err = u.deadForPieces(ctx, items, rejected); err != nil {
-			return err
+			return nil, errors.Join(putErr, err)
 		}
-		if len(items) == 0 {
-			return nil
+		if putErr == nil && len(pieces) > 0 {
+			// Drop inline pieces that belonged only to the retired envelopes.
+			clear(seen)
+			for _, it := range items {
+				for _, h := range it.Refs {
+					seen[h] = true
+				}
+			}
+			pieces = slices.DeleteFunc(pieces, func(p wire.BatchPiece) bool { return !seen[p.Hash] })
 		}
+	}
+	if putErr != nil || len(items) == 0 {
+		return items, putErr
 	}
 	var envs [][]byte
 	var tombs []wire.Tombstone
@@ -525,15 +566,18 @@ func (u *Uploader) commit(ctx context.Context, items []outbox.Item) error {
 			envs = append(envs, it.Envelope)
 		}
 	}
+	if u.authPaused() {
+		return items, client.ErrUnauthorized
+	}
 	resp, err := u.cl.Commit(ctx, m.EpochSeen, m.ArchiveID, pieces, envs, tombs)
 	if err != nil {
-		return err
+		return items, err
 	}
 	for _, h := range resp.Staged {
 		staged[h] = true
 		u.have.remove(h)
 	}
-	return u.apply(ctx, items, resp, staged)
+	return items, u.apply(ctx, items, resp, staged)
 }
 
 // deadForPieces dead-letters (reason mask_violation, requeue-eligible) every envelope whose refs
@@ -551,7 +595,10 @@ func (u *Uploader) deadForPieces(ctx context.Context, items []outbox.Item, rejec
 		}
 		if hit && it.Tomb == nil {
 			dead = append(dead, it)
-			outs = append(outs, outbox.Outcome{Seq: it.Seq, Kind: outbox.OutDead, Reason: string(wire.ReasonMaskViolation)})
+			// A piece PUT carries no sequence. Only the tombstone gives the archive
+			// a receipt for this envelope, while the local reason permits remasking.
+			outs = append(outs, outbox.Outcome{Seq: it.Seq, Kind: outbox.OutDeadLocal,
+				Reason: string(wire.ReasonMaskViolation), TombReason: wire.TombRejectedLocal})
 			continue
 		}
 		keep = append(keep, it)
@@ -579,11 +626,9 @@ func (u *Uploader) apply(ctx context.Context, items []outbox.Item, resp wire.Com
 	var rekey []int // indexes into outs of bare completions the archive answered conflict for
 	u.mu.Lock()
 	for _, it := range items {
-		r, ok := bySeq[it.Seq]
+		r := bySeq[it.Seq] // absent and unknown results use the default retry
 		oc := outbox.Outcome{Seq: it.Seq, Tomb: it.Tomb != nil}
 		switch {
-		case !ok:
-			oc.Kind, oc.NextAttempt = outbox.OutRetry, now.Add(backoff(uint32(it.Attempts+1)))
 		case r.Status == wire.StatusOK || r.Status == wire.StatusDuplicate || r.Status == wire.StatusConflict:
 			oc.Kind = outbox.OutAck
 			if r.Status != wire.StatusConflict && it.Tomb == nil {
@@ -608,7 +653,6 @@ func (u *Uploader) apply(ctx context.Context, items []outbox.Item, resp wire.Com
 			}
 			u.missing[it.Seq]++
 			if u.missing[it.Seq] >= MissingRefLimit {
-				delete(u.missing, it.Seq)
 				oc.Kind, oc.Reason = outbox.OutDeadLocal, wire.TombMissingRef
 				deadItems = append(deadItems, it)
 			} else {
@@ -665,18 +709,11 @@ func bareCompletionKey(key string) bool {
 // heartbeats sends a heartbeat every HeartbeatEvery, directly over HTTP, after reporting any other
 // boot's saved counters (reportBoots). A changed exact_rev makes the upload loop refresh the exact set.
 //
-// Once this boot has a saved record, each heartbeat re-saves it with its n and the counters read after
-// it was built, before it is sent (SaveDrops). So the record's n is at least every n this boot sent, and
-// its counters at least every sent heartbeat's: the next boot's recovered heartbeat (n+1) never repeats
-// an n, never carries fewer drops than the archive already has for this boot, and a drop counted just
-// before a heartbeat (inside DropSaveGap) is never missing from the record. That is one write a minute
-// at most, and none while the boot has counted no drop.
+// After a drop, each heartbeat attempts to save its number and counters
+// before sending. A failed save does not block sending. Recovery starts
+// from the last successful save, which can then lag the archive.
 func (u *Uploader) heartbeats(ctx context.Context) {
 	if u.opts.Heartbeat == nil {
-		select {
-		case <-ctx.Done():
-		case <-u.stop:
-		}
 		return
 	}
 	t := time.NewTicker(HeartbeatEvery)
@@ -720,11 +757,10 @@ func (u *Uploader) heartbeat(state string) wire.Heartbeat {
 
 // reportBoots sends, before cur (this boot's heartbeat of the same tick, so the archive's newest
 // heartbeat stays this boot's), one heartbeat per other boot whose counters the outbox holds, and
-// deletes each record once the archive took it. A record that fails to send stays for the next tick,
-// and the records after it wait with it (the archive is unreachable or busy). A record the archive
-// refuses for good (refusedForGood: a 4xx other than 401, 403 and 429, such as an archive that does
-// not take state recovered) is deleted and counted in recovered_refused, and the next record goes, so
-// one such record never holds the others back or is sent every minute forever.
+// deletes records after acceptance or permanent refusal (refusedForGood).
+// A transient failure leaves the record and the rest of the queue for the
+// next tick. A permanent refusal counts as recovered_refused and allows
+// later records to proceed.
 // The recovered heartbeat carries that boot's id, start, version and dropped counters; its outbox,
 // uploader and mask fields are cur's (they describe the outbox and the sender, which the archive's
 // checks read from a source's newest heartbeat), and every other per-boot counter is empty.
@@ -745,7 +781,7 @@ func (u *Uploader) reportBoots(ctx context.Context, cur wire.Heartbeat) {
 			}
 		}
 	}
-	for len(u.boots) > 0 {
+	for len(u.boots) > 0 && !u.authPaused() {
 		r := u.boots[0]
 		hb := cur
 		hb.BootID, hb.N, hb.StartedAt, hb.Component, hb.Version, hb.State = r.BootID, r.N+1, r.StartedAt, r.Component, r.Version, StateRecovered
@@ -768,15 +804,12 @@ func (u *Uploader) reportBoots(ctx context.Context, cur wire.Heartbeat) {
 			if !refusedForGood(err) {
 				return
 			}
-			if err = ob.DeleteBootCounters(ctx, r.BootID); err != nil {
-				return
-			}
-			u.opts.Stats.Count("recovered_refused", 1)
-			u.boots = u.boots[1:]
-			continue
 		}
-		if err = ob.DeleteBootCounters(ctx, r.BootID); err != nil {
+		if deleteErr := ob.DeleteBootCounters(ctx, r.BootID); deleteErr != nil {
 			return // reported again next tick: the archive takes the same total twice as no new drops
+		}
+		if err != nil {
+			u.opts.Stats.Count("recovered_refused", 1)
 		}
 		u.boots = u.boots[1:]
 	}
@@ -796,8 +829,8 @@ func refusedForGood(err error) bool {
 // saveDrops saves the dropped counters when a drop signals: DropSaveGap after the first drop, a burst
 // in one write, and while drops continue at most once per DropSaveEvery (each save is an fsynced
 // commit on the connection the capture writer needs). A failed save is retried DropSaveRetry after it,
-// and drops signalled meanwhile wait for that retry. The save before each heartbeat is separate
-// (heartbeats), so a heartbeat's counters are always in the record before it is sent.
+// and drops signalled meanwhile wait for that retry. Heartbeats attempt a separate
+// save so recovery includes the latest counters when that save succeeds.
 func (u *Uploader) saveDrops(ctx context.Context) {
 	sig := u.opts.Stats.DropSignal()
 	var last time.Time // this loop's last write

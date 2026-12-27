@@ -37,8 +37,13 @@ func TestDecodeBase64AndUnquote(t *testing.T) {
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("got %q err %v", got, err)
 	}
-	if b, _ := DecodeBase64([]byte("null")); b != nil {
-		t.Fatal("null decoded")
+	for _, span := range []string{"null", `""`} {
+		if b, err := DecodeBase64([]byte(span)); err != nil || b != nil {
+			t.Errorf("%s decoded as %v, %v", span, b, err)
+		}
+	}
+	if _, err := DecodeBase64([]byte(`"not-base64!"`)); err == nil {
+		t.Error("malformed base64 decoded")
 	}
 	s, _ := json.Marshal("a\"b\\c\né\U0001F600<>&")
 	out, err := UnquoteInto(nil, s)
@@ -92,21 +97,30 @@ func TestDecodeUsageZeroesScratch(t *testing.T) {
 	src := "user@example.invalid"
 	raw := []byte(`{"RequestID":"u1","Provider":"claude","APIKey":"` + key + `","Source":"` + src + `","AuthID":"auth/file.json","AuthIndex":"abcd",` +
 		`"Latency":1500000000,"TTFT":250000000,"Failed":true,"Failure":{"StatusCode":500,"Body":"oops"},"Detail":{"InputTokens":5},"ResponseHeaders":{"X-Request-Id":["q"]}}`)
-	var seen UsageSecrets
-	var keep []byte
-	r, err := DecodeUsage(raw, func(u *Usage, s UsageSecrets) {
-		seen = s
-		keep = s.APIKey
-		if string(s.APIKey) != key || string(s.Source) != src || string(s.AuthID) != "auth/file.json" || u.Provider != "claude" || u.AuthIndex != "abcd" {
-			t.Fatalf("secrets not passed: %+v", u)
+	decode := func(raw []byte, want string) Usage {
+		t.Helper()
+		var seen UsageSecrets
+		calls := 0
+		r, err := DecodeUsage(raw, func(u *Usage, s UsageSecrets) {
+			calls++
+			seen = s
+			if string(s.APIKey) != want || string(s.Source) != src || string(s.AuthID) != "auth/file.json" || u.Provider != "claude" || u.AuthIndex != "abcd" {
+				t.Fatal("wrong scratch callback values")
+			}
+		})
+		if err != nil || calls != 1 {
+			t.Fatalf("scratch callbacks=%d err=%v", calls, err)
 		}
-	})
-	if err != nil {
-		t.Fatal(err)
+		for _, buf := range [][]byte{seen.APIKey, seen.Source, seen.AuthID} {
+			for _, v := range buf {
+				if v != 0 {
+					t.Fatal("scratch byte not zeroed")
+				}
+			}
+		}
+		return r
 	}
-	if bytes.Contains(keep, []byte("sk-cpa")) || len(seen.Source) > 0 && bytes.Contains(seen.Source, []byte("example")) {
-		t.Fatal("scratch buffer not zeroed")
-	}
+	r := decode(raw, key)
 	enc, _ := json.Marshal(r)
 	for _, s := range []string{key, src, "auth/file.json"} {
 		if strings.Contains(string(enc), s) {
@@ -118,10 +132,7 @@ func TestDecodeUsageZeroesScratch(t *testing.T) {
 	}
 	// A long secret takes the heap path and is zeroed as well.
 	long := strings.Repeat("k", 2000)
-	_, err = DecodeUsage([]byte(`{"APIKey":"`+long+`"}`), func(_ *Usage, s UsageSecrets) { keep = s.APIKey })
-	if err != nil || bytes.Contains(keep, []byte("kkkk")) {
-		t.Fatalf("long scratch not zeroed (err %v)", err)
-	}
+	decode(bytes.Replace(raw, []byte(key), []byte(long), 1), long)
 }
 
 // moegoWire reads a request CPA v8.0.76 encoded with the moego JSON library (testdata/
@@ -135,8 +146,8 @@ func moegoWire(t *testing.T, name string) []byte {
 	return raw
 }
 
-// moegoBody is the []byte value the capture gave every body field: HTML characters, U+2028,
-// invalid UTF-8 and the bytes 0x00..0xff, so its base64 is padded.
+// moegoBody covers HTML characters, U+2028, invalid UTF-8 and bytes 0x00..0xff.
+// Its 312 bytes need no Base64 padding. The 31-byte chunk-payload fixture exercises padding.
 func moegoBody() []byte {
 	body := []byte("{\"model\":\"ca-claude\",\"text\":\"<b>&amp;</b>   café \xff\xfe\"}")
 	for i := 0; i < 256; i++ {

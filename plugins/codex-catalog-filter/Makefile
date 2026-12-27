@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
-VERSION ?= 0.2.0
+VERSION ?= 0.3.0
 DIST ?= dist
 GO ?= go
 PYTHON ?= python3
@@ -13,6 +13,7 @@ vet:
 	$(GO) vet ./...
 test:
 	$(GO) test -count=1 ./...
+	$(PYTHON) -B -m unittest discover -s scripts/tests -p 'test_*.py'
 test-race:
 	$(GO) test -race -count=1 ./...
 build: c-shared

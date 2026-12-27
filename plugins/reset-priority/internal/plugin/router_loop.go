@@ -12,8 +12,8 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/reset-priority/internal/route"
 )
 
-// routerEvery is the router loop's rebuild interval. route.MaxTableAge is three
-// of these, so a table that missed two rebuilds stops routing.
+// routerEvery is the router loop's rebuild interval. Table age alone stops
+// routing only after three intervals, strictly past route.MaxTableAge.
 const routerEvery = time.Minute
 
 // Log lines. The router's reason goes in the message, because host.log takes
@@ -60,7 +60,6 @@ type routerLoop struct {
 	// gen identifies the current loop: start and stop bump it, so a timer or
 	// a run left from an earlier configure does nothing.
 	gen      uint64
-	running  bool
 	timer    clock.Timer
 	path     string // the Quota Cache snapshot path
 	declared bool   // the scheduler is declared, so the lasting warning applies
@@ -87,8 +86,14 @@ func (l *routerLoop) start(path string, declared bool) {
 	l.stop()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	// No old build can publish after stop. Withdraw a different cache's
+	// table before enabling picks, retaining the router's exploration history.
+	// Keeping the same path's table avoids a gap on unrelated configuration.
+	if l.path != path {
+		l.router.Publish(nil, l.clk.Now().UTC())
+	}
+	l.router.SetEnabled(declared)
 	l.gen++
-	l.running = true
 	l.path, l.declared = path, declared
 	l.builtWarned, l.lastingWarned = false, false
 	l.inactive, l.inactiveSince = route.ReasonNone, time.Time{}
@@ -101,7 +106,6 @@ func (l *routerLoop) stop() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.gen++
-	l.running = false
 	if l.timer != nil {
 		l.timer.Stop()
 		l.timer = nil
@@ -129,7 +133,7 @@ func (l *routerLoop) armLocked(after time.Duration) {
 // the next one when it has not, whatever the build did.
 func (l *routerLoop) run(gen uint64) {
 	l.mu.Lock()
-	if !l.running || l.gen != gen {
+	if l.gen != gen {
 		l.mu.Unlock()
 		return
 	}
@@ -139,7 +143,7 @@ func (l *routerLoop) run(gen uint64) {
 	defer func() {
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		if l.running && l.gen == gen {
+		if l.gen == gen {
 			l.armLocked(routerEvery)
 		}
 		if l.inFlight--; l.inFlight == 0 {
@@ -147,35 +151,42 @@ func (l *routerLoop) run(gen uint64) {
 		}
 	}()
 
-	l.build(path, l.clk.Now().UTC())
+	l.build(path)
 }
 
 // build reads Quota Cache's two files, builds the table and publishes it. A
 // panic here would abort CPA, because no goroutine above it recovers, so it
 // steps the router aside with build_failed instead and warns once per
 // configure without the panic value, which can carry meter data.
-func (l *routerLoop) build(path string, now time.Time) {
+func (l *routerLoop) build(path string) {
 	defer func() {
 		if recover() != nil {
+			now := l.clk.Now().UTC()
 			l.router.BuildFailed(now)
+			l.warnIfLasting(route.ReasonBuildFailed, now)
 			if l.once(&l.builtWarned) {
 				l.log("warn", logRouterNotBuilt)
 			}
 		}
 	}()
-	in := route.Input{Now: now}
-	state, err := qc.LoadCredits(qc.CreditsPath(path))
-	in.CreditsError = loadError(err, qc.ErrCreditsMissing)
+	state, stateErr := qc.LoadCredits(qc.CreditsPath(path))
+	meter, meterErr := qc.LoadMeter(qc.MeterPath(path))
+	if hook := l.beforeBuild.Load(); hook != nil {
+		(*hook)()
+	}
+	// A publication can cross a second boundary during the reads. Judge
+	// both files at the same instant after loading them.
+	now := l.clk.Now().UTC()
+	in := route.Input{
+		Now:          now,
+		CreditsError: loadError(stateErr, qc.ErrCreditsMissing),
+		MeterError:   loadError(meterErr, qc.ErrMeterMissing),
+	}
 	if in.CreditsError == "" {
 		in.Credits = qc.CreditsAt(state, now, route.MaxMeterAge)
 	}
-	meter, err := qc.LoadMeter(qc.MeterPath(path))
-	in.MeterError = loadError(err, qc.ErrMeterMissing)
 	if in.MeterError == "" {
 		in.Meter = meter
-	}
-	if hook := l.beforeBuild.Load(); hook != nil {
-		(*hook)()
 	}
 	table := route.Build(in)
 	wasActive, isActive := l.router.Publish(table, now)

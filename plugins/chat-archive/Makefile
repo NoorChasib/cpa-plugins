@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
-VERSION ?= 0.1.7
+VERSION ?= 0.2.0
 DIST ?= dist
 GO ?= go
 PYTHON ?= python3
@@ -20,7 +20,7 @@ vet:
 GO_TEST_TIMEOUT := 20m
 test:
 	$(GO) test -count=1 -timeout $(GO_TEST_TIMEOUT) ./...
-	@if [ -d scripts/tests ]; then $(PYTHON) -m unittest discover -s scripts/tests -v; fi
+	$(PYTHON) scripts/run-tests.py
 test-race:
 	$(GO) test -race -count=1 -timeout $(GO_TEST_TIMEOUT) ./...
 	$(GO) test -race -tags nativefixture -count=1 -timeout $(GO_TEST_TIMEOUT) ./...

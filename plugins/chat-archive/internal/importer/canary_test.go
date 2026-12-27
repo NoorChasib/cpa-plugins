@@ -58,7 +58,7 @@ func TestSecretCanaries(t *testing.T) {
 	}
 
 	// ops-exact: an ops secret registered by fingerprint (ARCHIVE_EXTRA_EXACT_FPS), in an env-dump line.
-	ops := g.s(alnum, 32)
+	ops := g.s(alnum, 16) + "+" + g.s(alnum, 16)
 	secrets["ops-exact"] = ops
 	x.srv.SetExact(3, []wire.Hash{fingerprint.ExactFP(ops)}, nil)
 	x.enroll()
@@ -74,7 +74,11 @@ func TestSecretCanaries(t *testing.T) {
 	docB64 := base64.StdEncoding.EncodeToString([]byte(doc))
 	oat := "sk-ant-oat01-" + g.s(alnum, 60)
 	secrets["escaped"] = oat
-	escaped := strings.ReplaceAll(oat, "-", `-`)
+	escaped := strings.ReplaceAll(oat, "-", `\u002d`)
+	var decoded string
+	if err := json.Unmarshal([]byte(`"`+escaped+`"`), &decoded); err != nil || decoded != oat || escaped == oat || url.QueryEscape(ops) == ops {
+		t.Fatal("canary fixtures must have distinct encoded forms that decode to their originals")
+	}
 
 	userDoc := `{"type":"user","uuid":"` + x.g.UUID() + `","sessionId":"` + gSession + `","timestamp":"2026-09-01T10:00:00.000Z","message":{"role":"user","content":[` +
 		`{"type":"text","text":"see the notes"},{"type":"document","source":{"type":"base64","media_type":"text/plain","data":"` + docB64 + `"}}]}}`
@@ -120,18 +124,29 @@ func TestSecretCanaries(t *testing.T) {
 		all = append(all, b...)
 		all = append(all, '\n')
 	}
+	escapedMasked := false
 	for _, r := range got { // envelopes and the pieces they reference
 		for _, h := range r.Envelope.Refs {
-			if _, raw, ok := x.srv.Piece(h); ok {
-				all = append(all, raw...)
+			_, raw, ok := x.srv.Piece(h)
+			if !ok {
+				t.Fatal("missing referenced canary piece")
+			}
+			all = append(all, raw...)
+			if bytes.Contains(raw, []byte(markers["escaped"])) && bytes.Contains(raw, []byte("[masked:ca-anthropic")) {
+				escapedMasked = true
 			}
 		}
 	}
+	if !escapedMasked {
+		t.Error("escaped input has no adjacent mask placeholder")
+	}
 	for id, s := range secrets {
-		js, _ := json.Marshal(s)
 		forms := map[string]string{
-			"raw": s, "json": string(js[1 : len(js)-1]), "b64": base64.StdEncoding.EncodeToString([]byte(s)),
+			"raw": s, "b64": base64.StdEncoding.EncodeToString([]byte(s)),
 			"b64url": base64.RawURLEncoding.EncodeToString([]byte(s)), "pct": url.QueryEscape(s), "hex": hex.EncodeToString([]byte(s)),
+		}
+		if id == "escaped" {
+			forms["json"] = escaped
 		}
 		for form, v := range forms {
 			if bytes.Contains(all, []byte(v)) {
@@ -156,7 +171,10 @@ func TestSecretCanaries(t *testing.T) {
 	p := pathsFor(x.home)
 	var st []byte
 	for _, f := range []string{p.StateDB, p.StateDB + "-wal"} {
-		b, _ := os.ReadFile(f)
+		b, err := os.ReadFile(f)
+		if err != nil && !(f == p.StateDB+"-wal" && os.IsNotExist(err)) {
+			t.Fatal(err)
+		}
 		st = append(st, b...)
 	}
 	for id, s := range secrets {

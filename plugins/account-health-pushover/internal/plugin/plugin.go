@@ -29,7 +29,7 @@ const (
 	actionRequestHeaderValue = "1"
 )
 
-var Version = "0.6.0"
+var Version = "0.7.0"
 
 type Host = monitor.Host
 
@@ -86,10 +86,6 @@ func (p *Plugin) Handle(method string, raw []byte) (any, error) {
 	}
 }
 
-func (p *Plugin) Shutdown() {
-	p.stopFinal()
-}
-
 func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 	var request protocol.LifecycleRequest
 	if err := json.Unmarshal(raw, &request); err != nil {
@@ -106,19 +102,7 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 	p.lifecycleMu.Lock()
 	defer p.lifecycleMu.Unlock()
 
-	p.mu.Lock()
-	oldMonitor := p.monitor
-	p.monitor = nil
-	p.transitioning = true
-	p.mu.Unlock()
-	if oldMonitor != nil {
-		oldMonitor.StopWithin(p.monitorStopTimeout)
-		// StopWithin reports host-operation drain, not completion of every
-		// cancellation-ignoring delivery or asynchronous retirement write. Retain
-		// every retired monitor so final native shutdown can join all plugin-owned
-		// work before the shared object is unloaded.
-		p.detached = append(p.detached, oldMonitor)
-	}
+	p.retireCurrentLocked()
 	if p.beforeMonitorPublish != nil {
 		p.beforeMonitorPublish()
 	}
@@ -133,21 +117,31 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 func (p *Plugin) quiesce() {
 	p.lifecycleMu.Lock()
 	defer p.lifecycleMu.Unlock()
-	p.mu.Lock()
-	current := p.monitor
-	p.monitor = nil
-	p.transitioning = true
-	p.mu.Unlock()
-	if current != nil {
-		current.StopWithin(p.monitorStopTimeout)
-		p.detached = append(p.detached, current)
-	}
+	p.retireCurrentLocked()
 	p.mu.Lock()
 	p.transitioning = false
 	p.mu.Unlock()
 }
 
-func (p *Plugin) stopFinal() {
+// retireCurrentLocked starts a bounded transition while lifecycleMu is
+// held. The caller publishes the replacement or completes quiescence.
+func (p *Plugin) retireCurrentLocked() {
+	p.mu.Lock()
+	oldMonitor := p.monitor
+	p.monitor = nil
+	p.transitioning = true
+	p.mu.Unlock()
+	if oldMonitor != nil {
+		oldMonitor.StopWithin(p.monitorStopTimeout)
+		// StopWithin reports host-operation drain, not completion of every
+		// cancellation-ignoring delivery or asynchronous retirement write. Retain
+		// every retired monitor so final native shutdown can join all plugin-owned
+		// work before the shared object is unloaded.
+		p.detached = append(p.detached, oldMonitor)
+	}
+}
+
+func (p *Plugin) Shutdown() {
 	p.lifecycleMu.Lock()
 	defer p.lifecycleMu.Unlock()
 	p.mu.Lock()
@@ -155,7 +149,7 @@ func (p *Plugin) stopFinal() {
 	p.monitor = nil
 	p.transitioning = true
 	p.mu.Unlock()
-	monitors := append([]*monitor.Monitor(nil), p.detached...)
+	monitors := p.detached
 	p.detached = nil
 	if current != nil {
 		monitors = append(monitors, current)
@@ -262,8 +256,7 @@ func (p *Plugin) handleManagement(raw []byte) (protocol.ManagementResponse, erro
 		cancel()
 		if !result.Accepted {
 			statusCode := http.StatusBadGateway
-			errorText := strings.ToLower(result.Error)
-			if strings.Contains(errorText, "not configured") || strings.Contains(errorText, "invalid format") {
+			if result.ConfigurationError {
 				statusCode = http.StatusServiceUnavailable
 			}
 			return jsonResponse(statusCode, map[string]any{"accepted": false, "error": result.Error}), nil
@@ -328,23 +321,26 @@ func isPlainHTTPOrigin(value string) bool {
 }
 
 func headerHasToken(headers http.Header, name, token string) bool {
-	for key, values := range headers {
-		if !strings.EqualFold(strings.TrimSpace(key), name) {
-			continue
-		}
-		for _, value := range values {
-			for _, part := range strings.Split(value, ",") {
-				if strings.EqualFold(strings.TrimSpace(part), token) {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	found := false
+	visitHeaderTokens(headers, name, func(part string) bool {
+		found = strings.EqualFold(part, token)
+		return !found
+	})
+	return found
 }
 
 func headerTokens(headers http.Header, name string) ([]string, bool) {
 	var tokens []string
+	present := visitHeaderTokens(headers, name, func(part string) bool {
+		tokens = append(tokens, part)
+		return true
+	})
+	return tokens, present
+}
+
+// visitHeaderTokens reports header presence even when every value is empty.
+// A visitor can stop on the first match without allocating a token list.
+func visitHeaderTokens(headers http.Header, name string, visit func(string) bool) bool {
 	present := false
 	for key, values := range headers {
 		if !strings.EqualFold(strings.TrimSpace(key), name) {
@@ -352,23 +348,14 @@ func headerTokens(headers http.Header, name string) ([]string, bool) {
 		}
 		present = true
 		for _, value := range values {
-			for _, part := range strings.Split(value, ",") {
-				if token := strings.TrimSpace(part); token != "" {
-					tokens = append(tokens, token)
+			for part := range strings.SplitSeq(value, ",") {
+				if token := strings.TrimSpace(part); token != "" && !visit(token) {
+					return true
 				}
 			}
 		}
 	}
-	return tokens, present
-}
-
-func headerPresent(headers http.Header, name string) bool {
-	for key := range headers {
-		if strings.EqualFold(strings.TrimSpace(key), name) {
-			return true
-		}
-	}
-	return false
+	return present
 }
 
 func actionForbiddenResponse() protocol.ManagementResponse {
@@ -447,9 +434,9 @@ func configFields() []protocol.ConfigField {
 		field("pushover-http-timeout", "string", "Timeout for each Pushover HTTP request (default 10s)."),
 		field("max-concurrent-checks", "integer", "Maximum concurrent host runtime reads (default 4)."),
 		field("display-timezone", "string", "IANA time zone for timestamps on the status page and in Pushover messages, e.g. America/Los_Angeles, or \"local\" for the host zone (default UTC). Presentation only."),
-		field("quota-alerts", "boolean", "Poll each account's provider usage endpoint for the regular weekly window and send one warning near the limit plus one message when it is exhausted (default false). Requires host.auth.get and host.http.do."),
+		field("quota-alerts", "boolean", "Check weekly usage and send warning and exhaustion notifications (default false). Standalone polling calls host.auth.get and host.http.do."),
 		field("quota-poll-interval", "string", "How often weekly usage is read per account while quota-alerts is enabled; minimum 1m (default 15m)."),
-		field("quota-warning-percent", "number", "Used-percentage that triggers the single per-window warning; 95 means 5% remaining (default 95)."),
+		field("quota-warning-percent", "number", "Warn at this percentage used (default 95). Usage below it rearms alerts."),
 		field("quota-exhausted-percent", "number", "Used-percentage that counts as the weekly limit being reached (default 100)."),
 		field("quota-notification-priority", "integer", "Pushover priority for weekly quota messages, -2 through 1 (default 0)."),
 		field("use-quota-cache", "boolean", "Use shared quota observations instead of direct requests. Optional; off by default. When on, wait for fresh data if the cache is unavailable."),

@@ -45,12 +45,10 @@ func trendOf(samples []Sample, current []observation, rowID string, now time.Tim
 	target := now.Add(-trendLookback)
 	nearest := map[string]Sample{}
 	var oldest, newest time.Time
-	count := 0
 	for _, s := range samples {
 		if s.WindowKey != rowID || !members[s.AuthIndex] || s.At.IsZero() || s.At.After(now) {
 			continue
 		}
-		count++
 		if oldest.IsZero() || s.At.Before(oldest) {
 			oldest = s.At
 		}
@@ -61,7 +59,8 @@ func trendOf(samples []Sample, current []observation, rowID string, now time.Tim
 			nearest[s.AuthIndex] = s
 		}
 	}
-	if count < 2 || newest.Sub(oldest) < trendMinSpan || len(nearest) == 0 {
+	// A positive span requires two valid samples and a matching member.
+	if newest.Sub(oldest) < trendMinSpan {
 		return TrendUnknown
 	}
 	var nowSum, pastSum float64
@@ -75,13 +74,13 @@ func trendOf(samples []Sample, current []observation, rowID string, now time.Tim
 		pastSum += sample.Remaining
 		compared++
 	}
-	if compared == 0 {
-		return TrendUnknown
-	}
+	// Binary subtraction can put an exact two-point movement just past
+	// the threshold. Keep the unrounded means and allow for summation noise.
+	const tolerance = 1e-12
 	switch delta := (nowSum - pastSum) / float64(compared); {
-	case delta > trendThreshold:
+	case delta > trendThreshold+tolerance:
 		return TrendUp
-	case delta < -trendThreshold:
+	case delta < -trendThreshold-tolerance:
 		return TrendDown
 	}
 	return TrendFlat

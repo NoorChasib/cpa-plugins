@@ -4,7 +4,7 @@
 
 Health alerts deliberately do **not** fire for ordinary quota consumption. Five-hour limits, weekly limits, Claude model/Fable limits, HTTP 429 responses, and known quota cooldowns are credential-healthy operational states.
 
-Optionally (`quota-alerts: true`), the plugin also polls each account's regular **weekly** usage window straight from the provider and sends one warning when 5% remains and one message when the window is exhausted. See [Weekly quota alerts](#weekly-quota-alerts).
+Enable `quota-alerts: true` to check **weekly** usage directly or through Quota Cache. The default thresholds warn at 95% used and report exhaustion at 100%. See [Weekly quota alerts](#weekly-quota-alerts).
 
 ## What it does
 
@@ -21,7 +21,7 @@ Optionally (`quota-alerts: true`), the plugin also polls each account's regular 
 - Decodes only `AuthIndex`, `Failed`, and `Failure.StatusCode` from failed usage records, retains that structured status evidence briefly, and schedules a delayed runtime recheck; it never materializes the failure body or sends from the request callback.
 - Provides authenticated JSON status, an authenticated browser status page with **Check now** and **Test notification** buttons, and a redacted read-only browser resource that appears in the Management Center sidebar.
 - Renders timestamps in a configurable `display-timezone` as `Tue Sep 1 2026 - 6:25:36 PM PDT` on the status page and in Pushover messages.
-- Optionally polls Claude, Codex, and Grok weekly usage every 15 minutes and sends one "almost used" warning plus one "limit reached" message per weekly window, latched across restarts.
+- Optionally checks weekly usage every 15 minutes and saves accepted warning and exhaustion notifications for restart deduplication.
 - Never changes credential priority, routing policy, quota state, OAuth tokens, or auth files.
 
 This repository has no code-level dependency on the separate reset-priority plugin.
@@ -35,7 +35,7 @@ The plugin uses:
 - native ABI version `1`;
 - JSON schema version `4`;
 - exported entrypoint symbol `cliproxy_plugin_init`;
-- host callbacks `host.auth.list`, `host.auth.get_runtime`, and `host.log`, plus `host.auth.get` and `host.http.do` only while `quota-alerts` is enabled;
+- host callbacks `host.auth.list`, `host.auth.get_runtime`, and `host.log`, plus `host.auth.get` and `host.http.do` for standalone weekly usage checks.
 - capabilities `usage_plugin` and `management_api`;
 - build mode `CGO_ENABLED=1 go build -buildmode=c-shared`.
 
@@ -124,7 +124,7 @@ Full deployment instructions: [docs/install-docker-compose.md](docs/install-dock
 2. Restart/reload CPA after changing configuration.
 3. Open Management Center → Plugin Store and refresh.
 4. Install **Account Health Pushover** (`account-health-pushover`).
-5. Verify the installed library with `docker exec cli-proxy-api ls -lahR /CLIProxyAPI/plugins`. Plugin Store installs write a versioned library under the platform subdirectory, for example `/CLIProxyAPI/plugins/linux/amd64/account-health-pushover-v0.4.0.so`; CPA searches `<plugins-dir>/<goos>/<goarch>` before the plugins root.
+5. Verify the installed library with `docker exec cli-proxy-api ls -lahR /CLIProxyAPI/plugins`. Plugin Store installs write a versioned library under the platform subdirectory, for example `/CLIProxyAPI/plugins/linux/amd64/account-health-pushover-v0.6.0.so`; CPA searches `<plugins-dir>/<goos>/<goarch>` before the plugins root.
 6. Add the two Coolify secret variables and enable the plugin config.
 7. Restart/reload CPA.
 8. Open **Account Health Pushover** from the Management Center sidebar. When the console is served from the CPA origin with the management key remembered, the page upgrades itself to the authenticated view with **Test notification** and **Check now** buttons; otherwise use the authenticated Management API.
@@ -133,18 +133,16 @@ The official CPA registry remains enabled when custom sources are added. See [do
 
 ## Manual Linux install
 
-Determine container architecture:
+Run `docker exec cli-proxy-api uname -m`. The published build is for Linux amd64 (`x86_64`). For another architecture, [build from source](#build-test-and-smoke-test) with the matching Go and C toolchains.
+
+Find `account-health-pushover` in the [combined catalog](../../registry.json). Download the ZIP for the listed version and its matching `catalog-entry.json`, `verification.json` and `checksums.txt` into an empty directory. All four files must come from the same release, for example `account-health-pushover/v0.6.0`. Compare the ZIP digest with the catalog's `sha256` value. The release checksum file covers the ZIP and both JSON files.
+
+The commands below use version 0.6.0. Adjust the filename for a different catalog version. Stop if any verification fails.
 
 ```bash
-docker exec cli-proxy-api uname -m
-```
-
-Download the matching release archive plus `checksums.txt`, then verify and install (`--ignore-missing` allows verifying a single downloaded archive against the full five-platform manifest):
-
-```bash
-sha256sum -c --ignore-missing checksums.txt
-unzip account-health-pushover_0.4.0_linux_amd64.zip
-docker cp account-health-pushover.so cli-proxy-api:/CLIProxyAPI/plugins/account-health-pushover.so
+sha256sum --check --strict checksums.txt &&
+unzip account-health-pushover_0.6.0_linux_amd64.zip account-health-pushover.so &&
+docker cp account-health-pushover.so cli-proxy-api:/CLIProxyAPI/plugins/account-health-pushover.so &&
 docker restart cli-proxy-api
 docker exec cli-proxy-api ls -lahR /CLIProxyAPI/plugins
 docker logs --tail=200 cli-proxy-api
@@ -180,7 +178,9 @@ GET /v0/resource/plugins/account-health-pushover/status
 
 CPA's Management Center lists the resource route as **Account Health Pushover** in its sidebar and iframes it from the CPA origin. Resource routes are unauthenticated in current CPA, so the server response is always the **redacted** view: it masks account labels, auth indexes, closed reason diagnostics, notifier errors, monitoring errors, warnings, and the state path, and it never renders email addresses, raw auth JSON, OAuth tokens, Pushover values, or upstream response bodies.
 
-The redacted page carries a small inline script that upgrades the view purely client-side when the browser already holds a same-origin management session. It recovers the management key that the official management console (Cli-Proxy-API-Management-Center) persists in same-origin localStorage (the console's documented reversible obfuscation under `cli-proxy-auth`, or the legacy `managementKey` entry), fetches the authenticated `GET .../status/html` view over the same origin with `Authorization: Bearer`, and swaps it in. It decodes both obfuscation formats: `enc::v2::`, which Management Center v1.27.0 and later write, keyed to a fixed salt and the page's `location.host`; and legacy `enc::v1::` from older consoles, which is also keyed to the browser's user agent. This is the same trust model used by the [reset-priority plugin](https://github.com/NoorChasib/cpa-plugins/tree/main/plugins/reset-priority): the upgrade happens entirely in the operator's browser with credentials that browser already holds (a remembered console session, ambient reverse-proxy auth, or cookies), and the key is only ever sent to same-origin CPA management routes. When the console runs on a different origin, or no key is remembered (`Remember password` off) and no ambient auth exists, the fetch fails closed and the redacted view stays up with a short note.
+A remembered management key on the same CPA origin loads the full status automatically. Without a remembered key the page makes no management request. If your proxy supplies management authentication, select **Use reverse proxy sign-in** for one same-origin request. Otherwise, sign in to the management console with **Remember password** enabled and reload. A refusal leaves the public view in place and stops the request.
+
+The page reads the console’s `cli-proxy-auth` or legacy `managementKey` entry from same-origin localStorage. It supports `enc::v2::` from Management Center v1.27.0 and later, which uses the page’s `location.host`, and `enc::v1::`, which also depends on the browser’s user agent. A recovered key goes only to the same-origin `GET .../status/html` route in the `Authorization` header when loading this view.
 
 The authenticated HTML view at `GET .../status/html` requires the same management authentication as the JSON route. It shows exact safe labels and auth indexes, closed reason codes, sanitized Pushover/monitoring errors, configuration warnings, the state-file path, per-provider account tables, and **Check now** / **Test notification** buttons. Timestamps are rendered in the configured `display-timezone` as `Tue Sep 1 2026 - 6:25:36 PM PDT`; hover any timestamp for the exact RFC3339 UTC instant. The JSON route always stays RFC3339 UTC.
 
@@ -232,34 +232,39 @@ Do not paste the management key into shell history on shared systems; use an env
 | `max-concurrent-checks` | `4` | Bounded concurrent `host.auth.get_runtime` calls. |
 | `display-timezone` | `UTC` | IANA zone (for example `America/Los_Angeles`) or `local` used to render timestamps on the HTML status view and in Pushover message bodies as `Tue Sep 1 2026 - 6:25:36 PM PDT`. Unknown names fall back to UTC with a status warning. The JSON status route always stays RFC3339 UTC. |
 | `quota-alerts` | `false` | Poll each account's regular weekly usage window and send the threshold messages described in [Weekly quota alerts](#weekly-quota-alerts). |
-| `quota-poll-interval` | `15m` | How often each account's provider usage endpoint is read; minimum `1m`. |
-| `quota-warning-percent` | `95` | Used-percentage that sends the single per-window warning (`95` means 5% remaining). Must be below `quota-exhausted-percent`. |
-| `quota-exhausted-percent` | `100` | Used-percentage that sends the single per-window "limit reached" message. |
+| `use-quota-cache` | unset | Set to `true` for cache-only reads or `false` to force standalone polling even with a path. |
+| `quota-cache-path` | empty | A path on its own enables cache-only reads. The default with the toggle enabled is `plugins/data/quota-cache/snapshot.json`. |
+| `quota-poll-interval` | `15m` | How often to check the configured source. Minimum `1m`. |
+| `quota-warning-percent` | `95` | Warning threshold in percent used. Must be positive and below `quota-exhausted-percent`. |
+| `quota-exhausted-percent` | `100` | Exhaustion threshold in percent used, at most 100. |
 | `quota-notification-priority` | `0` | Pushover priority for quota messages, `-2` through `1`. |
 | `quota-http-timeout` | `15s` | Timeout per provider usage request, at most `1m`. |
 
 ## Weekly quota alerts
 
-With `quota-alerts: true` the plugin reads the regular weekly window for every monitored OAuth account on `quota-poll-interval`, using the same endpoints the providers' own CLIs use:
+With `quota-alerts: true`, each poll checks the regular weekly allowance of monitored OAuth accounts. **Check now** requests an asynchronous poll after a successful health check.
+
+**Cache-only mode** reads a single Quota Cache snapshot per poll. Set `use-quota-cache: true` or supply `quota-cache-path` alone. An observation must match the provider and auth index, be at most 30 minutes old, have no reported error, and still be before its reset if known. Missing, stale, or failed entries wait for a fresh snapshot. This mode makes no credential or provider requests, including on cache failure.
+
+The snapshot identifies an account by provider and auth index. When Account Health sees an index change hands or an account move, it waits for a reading observed after that change. An older snapshot cannot replace a newer accepted reading.
+
+A move leaves no saved row at the old index. After restoring a nonempty roster, Account Health requires a reading newer than the saved state for any index missing from that roster or already waiting for a refresh. This can delay a new account's first alert by one cache refresh. Unchanged accounts and first runs with no saved accounts can use existing fresh readings.
+
+**Standalone mode** is the default with neither cache setting, or when `use-quota-cache: false` is explicit. It uses `host.auth.get` and `host.http.do` to read the following endpoints.
 
 | Provider | Endpoint | Fields read |
 |---|---|---|
-| Claude | `GET https://api.anthropic.com/api/oauth/usage` | `seven_day.utilization`, `seven_day.resets_at` |
+| Claude | `GET https://api.anthropic.com/api/oauth/usage` | `seven_day.utilization` and `resets_at`. If utilization is unavailable, use `percent` (or `utilization`) and `resets_at` from the `weekly_all` item in `limits`. |
 | Codex | `GET https://chatgpt.com/backend-api/wham/usage` | the window whose `limit_window_seconds` is exactly `604800`: `used_percent`, `reset_at` / `reset_after_seconds` |
 | Grok | `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits` | `config.creditUsagePercent` (the shared weekly pool), `config.currentPeriod.end` |
 
 Five-hour windows, Claude model-scoped weekly windows, Codex additional/code-review limits, and credits are ignored.
 
-Per account and per weekly window (keyed by the provider's reset instant) the plugin sends at most:
+For each account, usage at or above `quota-warning-percent` triggers a warning. At or above `quota-exhausted-percent` the plugin sends the exhaustion message directly, even if it never observed the warning range. Both messages include usage and the reset time in `display-timezone` when known. Warnings also include the remaining percentage.
 
-- one **"weekly limit almost used"** message when usage first reaches `quota-warning-percent`;
-- one **"weekly limit reached"** message when usage first reaches `quota-exhausted-percent`.
+The plugin records accepted messages to suppress repeats across polls and restarts. Both alerts rearm when the reset instant changes or usage falls from at least the warning threshold to below it. Even with an unchanged or missing reset, a sequence of 95.1%, 94.9%, then 95.1% can therefore send two warnings at the default threshold. In-memory operation cannot guarantee restart deduplication. Quota checks leave credential health, incident generations, reminders, and recoveries unchanged.
 
-Both latches persist in the state file, so restarts and repeated polls never repeat a message, and both clear when the provider reports a new window. Messages include the used percentage, the remaining percentage, and the reset time in `display-timezone`. Quota messages never change health state, incident generations, reminders, or recovery notifications.
-
-Detection is polling-based: an account that crosses a threshold is reported at the next poll, so a warning can lag by up to `quota-poll-interval`. **Check now** also queues an immediate quota poll.
-
-Reading usage requires the account's own OAuth access token, so while quota alerts are enabled the plugin calls `host.auth.get` and `host.http.do`. It decodes only `access_token`, `account_id`/`chatgpt_account_id` (Codex), the `id_token` account claim (Codex fallback), and `sub` (Grok) from the credential JSON; the document is never logged, persisted, or rendered, and provider response bodies are discarded after parsing. Every quota error shown in status is a closed, static string. The endpoints are undocumented and the providers change limits without notice; a change breaks the alert, never the health monitor.
+A crossing is visible on the next successful poll of fresh data. The cache writer's refresh interval can add delay. The standalone endpoints are undocumented and may change. The plugin discards raw credentials and provider responses after processing and sanitizes host errors before displaying them.
 
 Environment values take precedence over secret files. Direct Pushover values are intentionally not supported as plugin config fields.
 
@@ -275,9 +280,9 @@ The file is JSON, but the name deliberately does not end in `.json`: current CPA
 
 Without an explicit override, state loading waits until CPA exposes at least one real auth-file path so a transient empty startup roster cannot permanently select the wrong directory. Set `state-file` explicitly when a custom auth directory can remain empty. If `state-file` points at a `*.json` beneath the auth directory, the status page shows a warning. When `notify-removed` is enabled, a retention value shorter than the bounded Pushover delivery window receives a temporary delivery grace so the removal notification is not pruned before dispatch.
 
-Upgrading from 0.3.0 or earlier: on first load at the default location the plugin adopts the newest legacy `state.json` (including the nested `.plugin-state/account-health-pushover/.plugin-state/...` copies that 0.3.0 created on every restart), writes it as `state.ahp`, and removes the legacy files. No manual cleanup is required; incident deduplication is preserved.
+On upgrade from 0.3.0 or earlier, the plugin looks for legacy files only at the default location discovered from the auth roster. If `state.ahp` is absent, it checks every nested `.plugin-state/account-health-pushover/state.json` copy, adopts the newest by modification time, then removes the verified copies and their empty directories. A custom path elsewhere never imports neighboring files. The one-time adoption publishes the new file using a hard link so a concurrently created destination wins. On a filesystem without hard-link support, the plugin leaves the old copies intact and reports the load error. It removes a legacy copy only after syncing the destination directory and rechecking the source file’s identity, timestamps and contents. If any legacy copy cannot be inspected or decoded, the plugin leaves the files in place and continues in memory until restart or reconfiguration.
 
-Writes are atomic (`temporary file + fsync + rename`), state files use mode `0600`, and state directories use private permissions. Only account identifiers, normalized states, incident generations, timestamps, reason codes, and sanitized delivery errors are stored. A corrupt or unwritable file does not crash CPA; monitoring continues in memory and the status page reports degraded restart deduplication.
+Regular saves are atomic (`temporary file + fsync + rename`), state files use mode `0600`, and state directories use private permissions. Only account identifiers, normalized states, incident generations, timestamps, reason codes, and sanitized delivery errors are stored. A corrupt or unwritable file does not crash CPA; monitoring continues in memory and the status page reports degraded restart deduplication.
 
 ## Pushover behavior
 
@@ -302,12 +307,12 @@ make vet
 make test-race
 make build
 make c-shared
-make package-current VERSION=0.4.0
+make package-current
 make checksums
 make verify-release
 ```
 
-`make verify-release` strictly verifies whatever platform archives are present (partial mode). `make verify-release-full` additionally requires the complete five-platform bundle; the release workflow enforces full mode before publishing.
+`make package-current` uses the module's version and creates a local ZIP with one library and a separate checksum sidecar. `make verify-release` checks those local archives in partial mode. This is the target used by active CI and the root release checks. `make verify-release-full` tests the historical five-platform contract. The published archive has its own layout and checksum manifest described below.
 
 Run the disposable Docker integration test:
 
@@ -323,7 +328,11 @@ The smoke build enables a compile-time-only local/mock endpoint seam. Release bu
 
 ## Release assets
 
-A `v0.4.0` tag produces:
+The [active release workflow](../../.github/workflows/release-plugin.yml) uses tags such as `account-health-pushover/v0.6.0`. It packages the verified Linux amd64 library as `account-health-pushover_<version>_linux_amd64.zip` with `account-health-pushover.so` and `LICENSE` at the root. The other assets are `catalog-entry.json`, `verification.json` and `checksums.txt`. See the [release guide](docs/release.md).
+
+## Historical release assets
+
+The former standalone `v0.4.0` release used a five-platform bundle with the following files.
 
 ```text
 account-health-pushover_0.4.0_linux_amd64.zip
@@ -334,9 +343,7 @@ account-health-pushover_0.4.0_windows_amd64.zip
 checksums.txt
 ```
 
-Each ZIP contains exactly one root library named `account-health-pushover.so`, `.dylib`, or `.dll`. Checksums use standard lowercase SHA-256 `sha256sum` format.
-
-Release procedure: [docs/release.md](docs/release.md).
+Each historical ZIP contained just the root library with extension `.so`, `.dylib` or `.dll`. The historical checksum manifest listed the platform archives.
 
 ## Real deployment acceptance checklist
 
@@ -349,7 +356,7 @@ Release procedure: [docs/release.md](docs/release.md).
 [ ] Grok (xai) accounts discovered dynamically
 [ ] quota-limited accounts do not send health alerts
 [ ] with quota-alerts enabled, each account row shows weekly usage and a reset time
-[ ] an account at or above quota-warning-percent sends exactly one warning per week
+[ ] an accepted warning stays suppressed until usage falls below the warning threshold or the reset changes
 [ ] reauth-required account sends exactly one alert
 [ ] unchanged incident does not spam
 [ ] successful reauth sends exactly one recovery alert
@@ -362,7 +369,7 @@ Release procedure: [docs/release.md](docs/release.md).
 
 ## Security notes
 
-- `host.auth.get` returns full raw auth JSON, so it is called only while `quota-alerts` is enabled, only for OAuth accounts of supported providers, and the document is decoded for the token fields of one usage request and then dropped.
+- Standalone quota polling temporarily decodes full auth JSON from `host.auth.get`. The request uses the OAuth access token and, where needed, the Codex account ID (including the ID token claim fallback) or Grok subject. Discovery and cache-only reads never request the raw credential.
 - Provider usage responses are parsed for the weekly percentage and reset instant only; bodies and provider error text never reach logs, state, status, or notifications.
 - The potentially secret `HostAuthFileEntry.Account` field is deliberately ignored.
 - Usage failure bodies are never persisted, logged, rendered, or copied into notifications.

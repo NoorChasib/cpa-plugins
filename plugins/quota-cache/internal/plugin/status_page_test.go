@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"encoding/json"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -14,8 +15,15 @@ func TestPublicSidebarIsStaticAndDoesNotStartPolling(t *testing.T) {
 	host := &testHost{}
 	p := New(host)
 	defer p.Shutdown()
-	for _, query := range []string{"", "?refresh=true&token=private-canary"} {
-		raw, _ := json.Marshal(protocol.ManagementRequest{Method: "GET", Path: "/v0/resource/plugins/quota-cache/status", Body: []byte(query)})
+	for _, req := range []protocol.ManagementRequest{
+		{}, {Body: []byte("?refresh=true&token=private-canary")},
+		{Query: url.Values{"refresh": {"true"}, "token": {"private-canary"}}},
+	} {
+		req.Method, req.Path = "GET", "/v0/resource/plugins/quota-cache/status"
+		raw, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
 		result, err := p.Handle(protocol.MethodManagementHandle, raw)
 		if err != nil {
 			t.Fatal(err)
@@ -197,14 +205,18 @@ func TestStatusPageShowsOpenAIAPICredits(t *testing.T) {
 	if !strings.Contains(script, "function openAIMeterPanel(s, now)") || !strings.Contains(script, "meterPanel(s, now);\n    openAIMeterPanel(s, now);") {
 		t.Fatal("the page does not draw the OpenAI API meter panel after Claude's")
 	}
-	panel := script[strings.Index(script, "function openAIMeterPanel(s, now)"):strings.Index(script, "function render(")]
+	sections := script[strings.Index(script, "function openAIMeterPanel(s, now)"):strings.Index(script, "function render(")]
+	panel, _, ok := strings.Cut(sections, "function costReportPart(")
+	if !ok {
+		t.Fatal("missing end of OpenAI meter panel")
+	}
 	for _, rule := range []string{"const m = s.openai_meter;", "$('openai-meter-section').hidden = !object(m) && $('openai-costs').hidden;", "$('openai-meter-gaps')", "$('openai-meter-unlinked')", "['Records received', String(m.received || 0)], ['Counted', String(m.counted || 0)]"} {
 		if !strings.Contains(panel, rule) {
 			t.Fatalf("the OpenAI API meter panel lost %q", rule)
 		}
 	}
 	for _, gone := range []string{"Number(", "parseFloat", "reduce(", " + Number", "+= ", "Foreign", "Unattributed", "api_meter"} {
-		if strings.Contains(panel, gone) {
+		if strings.Contains(sections, gone) {
 			t.Fatalf("the OpenAI API meter panel has %q", gone)
 		}
 	}
@@ -457,8 +469,7 @@ func TestSidebarIsOneScriptUnderOneHash(t *testing.T) {
 	if regexp.MustCompile(`(?i)<[^>]+\son[a-z]+\s*=`).MatchString(sidebarHTML) {
 		t.Fatal("the markup has an inline event handler")
 	}
-	for _, name := range []string{"app.js", "editor.js", "warmup.js"} {
-		script := map[string]string{"app.js": sidebarApp, "editor.js": sidebarEditor, "warmup.js": sidebarWarmup}[name]
+	for name, script := range map[string]string{"app.js": sidebarApp, "editor.js": sidebarEditor, "warmup.js": sidebarWarmup} {
 		for _, banned := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "setAttribute('on", `setAttribute("on`, "javascript:"} {
 			if strings.Contains(script, banned) {
 				t.Fatalf("%s uses %q", name, banned)
@@ -590,12 +601,19 @@ func TestEditorSavesOnlyFromAPressWithTheConsoleKey(t *testing.T) {
 		t.Fatal("an editor field has a maxlength")
 	}
 	app := sidebarApp
+	// A card can open while the body is in flight. Do not change the
+	// decoding mode or replace its controls until the edit ends.
+	_, responseBody, read := strings.Cut(app, "const raw = await response.json();")
+	guard, draw, decoded := strings.Cut(responseBody, "const data = decodeStatus(raw);")
+	if !read || !decoded || !strings.Contains(guard, "if (holding()) { again = true; return; }") || !strings.Contains(draw, "render(data);") {
+		t.Fatal("status must defer visible edits before decoding and rendering the response")
+	}
+
 	for _, rule := range []string{
 		// One decoding, of every management string, only on the host's word.
 		"if (!escaped || typeof value !== 'string') return value;",
 		".replace(/&#39;/g, \"'\").replace(/&amp;/g, '&');",
 		"escaped = object(raw) && raw.strings_escaped === true;",
-		"const data = decodeStatus(await response.json());",
 		// The namespace is frozen and takes one editor.
 		"window.QuotaCachePage = Object.freeze({",
 		"if (editor !== null) return;",

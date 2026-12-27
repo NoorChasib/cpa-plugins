@@ -17,7 +17,7 @@ func TestOpenRouterKeepsBothTotalsVerbatimInDollars(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if doer.request.Method != "GET" || doer.request.URL != openRouterCreditsURL ||
+	if doer.request.Method != "GET" || doer.request.URL != "https://openrouter.ai/api/v1/credits" ||
 		doer.request.Headers["Authorization"][0] != "Bearer sk-or-v1-management" {
 		t.Fatalf("request=%+v", doer.request)
 	}

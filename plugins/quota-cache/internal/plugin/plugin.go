@@ -36,7 +36,7 @@ const ID = "quota-cache"
 // route and data-directory name.
 const PluginName = "Quota Cache"
 
-var Version = "0.11.0"
+var Version = "0.12.0"
 
 // rawManagementSchema is the first schema at which CPA hands this plugin's
 // management JSON to the browser as it is. Below it, CPA HTML-escapes every
@@ -57,12 +57,10 @@ type Plugin struct {
 	warmup       *warmup.Manager
 	warmupDone   chan struct{}
 	providerGate providerGate
-	// Tests may supply a runner. Production sends warm-ups through CPA with
-	// warmer, which lives as long as the plugin, so a model request it stopped
-	// waiting for still holds off the next one after the cache reopens.
-	warmupRunner warmup.Runner
-	warmer       *warmup.CPA
-	cache        *cache.Cache
+	// Keep the runner across cache restarts so a pending model callback
+	// continues to block another warm-up.
+	warmer *warmup.CPA
+	cache  *cache.Cache
 	// claude, openai and google are the three API credits' lanes: Claude
 	// Console organizations, OpenAI API organizations, and Google Cloud
 	// Billing accounts. Each lane's stores and publisher run while the cache
@@ -104,6 +102,10 @@ type Plugin struct {
 	// ticks and the save route take it alone, so neither ever waits on mu,
 	// which a stop holds while it waits for the publishers.
 	linkMu sync.Mutex
+	// A Google credit save takes a baseline from the key assignments.
+	// Serialize its commit with the commit that changes those keys. Never
+	// hold this across relinking, publication or a host callback.
+	googleCommitMu sync.Mutex
 	// metering is set while a meter may run: the cache runs and the last
 	// configure was accepted. Guarded by linkMu, as each lane's
 	// linkOrganizations is.
@@ -137,14 +139,10 @@ func (p *Plugin) Handle(method string, raw []byte) (any, error) {
 		// that arrives while nothing is counting is lost, which the meter
 		// records as a gap at its next start.
 		now := time.Now().UTC()
-		if m := p.claude.meter.Load(); m != nil {
-			m.Offer(raw, now)
-		}
-		if m := p.openai.meter.Load(); m != nil {
-			m.Offer(raw, now)
-		}
-		if m := p.google.meter.Load(); m != nil {
-			m.Offer(raw, now)
+		for _, l := range p.lanes() {
+			if m := l.meter.Load(); m != nil {
+				m.Offer(raw, now)
+			}
 		}
 		return struct{}{}, nil
 	case protocol.MethodManagementRegister:
@@ -174,7 +172,7 @@ func (p *Plugin) Handle(method string, raw []byte) (any, error) {
 		if req.Method != "GET" || req.Path != "/v0/management/plugins/"+ID+"/status" {
 			return response(404, map[string]string{"error": "not_found"}), nil
 		}
-		return p.status(), nil
+		return p.status(time.Now), nil
 	default:
 		return nil, fmt.Errorf("unknown method: %s", method)
 	}
@@ -183,7 +181,7 @@ func (p *Plugin) Handle(method string, raw []byte) (any, error) {
 // status answers the authenticated status route: the snapshot, the polling
 // activity, and for each API credit its meter file, and the credit state and
 // editor the page shows.
-func (p *Plugin) status() protocol.ManagementResponse {
+func (p *Plugin) status(clock func() time.Time) protocol.ManagementResponse {
 	p.mu.Lock()
 	opts, current, claude, openai, google, refresh, warmer := p.opts, p.cache, p.claude.partsLocked(), p.openai.partsLocked(), p.google.partsLocked(), p.refresh, p.warmup
 	p.mu.Unlock()
@@ -194,18 +192,20 @@ func (p *Plugin) status() protocol.ManagementResponse {
 	if err != nil {
 		return response(503, map[string]string{"error": "cache_unavailable"})
 	}
-	now := time.Now().UTC()
-	p.statusMu.Lock()
-	previous := p.lastStatusRead
-	p.lastStatusRead, p.statusReads = now, p.statusReads+1
-	reads := p.statusReads
-	p.statusMu.Unlock()
 	// The meter files beside the snapshot, when there is one it can read;
 	// the page shows the count and never computes with it.
 	apiMeter, _ := client.LoadMeter(client.MeterPath(opts.Path))
 	openAIMeter, _ := client.LoadMeter(client.OpenAIMeterPath(opts.Path))
 	googleMeter, _ := client.LoadMeter(client.GoogleMeterPath(opts.Path))
 	state, openAIState, googleState := claude.publisher.LastState(), openai.publisher.LastState(), google.publisher.LastState()
+	// Sample after all three publications. A publisher can advance to the
+	// next second during the reads, making a current card look future-dated.
+	p.statusMu.Lock()
+	now := clock().UTC()
+	previous := p.lastStatusRead
+	p.lastStatusRead, p.statusReads = now, p.statusReads+1
+	reads := p.statusReads
+	p.statusMu.Unlock()
 	return response(200, struct {
 		client.Snapshot
 		GeneratedAt        time.Time        `json:"generated_at"`
@@ -392,7 +392,7 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 		if err != nil {
 			return p.reject(err)
 		}
-		p.opts, p.cache, opened = opts, current, true
+		p.cache, opened = current, true
 		for _, l := range p.lanes() {
 			// Neither store fails to open or writes anything when it does.
 			l.store, l.organizations = settings.OpenFor(l.spec.settings, opts.Path), settings.OpenOrganizationsFor(l.spec.settings, opts.Path)
@@ -400,16 +400,12 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 			l.publisher.prepare = p.prepareTick(l, l.store, l.organizations)
 		}
 		p.refresh = newRefreshWatch(opts.Path)
-		runner := p.warmupRunner
-		if runner == nil {
-			if p.warmer == nil {
-				// A host without the model callbacks leaves every warm-up
-				// failing with host_unsupported, before any request.
-				host, _ := p.host.(warmup.Host)
-				p.warmer = warmup.NewCPA(host)
-			}
-			runner = p.warmer
+		if p.warmer == nil {
+			// Without model callbacks warm-up returns host_unsupported before sending.
+			host, _ := p.host.(warmup.Host)
+			p.warmer = warmup.NewCPA(host)
 		}
+		runner := p.warmer
 		p.warmup = warmup.New(opts.Path, warmOpts, warmup.RunnerFunc(func(ctx context.Context, options warmup.Options, identity warmup.Identity) error {
 			if !p.providerGate.acquire(ctx) {
 				// Nothing was sent: a poll held the gate until the wait ended.
@@ -439,9 +435,11 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 	// each answer. With nothing linked Claude's meter file stays put, and the
 	// next start carries on from it with a gap.
 	p.linkMu.Lock()
-	p.claude.linkOrganizations, p.openai.linkOrganizations, p.google.linkOrganizations = p.claude.organizations, p.openai.organizations, p.google.organizations
 	p.metering, p.linkPath = p.cache != nil, opts.Path
-	p.relinkLocked(now, true)
+	for _, l := range p.lanes() {
+		l.linkOrganizations = l.organizations
+		p.relinkLaneLocked(l, now, true)
+	}
 	p.linkMu.Unlock()
 	if p.cache != nil && len(cfg.CreditItems) > 0 {
 		p.host.Log(context.Background(), "info", "quota-cache keeps Claude Console organizations on its page; claude-api-credits in its configuration is ignored", nil)
@@ -472,14 +470,6 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 		Capabilities: protocol.RegistrationCapabilities{UsagePlugin: p.cache != nil, ManagementAPI: true}}, nil
 }
 
-// relinkLocked brings every lane in line with its organizations file
-// (relinkLaneLocked). The caller holds linkMu.
-func (p *Plugin) relinkLocked(now time.Time, replaceFailed bool) {
-	for _, l := range p.lanes() {
-		p.relinkLaneLocked(l, now, replaceFailed)
-	}
-}
-
 // relinkLaneLocked puts the lane's item list in force, from its organizations
 // file, and brings its meter in line with it: the organizations it links, a
 // meter opened from its file when one may run and none does, which records
@@ -498,8 +488,7 @@ func (p *Plugin) relinkLaneLocked(l *lane, now time.Time, replaceFailed bool) {
 		configItems = int(p.configItems.Load())
 	}
 	items, state := itemsOf(organizations, configItems, l.spec.settings)
-	l.apiCredits.Store(&items)
-	l.itemsState.Store(&state)
+	l.apiCredits.Store(&creditList{items: items, state: state})
 	linked := linkedOrganizations(items, l.spec.settings.ListsCredentials())
 	switch m := l.meter.Load(); {
 	case !p.metering:
@@ -582,6 +571,7 @@ func (p *Plugin) run(ctx context.Context, current *cache.Cache, refresh *refresh
 	checks := time.NewTicker(refreshCheckEvery)
 	defer checks.Stop()
 	var wait rosterWait
+	var warning refreshWarning
 	// between is set when a refresh check brought the coming Step forward.
 	// slot is set while the ticker is stopped until the slot such a Step left.
 	between := false
@@ -598,7 +588,8 @@ func (p *Plugin) run(ctx context.Context, current *cache.Cache, refresh *refresh
 		if ctx.Err() == nil {
 			if wait.observe(err, started) {
 				p.host.Log(ctx, "warn", "quota-cache is still waiting for CPA to load credentials; saved observations are kept but not refreshed", nil)
-			} else if err != nil && !errors.Is(err, cache.ErrRosterNotReady) {
+			}
+			if warning.due(err, started.UTC()) {
 				p.host.Log(ctx, "warn", "quota-cache refresh or persistence unavailable", nil)
 			}
 		}
@@ -639,6 +630,24 @@ func (p *Plugin) run(ctx context.Context, current *cache.Cache, refresh *refresh
 			}
 		}
 	}
+}
+
+// Keep the first report of each outage and periodic reminders. This applies
+// only to the generic Step warning. Individual failed polls have their own log.
+type refreshWarning struct {
+	last time.Time
+}
+
+func (w *refreshWarning) due(err error, now time.Time) bool {
+	if err == nil || errors.Is(err, cache.ErrRosterNotReady) {
+		w.last = time.Time{}
+		return false
+	}
+	if !w.last.IsZero() && !now.Before(w.last) && now.Sub(w.last) < 10*time.Minute {
+		return false
+	}
+	w.last = now
+	return true
 }
 
 // rosterWaitWarnAfter is how long CPA may go on listing credentials it has not
@@ -689,14 +698,7 @@ func (p *Plugin) stop(final bool) {
 	}
 	if p.cache != nil {
 		p.closeLocked(reason)
-		return
 	}
-	p.linkMu.Lock()
-	p.metering = false
-	for _, l := range p.lanes() {
-		l.stopMeter(reason)
-	}
-	p.linkMu.Unlock()
 }
 func (p *Plugin) Shutdown() { p.stop(true) }
 
@@ -757,40 +759,21 @@ type hostFetcher struct {
 	host          Host
 	openRouterKey *atomic.Pointer[string]
 	openAICosts   *atomic.Pointer[openAICostsConfig]
-	apiCredits    *atomic.Pointer[[]creditItem]
+	apiCredits    *atomic.Pointer[creditList]
 	// roster, when set, receives every Claude credential of each roster that
 	// is ready, disabled ones included, for the page's renewal dates.
 	roster *atomic.Pointer[[]claudeCredential]
 }
 
-func (f hostFetcher) credits() []creditItem {
-	if f.apiCredits == nil {
-		return nil
+// Optional accounts can be absent at either level, including during a
+// reconfiguration between listing an account and polling it.
+func loadOrZero[T any](source *atomic.Pointer[T]) (zero T) {
+	if source != nil {
+		if value := source.Load(); value != nil {
+			return *value
+		}
 	}
-	if items := f.apiCredits.Load(); items != nil {
-		return *items
-	}
-	return nil
-}
-
-func (f hostFetcher) openRouter() string {
-	if f.openRouterKey == nil {
-		return ""
-	}
-	if key := f.openRouterKey.Load(); key != nil {
-		return *key
-	}
-	return ""
-}
-
-func (f hostFetcher) costs() openAICostsConfig {
-	if f.openAICosts == nil {
-		return openAICostsConfig{}
-	}
-	if costs := f.openAICosts.Load(); costs != nil {
-		return *costs
-	}
-	return openAICostsConfig{}
+	return zero
 }
 
 // openAICostsConfig is what reads OpenAI's cost report: the configured Admin
@@ -893,15 +876,15 @@ func (f hostFetcher) List(ctx context.Context) ([]cache.Account, error) {
 	if f.roster != nil {
 		f.roster.Store(&claude)
 	}
-	if key := f.openRouter(); key != "" {
+	if key := loadOrZero(f.openRouterKey); key != "" {
 		accounts = append(accounts, cache.Account{Provider: quota.OpenRouterProvider, AuthIndex: openRouterAccount(key)})
 	}
-	if costs := f.costs(); costs.key != "" {
+	if costs := loadOrZero(f.openAICosts); costs.key != "" {
 		accounts = append(accounts, cache.Account{Provider: quota.OpenAICostsProvider, AuthIndex: openAICostsAccount(costs.key, costs.projects)})
 	}
 	// Every organization on the page is listed. None is ever polled: what an
 	// organization spent comes from the meter, not from Anthropic.
-	for _, item := range f.credits() {
+	for _, item := range loadOrZero(f.apiCredits).items {
 		credit := item.credit
 		accounts = append(accounts, cache.Account{Provider: client.ProviderAnthropicAPI, AuthIndex: item.id, Credit: &credit})
 	}
@@ -909,7 +892,7 @@ func (f hostFetcher) List(ctx context.Context) ([]cache.Account, error) {
 }
 func (f hostFetcher) Fetch(ctx context.Context, account cache.Account, known *client.AccountDetails) (cache.Observation, error) {
 	if account.Provider == quota.OpenRouterProvider {
-		key := f.openRouter()
+		key := loadOrZero(f.openRouterKey)
 		// Removed or rotated since the scan that listed this account. The next
 		// scan drops it; a request made with a key nobody configured any more
 		// would be the wrong account's balance.
@@ -921,7 +904,7 @@ func (f hostFetcher) Fetch(ctx context.Context, account cache.Account, known *cl
 		return observed(doer, observation, err)
 	}
 	if account.Provider == quota.OpenAICostsProvider {
-		costs := f.costs()
+		costs := loadOrZero(f.openAICosts)
 		// Removed, rotated or refiltered since the scan that listed this
 		// account, as for OpenRouter.
 		if costs.key == "" || openAICostsAccount(costs.key, costs.projects) != account.AuthIndex {
@@ -973,11 +956,8 @@ func (f hostFetcher) ReportFailure(ctx context.Context, failure cache.Failure) {
 	}
 	level, message := "info", "quota-cache poll failed; this credential is retried at next_attempt"
 	fields := map[string]any{"provider": failure.Provider, "auth_index": failure.AuthIndex, "next_attempt": logTime(failure.NextAttempt)}
-	switch {
-	case failure.RateLimited && !failure.ProviderPause.IsZero():
+	if failure.RateLimited {
 		level, message = "warn", "quota-cache poll rate limited; this provider's credentials are paused"
-	case failure.RateLimited:
-		level, message = "warn", "quota-cache poll rate limited; this credential is retried at next_attempt"
 	}
 	if failure.HTTPStatus != 0 {
 		fields["http_status"] = failure.HTTPStatus

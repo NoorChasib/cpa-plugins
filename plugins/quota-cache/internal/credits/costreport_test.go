@@ -1,6 +1,7 @@
 package credits
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 	"slices"
@@ -107,7 +108,7 @@ func (c costCase) build(t *testing.T) client.CreditAccount {
 }
 
 // readingAt is an API Platform reading of $480.00 at 15:00 on Oct 5, when
-// 0.4M of the day's gpt-6-sol tokens were already counted, with the credit
+// 0.2M of the day's gpt-6-sol tokens were already counted, with the credit
 // and refill date.
 func readingAt(t *testing.T) *settings.APICredit {
 	stored := storedReading(t, openAISlug, "480.00", "2026-10-05T15:00:00Z", gptSol(200_000))
@@ -162,11 +163,8 @@ func TestCostReportReplacesSettledDays(t *testing.T) {
 		if a.Basis != tc.basis || a.SpentText != tc.spent || a.LeftText != tc.left || a.UsedText != tc.used || a.State != client.CreditStateOK || a.LowerBound {
 			t.Errorf("%s: %s", tc.name, jsonOf(t, a))
 		}
-		if since := ""; a.Reading != nil {
-			since = a.Reading.SpentSinceText
-			if since != tc.readingSince {
-				t.Errorf("%s: spent since the reading %s, want %s", tc.name, since, tc.readingSince)
-			}
+		if (a.Reading != nil) != (tc.readingSince != "") || (a.Reading != nil && a.Reading.SpentSinceText != tc.readingSince) {
+			t.Errorf("%s: reading %+v, want spent since %q", tc.name, a.Reading, tc.readingSince)
 		}
 		if !reflect.DeepEqual(a.CostReport, tc.part) {
 			t.Errorf("%s: cost report %s, want %s", tc.name, jsonOf(t, a.CostReport), jsonOf(t, tc.part))
@@ -361,10 +359,13 @@ func TestCostReportLimitsLowerBoundsToTheMeter(t *testing.T) {
 			for i := range o.Days {
 				if o.Days[i].Start.Format(time.DateOnly) == day {
 					o.Days[i].Usage = client.MergeMeterUsage(o.Days[i].Usage, client.MeterUsage{Model: "gpt-image-9", Requests: 1, Input: 1000})
+					return
 				}
 			}
+			t.Fatalf("no meter bucket on %s", day)
 		})
 	}
+	settled := unpricedOn("2026-10-05")
 	for _, tc := range []struct {
 		name  string
 		c     costCase
@@ -387,7 +388,8 @@ func TestCostReportLimitsLowerBoundsToTheMeter(t *testing.T) {
 		{"counted from inside them", costCase{org: org(func(o *client.MeterOrganization) { o.Since = instant(t, "2026-10-05T00:00:00Z") }), stored: credit, costs: report}, client.CreditIssueMeterStartedLate, false},
 		{"counted from after them", costCase{org: org(func(o *client.MeterOrganization) { o.Since = instant(t, "2026-10-08T06:00:00Z") }), stored: credit, costs: report}, client.CreditIssueMeterStartedLate, true},
 		{"counted from after a reading", costCase{org: org(func(o *client.MeterOrganization) { o.Since = instant(t, "2026-10-06T00:00:00Z") }), stored: readingAt(t), costs: report}, client.CreditIssueMeterStartedLate, true},
-		{"an unpriced model inside them", costCase{org: unpricedOn("2026-10-04"), stored: credit, costs: report}, client.CreditIssueUnpricedModel, false},
+		{"the same unpriced model without a report", costCase{org: settled, stored: credit}, client.CreditIssueUnpricedModel, true},
+		{"an unpriced model inside them", costCase{org: settled, stored: credit, costs: report}, client.CreditIssueUnpricedModel, false},
 		{"an unpriced model after them", costCase{org: unpricedOn("2026-10-08"), stored: credit, costs: report}, client.CreditIssueUnpricedModel, true},
 	} {
 		a := tc.c.build(t)
@@ -471,13 +473,13 @@ func TestCostReportFailingSentences(t *testing.T) {
 // costReport at all.
 func TestCostReportIsOpenAIOnly(t *testing.T) {
 	in := inputOf(t, fixtureNamed(t, "api-credits"))
-	plain, err := jsonOfState(Compute(in))
+	plain, err := json.Marshal(Compute(in))
 	if err != nil {
 		t.Fatal(err)
 	}
 	in.OpenAICosts = &OpenAICosts{Report: costsReport(t), LastError: "quota fetch failed"}
-	with, err := jsonOfState(Compute(in))
-	if err != nil || with != plain {
+	with, err := json.Marshal(Compute(in))
+	if err != nil || !bytes.Equal(with, plain) {
 		t.Errorf("a cost report changed Claude's state: %v", err)
 	}
 	openAI := openAIInputOf(t)
@@ -486,7 +488,59 @@ func TestCostReportIsOpenAIOnly(t *testing.T) {
 	}
 }
 
-func jsonOfState(s *client.CreditState) (string, error) {
-	raw, err := json.Marshal(s)
-	return string(raw), err
+func TestReadingBaselineCannotCancelLaterMeterDays(t *testing.T) {
+	const reading = "2026-10-03T09:00:00Z"
+	const later = "2026-10-04T00:00:00Z"
+	// A $10 baseline survives the loss of the reading day's meter file.
+	// $5 and 17 unpriced tokens on the next day are still known.
+	for _, provider := range []string{"claude", "openai", "hole in report"} {
+		t.Run(provider, func(t *testing.T) {
+			orgID, model := openAISlug, "gpt-6-sol"
+			if provider == "claude" {
+				orgID, model = fakeOrg("a"), "claude-sonnet-5-5"
+			}
+			stored := storedReading(t, orgID, "100", reading, client.MeterUsage{Model: model, Input: 5_000_000}, client.MeterUsage{Model: "unknown-model", Input: 100})
+			stored.MonthlyUSD = "100"
+			org := client.MeterOrganization{Since: instant(t, later), LastSeenAt: ptrAt(t, later), Days: []client.MeterBucket{bucket(t, later, client.MeterUsage{Model: model, Input: 2_500_000}, client.MeterUsage{Model: "unknown-model", Input: 17})}}
+			var got client.CreditAccount
+			if provider == "claude" {
+				got = creditCase{entry: creditEntry("alpha", 0, orgID, "100", ""), org: org, stored: stored}.build(t)
+			} else {
+				c := costCase{org: org, stored: stored}
+				if provider == "hole in report" {
+					report := costsReport(t)
+					report.Days = slices.DeleteFunc(report.Days, func(d client.OpenAICostDay) bool { return d.StartingAt.Equal(instant(t, "2026-10-05T00:00:00Z")) })
+					// Oct 6 and 7 are settled, with a net adjustment of zero here.
+					for i := range report.Days {
+						report.Days[i].USD = "0"
+					}
+					c.costs = &OpenAICosts{Report: report}
+				}
+				got = c.build(t)
+				if provider == "hole in report" && (got.CostReport == nil || got.CostReport.FromEpoch != dayEpoch(t, "2026-10-06")) {
+					t.Fatal("report hole ignored")
+				}
+			}
+			if got.Reading == nil || got.Reading.SpentSinceText != "$5.00" || got.LeftText != "$95.00" || !got.LowerBound || !slices.Contains(got.DataIssues, client.CreditIssueMeterStartedLate) || !slices.Equal(got.Unpriced, []client.CreditUnpriced{{Model: "unknown-model", Tokens: 17}}) {
+				t.Fatalf("spent %s left %s unpriced %+v issues %v", got.SpentText, got.LeftText, got.Unpriced, got.DataIssues)
+			}
+		})
+	}
+}
+
+func TestFutureCostReportExpiresAtNextSettlement(t *testing.T) {
+	midnight := instant(t, "2026-10-10T00:00:00Z")
+	id := client.OpenAICreditOrgAccount(openAISlug)
+	report := costsReport(t)
+	report.FetchedAt = midnight.Add(time.Minute)
+	in := Input{Provider: OpenAI, Now: midnight.Add(-time.Second), OpenAICosts: &OpenAICosts{Report: report},
+		Items:    []Item{{ID: id, Credit: &client.APICredit{Label: "Pro", OrganizationID: openAISlug}}},
+		Meter:    meterOf(midnight.Add(-time.Minute), map[string]client.MeterOrganization{openAISlug: costsOrg(t)}),
+		Settings: settings.Values{APICredits: map[string]settings.APICredit{id: *openAIStored(t, "500", "2026-10-03")}}}
+	before := Compute(in)
+	in.Now = midnight
+	after := Compute(in)
+	if before.ValidUntil == nil || !before.ValidUntil.Equal(midnight) || before.Current(midnight, time.Minute) || before.APICredits.Accounts[0].SpentText != "$12.85" || after.APICredits.Accounts[0].SpentText != "$58.85" || after.ValidUntil == nil || !after.ValidUntil.Equal(instant(t, "2026-11-03T00:00:00Z")) {
+		t.Fatalf("settlement changed %s to %s, deadlines %v and %v", before.APICredits.Accounts[0].SpentText, after.APICredits.Accounts[0].SpentText, before.ValidUntil, after.ValidUntil)
+	}
 }

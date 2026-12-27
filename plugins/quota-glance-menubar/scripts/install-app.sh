@@ -12,19 +12,29 @@ fi
 install_dir="${INSTALL_DIR:-$HOME/Applications}"
 mkdir -p "$install_dir"
 stage="$(mktemp -d "$install_dir/.quota-glance-install.XXXXXX")"
-trap 'rm -rf "$stage"' EXIT
+backup="$stage/previous.app"
+installed=0
+cleanup() {
+    if [[ $installed == 0 && ( -e "$backup" || -L "$backup" ) ]]; then
+        echo "Could not restore Quota Glance. The previous app is saved at $backup" >&2
+    else
+        rm -rf "$stage"
+    fi
+}
+trap cleanup EXIT
 destination="$install_dir/Quota Glance.app"
 ditto 'dist/Quota Glance.app' "$stage/Quota Glance.app"
 codesign --verify --strict "$stage/Quota Glance.app"
 # Replacing the whole bundle prevents removed resources surviving an upgrade.
 if [[ -e "$destination" ]]; then
-    mv "$destination" "$stage/previous.app"
+    mv "$destination" "$backup"
 fi
 if ! mv "$stage/Quota Glance.app" "$destination"; then
-    if [[ -e "$stage/previous.app" ]]; then
-        mv "$stage/previous.app" "$destination"
+    if [[ -e "$backup" && ! -e "$destination" && ! -L "$destination" ]]; then
+        mv "$backup" "$destination"
     fi
     exit 1
 fi
+installed=1
 open "$destination"
 echo "Installed $install_dir/Quota Glance.app"

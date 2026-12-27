@@ -1,14 +1,17 @@
 package plugin
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/reset-priority/internal/clock"
@@ -131,13 +134,14 @@ func (c *fakeHostCaller) Call(method string, request []byte) ([]byte, error) {
 // shutdownGatedCaller simulates a synchronous native callback that cannot be
 // cancelled after entry.
 type shutdownGatedCaller struct {
+	method   string
 	started  chan struct{}
 	release  chan struct{}
 	response []byte
 }
 
 func (c *shutdownGatedCaller) Call(method string, request []byte) ([]byte, error) {
-	if method != hostapi.MethodHostAuthList {
+	if method != c.method {
 		return nil, fmt.Errorf("unexpected host callback %s", method)
 	}
 	close(c.started)
@@ -205,6 +209,16 @@ func newTestRuntime(t *testing.T, caller hostapi.Caller) *Runtime {
 		WithClock(clock.NewFake(testBase)),
 		WithRunAsync(func(f func()) { f() }),
 	)
+}
+
+func registeredClaudeRuntime(t *testing.T) (*Runtime, *fakeHostCaller) {
+	t.Helper()
+	caller := newFakeHostCaller()
+	caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
+	rt := newTestRuntime(t, caller)
+	t.Cleanup(rt.Shutdown)
+	registerRuntime(t, rt, "enabled: true\n")
+	return rt, caller
 }
 
 func lifecycleRequest(t *testing.T, yaml string, schema uint32) []byte {
@@ -377,6 +391,7 @@ func TestRegisteredTextSurvivesPluginListEscaping(t *testing.T) {
 func TestReconfigureAppliesNewFloorAndStep(t *testing.T) {
 	caller := newFakeHostCaller()
 	caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
+	caller.addClaudeAccount("b", testBase.Add(24*time.Hour))
 	rt := newTestRuntime(t, caller)
 	registerRuntime(t, rt, "enabled: true\n")
 
@@ -386,16 +401,18 @@ func TestReconfigureAppliesNewFloorAndStep(t *testing.T) {
 		t.Fatalf("reconfigure failed: %+v", env.Error)
 	}
 	snap := statusSnapshot(t, rt)
-	if got := snap.Providers[0].Accounts[0].DesiredPriority; got != 500 {
-		t.Errorf("desired after reconfigure = %d, want 500", got)
+	if len(snap.Providers) == 0 || len(snap.Providers[0].Accounts) != 2 {
+		t.Fatal("expected both Claude accounts after reconfigure")
+	}
+	accounts := snap.Providers[0].Accounts
+	if accounts[0].Name != "b.json" || accounts[0].DesiredPriority != 750 ||
+		accounts[1].Name != "a.json" || accounts[1].DesiredPriority != 500 {
+		t.Errorf("reconfigured order and priorities = %+v, want b.json 750, a.json 500", accounts)
 	}
 }
 
 func TestReconfigureDisableStopsEngine(t *testing.T) {
-	caller := newFakeHostCaller()
-	caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
-	rt := newTestRuntime(t, caller)
-	registerRuntime(t, rt, "enabled: true\n")
+	rt, _ := registeredClaudeRuntime(t)
 
 	env := decodeEnvelope(t, rt.Dispatch(hostapi.MethodPluginReconfigure,
 		lifecycleRequest(t, "enabled: false\n", 4)))
@@ -408,10 +425,7 @@ func TestReconfigureDisableStopsEngine(t *testing.T) {
 }
 
 func TestQuiesceStopsEngine(t *testing.T) {
-	caller := newFakeHostCaller()
-	caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
-	rt := newTestRuntime(t, caller)
-	registerRuntime(t, rt, "enabled: true\n")
+	rt, _ := registeredClaudeRuntime(t)
 
 	env := decodeEnvelope(t, rt.Dispatch(hostapi.MethodPluginQuiesce, nil))
 	if !env.OK {
@@ -443,20 +457,75 @@ func TestQuiesceAllowsLaterReconfigure(t *testing.T) {
 	}
 }
 
+// A timed-out HTTP caller can finish while its native worker is still inside
+// the host. With no engine or scheduled work, only the bridge drain can hold
+// shutdown open here.
+func TestNativeShutdownDrainsAbandonedHTTPWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		caller := &shutdownGatedCaller{
+			method:   hostapi.MethodHostHTTPDo,
+			started:  make(chan struct{}),
+			release:  make(chan struct{}),
+			response: []byte(`{"ok":true,"result":{"StatusCode":200}}`),
+		}
+		release := sync.OnceFunc(func() { close(caller.release) })
+		defer release()
+		rt := NewRuntime(caller)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			_, err := rt.bridge.HTTPDo(ctx, hostapi.HTTPRequest{Method: "GET", URL: "https://example.invalid"})
+			result <- err
+		}()
+		select {
+		case <-caller.started:
+		case err := <-result:
+			t.Fatalf("HTTPDo returned before host entry: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("HTTP worker did not enter the host")
+		}
+		cancel()
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("HTTPDo returned %v, want cancellation while the native worker is held", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("HTTPDo did not release the canceled caller")
+		}
+		done := make(chan struct{})
+		go func() {
+			rt.Shutdown()
+			close(done)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("shutdown returned while the abandoned HTTP worker was still in the host")
+		default:
+		}
+		release()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("shutdown did not finish after the HTTP worker returned")
+		}
+	})
+}
+
 func TestNativeShutdownDrainsEnteredCallbackAndRejectsDispatch(t *testing.T) {
 	response, err := ok(hostapi.AuthListResponse{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	caller := &shutdownGatedCaller{
+		method:   hostapi.MethodHostAuthList,
 		started:  make(chan struct{}),
 		release:  make(chan struct{}),
 		response: response,
 	}
-	rt := NewRuntime(caller,
-		WithClock(clock.NewFake(testBase)),
-		WithRunAsync(func(f func()) { go f() }),
-	)
+	rt := NewRuntime(caller, WithClock(clock.NewFake(testBase)))
 	registerRuntime(t, rt, "enabled: true\n")
 	<-caller.started
 	released := false
@@ -610,6 +679,11 @@ func managementRequest(t *testing.T, rt *Runtime, req hostapi.ManagementRequest)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return dispatchManagement(t, rt, reqRaw)
+}
+
+func dispatchManagement(t *testing.T, rt *Runtime, reqRaw []byte) hostapi.ManagementResponse {
+	t.Helper()
 	env := decodeEnvelope(t, rt.Dispatch(hostapi.MethodManagementHandle, reqRaw))
 	if !env.OK {
 		t.Fatalf("management.handle failed: %+v", env.Error)
@@ -619,4 +693,23 @@ func managementRequest(t *testing.T, rt *Runtime, req hostapi.ManagementRequest)
 		t.Fatalf("decode management response: %v", err)
 	}
 	return resp
+}
+
+func TestSuccessEnvelopeMatchesProtocol(t *testing.T) {
+	for _, value := range []any{nil, struct{}{}, "<tag>&", hostapi.Registration{}, hostapi.ManagementResponse{StatusCode: 200, Body: []byte{0, 1, 255}}, hostapi.SchedulerPickResult{Handled: false}, hostapi.SchedulerPickResult{Handled: true, AuthID: "test"}} {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := json.Marshal(hostapi.Envelope{OK: true, Result: raw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := okEnvelope(value); string(got) != string(want) {
+			t.Fatalf("result %T: got %s, want %s", value, got, want)
+		}
+	}
+	if got := okEnvelope(json.RawMessage("{")); string(got) != string(errorEnvelope("encode_failed", "encode result failed")) {
+		t.Fatalf("malformed result: %s", got)
+	}
 }

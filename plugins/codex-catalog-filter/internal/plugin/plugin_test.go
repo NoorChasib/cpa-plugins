@@ -1,7 +1,10 @@
 package plugin
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,7 +23,7 @@ const codexCatalog = `{"models":[{"slug":"gpt-6-sol","display_name":"GPT-6 Sol",
 
 const clientKey = "Bearer client-key"
 
-// fakeCPA stands in for CPA's /v1/models and records what the plugin sent.
+// fakeCPA serves keyed Codex and Gemini lists and records the plugin's requests.
 type fakeCPA struct {
 	*httptest.Server
 	mu      sync.Mutex
@@ -34,6 +37,10 @@ func newFakeCPA(t *testing.T) *fakeCPA {
 		if r.Header.Get("Authorization") != clientKey {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"error":"Invalid API key"}`))
+			return
+		}
+		if r.URL.Path == "/v1beta/models" {
+			_, _ = w.Write([]byte(geminiList))
 			return
 		}
 		_, _ = w.Write([]byte(codexCatalog))
@@ -149,13 +156,13 @@ type state struct {
 	Switches map[string]bool `json:"switches"`
 }
 
-func readState(t *testing.T, p *Plugin) state {
+func readState(t *testing.T, p *Plugin) fullState {
 	t.Helper()
 	out := serve(t, p, stateRequest())
 	if out.StatusCode != http.StatusOK || out.Headers.Get("Content-Type") != "application/json; charset=utf-8" {
 		t.Fatalf("state = %d %s", out.StatusCode, out.Body)
 	}
-	var s state
+	var s fullState
 	if err := json.Unmarshal(out.Body, &s); err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +214,7 @@ func TestRegistrationAdvertisesTheInterceptorOnlyWhileClaudeCodeFilters(t *testi
 		t.Fatalf("registration = %+v", reg)
 	}
 	m := reg.Metadata
-	if m.Name != "Model Picker" || m.Version != Version || Version != "0.2.0" || m.Author != "NoorChasib" || m.GitHubRepository != "https://github.com/NoorChasib/cpa-plugins" {
+	if m.Name != "Model Picker" || m.Version != Version || Version != "0.3.0" || m.Author != "NoorChasib" || m.GitHubRepository != "https://github.com/NoorChasib/cpa-plugins" {
 		t.Fatalf("metadata = %+v", m)
 	}
 	var fields []string
@@ -451,7 +458,8 @@ func TestStateListsTheLastCatalogWithEffectiveSwitches(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("models =\n%v\nwant\n%v", got, want)
 	}
-	if len(s.Switches) != 5 || s.Switches["retired-model"] != false || s.Switches["gpt-5.5"] != true {
+	switches := map[string]bool{"claude-fable-5-1": false, "or-kimi-k2": false, "cpa-sonnet": false, "gpt-5.5": true, "retired-model": false}
+	if !maps.Equal(s.Switches, switches) {
 		t.Fatalf("switches = %v", s.Switches)
 	}
 }
@@ -549,7 +557,21 @@ func TestSettingsPageIsFixedAndLockedDown(t *testing.T) {
 	if out.StatusCode != http.StatusOK || out.Headers.Get("Content-Type") != "text/html; charset=utf-8" || out.Headers.Get("Cache-Control") != "no-store" {
 		t.Fatalf("page = %d %v", out.StatusCode, out.Headers)
 	}
-	for _, want := range []string{"default-src 'none'", "script-src " + assetHash(settingsScript), "style-src " + assetHash(settingsStyle), "connect-src 'self'", "frame-ancestors 'self'"} {
+	body := string(out.Body)
+	for tag, asset := range map[string]string{"script": settingsScript, "style": settingsStyle} {
+		open, close := "<"+tag+">", "</"+tag+">"
+		_, rest, found := strings.Cut(body, open)
+		inline, _, closed := strings.Cut(rest, close)
+		if !found || !closed || strings.Count(body, "<"+tag) != 1 || strings.Count(body, close) != 1 || inline != asset {
+			t.Fatalf("expected exactly one inline %s with the shipped bytes", tag)
+		}
+		sum := sha256.Sum256([]byte(inline))
+		pin := tag + "-src 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+		if !slices.Contains(strings.Split(csp, "; "), pin) {
+			t.Errorf("CSP does not pin the served %s", tag)
+		}
+	}
+	for _, want := range []string{"default-src 'none'", "connect-src 'self'", "frame-ancestors 'self'"} {
 		if !strings.Contains(csp, want) {
 			t.Errorf("CSP lacks %q: %s", want, csp)
 		}
@@ -603,7 +625,10 @@ func TestConcurrentServeStateAndReconfigure(t *testing.T) {
 			for range 40 {
 				switch i {
 				case 0:
-					_, _ = p.Handle(protocol.MethodPluginReconfigure, hide)
+					if _, err := p.Handle(protocol.MethodPluginReconfigure, hide); err != nil {
+						t.Errorf("reconfigure: %v", err)
+						return
+					}
 				case 1:
 					result, err := p.Handle(protocol.MethodManagementHandle, stateRaw)
 					if out, _ := result.(protocol.ManagementResponse); err != nil || out.StatusCode != http.StatusOK {
@@ -622,4 +647,84 @@ func TestConcurrentServeStateAndReconfigure(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	if s := readState(t, p); s.Action != "hide" {
+		t.Errorf("reconfigured action = %q", s.Action)
+	}
+	if out := serve(t, p, codexRequest()); out.StatusCode != http.StatusOK || !strings.Contains(string(out.Body), `"slug":"claude-fable-5-1","display_name":"Claude Fable 5.1","visibility":"hide"`) {
+		t.Errorf("hide not applied: %s", out.Body)
+	}
+}
+
+func TestLegacyPortOnlyOriginsKeepBothCatalogs(t *testing.T) {
+	p := New()
+	dir := t.TempDir()
+	for _, method := range []string{protocol.MethodPluginRegister, protocol.MethodPluginReconfigure} {
+		cpa := newFakeCPA(t)
+		cfg := strings.Replace(agyConfig(cpa, dir, ""), "http://127.0.0.1:", "http://:", 1)
+		if !strings.Contains(cfg, "http://:") {
+			t.Fatalf("expected an IPv4 loopback fixture, got %s", cpa.URL)
+		}
+		register(t, p, method, cfg)
+		if got := p.settings.Load().CPAURL; got != cpa.URL {
+			t.Fatalf("%s: origin %q, want %q", method, got, cpa.URL)
+		}
+		if out := serve(t, p, codexRequest()); out.StatusCode != http.StatusOK || string(out.Body) != codexCatalog {
+			t.Fatalf("%s: Codex response %d", method, out.StatusCode)
+		}
+		agyIDs(t, serve(t, p, agyRequest(clientKey)))
+		if cpa.calls() != 2 {
+			t.Fatalf("%s: requests to the current origin = %d", method, cpa.calls())
+		}
+	}
+}
+
+func TestInvalidOriginRejectedBeforeRegistrationOrReconfiguration(t *testing.T) {
+	cpa := newFakeCPA(t)
+	p := New()
+	bad := lifecycle(t, "cpa-url: http://[]:8317\ndata-dir: "+t.TempDir()+"\n", protocol.SchemaVersion)
+	for _, method := range []string{protocol.MethodPluginRegister, protocol.MethodPluginReconfigure} {
+		if _, err := p.Handle(method, bad); err == nil || !strings.Contains(err.Error(), "127.0.0.1:8317") {
+			t.Errorf("%s: want explicit loopback guidance, got %v", method, err)
+		}
+		if method == protocol.MethodPluginRegister {
+			if out := serve(t, p, stateRequest()); out.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("invalid first config activated the route: %d", out.StatusCode)
+			}
+			register(t, p, protocol.MethodPluginRegister, agyConfig(cpa, t.TempDir(), ""))
+		}
+	}
+	// The plugin retains the working origin locally after a rejected reload.
+	if settings := p.settings.Load(); settings == nil || settings.CPAURL != cpa.URL {
+		t.Fatal("rejected reload changed the working origin")
+	}
+	if out := serve(t, p, codexRequest()); out.StatusCode != http.StatusOK || string(out.Body) != codexCatalog {
+		t.Fatalf("Codex lost the prior origin: %d", out.StatusCode)
+	}
+	agyIDs(t, serve(t, p, agyRequest(clientKey)))
+	if cpa.calls() != 2 {
+		t.Fatalf("requests to retained origin = %d", cpa.calls())
+	}
+}
+
+func TestShutdownRemainsTerminalDuringReconfiguration(t *testing.T) {
+	cfg := "data-dir: " + t.TempDir() + "\n"
+	p := configured(t, cfg)
+	raw := lifecycle(t, cfg+"action: hide\n", protocol.SchemaVersion)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			<-start
+			// The reload may precede Shutdown or see its terminal state.
+			if _, err := p.Handle(protocol.MethodPluginReconfigure, raw); err != nil && err.Error() != "plugin is shut down" {
+				t.Errorf("reconfigure: %v", err)
+			}
+		})
+	}
+	close(start)
+	p.Shutdown()
+	wg.Wait()
+	if _, err := p.Handle(protocol.MethodPluginReconfigure, raw); err == nil || p.settings.Load() != nil {
+		t.Fatal("a concurrent reload reactivated the plugin")
+	}
 }

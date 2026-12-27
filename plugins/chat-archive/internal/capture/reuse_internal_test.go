@@ -6,6 +6,7 @@ package capture
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -212,12 +213,16 @@ func TestF4Ownership(t *testing.T) {
 	t.Run("d_settle", func(t *testing.T) {
 		r, s1, _ := setup(t)
 		r.feedDone(s1)
+		r.clk.advance(OwnerSettle - time.Nanosecond)
 		r.tick()
-		if g := r.read(); len(g.comp) != 0 {
-			t.Fatalf("settled before OwnerSettle: %v", g.keys)
+		if ps := r.sq.pend[rid]; len(ps) != 1 || !ps[0].held || !ps[0].d.Req.StartedAt.Equal(s1) {
+			t.Fatal("C1 was not held until OwnerSettle")
 		}
-		r.clk.advance(OwnerSettle)
+		r.clk.advance(time.Nanosecond)
 		r.tick()
+		if len(r.sq.pend[rid]) != 0 {
+			t.Fatal("C1 remained pending at OwnerSettle")
+		}
 		g := r.waitFor("settled C1", func(g got) bool {
 			_, ok := g.comp[wire.ExchangeCompletionKey(rid)]
 			return ok && len(g.respByID("resp_l1")) == 1 && len(g.respByID("resp_l2")) == 1
@@ -304,7 +309,8 @@ func TestSingleLifecycleBootstrap(t *testing.T) {
 		}
 		r.settled()
 	})
-	t.Run("succeeded_duplex_follow_up_between_header_inits", func(t *testing.T) {
+	followUp := func(t *testing.T) (*rig, time.Time) {
+		t.Helper()
 		r := newRig(t, rigOpts{})
 		s := r.clk.step()
 		r.ba(rid, "turn")
@@ -315,6 +321,10 @@ func TestSingleLifecycleBootstrap(t *testing.T) {
 		r.aa(rid)
 		r.chunk(rid, -1, "")
 		r.chunk(rid, 0, evCreated("resp_b"))
+		return r, s
+	}
+	t.Run("succeeded_duplex_follow_up_between_header_inits", func(t *testing.T) {
+		r, s := followUp(t)
 		r.chunk(rid, 1, evItem("answer"))
 		r.chunk(rid, 2, evDone("resp_b"))
 		c := r.clk.step()
@@ -359,16 +369,7 @@ func TestSingleLifecycleBootstrap(t *testing.T) {
 		r.settled()
 	})
 	t.Run("failed_duplex_follow_up_between_header_inits", func(t *testing.T) {
-		r := newRig(t, rigOpts{})
-		s := r.clk.step()
-		r.ba(rid, "turn")
-		r.aa(rid)
-		r.chunk(rid, -1, "")
-		r.chunk(rid, 0, evCreated("resp_a"))
-		r.ba(rid, "follow-up")
-		r.aa(rid)
-		r.chunk(rid, -1, "")
-		r.chunk(rid, 0, evCreated("resp_b"))
+		r, s := followUp(t)
 		c := r.clk.step()
 		r.complete(rid, "failed", s, c)
 		r.feedAttempts()
@@ -460,6 +461,7 @@ func TestCompletionAfterIdleSweep(t *testing.T) {
 	for _, afterTTL := range []bool{false, true} {
 		r := newRig(t, rigOpts{})
 		_, s2 := r.nonStreamL1C1L2()
+		r.beginsWritten(rid)
 		r.clk.advance(hooks.IdleAfter + time.Minute)
 		if n := r.e.Sweep(r.e.Now().Add(-hooks.IdleAfter)); n != 1 {
 			t.Fatalf("swept %d entries", n)
@@ -471,6 +473,7 @@ func TestCompletionAfterIdleSweep(t *testing.T) {
 		r.complete(rid, "succeeded", s2, c2)
 		r.feedDone(s2)
 		g := r.waitKeys(wire.ExchangeCompletionKeyAt(rid, s2))
+		waitWriterPublished(t, r.rt)
 		r.noDuplicates()
 		if len(g.comp) != 2 {
 			t.Fatalf("afterTTL=%v: stored %v", afterTTL, g.keys)
@@ -499,6 +502,7 @@ func TestReverseFallback(t *testing.T) {
 	r.response(rid, "resp_l2")
 	r.feedAttempts()
 	r.waitKeys(wire.ExchangeResponseKey(rid, 0))
+	r.beginsWritten(rid)
 	r.clk.advance(hooks.IdleAfter + time.Minute)
 	r.e.Sweep(r.e.Now().Add(-hooks.IdleAfter))
 	r.clk.advance(hooks.TombstoneTTL + time.Minute)
@@ -510,6 +514,7 @@ func TestReverseFallback(t *testing.T) {
 	r.complete(rid, "failed", s1, c1)
 	r.feedDone(s1)
 	g := r.waitKeys(wire.ExchangeCompletionKeyAt(rid, s1))
+	waitWriterPublished(t, r.rt)
 	r.noDuplicates()
 	if !g.comp[wire.ExchangeCompletionKey(rid)].StartedAt.Equal(s2) || !g.comp[wire.ExchangeCompletionKeyAt(rid, s1)].StartedAt.Equal(s1) {
 		t.Fatalf("completions %+v", g.comp)
@@ -525,24 +530,25 @@ func TestReverseFallback(t *testing.T) {
 // duplex input always gets its own begin.
 func TestReplayBeginNamed(t *testing.T) {
 	cases := []struct {
-		name    string
-		opts    rigOpts
-		replay  func(r *rig)
-		wantSeq uint32
-		follow  uint32 // input_seq of the duplex follow-up
+		name, drop string
+		opts       rigOpts
+		replay     func(r *rig)
+		wantSeq    uint32
+		follow     uint32 // input_seq of the duplex follow-up
 	}{
-		{"control_full", rigOpts{capture: "metadata"}, func(r *rig) {
+		{"control_full", "control_full", rigOpts{capture: "metadata"}, func(r *rig) {
 			for len(r.e.Control) < cap(r.e.Control) {
 				r.e.Control <- hooks.Control{}
 			}
 			r.ba(rid, "turn")
+		}, 1, 2},
+		{"oversize", "oversize_rpc", rigOpts{maxRPC: 4096}, func(r *rig) {
+			r.ba(rid, strings.Repeat("x", 5000))
+		}, 1, 2},
+		{"undecodable", "", rigOpts{}, func(r *rig) {
+			r.clk.step()
+			r.e.BeforeAuth([]byte(`{"RequestID":`))
 			r.collect()
-		}, 1, 2},
-		{"oversize", rigOpts{maxRPC: 4096}, func(r *rig) {
-			r.ba(rid, string(make([]byte, 0))+longText(5000))
-		}, 1, 2},
-		{"undecodable", rigOpts{}, func(r *rig) {
-			r.raw("request.intercept_before", []byte(`{"RequestID":`))
 		}, 0, 1},
 	}
 	for _, c := range cases {
@@ -557,7 +563,16 @@ func TestReplayBeginNamed(t *testing.T) {
 			r.feedDone(s1)
 			r.waitKeys(wire.ExchangeCompletionKey(rid))
 			s2 := r.clk.step()
+			before := r.e.Stats.Dropped()
+			decodeErrors := r.e.Stats.Hooks().Errors["before_auth"]
 			c.replay(r)
+			if c.drop != "" {
+				if r.e.Stats.Dropped()[c.drop] != before[c.drop]+1 {
+					t.Fatalf("replay did not count %s", c.drop)
+				}
+			} else if r.e.Stats.Hooks().Errors["before_auth"] != decodeErrors+1 {
+				t.Fatal("replay did not produce a decode error")
+			}
 			r.aa(rid)
 			r.ba(rid, "follow-up")
 			r.response(rid, "resp_l2")
@@ -566,7 +581,12 @@ func TestReplayBeginNamed(t *testing.T) {
 			r.feedAttempts()
 			r.feedDone(s2)
 			follow := wire.ExchangeBeginKey(rid, c.follow)
-			g := r.waitKeys(wire.ExchangeCompletionKeyAt(rid, s2), follow)
+			r.waitKeys(wire.ExchangeCompletionKeyAt(rid, s2), follow)
+			waitWriterPublished(t, r.rt)
+			g := r.read()
+			if _, present := g.begin[wire.ExchangeBeginKey(rid, 1)]; c.drop != "" && present {
+				t.Fatal("refused replay begin was stored")
+			}
 			if got := g.comp[wire.ExchangeCompletionKeyAt(rid, s2)].LifecycleInputSeq; got != c.wantSeq {
 				t.Fatalf("lifecycle_input_seq = %d, want %d", got, c.wantSeq)
 			}
@@ -578,12 +598,4 @@ func TestReplayBeginNamed(t *testing.T) {
 			}
 		})
 	}
-}
-
-func longText(n int) string {
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = 'x'
-	}
-	return string(b)
 }

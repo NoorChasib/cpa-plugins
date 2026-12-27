@@ -18,27 +18,35 @@ alike. A provider without a readable file gets no badge; the number keeps its
 letter, and it is spaced and checked for look-alike letters as if badges
 were off.
 
-## Swapping in the real logos
+## Replacing a logo
 
 1. Replace the files above, keeping their names. Each must be a
    single-colour SVG with a square `viewBox` drawn close around the mark: the
    whole `viewBox` is fitted into the badge, so empty space inside it shrinks
    the logo. The small "glyph" or "symbol" version of a brand mark works best
    at 9pt.
-2. Run the checks, which parse the three bundled files:
+2. Review `Tests/GlanceCoreTests/LogoMarkTests.swift` if the artwork changes.
+   The renderer supports strokes, but the three shipped marks use fills only.
+   The tests check a square viewBox, ink covering more than 98% of its width
+   or height, tight horizontal bounds and less than 2% empty space on the
+   right. They also check that the first Codex fill uses the even-odd rule
+   and that xAI has two painted shapes. If the replacement uses different
+   artwork, review and update the corresponding artwork checks with it.
+3. Run the tests for the three bundled files.
 
    ```sh
    cd plugins/quota-glance-menubar
    make test
    ```
 
-3. Build (`make install` or `make dmg`). `scripts/build-app.sh` copies every
+4. Build (`make install` or `make dmg`). `scripts/build-app.sh` copies every
    `Resources/Logos/*.svg` into `Contents/Resources/Logos/`, and
    `scripts/verify-bundle.sh` fails if any of the three is missing.
 
-No code changes are needed. To add a badge for another provider, add
-`Resources/Logos/<providerID>.svg` using the summary's provider ID; IDs may
-contain only letters, digits, `_` and `-`.
+To add a badge for another provider, add `Resources/Logos/<providerID>.svg`
+using the summary's provider ID (1–64 ASCII letters, digits, `_` or `-`).
+The app discovers the file by name. Add the provider to the logo tests and
+bundle verifier to cover it in the same checks.
 
 ## What the files may contain
 
@@ -60,8 +68,8 @@ use these; flatten them to plain paths first (for example, in a vector
 editor, "Outline stroke" and "Flatten").
 
 If a file cannot be read (no `viewBox` or `width`/`height`, invalid path
-data, or no painted shapes), that provider simply has no badge, and
-`make test` reports which file failed (`LogoMarkTests`).
+data, or no painted shapes), that provider has no badge. `make test`
+checks only the providers named in `LogoMarkTests`.
 
 ## How they are drawn
 

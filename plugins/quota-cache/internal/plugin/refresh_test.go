@@ -25,13 +25,9 @@ const refreshMessage = "quota-cache refreshing every account after a banked rese
 
 // refreshHost is claudeHost with three synthetic Claude credentials, keeping
 // every line logged to it.
-type refreshHost struct {
-	*claudeHost
-	mu    sync.Mutex
-	lines []logLine
-}
+type refreshHost struct{ *logHost }
 
-func newRefreshHost() *refreshHost { return &refreshHost{claudeHost: newClaudeHost()} }
+func newRefreshHost() *refreshHost { return &refreshHost{&logHost{claudeHost: newClaudeHost()}} }
 
 func (*refreshHost) ListAuth(context.Context) ([]protocol.HostAuthFileEntry, error) {
 	var roster []protocol.HostAuthFileEntry
@@ -39,11 +35,6 @@ func (*refreshHost) ListAuth(context.Context) ([]protocol.HostAuthFileEntry, err
 		roster = append(roster, protocol.HostAuthFileEntry{AuthIndex: index, Provider: "claude"})
 	}
 	return roster, nil
-}
-func (h *refreshHost) Log(_ context.Context, level, message string, fields map[string]any) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.lines = append(h.lines, logLine{level, message, fields})
 }
 
 // logged is every line with message.
@@ -474,66 +465,8 @@ func TestABankedResetRefreshesEveryAccountThroughThePoller(t *testing.T) {
 	}
 }
 
-// A request is seen within seconds however long the spacing is, not at the
-// next tick, where it could be older than RefreshRequestMaxAge and never
-// acted on. Its credential is polled at once when the spacing allows, here
-// because the last poll was more than a spacing ago, and the others wait for
-// the spacing.
-func TestALongSpacingStillActsOnARequestAtOnce(t *testing.T) {
-	host := newRefreshHost()
-	path := filepath.Join(t.TempDir(), "cache", "snapshot.json")
-	// Every credential was polled 40 minutes ago at an hourly interval, so
-	// none is due and a 30-minute spacing is over.
-	last := time.Now().UTC().Add(-40 * time.Minute)
-	seed, err := cache.Open(cache.Options{Path: path, Interval: time.Hour, Spacing: time.Second}, fetcherWith(host, ""))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := range refreshAuths {
-		if err := seed.Step(context.Background(), last.Add(time.Duration(i)*time.Second)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	seed.Close()
-	seeded, err := client.Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := New(host)
-	t.Cleanup(p.Shutdown)
-	raw, _ := json.Marshal(protocol.LifecycleRequest{SchemaVersion: 6, ConfigYAML: []byte("cache-path: " + path + "\npoll-interval: 1h\nrequest-spacing: 30m\n")})
-	if _, err := p.Handle(protocol.MethodPluginRegister, raw); err != nil {
-		t.Fatal(err)
-	}
-	target := refreshAuths[1]
-	at := time.Now().UTC()
-	if err := client.AppendRefreshRequest(client.RefreshRequestPath(path), client.RefreshRequest{Provider: "claude", AuthIndex: target, Reason: client.RefreshReasonReset}, at); err != nil {
-		t.Fatal(err)
-	}
-	moved := func(s client.Snapshot, index string) bool {
-		key := client.Key("claude", index)
-		return s.Entries[key].LastAttempt.After(seeded.Entries[key].LastAttempt)
-	}
-	polled := waitForSnapshot(t, path, 3*refreshCheckEvery, "the target polled", func(s client.Snapshot) bool { return moved(s, target) })
-	if moved(polled, refreshAuths[0]) || moved(polled, refreshAuths[2]) {
-		t.Fatal("another credential was polled inside the spacing")
-	}
-	block := refreshBlock(t, p)
-	if block["requested_at"] != at.Truncate(time.Second).Format(time.RFC3339) || block["remaining"] != 2.0 {
-		t.Fatalf("refresh after the target's poll: %v", block)
-	}
-	if lines := host.logged(refreshMessage); len(lines) != 1 || !reflect.DeepEqual(lines[0].fields, map[string]any{"provider": "claude", "accounts": 3}) {
-		t.Fatalf("logged %+v", lines)
-	}
-}
-
-// The round goes on one spacing at a time after a credential polled between
-// ticks. The poll leaves the next slot one spacing after it, and the ticker
-// keeps time from there. On its old beat, the next tick would come before that
-// slot and be turned away, and the round's next poll would wait for the tick
-// after, up to two spacings away: six seconds here.
-func TestARoundKeepsItsSpacingAfterAPollBetweenTicks(t *testing.T) {
-	const spacing = 4 * time.Second
+func seededRefreshPlugin(t *testing.T, spacing string) (*Plugin, *refreshHost, string, client.Snapshot) {
+	t.Helper()
 	host := newRefreshHost()
 	path := filepath.Join(t.TempDir(), "cache", "snapshot.json")
 	// Every credential was polled 40 minutes ago at an hourly interval, so
@@ -555,10 +488,57 @@ func TestARoundKeepsItsSpacingAfterAPollBetweenTicks(t *testing.T) {
 	}
 	p := New(host)
 	t.Cleanup(p.Shutdown)
-	raw, _ := json.Marshal(protocol.LifecycleRequest{SchemaVersion: 6, ConfigYAML: []byte("cache-path: " + path + "\npoll-interval: 1h\nrequest-spacing: 4s\n")})
+	raw, _ := json.Marshal(protocol.LifecycleRequest{SchemaVersion: 6, ConfigYAML: []byte("cache-path: " + path + "\npoll-interval: 1h\nrequest-spacing: " + spacing + "\n")})
 	if _, err := p.Handle(protocol.MethodPluginRegister, raw); err != nil {
 		t.Fatal(err)
 	}
+	return p, host, path, seeded
+}
+
+// A request is seen within seconds however long the spacing is, not at the
+// next tick, where it could be older than RefreshRequestMaxAge and never
+// acted on. Its credential is polled at once when the spacing allows, here
+// because the last poll was more than a spacing ago, and the others wait for
+// the spacing.
+func TestALongSpacingStillActsOnARequestAtOnce(t *testing.T) {
+	p, host, path, seeded := seededRefreshPlugin(t, "30m")
+	target := refreshAuths[1]
+	at := time.Now().UTC()
+	if err := client.AppendRefreshRequest(client.RefreshRequestPath(path), client.RefreshRequest{Provider: "claude", AuthIndex: target, Reason: client.RefreshReasonReset}, at); err != nil {
+		t.Fatal(err)
+	}
+	moved := func(s client.Snapshot, index string) bool {
+		key := client.Key("claude", index)
+		return s.Entries[key].LastAttempt.After(seeded.Entries[key].LastAttempt)
+	}
+	// LastAttempt appears in the pending file before directory sync can
+	// finish admission. Wait for the completed poll before reading remaining.
+	polled := waitForSnapshot(t, path, 3*refreshCheckEvery, "the target polled", func(s client.Snapshot) bool {
+		return len(s.History) > len(seeded.History)
+	})
+	if polls := polled.History[len(seeded.History):]; len(polls) != 1 || polls[0].AuthIndex != target || polls[0].Outcome != "success" || !moved(polled, target) {
+		t.Fatalf("expected only the target to complete: %+v", polls)
+	}
+	if moved(polled, refreshAuths[0]) || moved(polled, refreshAuths[2]) {
+		t.Fatal("another credential was polled inside the spacing")
+	}
+	block := refreshBlock(t, p)
+	if block["requested_at"] != at.Truncate(time.Second).Format(time.RFC3339) || block["remaining"] != 2.0 {
+		t.Fatalf("refresh after the target's poll: %v", block)
+	}
+	if lines := host.logged(refreshMessage); len(lines) != 1 || !reflect.DeepEqual(lines[0].fields, map[string]any{"provider": "claude", "accounts": 3}) {
+		t.Fatalf("logged %+v", lines)
+	}
+}
+
+// The round goes on one spacing at a time after a credential polled between
+// ticks. The poll leaves the next slot one spacing after it, and the ticker
+// keeps time from there. On its old beat, the next tick would come before that
+// slot and be turned away, and the round's next poll would wait for the tick
+// after, up to two spacings away: six seconds here.
+func TestARoundKeepsItsSpacingAfterAPollBetweenTicks(t *testing.T) {
+	const spacing = 4 * time.Second
+	p, _, path, seeded := seededRefreshPlugin(t, spacing.String())
 	// The poller's first Step has read the request file and polled nothing.
 	// Its ticks then come four and eight seconds after it, and the file's
 	// checks two, four and six seconds after it, so a request written now is
@@ -615,23 +595,40 @@ func TestRefreshRacesNeitherTicksNorStatus(t *testing.T) {
 		}
 	})
 	wg.Go(func() {
-		for time.Now().Before(stop) {
-			if block := refreshBlock(t, p); block["remaining"].(float64) < 0 {
-				t.Errorf("refresh %v", block)
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-	})
-	wg.Go(func() {
 		time.Sleep(time.Second)
 		raw, _ := json.Marshal(protocol.LifecycleRequest{SchemaVersion: 6, ConfigYAML: []byte("cache-path: " + path + "\npoll-interval: 30m\nrequest-spacing: 1s\n")})
 		if _, err := p.Handle(protocol.MethodPluginReconfigure, raw); err != nil {
 			t.Error(err)
 		}
 	})
-	wg.Wait()
+	// Only the test goroutine may call refreshBlock, which fails fatally
+	// on a bad status or shape. Join both other workers on every exit.
+	func() {
+		defer wg.Wait()
+		for time.Now().Before(stop) {
+			block := refreshBlock(t, p)
+			if remaining, ok := block["remaining"].(float64); !ok || remaining < 0 {
+				t.Fatalf("refresh %v", block)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
 	if block := refreshBlock(t, p); block["requested_at"] == nil {
 		t.Fatalf("no request was acted on: %v", block)
+	}
+}
+
+func TestPublisherAloneNoticesModeOnlyChanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "requests.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := stampOf(path)
+	if err := os.Chmod(path, 0400); err != nil {
+		t.Fatal(err)
+	}
+	after := stampOf(path)
+	if before.same(after) || !before.sameFile(after) {
+		t.Fatal("lost distinct permission-change rules")
 	}
 }

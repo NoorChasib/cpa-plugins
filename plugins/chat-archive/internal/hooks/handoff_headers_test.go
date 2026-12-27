@@ -66,3 +66,36 @@ func TestHandoffHeadersCharged(t *testing.T) {
 		t.Fatal("the shed begin was not kept as metadata")
 	}
 }
+
+func TestMetadataFallbackDropsReservation(t *testing.T) {
+	for _, tc := range []struct{ reason, mode, body string }{
+		{"metadata", "metadata", "e30="},
+		{"parse_error", "full", "!!!!"},
+		{"body_budget", "full", "e30="},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			e := running(t, tc.mode)
+			e.Handoff = make(chan Work) // no worker can take a decoded body
+			raw := rpc(map[string]any{"RequestID": "fallback", "Model": "m", "Body": tc.body})
+			e.BeforeAuth(raw)
+			e.Response(raw)
+			if len(e.Control) != 2 || e.Pool.Used() != 0 {
+				t.Fatalf("controls=%d reserved=%d", len(e.Control), e.Pool.Used())
+			}
+			b, r := <-e.Control, <-e.Control
+			if b.Begin == nil || b.Begin.MetaOnly != tc.reason || b.Begin.Reserved != 0 || b.Begin.Req.Body != nil || b.Charge != BeginCharge(b.Begin) {
+				t.Error("begin did not retain only its metadata charge")
+			}
+			if r.Response == nil || r.Response.MetaOnly != tc.reason || r.Response.Reserved != 0 || r.Response.Body != nil || r.Charge != ResponseCharge(r.Response) {
+				t.Error("response did not retain only its metadata charge")
+			}
+			if e.Metadata.Used() != b.Charge+r.Charge {
+				t.Fatal("metadata reservations disagree with queued charges")
+			}
+			e.Metadata.Release(b.Charge + r.Charge)
+			if tc.reason == "body_budget" && e.Stats.Dropped()["handoff_full"] != 2 {
+				t.Fatal("expected both body handoffs to be refused")
+			}
+		})
+	}
+}

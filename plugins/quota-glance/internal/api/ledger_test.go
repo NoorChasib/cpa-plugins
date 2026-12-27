@@ -175,6 +175,7 @@ func TestLedgerNeverSpendsAnIdTwiceUnderPressure(t *testing.T) {
 	l.clock = newFakeClock().read
 	const ids = ledgerCapacity + 44
 	var spends [ids]atomic.Int32
+	var refused [ids]atomic.Bool
 	var wg sync.WaitGroup
 	for g := range 32 {
 		wg.Add(1)
@@ -184,11 +185,18 @@ func TestLedgerNeverSpendsAnIdTwiceUnderPressure(t *testing.T) {
 				n := (g*400 + i) % ids
 				entry, fresh, err := l.begin(pressID(n), "c", "")
 				if err != nil {
+					if !errors.Is(err, errLedgerFull) {
+						t.Errorf("unexpected reservation error: %v", err)
+						return
+					}
+					refused[n].Store(true)
 					continue
 				}
 				if !fresh {
-					if answer, ok := l.replay(entry); ok && answer.Headers.Get(replayedHeader) != "1" {
-						t.Error("a replay was not marked")
+					answer, ok := l.replay(entry)
+					if !ok || answer.StatusCode != http.StatusOK || answer.Headers.Get(replayedHeader) != "1" || string(answer.Body) != fmt.Sprintf(`{"press":%d}`, n) {
+						t.Errorf("missing or incorrect replay for %d", n)
+						return
 					}
 					continue
 				}
@@ -198,10 +206,19 @@ func TestLedgerNeverSpendsAnIdTwiceUnderPressure(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	admitted := 0
 	for n := range ids {
-		if got := spends[n].Load(); got > 1 {
+		got := spends[n].Load()
+		if got > 1 {
 			t.Fatalf("press %d spent %d times", n, got)
 		}
+		if refused[n].Load() != (got == 0) {
+			t.Fatalf("inconsistent admission for press %d", n)
+		}
+		admitted += int(got)
+	}
+	if admitted != ledgerCapacity {
+		t.Fatalf("admitted %d distinct presses, want %d", admitted, ledgerCapacity)
 	}
 }
 
@@ -216,12 +233,19 @@ func TestLedgerForgetsAPressTenMinutesAfterItsAnswer(t *testing.T) {
 	l.finish(entry, jsonResponse(http.StatusOK, map[string]string{"outcome": "reset"}))
 
 	clock.advance(ledgerTTL - time.Second)
-	if _, fresh, _ := l.begin(pressID(1), "c", ""); fresh {
-		t.Fatal("the press was forgotten before ten minutes had passed since its answer")
+	earlier, fresh, err := l.begin(pressID(1), "c", "")
+	if err != nil || fresh || earlier != entry {
+		t.Fatalf("press was forgotten before ten minutes passed: fresh=%v err=%v", fresh, err)
 	}
 	clock.advance(time.Second)
-	if _, fresh, _ := l.begin(pressID(1), "c", ""); !fresh {
-		t.Fatal("the press was still remembered ten minutes after its answer")
+	next, fresh, err := l.begin(pressID(1), "c", "")
+	if err != nil || !fresh || next == nil || next == entry {
+		t.Fatalf("expected a new press at expiry: fresh=%v err=%v", fresh, err)
+	}
+	l.finish(next, jsonResponse(http.StatusConflict, map[string]string{"error": "not_redeemable"}))
+	// A reader admitted before expiry still holds the original answer.
+	if answer, ok := l.replay(earlier); !ok || answer.StatusCode != http.StatusOK || string(answer.Body) != `{"outcome":"reset"}` {
+		t.Fatalf("the new press displaced a waiting replay: %v %s", ok, answer.Body)
 	}
 }
 

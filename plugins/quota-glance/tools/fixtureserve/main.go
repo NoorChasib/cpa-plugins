@@ -73,26 +73,12 @@ func main() {
 		log.Printf("snapshot could not be read: %s", result.Reason)
 		os.Exit(1)
 	}
-	credits, creditsError := creditsFor(*snapshot, *creditsPath, result)
-	if creditsError != "" {
-		log.Printf("no usable credit state from Quota Cache (%s); the API credit card lists its organizations without figures", creditsError)
+	result = fixtureCredits(*snapshot, *creditsPath, result)
+	if result.CreditsError != "" {
+		log.Printf("no usable credit state from Quota Cache (%s); the API credit card lists its organizations without figures", result.CreditsError)
 	}
-	openAICredits, openAICreditsError := openAICreditsFor(*snapshot, result)
-	googleCredits, googleCreditsError := googleCreditsFor(*snapshot, result)
 	served := api.New("quota-glance", *token)
-	served.Publish(aggregate.Build(aggregate.Input{
-		Warmup:             result.Warmup,
-		Snapshot:           result.Snapshot,
-		Identities:         result.Identities,
-		StaleAfter:         45 * time.Minute,
-		Redeemable:         stand != nil,
-		Credits:            credits,
-		CreditsError:       creditsError,
-		OpenAICredits:      openAICredits,
-		OpenAICreditsError: openAICreditsError,
-		GoogleCredits:      googleCredits,
-		GoogleCreditsError: googleCreditsError,
-	}, now), api.Health{Version: "fixtureserve", CachePath: *snapshot, StaleAfter: "45m"})
+	served.Publish(fixtureDocument(result, now, stand != nil), api.Health{Version: "fixtureserve", CachePath: *snapshot, StaleAfter: "45m"})
 	if stand != nil {
 		served.SetRedeemer(stand)
 		served.SetRefresher(refreshStandIn{})
@@ -125,62 +111,50 @@ func main() {
 	log.Fatal(http.ListenAndServe(*addr, nil))
 }
 
-// creditsFor is the credit state to build with: the -credits file when one is
-// named, else what source.Read found beside the snapshot, else Quota Cache's
-// committed state for a fixture of the same name. Its error is the card's
-// CreditsError.
-func creditsFor(snapshotPath, creditsPath string, result source.Result) (*qc.CreditState, string) {
-	if creditsPath == "" {
-		if result.CreditsError != aggregate.CreditsMissing {
-			return result.Credits, result.CreditsError
+func fixtureDocument(result source.Result, now time.Time, redeemable bool) aggregate.Document {
+	return aggregate.Build(aggregate.Input{
+		Warmup:             result.Warmup,
+		Snapshot:           result.Snapshot,
+		Identities:         result.Identities,
+		StaleAfter:         45 * time.Minute,
+		BalanceWarnBelow:   aggregate.DefaultBalanceWarnBelow,
+		Redeemable:         redeemable,
+		Credits:            result.Credits,
+		CreditsError:       result.CreditsError,
+		OpenAICredits:      result.OpenAICredits,
+		OpenAICreditsError: result.OpenAICreditsError,
+		GoogleCredits:      result.GoogleCredits,
+		GoogleCreditsError: result.GoogleCreditsError,
+	}, now)
+}
+
+// Only an absent state falls back to a committed fixture. An unreadable or
+// abandoned local file must still produce the corresponding card state.
+func fixtureCredits(snapshotPath, creditsPath string, result source.Result) source.Result {
+	path := func(suffix string) string {
+		name := strings.TrimSuffix(filepath.Base(snapshotPath), ".json") + suffix
+		return filepath.Join(filepath.Dir(snapshotPath), "..", "..", "..", "quota-cache", "internal", "credits", "testdata", "golden", name)
+	}
+	if creditsPath == "" && result.CreditsError == aggregate.CreditsMissing {
+		candidate := path(".credits.json")
+		if _, err := os.Stat(candidate); err == nil {
+			creditsPath = candidate
 		}
-		name := strings.TrimSuffix(filepath.Base(snapshotPath), ".json") + ".credits.json"
-		candidate := filepath.Join(filepath.Dir(snapshotPath), "..", "..", "..", "quota-cache", "internal", "credits", "testdata", "golden", name)
-		if _, err := os.Stat(candidate); err != nil {
-			return nil, aggregate.CreditsMissing
-		}
-		creditsPath = candidate
 	}
-	state, err := qc.LoadCredits(creditsPath)
-	switch {
-	case errors.Is(err, qc.ErrCreditsMissing):
-		return nil, aggregate.CreditsMissing
-	case err != nil:
-		return nil, aggregate.CreditsUnreadable
+	if creditsPath != "" {
+		result.Credits, result.CreditsError = loadState(creditsPath)
 	}
-	return state, ""
+	if result.OpenAICreditsError == aggregate.CreditsMissing {
+		result.OpenAICredits, result.OpenAICreditsError = loadState(path(".openai-credits.json"))
+	}
+	if result.GoogleCreditsError == aggregate.CreditsMissing {
+		result.GoogleCredits, result.GoogleCreditsError = loadState(path(".google-credits.json"))
+	}
+	return result
 }
 
-// openAICreditsFor is the OpenAI API credit state to build with: what
-// source.Read found beside the snapshot unless there was none, else Quota
-// Cache's committed OpenAI state for a fixture of the same name, when there is
-// one. Without either the document has no OpenAI card, as an install that
-// lists no OpenAI organization has none.
-func openAICreditsFor(snapshotPath string, result source.Result) (*qc.CreditState, string) {
-	if result.OpenAICreditsError != aggregate.CreditsMissing {
-		return result.OpenAICredits, result.OpenAICreditsError
-	}
-	return committedStateFor(snapshotPath, ".openai-credits.json")
-}
-
-// googleCreditsFor is the Google Cloud credit state to build with, found as
-// openAICreditsFor finds the OpenAI one: beside the snapshot, else Quota
-// Cache's committed Google state for a fixture of the same name. Without
-// either the document has no Google card, as an install that lists no Cloud
-// Billing account has none.
-func googleCreditsFor(snapshotPath string, result source.Result) (*qc.CreditState, string) {
-	if result.GoogleCreditsError != aggregate.CreditsMissing {
-		return result.GoogleCredits, result.GoogleCreditsError
-	}
-	return committedStateFor(snapshotPath, ".google-credits.json")
-}
-
-// committedStateFor is Quota Cache's committed credit state for the fixture
-// of the snapshot's name, the file whose name ends in suffix, and the error a
-// card takes without it.
-func committedStateFor(snapshotPath, suffix string) (*qc.CreditState, string) {
-	name := strings.TrimSuffix(filepath.Base(snapshotPath), ".json") + suffix
-	state, err := qc.LoadCredits(filepath.Join(filepath.Dir(snapshotPath), "..", "..", "..", "quota-cache", "internal", "credits", "testdata", "golden", name))
+func loadState(path string) (*qc.CreditState, string) {
+	state, err := qc.LoadCredits(path)
 	switch {
 	case errors.Is(err, qc.ErrCreditsMissing):
 		return nil, aggregate.CreditsMissing
@@ -249,7 +223,7 @@ func standInFor(ending string) (*standIn, error) {
 		redeem.OutcomeCooldown, redeem.OutcomePaused, redeem.OutcomeIneligible:
 		return &standIn{result: redeem.Result{Outcome: ending, RemainingCount: 2}}, nil
 	}
-	for code, err := range map[string]error{
+	if err, ok := map[string]error{
 		"outcome_unknown":       redeem.ErrOutcomeUnknown,
 		"retry_window_closed":   redeem.ErrRetryWindowClosed,
 		"provider_rate_limited": redeem.ErrRateLimited,
@@ -261,10 +235,8 @@ func standInFor(ending string) (*standIn, error) {
 		// The redeemer's own guard; the document check answers a press
 		// whose kind does not fit before it would ever get here.
 		"invalid_kind": redeem.ErrInvalidKind,
-	} {
-		if code == ending {
-			return &standIn{err: err}, nil
-		}
+	}[ending]; ok {
+		return &standIn{err: err}, nil
 	}
 	return nil, fmt.Errorf("-redeem %q is not an ending this stand-in knows", ending)
 }

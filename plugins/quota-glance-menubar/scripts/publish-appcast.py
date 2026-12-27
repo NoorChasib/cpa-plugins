@@ -53,9 +53,9 @@ def validate_feed(data, version=None, assets=None, require_arm64=True):
 
 def should_publish(current, candidate):
     # The published feed may still be a universal release without the requirement.
-    old_version = validate_feed(current, require_arm64=False)
-    new_version = validate_feed(candidate)
-    if version_tuple(old_version) > version_tuple(new_version):
+    old_version = version_tuple(validate_feed(current, require_arm64=False))
+    new_version = version_tuple(validate_feed(candidate))
+    if old_version > new_version:
         return False  # A slower, older release must never move the feed backward.
     if old_version == new_version:
         if current != candidate:

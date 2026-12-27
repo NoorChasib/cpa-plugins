@@ -22,7 +22,7 @@ import (
 const (
 	PluginID      = "auto-baseline"
 	PluginName    = "Auto Baseline"
-	PluginVersion = "0.1.7"
+	PluginVersion = "0.2.0"
 	PluginAuthor  = "NoorChasib"
 	PluginRepo    = "https://github.com/NoorChasib/cpa-plugins"
 )
@@ -83,11 +83,7 @@ func WithRunAsync(run func(func())) Option {
 
 // NewRuntime builds a Runtime over a raw host caller.
 func NewRuntime(caller hostapi.Caller, opts ...Option) *Runtime {
-	r := &Runtime{
-		bridge:   hostapi.NewBridge(caller),
-		clk:      clock.Real{},
-		runAsync: func(f func()) { go f() },
-	}
+	r := &Runtime{bridge: hostapi.NewBridge(caller)}
 	for _, opt := range opts {
 		opt(r)
 	}
@@ -252,7 +248,7 @@ func (r *Runtime) handleLifecycle(request []byte) []byte {
 func (r *Runtime) buildEngine(cfg config.Config) *engine.Engine {
 	return engine.New(cfg, engine.Deps{
 		Clock:    r.clk,
-		Log:      func(level, message string) { r.bridge.Log(level, message) },
+		Log:      r.bridge.Log,
 		RunAsync: r.runAsync,
 	})
 }
@@ -475,7 +471,7 @@ func headerHasToken(headers map[string][]string, name, token string) bool {
 			continue
 		}
 		for _, value := range values {
-			for _, part := range strings.Split(value, ",") {
+			for part := range strings.SplitSeq(value, ",") {
 				if strings.EqualFold(strings.TrimSpace(part), token) {
 					return true
 				}
@@ -516,14 +512,14 @@ func configFields() []hostapi.ConfigField {
 		{Name: "config-path", Type: "string", Description: "Path of CPA's config.yaml. Default: the running process's -config flag, else <cwd>/config.yaml."},
 		{Name: "state-dir", Type: "string", Description: "Directory for state.json (default plugins/auto-baseline, relative to the CPA working directory)."},
 		{Name: "backup-dir", Type: "string", Description: "Directory that receives config.yaml.auto-baseline.bak before each write (default: state-dir)."},
-		{Name: "manage-claude", Type: "boolean", Description: "Learn and promote the Claude header defaults: oauth.providers.claude.header-defaults (legacy name claude-header-defaults) (default true)."},
-		{Name: "manage-codex", Type: "boolean", Description: "Learn and promote the Codex header-defaults user-agent: oauth.providers.codex.header-defaults (legacy name codex-header-defaults) (default true; requires oauth.providers.codex.disable-codex-cloaking, legacy codex.disable-codex-cloaking, set to true to take effect)."},
+		{Name: "manage-claude", Type: "boolean", Description: "Learn Claude defaults (default true). With an upstream section, write upstream.claude.header-defaults. Older paths are oauth.providers.claude.header-defaults and claude-header-defaults."},
+		{Name: "manage-codex", Type: "boolean", Description: "Learn the user-agent in oauth.providers.codex.header-defaults or codex-header-defaults (default true). For it to take effect, set upstream.codex.disable-codex-cloaking to true. It takes precedence over oauth.providers.codex.disable-codex-cloaking and codex.disable-codex-cloaking."},
 		{Name: "claude-entrypoints", Type: "array", Description: "Claude Code entrypoints whose fingerprints may be learned (default cli, sdk-cli, claude-vscode, sdk-ts, sdk-py)."},
 		{Name: "require-claude-code-beta", Type: "boolean", Description: "Require the claude-code-20250219 beta in anthropic-beta before a Claude request counts (default true)."},
 		{Name: "min-observations", Type: "integer", Description: "Observations of one identical fingerprint tuple required inside observation-window (default 3)."},
-		{Name: "min-distinct-sessions", Type: "integer", Description: "Distinct client session IDs those observations must span (default 1; anonymous requests never count as a session). Set 2 when clients send X-Claude-Code-Session-Id."},
+		{Name: "min-distinct-sessions", Type: "integer", Description: "At 1 (default), only the observation count matters. Higher values require that many distinct named sessions."},
 		{Name: "observation-window", Type: "string", Description: "How long an observation counts toward quorum (default 24h)."},
-		{Name: "promotion-cooldown", Type: "string", Description: "Minimum spacing between config.yaml writes (default 60s)."},
+		{Name: "promotion-cooldown", Type: "string", Description: "Wait after a live promotion before the next automatic promotion for that provider (default 60s). Forces and dry-run switches bypass the wait."},
 		{Name: "claude-min-version", Type: "string", Description: "Never write a Claude baseline below this version (default 2.1.280, the compiled default of the audited CPA build v8.0.4)."},
 		{Name: "codex-min-version", Type: "string", Description: "Never write a Codex baseline below this version (default 0.154.0, the compiled default of the audited CPA build v8.0.4)."},
 		{Name: "require-explicit-baseline", Type: "boolean", Description: "Never promote a provider whose config.yaml baseline is implicit (compiled default assumed). Safe choice after a CPA upgrade (default false)."},
@@ -572,13 +568,13 @@ func htmlResponse(status int, body []byte) hostapi.ManagementResponse {
 var renderResourcePageForTest = func(snap engine.Snapshot) []byte { return renderStatusPage(snap, false) }
 
 func okEnvelope(result any) []byte {
-	raw, err := json.Marshal(result)
+	// Encode the response once. Even a nil success has an explicit result.
+	env, err := json.Marshal(struct {
+		OK     bool `json:"ok"`
+		Result any  `json:"result"`
+	}{OK: true, Result: result})
 	if err != nil {
 		return errorEnvelope("encode_failed", "encode result failed")
-	}
-	env, errEnv := json.Marshal(hostapi.Envelope{OK: true, Result: raw})
-	if errEnv != nil {
-		return errorEnvelope("encode_failed", "encode envelope failed")
 	}
 	return env
 }

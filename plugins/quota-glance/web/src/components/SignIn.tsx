@@ -103,8 +103,8 @@ export function SignIn({
       </form>
       <p className="mt-[7px] text-[11.5px] leading-[1.55] text-ink-3">
         This is <code className="num">web-token</code> from the plugin’s configuration (printed once in the CPA log if
-        you left it empty). It is saved in this browser. Anyone who has it can view this dashboard and use banked
-        resets.
+        you left it empty). This browser saves it when storage is available. Anyone who has it can view this
+        dashboard and use banked resets.
       </p>
 
       <div className="my-[18px] flex items-center gap-[10px]">

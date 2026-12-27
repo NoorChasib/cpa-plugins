@@ -76,6 +76,15 @@ export function recoveryNames(names: string[]): { who: string; plural: boolean }
   return { who: `${names.length} accounts`, plural: true }
 }
 
+/** A weekly unlock can coincide with an ordinary refill on an active account. */
+export function recoveryVerb(entries: Pick<RowEntry, "resetsNext" | "recoveryKind">[], returning = 0): string {
+  const group = entries.filter((entry) => entry.resetsNext)
+  const unlocked = group.filter((entry) => entry.recoveryKind === "weekly").length || returning
+  if (unlocked > 0 && unlocked < group.length) return "regain capacity"
+  if (unlocked > 0) return group.length > 1 ? "become available" : "becomes available"
+  return group.length > 1 ? "reset" : "resets"
+}
+
 /**
  * Why the pool counts an account as less than its own figure, in a word or
  * two for a chip beside its address. `spent` when what it counts as is

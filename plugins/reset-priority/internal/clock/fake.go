@@ -13,17 +13,14 @@ import (
 type Fake struct {
 	mu     sync.Mutex
 	now    time.Time
-	seq    int
 	timers []*fakeTimer
 }
 
 type fakeTimer struct {
-	clk     *Fake
-	at      time.Time
-	seq     int
-	f       func()
-	stopped bool
-	fired   bool
+	clk      *Fake
+	at       time.Time
+	f        func()
+	inactive bool // stopped or already delivered
 }
 
 // NewFake returns a Fake clock starting at now.
@@ -43,8 +40,7 @@ func (c *Fake) AfterFunc(d time.Duration, f func()) Timer {
 	if d < 0 {
 		d = 0
 	}
-	t := &fakeTimer{clk: c, at: c.now.Add(d), seq: c.seq, f: f}
-	c.seq++
+	t := &fakeTimer{clk: c, at: c.now.Add(d), f: f}
 	c.timers = append(c.timers, t)
 	return t
 }
@@ -52,10 +48,10 @@ func (c *Fake) AfterFunc(d time.Duration, f func()) Timer {
 func (t *fakeTimer) Stop() bool {
 	t.clk.mu.Lock()
 	defer t.clk.mu.Unlock()
-	if t.stopped || t.fired {
+	if t.inactive {
 		return false
 	}
-	t.stopped = true
+	t.inactive = true
 	return true
 }
 
@@ -84,10 +80,11 @@ func (c *Fake) AdvanceTo(target time.Time) {
 		c.mu.Lock()
 		var next *fakeTimer
 		for _, t := range c.timers {
-			if t.stopped || t.fired || t.at.After(target) {
+			if t.inactive || t.at.After(target) {
 				continue
 			}
-			if next == nil || t.at.Before(next.at) || (t.at.Equal(next.at) && t.seq < next.seq) {
+			// Timers are appended in registration order. Keep the first tie.
+			if next == nil || t.at.Before(next.at) {
 				next = t
 			}
 		}
@@ -101,7 +98,7 @@ func (c *Fake) AdvanceTo(target time.Time) {
 		if next.at.After(c.now) {
 			c.now = next.at
 		}
-		next.fired = true
+		next.inactive = true
 		f := next.f
 		c.mu.Unlock()
 		f()
@@ -115,7 +112,7 @@ func (c *Fake) PendingAt() []time.Time {
 	defer c.mu.Unlock()
 	out := make([]time.Time, 0, len(c.timers))
 	for _, t := range c.timers {
-		if !t.stopped && !t.fired {
+		if !t.inactive {
 			out = append(out, t.at)
 		}
 	}

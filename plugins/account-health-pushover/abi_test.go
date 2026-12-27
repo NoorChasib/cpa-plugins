@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +40,7 @@ func TestHostCallGateDrainsBeforeNativeUnload(t *testing.T) {
 	}
 
 	done()
+	done() // completion is idempotent for one admission
 	select {
 	case <-drained:
 	case <-time.After(time.Second):
@@ -103,11 +105,25 @@ func TestNativeShutdownDrainsCallbacksBeforeClearingHostAPI(t *testing.T) {
 	}
 }
 
+// Pin wire keys independently from the Go tags shared with the producer.
+// Comparing decoded objects also checks absent fields without ordering keys.
+func assertEnvelope(t *testing.T, raw []byte, want map[string]any) {
+	t.Helper()
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("envelope=%s want %v", raw, want)
+	}
+}
+
 func TestABIEnvelopesMatchHostContract(t *testing.T) {
 	raw, err := okEnvelope(map[string]any{"registered": true})
 	if err != nil {
 		t.Fatal(err)
 	}
+	assertEnvelope(t, raw, map[string]any{"ok": true, "result": map[string]any{"registered": true}})
 	var success protocol.Envelope
 	if err := json.Unmarshal(raw, &success); err != nil {
 		t.Fatal(err)
@@ -117,12 +133,29 @@ func TestABIEnvelopesMatchHostContract(t *testing.T) {
 	}
 
 	raw = errorEnvelope("invalid_request", "request was rejected")
+	assertEnvelope(t, raw, map[string]any{"ok": false, "error": map[string]any{"code": "invalid_request", "message": "request was rejected"}})
 	var failure protocol.Envelope
 	if err := json.Unmarshal(raw, &failure); err != nil {
 		t.Fatal(err)
 	}
 	if failure.OK || failure.Error == nil || failure.Error.Code != "invalid_request" || failure.Error.Message != "request was rejected" || len(failure.Result) != 0 {
 		t.Fatalf("failure envelope = %s", raw)
+	}
+}
+
+func TestABIResponsePreservesNilBinaryAndEscapedPayloads(t *testing.T) {
+	for _, tc := range []struct{ input, want any }{
+		{nil, nil}, {[]byte{}, ""}, {[]byte{0, 255}, "AP8="}, {"<status>&\n", "<status>&\n"},
+		{json.RawMessage(`{"value":"ok"}`), map[string]any{"value": "ok"}},
+	} {
+		raw, err := okEnvelope(tc.input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertEnvelope(t, raw, map[string]any{"ok": true, "result": tc.want})
+	}
+	if _, err := okEnvelope(json.RawMessage(`{"broken":`)); err == nil {
+		t.Fatal("malformed result accepted")
 	}
 }
 
@@ -138,9 +171,6 @@ func TestSanitizeErrorBoundsUntrustedText(t *testing.T) {
 }
 
 func TestProductionBuildIgnoresEndpointOverride(t *testing.T) {
-	original := allowTestEndpointOverride
-	allowTestEndpointOverride = "false"
-	t.Cleanup(func() { allowTestEndpointOverride = original })
 	t.Setenv("CPA_PUSHOVER_TEST_ENDPOINT", "http://127.0.0.1:9876/test")
 	if got := configuredNotifierEndpoint(); got != "" {
 		t.Fatalf("production endpoint override = %q", got)

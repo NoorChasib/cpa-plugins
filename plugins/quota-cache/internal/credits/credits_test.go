@@ -252,9 +252,9 @@ func TestValidUntil(t *testing.T) {
 	}{
 		{"the cycle's end", []client.Entry{creditEntry("alpha", 0, org["a"], "200", "2026-10-29")}, nil, false, "2026-10-29T00:00:00Z"},
 		{"a reading without a cycle grows too old", []client.Entry{creditEntry("alpha", 0, org["a"], "200", "")},
-			map[string]settings.APICredit{"a": stored("a", "2026-10-01T09:30:00Z")}, false, "2026-11-01T09:30:00Z"},
+			map[string]settings.APICredit{"a": stored("a", "2026-10-01T09:30:00Z")}, false, "2026-11-01T09:30:01Z"},
 		{"also before the meter has saved", []client.Entry{creditEntry("alpha", 0, org["a"], "200", "")},
-			map[string]settings.APICredit{"a": stored("a", "2026-10-01T09:30:00Z")}, true, "2026-11-01T09:30:00Z"},
+			map[string]settings.APICredit{"a": stored("a", "2026-10-01T09:30:00Z")}, true, "2026-11-01T09:30:01Z"},
 		{"a reading dated ahead comes into use", []client.Entry{creditEntry("alpha", 0, org["a"], "200", "2026-10-29")},
 			map[string]settings.APICredit{"a": stored("a", "2026-10-09T13:00:00Z")}, false, "2026-10-09T13:00:00Z"},
 		{"the soonest across accounts", []client.Entry{
@@ -395,14 +395,68 @@ func TestComputeNeverYieldsTheConfiguration(t *testing.T) {
 
 // Computing twice gives the same bytes, and leaves the input as it was.
 func TestComputeIsDeterministic(t *testing.T) {
-	for _, f := range fixtures {
-		in := inputOf(t, f)
-		before := jsonOf(t, in.Settings.APICredits)
-		if a, b := jsonOf(t, Compute(in)), jsonOf(t, Compute(in)); a != b {
-			t.Errorf("%s: two computes differ", f.name)
+	check := func(name string, load func() Input) {
+		t.Helper()
+		in, before := load(), load()
+		var previous string
+		for i := range 2 {
+			output := jsonOf(t, Compute(in))
+			if !reflect.DeepEqual(in, before) {
+				t.Fatalf("%s: Compute changed its input on call %d", name, i+1)
+			}
+			if i > 0 && previous != output {
+				t.Errorf("%s: two computes differ", name)
+			}
+			previous = output
 		}
-		if jsonOf(t, in.Settings.APICredits) != before {
-			t.Errorf("%s: Compute changed its input", f.name)
+	}
+	for _, f := range fixtures {
+		check(f.name, func() Input { return inputOf(t, f) })
+	}
+	check("Google", func() Input { return googleInputOf(t) })
+	check("OpenAI", func() Input {
+		in := openAIInputOf(t)
+		in.OpenAICosts = &OpenAICosts{Report: costsReport(t)}
+		return in
+	})
+}
+
+func TestReadingAgeIsInclusiveUntilFollowingSecond(t *testing.T) {
+	for _, google := range []bool{false, true} {
+		reading := "2026-10-01T09:30:00Z"
+		at := instant(t, "2026-11-01T09:30:00Z")
+		org := fakeOrg("a")
+		id := client.APICreditOrgAccount(org)
+		item := Item{ID: id, Credit: &client.APICredit{Label: "A", OrganizationID: org}}
+		stored := storedReading(t, org, "100", reading)
+		stored.MonthlyUSD = "200"
+		in := Input{Meter: meterOf(at.Add(-time.Minute), map[string]client.MeterOrganization{org: healthyOrg(t)})}
+		if google {
+			at = instant(t, "2026-11-10T09:30:00Z")
+			id = client.GoogleCreditAccount(googleBilling)
+			item = Item{ID: id, Credit: &client.APICredit{Label: "G", OrganizationID: googleBilling}, Credentials: []string{googleCredential}}
+			stored = googleStored(t, "100", "2026-11-20", "100", reading)
+			in.Provider = Google
+			in.Meter = meterOf(at.Add(-time.Minute), map[string]client.MeterOrganization{googleCredential: googleOrgWith(t)})
+		}
+		in.Items = []Item{item}
+		in.Settings = settings.Values{APICredits: map[string]settings.APICredit{id: *stored}}
+		in.Now = at.Add(-time.Second)
+		end := at.Add(time.Second)
+		for _, when := range []time.Time{in.Now, at} {
+			in.Now = when
+			s := Compute(in)
+			if s.ValidUntil == nil || !s.ValidUntil.Equal(end) || !s.Current(at, time.Minute) || s.Current(end, time.Minute) || s.APICredits.Accounts[0].Reading == nil {
+				t.Errorf("google=%t computed at %s expires %v, want %v", google, when, s.ValidUntil, end)
+			}
+		}
+		c := overlayCase{name: "reading expiry", in: in, floor: in.Meter.FlushedAt}
+		if checked, equal := checkOverlay(t, c, at.Add(-time.Second), at, 0); !checked || !equal {
+			t.Errorf("google=%t: overlay missed the last valid instant", google)
+		}
+		in.Now = end
+		if a := Compute(in).APICredits.Accounts[0]; a.Reading != nil || a.Settings.ReadingUnusedReason != client.CreditReadingTooOld {
+			t.Errorf("google=%t: expired reading accepted", google)
 		}
 	}
 }

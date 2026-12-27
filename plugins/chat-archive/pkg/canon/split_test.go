@@ -77,13 +77,7 @@ func splitCases() []splitCase {
 	}
 }
 
-func gzipBytes(b []byte) []byte {
-	var buf bytes.Buffer
-	zw := gzip.NewWriter(&buf)
-	zw.Write(b)
-	zw.Close()
-	return buf.Bytes()
-}
+func gzipBytes(b []byte) []byte { return gzipLevel(b, gzip.DefaultCompression) }
 
 func multipartBody(e *env) []byte {
 	var buf bytes.Buffer
@@ -166,15 +160,6 @@ func TestSplitGoldenRealMasker(t *testing.T) {
 			}
 		})
 	}
-}
-
-func readGolden(t *testing.T, path string) []byte {
-	t.Helper()
-	b, err := readTestdata(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
 }
 
 // findItem returns the first item whose F (or M) contains sub.
@@ -477,13 +462,6 @@ func TestDecodedCodings(t *testing.T) {
 		t.Fatal(err)
 	}
 	zstdOf := func(b []byte) []byte { return zs.EncodeAll(b, nil) }
-	brOf := func(b []byte) []byte {
-		var buf bytes.Buffer
-		w := brotli.NewWriter(&buf)
-		w.Write(b)
-		w.Close()
-		return buf.Bytes()
-	}
 	zlibOf := func(b []byte) []byte {
 		var buf bytes.Buffer
 		w := zlib.NewWriter(&buf)
@@ -687,6 +665,9 @@ func TestMediaURLsReal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(sp.MediaURLs) != len(urls) {
+		t.Fatalf("SplitResponse returned %d of %d URLs", len(sp.MediaURLs), len(urls))
+	}
 	for i, u := range sp.MediaURLs {
 		if u.URL != urls[i].URL || u.MaskedURL != urls[i].MaskedURL {
 			t.Errorf("url %d differs between StripMediaURLs and SplitResponse", i)
@@ -771,7 +752,11 @@ func TestWebSocketItemsMatchHTTP(t *testing.T) {
 // $att stubs nested inside json payloads.
 func TestRefsFrom(t *testing.T) {
 	e := newEnv(t)
-	sp := e.request(Input{Format: FormatClaude, Body: e.readInput("claude-request-tools.in.json")}, Options{})
+	data := bytes.Replace(e.readInput("claude-request-tools.in.json"), []byte(`"messages":`), []byte(`"system":[{"type":"text","text":"system one"},{"type":"text","text":"system two"}],"messages":`), 1)
+	sp := e.request(Input{Format: FormatClaude, Body: data}, Options{})
+	if sp.Skeleton == nil || sp.Tools == nil || len(sp.System) != 2 || sp.System[0].P == nil || sp.System[1].P == nil {
+		t.Fatal("fixture lacks invariant references")
+	}
 	all := sp.Refs(0)
 	// The tool_result list with the nested 2 KiB screenshot.
 	idx := -1
@@ -792,12 +777,15 @@ func TestRefsFrom(t *testing.T) {
 	if !slices.Contains(all, att) || !slices.Contains(sp.Refs(idx), att) || slices.Contains(sp.Refs(idx+1), att) {
 		t.Error("nested attachment ref not tracked with its item")
 	}
-	last := sp.Refs(len(sp.Items))
-	if !slices.Equal(last, []wire.Hash{*sp.Tools, *sp.Skeleton}) && !slices.Equal(last, []wire.Hash{*sp.Skeleton, *sp.Tools}) {
-		t.Errorf("Refs(len) = %d hashes, want Skeleton and Tools", len(last))
+	fixed := []wire.Hash{*sp.Skeleton, *sp.Tools, *sp.System[0].P, *sp.System[1].P}
+	for _, from := range []int{1, idx, len(sp.Items), 1000} {
+		got := sp.Refs(from)
+		if len(got) < len(fixed) || !slices.Equal(got[:len(fixed)], fixed) || from >= len(sp.Items) && len(got) != len(fixed) {
+			t.Errorf("Refs(%d) lost or reordered invariant hashes", from)
+		}
 	}
-	if !slices.Equal(sp.Refs(-3), all) || len(sp.Refs(1000)) != len(last) {
-		t.Error("Refs bounds")
+	if !slices.Equal(sp.Refs(-3), all) {
+		t.Error("negative Refs bound")
 	}
 }
 
@@ -842,9 +830,27 @@ func (c cancelingMasker) String(s string) (string, mask.Hits) {
 	return c.inner.String(s)
 }
 
+type memoValue struct {
+	text string
+	hits mask.Hits
+}
+
+type memoMasker struct {
+	stringMasker
+	target string
+	calls  int
+}
+
+func (m *memoMasker) String(s string) (string, mask.Hits) {
+	if s == m.target {
+		m.calls++
+	}
+	return m.stringMasker.String(s)
+}
+
 type mapMemo struct {
 	mu   sync.Mutex
-	m    map[wire.Hash]string
+	m    map[wire.Hash]memoValue
 	gets int
 	hits int
 }
@@ -857,24 +863,32 @@ func (m *mapMemo) Get(k wire.Hash) (string, mask.Hits, bool) {
 	if ok {
 		m.hits++
 	}
-	return s, nil, ok
+	return s.text, s.hits, ok
 }
 
-func (m *mapMemo) Add(k wire.Hash, s string, _ mask.Hits) {
+func (m *mapMemo) Add(k wire.Hash, s string, hits mask.Hits) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.m[k] = s
+	m.m[k] = memoValue{text: s, hits: hits}
 }
 
 func TestMemo(t *testing.T) {
 	e := newEnv(t)
 	in := Input{Format: FormatClaude, Body: e.readInput("claude-request-media.in.json")}
-	long := strings.Repeat("synthetic memo text ", 100)
+	long := strings.Repeat("synthetic memo text ", 100) + e.canary
+	counter := &memoMasker{stringMasker: e.m, target: long}
+	e.m = counter
 	in.Body = bytes.Replace(in.Body, []byte("Describe the picture and the report."), []byte(long), 1)
-	memo := &mapMemo{m: map[wire.Hash]string{}}
+	memo := &mapMemo{m: map[wire.Hash]memoValue{}}
 	a := e.request(in, Options{Memo: memo})
 	b := e.request(in, Options{Memo: memo})
+	if counter.calls != 1 {
+		t.Errorf("memoized input masked %d times", counter.calls)
+	}
 	c := e.request(in, Options{})
+	if counter.calls != 2 || a.Hits["test-canary"] == 0 || a.Hits["test-canary"] != b.Hits["test-canary"] || b.Hits["test-canary"] != c.Hits["test-canary"] {
+		t.Errorf("memo did not preserve hits: %v / %v / %v", a.Hits, b.Hits, c.Hits)
+	}
 	if !bytes.Equal(dumpSplit(a), dumpSplit(c)) || !bytes.Equal(dumpSplit(b), dumpSplit(c)) {
 		t.Error("memo changed the output")
 	}

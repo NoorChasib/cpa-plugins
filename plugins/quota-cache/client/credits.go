@@ -3,10 +3,7 @@ package client
 import (
 	"encoding/json"
 	"errors"
-	"io"
-	"io/fs"
 	"maps"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -258,6 +255,9 @@ const (
 	// account has: its billing account's keys changed after the reading was
 	// entered, so what it counts now is not what the reading's was.
 	CreditReadingCredentialsChanged = "credentialsChanged"
+	// The merged Google baseline may have lost model pricing detail at
+	// the schema-1 limit. Its pre-reading spend cannot be separated.
+	CreditReadingBaselineIncomplete = "baselineIncomplete"
 )
 
 // Why the values cannot be edited at all: CreditEditing.Reason. quota-cache
@@ -382,21 +382,9 @@ type CreditOrganizations struct {
 // slices are returned empty. ErrCreditsMissing when there is no file;
 // ErrUnavailable for anything else.
 func LoadCredits(path string) (*CreditState, error) {
-	info, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, ErrCreditsMissing
-	}
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, ErrUnavailable
-	}
-	file, err := os.Open(path)
+	raw, err := readRegular(path, MaxCreditsBytes, ErrCreditsMissing)
 	if err != nil {
-		return nil, ErrUnavailable
-	}
-	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, MaxCreditsBytes+1))
-	if err != nil || len(raw) > MaxCreditsBytes {
-		return nil, ErrUnavailable
+		return nil, err
 	}
 	var state CreditState
 	if json.Unmarshal(raw, &state) != nil || state.Schema != CreditsSchema {
@@ -435,7 +423,7 @@ func (s *CreditState) fill() {
 // Current reports whether the state can be used as it stands at now: computed
 // at most maxAge before now, and now before ValidUntil.
 func (s *CreditState) Current(now time.Time, maxAge time.Duration) bool {
-	return s != nil && now.Sub(s.ComputedAt) <= maxAge && (s.ValidUntil == nil || now.Before(*s.ValidUntil))
+	return s != nil && !now.Before(s.ComputedAt) && now.Sub(s.ComputedAt) <= maxAge && (s.ValidUntil == nil || now.Before(*s.ValidUntil))
 }
 
 // CreditsAt is the state as a reader at now sees it. It returns a deep copy and
@@ -444,7 +432,7 @@ func (s *CreditState) Current(now time.Time, maxAge time.Duration) bool {
 // It re-applies only the rules whose inputs are published facts plus now, all
 // to api_credits:
 //
-//  1. Expired: the state is older than staleAfter, or now has reached
+//  1. Expired: the state is dated ahead or older than staleAfter, or now has reached
 //     ValidUntil plus CreditBoundaryGrace.
 //  2. Stale: the meter was saved longer than staleAfter ago, or the state is
 //     expired. The meter is marked stale, and every account that reached the
@@ -477,7 +465,7 @@ func CreditsAt(s *CreditState, now time.Time, staleAfter time.Duration) *CreditS
 		return out
 	}
 	now = now.Truncate(time.Second)
-	expired := (staleAfter > 0 && now.Sub(s.ComputedAt) > staleAfter) ||
+	expired := (staleAfter > 0 && (now.Before(s.ComputedAt) || now.Sub(s.ComputedAt) > staleAfter)) ||
 		(s.ValidUntil != nil && !now.Before(s.ValidUntil.Add(CreditBoundaryGrace)))
 	stale := expired || (staleAfter > 0 && d.Meter != nil && now.Sub(time.Unix(d.Meter.UpdatedAtEpoch, 0)) > staleAfter)
 	gap := d.Meter != nil && d.Meter.StoppedAtEpoch != nil && now.Sub(time.Unix(*d.Meter.StoppedAtEpoch, 0)) >= MeterBriefGap
@@ -519,12 +507,11 @@ func CreditsAt(s *CreditState, now time.Time, staleAfter time.Duration) *CreditS
 		}
 	}
 	d.Pool.LowerBound = false
-	for _, a := range d.Accounts {
-		d.Pool.LowerBound = d.Pool.LowerBound || (a.Counted && a.LowerBound)
-	}
 	until := func(epoch int64) int64 { return max(0, epoch-now.Unix()) }
 	for i := range d.Accounts {
-		if a := &d.Accounts[i]; a.RenewsAtEpoch != nil {
+		a := &d.Accounts[i]
+		d.Pool.LowerBound = d.Pool.LowerBound || (a.Counted && a.LowerBound)
+		if a.RenewsAtEpoch != nil {
 			in := until(*a.RenewsAtEpoch)
 			a.RenewsInSeconds = &in
 		}
@@ -1003,8 +990,8 @@ type CreditSettings struct {
 	// Reading is the stored reading, used or not; null when there is none.
 	Reading *StoredReading `json:"reading"`
 	// ReadingUnusedReason says why a stored reading is not used: beforeRefill,
-	// otherOrganization, tooOld, future or credentialsChanged; "" when it is
-	// used or absent.
+	// otherOrganization, tooOld, future, credentialsChanged or
+	// baselineIncomplete. Empty when used or absent.
 	ReadingUnusedReason string `json:"readingUnusedReason"`
 	UpdatedAtEpoch      *int64 `json:"updatedAtEpoch"`
 }

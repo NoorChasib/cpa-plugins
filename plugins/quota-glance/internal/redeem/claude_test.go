@@ -70,6 +70,9 @@ func TestClaudeRequestsCarryTheProviderContract(t *testing.T) {
 	if _, err := redeemerOn(host, newClock()).Redeem(context.Background(), "claude", "c", "full"); err != nil {
 		t.Fatal(err)
 	}
+	if len(host.requests) != 3 || host.postCount() != 1 {
+		t.Fatal("expected two reads and one claim")
+	}
 	for _, request := range host.requests {
 		if got := request.Headers["Authorization"]; len(got) != 1 || got[0] != "Bearer synthetic-token" {
 			t.Fatalf("%s authorization = %v", request.URL, got)
@@ -83,9 +86,13 @@ func TestClaudeRequestsCarryTheProviderContract(t *testing.T) {
 		if got := request.Headers["Accept"]; len(got) != 1 || got[0] != "application/json" {
 			t.Fatalf("%s accept = %v", request.URL, got)
 		}
-		_, typed := request.Headers["Content-Type"]
-		if typed != (request.Method == "POST") {
-			t.Fatalf("%s %s content type present = %v", request.Method, request.URL, typed)
+		types, present := request.Headers["Content-Type"]
+		if request.Method == "POST" {
+			if len(types) != 1 || types[0] != "application/json" {
+				t.Fatalf("claim content type = %v", types)
+			}
+		} else if present {
+			t.Fatalf("read %s declared a content type", request.URL)
 		}
 	}
 }
@@ -120,6 +127,10 @@ func TestClaudeChoosesTheGrantToClaim(t *testing.T) {
 		},
 		"by id when the dates tie": {
 			grants: grant("grant-b", "2026-10-07T00:00:00Z", "") + "," + grant("grant-a", "2026-10-07T00:00:00Z", ""),
+			want:   "grant-a",
+		},
+		"by id when neither grant is dated": {
+			grants: grant("grant-b", "", "") + "," + grant("grant-a", "", ""),
 			want:   "grant-a",
 		},
 		"past a paused recommendation": {
@@ -195,6 +206,11 @@ func TestClaudeSendsNothingWhenNoGrantCanBeSpent(t *testing.T) {
 		"ended": {
 			block: `{"eligible":true,"at_limit":true,"grants":[` +
 				`{"id":"grant-a","resets_total":1,"resets_left":1,"ends_at":"2026-10-05T11:00:00Z","usable_now":true}]}`,
+			want: OutcomeNoCredit, held: 0,
+		},
+		"ends exactly now": {
+			block: `{"eligible":true,"at_limit":true,"grants":[` +
+				`{"id":"grant-a","resets_left":1,"ends_at":"2026-10-05T12:00:00Z","usable_now":true}]}`,
 			want: OutcomeNoCredit, held: 0,
 		},
 		"exhausted": {
@@ -276,10 +292,14 @@ func TestClaudeRejectsAMalformedStatusWhole(t *testing.T) {
 // Claude Code's schema requires only an id and resets_left; a grant without a
 // total is well formed and can be claimed.
 func TestClaudeAcceptsAGrantWithoutATotal(t *testing.T) {
-	host := claudeHost(statusWith(`{"eligible":true,"at_limit":true,"grants":[`+
-		`{"id":"grant-a","resets_left":1,"usable_now":true}]}`), `{"result":"reset"}`)
-	if result, err := redeemerOn(host, newClock()).Redeem(context.Background(), "claude", "c", "full"); err != nil || result.Outcome != OutcomeReset {
-		t.Fatalf("result = %+v, err = %v", result, err)
+	for _, block := range []string{
+		`{"eligible":true,"at_limit":true,"grants":[{"id":"grant-a","resets_left":1,"usable_now":true}]}`,
+		`{"eligible":true,"ineligible_reason":null,"at_limit":true,"grants":[{"id":"grant-a","resets_left":1,"resets_total":null,"usable_now":true}]}`,
+	} {
+		host := claudeHost(statusWith(block), `{"result":"reset"}`)
+		if result, err := redeemerOn(host, newClock()).Redeem(context.Background(), "claude", "c", "full"); err != nil || result.Outcome != OutcomeReset {
+			t.Fatalf("result = %+v, err = %v", result, err)
+		}
 	}
 }
 

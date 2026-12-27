@@ -29,11 +29,14 @@ var (
 
 const maxEntries = 4096
 
+// Retry ambiguous misses on demand, without a callback per usage record.
+const retryMissingAfter = time.Minute
+
 // Entry is one cached credential.
 type Entry struct {
-	Email, ProjectID, Label, Provider, BaseURL, Type string
-	RuntimeOnly                                      bool
-	Missing                                          bool // get_runtime had no entry (config API key)
+	Email, ProjectID, Label string
+	Missing                 bool // lookup failed, credential type unknown
+	retryAt                 time.Time
 }
 
 // Cache is the label cache. It is safe for concurrent use.
@@ -51,9 +54,7 @@ func New(config map[string]string) *Cache {
 
 // Lookup implements hooks.LabelCache.
 func (c *Cache) Lookup(authIndex string) (string, string, bool) {
-	c.mu.RLock()
-	e, ok := c.m[authIndex]
-	c.mu.RUnlock()
+	e, ok := c.Get(authIndex)
 	return e.Email, e.ProjectID, ok
 }
 
@@ -70,6 +71,9 @@ func (c *Cache) Get(authIndex string) (Entry, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	e, ok := c.m[authIndex]
+	if e.Missing && !time.Now().Before(e.retryAt) {
+		return Entry{}, false
+	}
 	return e, ok
 }
 
@@ -78,7 +82,7 @@ func (c *Cache) put(idx string, e Entry) {
 		return
 	}
 	c.mu.Lock()
-	if len(c.m) >= maxEntries {
+	if _, exists := c.m[idx]; !exists && len(c.m) >= maxEntries {
 		for k := range c.m {
 			delete(c.m, k)
 			break
@@ -89,7 +93,7 @@ func (c *Cache) put(idx string, e Entry) {
 }
 
 func entryOf(f protocol.HostAuthFileEntry) Entry {
-	return Entry{Email: f.Email, ProjectID: f.ProjectID, Label: f.Label, Provider: f.Provider, BaseURL: f.BaseURL, Type: f.Type, RuntimeOnly: f.RuntimeOnly}
+	return Entry{Email: f.Email, ProjectID: f.ProjectID, Label: f.Label}
 }
 
 // Label returns the account label for a usage record: the account-labels
@@ -102,11 +106,7 @@ func (c *Cache) Label(authIndex, accountFP, provider, baseURL, authType string) 
 	if l, ok := c.config[accountFP]; ok && accountFP != "" {
 		return l
 	}
-	e, ok := c.Get(authIndex)
-	if ok && !e.Missing && e.Label != "" && authType != "apikey" {
-		return e.Label
-	}
-	if authType == "apikey" || (ok && e.Missing) {
+	if authType == "apikey" {
 		host := ""
 		if u, err := url.Parse(baseURL); err == nil {
 			host = u.Hostname()
@@ -123,10 +123,8 @@ func (c *Cache) Label(authIndex, accountFP, provider, baseURL, authType string) 
 		}
 		return provider + "-apikey@" + host + "#" + fp
 	}
-	if ok {
-		return e.Label
-	}
-	return ""
+	e, _ := c.Get(authIndex)
+	return e.Label
 }
 
 // Run is the label loop. It lists every ListInterval and resolves wanted AuthIndexes.
@@ -165,7 +163,7 @@ func (c *Cache) Run(ctx context.Context, host Host) {
 			f, err := host.GetRuntime(gctx, idx)
 			cancel()
 			if err != nil {
-				c.put(idx, Entry{Missing: true})
+				c.put(idx, Entry{Missing: true, retryAt: time.Now().Add(retryMissingAfter)})
 				continue
 			}
 			c.put(idx, entryOf(f))

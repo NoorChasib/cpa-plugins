@@ -2,7 +2,6 @@ import base64
 import importlib.util
 import json
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 import zipfile
@@ -20,7 +19,6 @@ def load(name, path):
 
 release = load("release", ROOT / "scripts/release.py")
 candidate = load("check_candidate", ROOT / "scripts/check-candidate.py")
-sys.path.insert(0, str(ROOT / "scripts/native"))
 canaries = load("canaries", ROOT / "scripts/native/canaries.py")
 
 ELF = b"\x7fELF\x02\x01" + b"\0" * 10 + b"\x03\x00\x3e\x00" + b"\0" * 44 + b"build\t-buildmode=c-shared\n"
@@ -77,7 +75,9 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn(forbidden, self.text)
 
     def test_required_gates(self):
-        for gate in ('test "$(go env GOVERSION)" = go1.27.1', "make ci", "make browser", "make smoke", "make fuse-smoke",
+        for target in ("browser-tools", "browser"):
+            self.assertRegex(self.text, rf"(?m)^ +run:[ \t]+make[ \t]+{target}[ \t]*(?:#.*)?$")
+        for gate in ('test "$(go env GOVERSION)" = go1.27.1', "make ci", "make smoke", "make fuse-smoke",
                      "make store-smoke", "make package-tested checksums verify-release", "make importer-dist",
                      "cmp \"$CPA_SMOKE_WORK/chat-archive-production.so\" dist/chat-archive.so",
                      "scripts/verify-cpa-package.py --cpa-source \"$CPA_SMOKE_WORK/source\"",
@@ -87,15 +87,25 @@ class WorkflowTests(unittest.TestCase):
 
 class CanaryEncodingTests(unittest.TestCase):
     def test_every_encoding_is_found_where_it_is_embedded(self):
-        value = "ca-canary-" + "x" * 40 + "/+?&="
-        for name, needle in canaries.variants(value).items():
-            for pad in (b"", b"a", b"ab"):
-                self.assertTrue(needle in pad + needle + b"tail", name)
+        value = 'ca-canary-"line\n' + "x" * 40 + "/+?&="
+        raw = value.encode()
+        escaped = json.dumps(value)[1:-1].encode()
+        probes = {
+            "raw": raw,
+            "json": escaped,
+            "json_slash": escaped.replace(b"/", b"\\/"),
+            "percent": b"ca-canary-%22line%0A" + b"x" * 40 + b"%2F%2B%3F%26%3D",
+            "hex": raw.hex().encode(),
+            "HEX": raw.hex().upper().encode(),
+        }
+        for name, encoded in probes.items():
+            with self.subTest(name=name):
+                self.assertIn(name, canaries.contains_any(b"prefix:" + encoded + b":tail", value))
         for k in range(3):
             blob = base64.b64encode(b"z" * k + value.encode() + b"tail")
-            self.assertTrue(canaries.contains_any(blob, value), k)
+            self.assertIn(f"b64{k}", canaries.contains_any(blob, value))
             blob = base64.urlsafe_b64encode(b"z" * k + value.encode())
-            self.assertTrue(canaries.contains_any(blob, value), k)
+            self.assertIn(f"b64url{k}", canaries.contains_any(blob, value))
         self.assertTrue(canaries.contains_any(json.dumps({"v": value}).encode(), value))
         self.assertFalse(canaries.contains_any(b"unrelated bytes", value))
 

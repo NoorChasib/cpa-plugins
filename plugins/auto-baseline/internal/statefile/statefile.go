@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -93,6 +94,13 @@ type Counters struct {
 	Decisions     map[string]uint64 `json:"decisions,omitempty"`
 }
 
+// Clone detaches the decision counts used by both saves and status.
+func (c Counters) Clone() Counters {
+	c.RejectReasons = maps.Clone(c.RejectReasons)
+	c.Decisions = maps.Clone(c.Decisions)
+	return c
+}
+
 // State is the persisted document.
 type State struct {
 	SchemaVersion int                                 `json:"schema_version"`
@@ -112,17 +120,12 @@ type State struct {
 
 // New returns an empty state.
 func New() *State {
-	return &State{
-		SchemaVersion: SchemaVersion,
-		Baselines:     make(map[fingerprint.Provider]Baseline),
-		LastPromotion: make(map[fingerprint.Provider]*Promotion),
-		LastWriteAt:   make(map[fingerprint.Provider]time.Time),
-		Paused:        make(map[fingerprint.Provider]*Pause),
-		Counters:      Counters{RejectReasons: make(map[string]uint64), Decisions: make(map[string]uint64)},
-	}
+	s := &State{SchemaVersion: SchemaVersion}
+	s.normalize()
+	return s
 }
 
-// normalize fills nil maps after decoding.
+// normalize initializes missing maps and enforces the history bound.
 func (s *State) normalize() {
 	if s.Baselines == nil {
 		s.Baselines = make(map[fingerprint.Provider]Baseline)
@@ -154,13 +157,9 @@ func (s *State) normalize() {
 
 // RecordPromotion appends to bounded history and updates last-promotion.
 func (s *State) RecordPromotion(p Promotion) {
-	s.normalize()
-	cp := p
-	s.LastPromotion[p.Provider] = &cp
 	s.History = append(s.History, p)
-	if len(s.History) > MaxHistory {
-		s.History = s.History[len(s.History)-MaxHistory:]
-	}
+	s.normalize()
+	s.LastPromotion[p.Provider] = &p
 	if !p.DryRun {
 		s.LastWriteAt[p.Provider] = p.At
 	}
@@ -224,6 +223,9 @@ func Save(dir string, st *State, now time.Time) error {
 	if err != nil {
 		return fmt.Errorf("encode state: %w", err)
 	}
+	if len(raw) > maxStateBytes {
+		return fmt.Errorf("encoded state is %d bytes, exceeding the %d byte limit", len(raw), maxStateBytes)
+	}
 	if err := os.MkdirAll(dir, stateDirMode); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
@@ -269,49 +271,29 @@ func (s *State) Clone() *State {
 	out := &State{
 		SchemaVersion: s.SchemaVersion,
 		SavedAt:       s.SavedAt,
-		Baselines:     make(map[fingerprint.Provider]Baseline, len(s.Baselines)),
+		Baselines:     maps.Clone(s.Baselines),
 		Pending:       make([]learner.Pending, 0, len(s.Pending)),
 		LastPromotion: make(map[fingerprint.Provider]*Promotion, len(s.LastPromotion)),
 		History:       append([]Promotion(nil), s.History...),
-		Counters: Counters{
-			Requests:      s.Counters.Requests,
-			Ignored:       s.Counters.Ignored,
-			Accepted:      s.Counters.Accepted,
-			Rejected:      s.Counters.Rejected,
-			RejectReasons: make(map[string]uint64, len(s.Counters.RejectReasons)),
-			Decisions:     make(map[string]uint64, len(s.Counters.Decisions)),
-		},
-		LastError:   s.LastError,
-		LastErrorAt: s.LastErrorAt,
-		LastWriteAt: make(map[fingerprint.Provider]time.Time, len(s.LastWriteAt)),
-		Paused:      make(map[fingerprint.Provider]*Pause, len(s.Paused)),
+		Counters:      s.Counters.Clone(),
+		LastError:     s.LastError,
+		LastErrorAt:   s.LastErrorAt,
+		LastWriteAt:   maps.Clone(s.LastWriteAt),
+		Paused:        make(map[fingerprint.Provider]*Pause, len(s.Paused)),
 	}
 	for k, v := range s.Paused {
 		cp := *v
 		out.Paused[k] = &cp
 	}
-	for k, v := range s.Baselines {
-		out.Baselines[k] = v
-	}
 	for _, p := range s.Pending {
-		cp := p
-		cp.Records = append([]learner.Record(nil), p.Records...)
-		out.Pending = append(out.Pending, cp)
+		p.Records = append([]learner.Record(nil), p.Records...)
+		out.Pending = append(out.Pending, p)
 	}
 	for k, v := range s.LastPromotion {
 		if v != nil {
 			cp := *v
 			out.LastPromotion[k] = &cp
 		}
-	}
-	for k, v := range s.Counters.RejectReasons {
-		out.Counters.RejectReasons[k] = v
-	}
-	for k, v := range s.Counters.Decisions {
-		out.Counters.Decisions[k] = v
-	}
-	for k, v := range s.LastWriteAt {
-		out.LastWriteAt[k] = v
 	}
 	return out
 }

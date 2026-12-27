@@ -49,7 +49,7 @@ func checkMasked(t *testing.T, m *mask.Masker, id, text string, secrets ...strin
 }
 
 // TestEscapedContexts: a JSON escape or %XX right before a token (no \b), "\/" inside a secret, and
-// "&" in place of "&".
+// "\u0026" in place of "&".
 func TestEscapedContexts(t *testing.T) {
 	g := newGen(t)
 	m := newMasker(t, mask.Config{})
@@ -65,12 +65,12 @@ func TestEscapedContexts(t *testing.T) {
 		"archive":   "cha_src_" + g.s(alnum, 43),
 		"github":    "ghp_" + g.s(alnum, 36),
 	}
-	for _, pre := range []string{`\n`, `\t`, `\r`, `%20`, `key%3D`, `%0A`, ` `, `\"`} {
-		for name, tok := range tokens {
+	for name, tok := range tokens {
+		for _, pre := range []string{`\n`, `\t`, `\r`, `%20`, `key%3D`, `%0A`, ` `, `\"`} {
 			checkMasked(t, m, "prefix "+pre+" "+name, "x"+pre+tok+" y", tok)
-			// A JSON-in-string tool output (Codex function_call_output style).
-			checkMasked(t, m, "json-in-string "+pre+" "+name, `{"output":"run\n`+tok+`\n","metadata":{"exit_code":0}}`, tok)
 		}
+		// A JSON-in-string tool output (Codex function_call_output style).
+		checkMasked(t, m, "json-in-string "+name, `{"output":"run\n`+tok+`\n","metadata":{"exit_code":0}}`, tok)
 	}
 
 	// "\/" inside a base64 secret: the decoded secret and the escaped form are both gone.
@@ -81,13 +81,19 @@ func TestEscapedContexts(t *testing.T) {
 		t.Errorf("aws escaped slash: no ca-aws-secret placeholder")
 	}
 
-	// & in place of & before URL credential parameters.
+	// Both literal and JSON-escaped ampersands around URL credential parameters.
 	for _, c := range []struct{ name, param, val string }{
 		{"access_token", "access_token", g.s(alnum, 32)},
 		{"amz signature", "X-Amz-Signature", g.s(lowerHex, 64)},
 		{"sig", "sig", g.s(alnum, 20)},
 	} {
-		checkMasked(t, m, "u0026 "+c.name, `https://h.example.invalid/p?page=2&`+c.param+"="+c.val+`&y=1`, c.val)
+		for _, sep := range []string{"&", `\u0026`} {
+			prefix, suffix := "https://h.example.invalid/p?page=2"+sep+c.param+"=", sep+"y=1"
+			out := checkMasked(t, m, "url delimiter "+c.name, prefix+c.val+suffix, c.val)
+			if out != prefix+"[masked:ca-url-cred]"+suffix {
+				t.Errorf("url delimiter %s: incorrect replacement or surrounding text", c.name)
+			}
+		}
 	}
 
 	// A text attachment holding a JSON document is a decoded string with escapes inside.

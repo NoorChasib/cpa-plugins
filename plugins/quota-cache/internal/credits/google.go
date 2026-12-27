@@ -47,12 +47,12 @@ func (a *creditAccount) stacking() bool {
 }
 
 // mergedOrganization is the meter's count for the credentials a billing
-// account lists, as one organization: every linked credential's buckets
+// account lists, as one organization: every linked credential's day buckets
 // summed, Since the latest of theirs, since counting is complete only from
 // then, and each latest instant the latest of theirs, with the refusals
 // summed. found is false when no credential is linked in the meter.
 func mergedOrganization(m *client.APIMeter, credentials []string) (merged client.MeterOrganization, found bool) {
-	merged = client.MeterOrganization{Days: []client.MeterBucket{}, Hours: []client.MeterBucket{}}
+	merged.Days = []client.MeterBucket{}
 	if m == nil {
 		return merged, false
 	}
@@ -73,7 +73,6 @@ func mergedOrganization(m *client.APIMeter, credentials []string) (merged client
 		merged.Refusals = addTokens(merged.Refusals, o.Refusals)
 		merged.ClaudeCodeRefusals = addTokens(merged.ClaudeCodeRefusals, o.ClaudeCodeRefusals)
 		merged.Days = mergeBuckets(merged.Days, o.Days)
-		merged.Hours = mergeBuckets(merged.Hours, o.Hours)
 	}
 	return merged, found
 }
@@ -117,12 +116,8 @@ func mergeBuckets(into, from []client.MeterBucket) []client.MeterBucket {
 // their spend, it is dated ahead, or it is older than the meter keeps. A
 // stacking credit has no refill that would make it stale.
 func (a *creditAccount) stackingReadingUnusedReason(r *settings.Reading, now time.Time) string {
-	org := ""
-	if a.credit != nil {
-		org = a.credit.OrganizationID
-	}
 	switch {
-	case r.OrganizationID != org:
+	case r.OrganizationID != a.out.OrganizationID:
 		return client.CreditReadingOtherOrganization
 	case !a.credentialsChangedAt.IsZero() && !a.credentialsChangedAt.Before(r.EnteredAt):
 		// Both are kept to the second, so a change in the same one counts as
@@ -133,6 +128,17 @@ func (a *creditAccount) stackingReadingUnusedReason(r *settings.Reading, now tim
 	case r.At.Before(now.Add(-stackingReadingMaxAge)):
 		return client.CreditReadingTooOld
 	}
+	// capBaseline merges excess keys into (other), which may already be
+	// one of the retained entries. Schema 1 has no separate truncation bit.
+	// In either possible shape, pricing the merged baseline could count
+	// pre-reading spend twice. Keep the reading but withhold the estimate.
+	if len(r.Baseline.Usage) >= settings.MaxBaseline-1 {
+		for _, u := range r.Baseline.Usage {
+			if u.Model == client.MeterOtherModel && u.Tier == "" && u.Prompt == "" && tokensOf(u) > 0 {
+				return client.CreditReadingBaselineIncomplete
+			}
+		}
+	}
 	return ""
 }
 
@@ -141,13 +147,10 @@ type rolled struct {
 	// left is the balance now; available the balance right after the latest
 	// grant since the reading, or the reading itself without one.
 	left, available *big.Rat
-	// overage is the spend past the balance, segment by segment; spent the
-	// spend since the reading.
-	overage, spent *big.Rat
+	// overage is the spend past the balance, segment by segment.
+	overage *big.Rat
 	// window is the spend since the reading, with what was left unpriced.
 	window costs
-	// grants is every grant instant added, oldest first.
-	grants []time.Time
 }
 
 // rollForward rolls the account's reading forward to now through the grants
@@ -156,17 +159,13 @@ type rolled struct {
 // added only with a monthly credit above zero and a grant date.
 func (a *creditAccount) rollForward(org client.MeterOrganization, now time.Time) rolled {
 	r := a.reading
-	out := rolled{left: exactDollars(r.RemainingUSD), overage: new(big.Rat), spent: new(big.Rat), window: noCosts()}
+	out := rolled{left: exactDollars(r.RemainingUSD), overage: new(big.Rat), window: noCosts()}
 	out.available = new(big.Rat).Set(out.left)
-	baseline := a.provider.priceDay(r.Baseline.DayStart, r.Baseline.Usage)
-	from, first := r.Baseline.DayStart, true
+	from, baseline := r.Baseline.DayStart, r.Baseline.Usage
 	spend := func(to time.Time) {
-		c := a.provider.priceDays(org, from, to)
-		if first {
-			c, first = c.minus(baseline), false
-		}
+		c := a.provider.priceWindow(org, from, to, baseline)
+		baseline = nil
 		out.window.add(c)
-		out.spent.Add(out.spent, c.at5m)
 		if c.at5m.Cmp(out.left) > 0 {
 			out.overage.Add(out.overage, new(big.Rat).Sub(c.at5m, out.left))
 			out.left = new(big.Rat)
@@ -183,7 +182,6 @@ func (a *creditAccount) rollForward(org client.MeterOrganization, now time.Time)
 				out.left.Set(ceiling)
 			}
 			out.available = new(big.Rat).Set(out.left)
-			out.grants = append(out.grants, g)
 			from = g
 		}
 	}
@@ -194,10 +192,7 @@ func (a *creditAccount) rollForward(org client.MeterOrganization, now time.Time)
 // nextGrant is the first grant instant after t, 00:00 UTC on the grant day,
 // and the zero time when renews gives none.
 func nextGrant(renews string, t time.Time) time.Time {
-	cycle, err := client.CreditCycleAt(renews, t)
-	if err != nil {
-		return time.Time{}
-	}
+	cycle, _ := client.CreditCycleAt(renews, t) // the grant date was validated when setting a.cycle
 	return cycle.End
 }
 
@@ -218,40 +213,8 @@ func nextGrant(renews string, t time.Time) time.Time {
 //   - The grant date is needed whatever the basis (needsRefillDate), and a
 //     reading on any grant day is readingOnRefillDay; readingAboveCredit
 //     does not apply.
-func (a *creditAccount) judgeStacking(in Input, editing client.CreditEditing, now time.Time) {
+func (a *creditAccount) judgeStacking(in Input, now time.Time) {
 	out, c, m := &a.out, a.credit, in.Meter
-	stored, hasStored := in.Settings.APICredits[a.entry.AuthIndex]
-	out.DataIssues, out.Unpriced = []string{}, []client.CreditUnpriced{}
-	if c != nil {
-		out.OrganizationID = c.OrganizationID
-	}
-
-	// 1. The monthly grant, as entered on the page.
-	out.MonthlyCreditSource = client.CreditSourceNone
-	if stored.MonthlyUSD != "" {
-		a.grant, out.MonthlyCreditSource = exactDollars(stored.MonthlyUSD), client.CreditSourceDashboard
-	}
-	// 2. The grant date: the cycle is the latest grant and the next.
-	out.RenewsSource = client.CreditSourceNone
-	if stored.Renews != "" {
-		out.RenewsSource = client.CreditSourceDashboard
-	}
-	if cycle, err := client.CreditCycleAt(stored.Renews, now); err == nil {
-		a.cycle, a.renews = creditCycle{CreditCycle: cycle, OK: true}, stored.Renews
-		out.CycleStartEpoch = epochPointerOf(cycle.Start)
-		out.RenewsAtEpoch = epochPointerOf(cycle.End)
-		in := cycle.End.Unix() - now.Unix()
-		out.RenewsInSeconds = &in
-	}
-	// 3. The AI Studio reading.
-	if r := stored.Reading; r != nil {
-		a.unused = a.stackingReadingUnusedReason(r, now)
-		if a.unused == "" {
-			a.reading = r
-		}
-	}
-	out.Settings = a.settingsOf(stored, hasStored, editing)
-
 	org, inMeter := mergedOrganization(m, a.credentials)
 	switch {
 	case c == nil || c.Problem != "":
@@ -264,7 +227,7 @@ func (a *creditAccount) judgeStacking(in Input, editing client.CreditEditing, no
 		a.flag(true, client.CreditIssueCacheTooOld)
 		a.finish(c)
 		return
-	case m == nil || !inMeter:
+	case !inMeter:
 		// No credential of the account's is counted yet: none is listed, or
 		// the meter has not saved since one was.
 		out.State = client.CreditStatePending
@@ -287,7 +250,7 @@ func (a *creditAccount) judgeStacking(in Input, editing client.CreditEditing, no
 
 	// 4 and 5. The reading rolled forward to now.
 	var anchor time.Time
-	window := noCosts()
+	var window costs
 	if a.reading != nil {
 		anchor = a.reading.At
 		roll := a.rollForward(org, now)
@@ -295,18 +258,16 @@ func (a *creditAccount) judgeStacking(in Input, editing client.CreditEditing, no
 		remaining := exactDollars(a.reading.RemainingUSD)
 		out.Basis = client.CreditBasisReading
 		a.left, a.overage, a.available = roll.left, roll.overage, roll.available
-		a.setSpent(roll.spent, anchor)
+		a.setSpent(window.at5m, anchor)
 		out.Reading = &client.CreditReading{
 			Remaining: floatOf(remaining), RemainingText: moneyOf(remaining),
 			AtEpoch: anchor.Unix(), EnteredAtEpoch: a.reading.EnteredAt.Unix(),
-			SpentSince: floatOf(roll.spent), SpentSinceText: moneyOf(roll.spent),
+			SpentSince: out.Spent, SpentSinceText: out.SpentText,
 		}
 		if a.cycle.OK {
-			if day, err := client.CreditCycleAt(a.renews, anchor); err == nil {
-				a.flag(anchor.Before(day.Start.Add(24*time.Hour)), client.CreditIssueReadingOnRefillDay)
-			}
+			day, _ := client.CreditCycleAt(a.renews, anchor)
+			a.flag(anchor.Before(day.Start.Add(24*time.Hour)), client.CreditIssueReadingOnRefillDay)
 		}
-		a.estimate = new(big.Rat).Set(a.left)
 		a.used = nonNegative(new(big.Rat).Sub(a.available, a.left))
 		a.flag(a.overage.Sign() > 0, client.CreditIssueOverCredit)
 
@@ -322,25 +283,7 @@ func (a *creditAccount) judgeStacking(in Input, editing client.CreditEditing, no
 
 	// 7. What could be missing since the reading makes every figure a bound.
 	if !anchor.IsZero() {
-		after := func(t *time.Time) bool { return t != nil && t.After(anchor) }
-		a.flag(startedAfterReading(org, anchor), client.CreditIssueMeterStartedLate)
-		a.flag(meterGapAfter(m, anchor, nil, now), client.CreditIssueMeterGap)
-		a.flag(after(m.LastDroppedAt), client.CreditIssueMeterDropped)
-		a.flag(after(org.LastOverflowAt), client.CreditIssueMeterFull)
-		a.flag(after(m.LastUnattributedAt), client.CreditIssueMeterUnattributed)
-		a.flag(after(m.LastRejectedAt), client.CreditIssueMeterRejected)
-		out.Unpriced = window.unpricedList()
-		a.flag(len(out.Unpriced) > 0, client.CreditIssueUnpricedModel)
-		for _, issue := range []string{client.CreditIssueMeterStartedLate, client.CreditIssueMeterGap, client.CreditIssueMeterDropped, client.CreditIssueMeterFull,
-			client.CreditIssueMeterUnattributed, client.CreditIssueMeterRejected, client.CreditIssueUnpricedModel} {
-			out.LowerBound = out.LowerBound || a.issues[issue]
-		}
-		out.LowerBound = out.LowerBound || stale
-		extra := nonNegative(new(big.Rat).Sub(window.at1h, window.at5m))
-		out.CacheWriteExtra = floatOf(extra)
-		if extra.Cmp(centOf) >= 0 {
-			out.CacheWriteExtraText = moneyOf(extra)
-		}
+		a.checkMeterCoverage(m, org, anchor, now, nil, &window)
 	}
 
 	// 8. What is not set, and nothing seen at all.
@@ -364,9 +307,8 @@ func (a *creditAccount) judgeStacking(in Input, editing client.CreditEditing, no
 		out.Used, out.UsedText = floatOf(a.used), moneyOf(a.used)
 		available := floatOf(a.available)
 		out.Available, out.AvailableText = &available, moneyOf(a.available)
-		out.RemainingFraction = clampFraction(fractionOf(a.left, a.available))
-		out.RemainingPercent = percentOf(out.RemainingFraction)
-		out.Level = levelOf(out.RemainingFraction)
+		out.RemainingFraction, out.RemainingPercent = shareOf(a.left, a.available)
+		out.Level = levelOf(out.RemainingPercent)
 	}
 
 	switch {
@@ -382,54 +324,29 @@ func (a *creditAccount) judgeStacking(in Input, editing client.CreditEditing, no
 	a.finish(c)
 }
 
-// stackingPoolOf sums the counted accounts of a stacking credit: the monthly
-// credits, what is available, used, left and over, with the fraction of what
-// is available. The next refill is the soonest next grant that adds anything,
+// stackingPoolOf measures the counted accounts against the available
+// balance. The next refill is the soonest grant that adds anything
 // among the counted accounts with a monthly credit and a grant date; each adds
 // its monthly credit, or what is left of 12 grants' worth when that is less,
 // and its fraction is of what is available, at most the share used, so that
 // with the fraction left it never passes the whole bar. There is no full to
 // return to, so FullAtEpoch is null.
-func stackingPoolOf(accounts []*creditAccount, now time.Time) client.CreditPool {
-	pool := client.CreditPool{AccountCount: len(accounts)}
-	monthly, available, used, left, overage := new(big.Rat), new(big.Rat), new(big.Rat), new(big.Rat), new(big.Rat)
-	counted := []*creditAccount{}
-	for _, a := range accounts {
-		if !a.counted {
-			pool.MissingCount++
-			continue
-		}
-		counted = append(counted, a)
-		monthly.Add(monthly, a.grant)
-		available.Add(available, a.available)
-		used.Add(used, a.used)
-		left.Add(left, a.left)
-		overage.Add(overage, a.overage)
-		pool.LowerBound = pool.LowerBound || a.out.LowerBound
-	}
-	pool.CountedCount = len(counted)
-	if len(counted) == 0 {
-		return pool
-	}
-	pool.HasEstimate = true
-	pool.MonthlyCredit, pool.MonthlyCreditText = floatOf(monthly), moneyOf(monthly)
-	availableFloat := floatOf(available)
-	pool.Available, pool.AvailableText = &availableFloat, moneyOf(available)
-	pool.Used, pool.UsedText = floatOf(used), moneyOf(used)
-	pool.Left, pool.LeftText = floatOf(left), moneyOf(left)
-	pool.Overage, pool.OverageText = floatOf(overage), moneyOf(overage)
-	// With nothing available nothing is left, and fractionOf gives 0:
-	// critical.
-	pool.RemainingFraction = clampFraction(fractionOf(left, available))
-	pool.RemainingPercent = percentOf(pool.RemainingFraction)
-	pool.Level = levelOf(pool.RemainingFraction)
-
+func stackingPoolOf(pool client.CreditPool, counted []*creditAccount, used, left *big.Rat, now time.Time) client.CreditPool {
+	available := new(big.Rat)
 	var soonest time.Time
 	for _, a := range counted {
+		available.Add(available, a.available)
 		if a.cycle.OK && a.grantGain().Sign() > 0 && (soonest.IsZero() || a.cycle.End.Before(soonest)) {
 			soonest = a.cycle.End
 		}
 	}
+	availableFloat := floatOf(available)
+	pool.Available, pool.AvailableText = &availableFloat, moneyOf(available)
+	// With nothing available nothing is left, and shareOf gives 0:
+	// critical.
+	pool.RemainingFraction, pool.RemainingPercent = shareOf(left, available)
+	pool.Level = levelOf(pool.RemainingPercent)
+
 	if soonest.IsZero() {
 		return pool
 	}
@@ -451,19 +368,15 @@ func stackingPoolOf(accounts []*creditAccount, now time.Time) client.CreditPool 
 	if shown.Cmp(used) > 0 {
 		shown = used
 	}
-	refill.GainFraction = clampFraction(fractionOf(shown, available))
-	refill.GainPercent = percentOf(refill.GainFraction)
+	refill.GainFraction, refill.GainPercent = shareOf(shown, available)
 	pool.NextRefill = refill
 	return pool
 }
 
 // grantGain is what the account's next grant adds: its monthly credit, or
 // what is left of 12 grants' worth, min(G, 12 G - left), never below zero.
-// Zero without a monthly credit or an estimate.
+// Both callers pass only counted accounts with a grant and an estimate.
 func (a *creditAccount) grantGain() *big.Rat {
-	if a.grant == nil || a.left == nil || a.grant.Sign() <= 0 {
-		return new(big.Rat)
-	}
 	room := new(big.Rat).Mul(a.grant, big.NewRat(stackingGrants, 1))
 	room.Sub(room, a.left)
 	if room.Cmp(a.grant) > 0 {

@@ -20,7 +20,9 @@ const (
 )
 
 // runClass is [A-Za-z0-9_\-+/=.~].
-var runClass = func() (t [256]bool) {
+var runClass = alnumClass("_-+/=.~")
+
+func alnumClass(extra string) (t [256]bool) {
 	for c := 'a'; c <= 'z'; c++ {
 		t[c] = true
 	}
@@ -30,23 +32,28 @@ var runClass = func() (t [256]bool) {
 	for c := '0'; c <= '9'; c++ {
 		t[c] = true
 	}
-	for _, c := range "_-+/=.~" {
+	for i := range len(extra) {
+		c := extra[i]
 		t[c] = true
 	}
 	return t
-}()
+}
 
 func (m *Masker) exactEnabled() bool { return len(m.exact) > 0 || len(m.callers) > 0 }
 
-// addExact tests every maximal run of at least 20 run-class bytes and merges the first matching
-// sub-candidate of each run into acc. Exact wins: a rule span it overlaps is folded into one exact
-// span covering both, so no part of a registered value stays visible.
-func (m *Masker) addExact(s string, acc []span) []span {
-	return m.addExactMapped(s, acc, nil)
+// Scan raw bytes first so a decoded match never displaces an exact raw label.
+func (m *Masker) addExact(s string, acc []span, v *view) []span {
+	if len(s) >= exactMinLen {
+		acc = m.addExactMapped(s, acc, nil)
+	}
+	if v != nil && len(v.text) >= exactMinLen {
+		acc = m.addExactMapped(v.text, acc, v)
+	}
+	return acc
 }
 
-// addExactMapped is addExact over t, the decoded view v of the scanned string when v is not nil; the
-// spans found are mapped back to the original.
+// addExactMapped merges each run's first exact match with overlapping rule
+// spans. Decoded spans map back to the original input before merging.
 func (m *Masker) addExactMapped(t string, acc []span, v *view) []span {
 	for i := 0; i < len(t); {
 		if !runClass[t[i]] {
@@ -77,11 +84,10 @@ const (
 	exactTrimLeading  = "+-._~"
 )
 
-// exactRun tests, in order: the whole run s[a:b]; the suffix after each of the first 4 '=' or '/';
-// the suffix after the last '=' or '/'; each segment between the first 4 separators and the run's
-// ends; the run with trailing ".~-_+=" removed, with leading "+-._~" removed, and with both; the last
-// segment with trailing ".~-_+=" removed. Sub-candidates under 20 or over 512 bytes are skipped, so a
-// run of any length is tested. At most 15 tests.
+// exactRun tries the whole run, suffixes after the first four separators
+// ('=' or '/') and the last, then segments ending at the first four. It
+// finishes with trailing, leading, combined and last-suffix trims. At most
+// 14 candidates are tested, each limited to 20–512 bytes regardless of run length.
 func (m *Masker) exactRun(s string, a, b int) (span, bool) {
 	if sp, ok := m.exactTest(s, a, b); ok {
 		return sp, true
@@ -107,18 +113,12 @@ func (m *Masker) exactRun(s string, a, b int) (span, bool) {
 			return sp, true
 		}
 	}
-	if n > 0 {
-		prev := a - 1
-		for k := 0; k <= n; k++ {
-			end := b
-			if k < n {
-				end = seps[k]
-			}
-			if sp, ok := m.exactTest(s, prev+1, end); ok {
-				return sp, true
-			}
-			prev = end
+	start := a
+	for _, end := range seps[:n] {
+		if sp, ok := m.exactTest(s, start, end); ok {
+			return sp, true
 		}
+		start = end + 1
 	}
 	tb := b
 	for tb > a && strings.IndexByte(exactTrimTrailing, s[tb-1]) >= 0 {

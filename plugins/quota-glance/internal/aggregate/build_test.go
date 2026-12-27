@@ -36,44 +36,29 @@ const novemberID = "5f2b8c41d09e7a36"
 // plugin's.
 var quotaCacheTestdata = filepath.Join("..", "..", "..", "quota-cache", "internal", "credits", "testdata")
 
-// fixtureCredits is Quota Cache's published credit state for a snapshot
-// fixture, at the instant the fixture describes: its committed golden output
-// for the same snapshot, meter and settings. It is read where Quota Cache
-// keeps it, so there is one source of truth and no copy to drift.
+// Read a fresh, mutable copy of each state at its source in Quota Cache.
+func loadCreditFixture(t *testing.T, filename string) *qc.CreditState {
+	t.Helper()
+	state, err := qc.LoadCredits(filepath.Join(quotaCacheTestdata, "golden", filename))
+	if err != nil {
+		t.Fatalf("Quota Cache %s: %v", filename, err)
+	}
+	return state
+}
+
 func fixtureCredits(t *testing.T, name string) *qc.CreditState {
 	t.Helper()
-	state, err := qc.LoadCredits(filepath.Join(quotaCacheTestdata, "golden", name+".credits.json"))
-	if err != nil {
-		t.Fatalf("Quota Cache's credit state for %s: %v", name, err)
-	}
-	return state
+	return loadCreditFixture(t, name+".credits.json")
 }
 
-// fixtureOpenAICredits is Quota Cache's published OpenAI API credit state for
-// a snapshot fixture: its committed golden output for the OpenAI lane, read
-// where Quota Cache keeps it, as fixtureCredits reads the Claude one. Only
-// degraded-states has one. Its meter is Quota Cache's own fixture, and this
-// module keeps no copy: nothing here reads the OpenAI meter.
 func fixtureOpenAICredits(t *testing.T, name string) *qc.CreditState {
 	t.Helper()
-	state, err := qc.LoadCredits(filepath.Join(quotaCacheTestdata, "golden", name+".openai-credits.json"))
-	if err != nil {
-		t.Fatalf("Quota Cache's OpenAI credit state for %s: %v", name, err)
-	}
-	return state
+	return loadCreditFixture(t, name+".openai-credits.json")
 }
 
-// fixtureGoogleCredits is Quota Cache's published Google Cloud credit state
-// for a snapshot fixture: its committed golden output for the Google lane,
-// read where Quota Cache keeps it, as fixtureOpenAICredits reads the OpenAI
-// one. Only degraded-states has one, and nothing here reads the Google meter.
 func fixtureGoogleCredits(t *testing.T, name string) *qc.CreditState {
 	t.Helper()
-	state, err := qc.LoadCredits(filepath.Join(quotaCacheTestdata, "golden", name+".google-credits.json"))
-	if err != nil {
-		t.Fatalf("Quota Cache's Google credit state for %s: %v", name, err)
-	}
-	return state
+	return loadCreditFixture(t, name+".google-credits.json")
 }
 
 // The credit states above are Quota Cache's output for its copies of these
@@ -161,7 +146,12 @@ func fixtureRoster() []Identity {
 
 func buildFixture(t *testing.T) Document {
 	t.Helper()
-	return Build(Input{
+	return Build(fixtureInput(t), at(t, 0))
+}
+
+func fixtureInput(t *testing.T) Input {
+	t.Helper()
+	return Input{
 		Snapshot:   loadSnapshot(t, "seven-credentials.json"),
 		Identities: fixtureRoster(),
 		StaleAfter: 45 * time.Minute,
@@ -173,7 +163,7 @@ func buildFixture(t *testing.T) Document {
 		BalanceWarnBelow: 5,
 		// And with the state Quota Cache publishes for the same fixture.
 		Credits: fixtureCredits(t, "seven-credentials"),
-	}, at(t, 0))
+	}
 }
 
 func rowOf(t *testing.T, doc Document, provider, rowID string) Row {
@@ -212,16 +202,10 @@ func TestUsedPercent76RendersAs24PercentLeft(t *testing.T) {
 	// 24% left in the document the dashboard actually receives.
 	doc := buildFixture(t)
 	weekly := rowOf(t, doc, "claude", qc.WindowWeekly)
-	for _, entry := range weekly.Entries {
-		if entry.CredentialID != "claude-charlie@example.com.json" {
-			continue
-		}
-		if entry.RemainingPercent != 24 || entry.RemainingFraction != 0.24 {
-			t.Fatalf("76 used rendered as %d%% (%v); want 24%%", entry.RemainingPercent, entry.RemainingFraction)
-		}
-		return
+	entry := entryOf(t, weekly, "claude-charlie@example.com.json")
+	if entry.RemainingPercent != 24 || entry.RemainingFraction != 0.24 {
+		t.Fatalf("76 used rendered as %d%% (%v); want 24%%", entry.RemainingPercent, entry.RemainingFraction)
 	}
-	t.Fatal("weekly row is missing the credential at 76 used")
 }
 
 // The acceptance case from the handoff, asserted on the document rather than
@@ -242,8 +226,7 @@ func TestSessionRowMatchesTheDesign(t *testing.T) {
 	if session.Aggregate.MemberCount != 5 || session.Aggregate.ExcludedCount != 0 {
 		t.Fatalf("membership = %+v", session.Aggregate)
 	}
-	// Every row repeats the catalog order, so the top row of each card is
-	// always the credential that recovers next.
+	// Every row repeats the weekly catalog order, independent of its next reset.
 	order := []string{}
 	for _, c := range doc.Credentials {
 		if c.Provider == "claude" {
@@ -273,8 +256,6 @@ func TestSessionRowMatchesTheDesign(t *testing.T) {
 	}
 }
 
-// The golden document is the contract between this half and the web app. It is
-// committed, and it is byte-identical to what the summary route serves.
 // A credential stuck in backoff must not hold the header at "next attempt due"
 // while everything else keeps polling on schedule. The reader is being told
 // when this page can next change, and that is the soonest attempt still ahead.
@@ -319,35 +300,37 @@ func TestNextAttemptIgnoresOneStuckCredential(t *testing.T) {
 }
 
 func TestGoldenSummaryDocument(t *testing.T) {
-	doc := buildFixture(t)
-	raw, err := json.MarshalIndent(doc, "", "  ")
+	checkGolden(t, "summary.json", buildFixture(t))
+}
+
+// Compare exactly what the API serves, including the trailing newline.
+// Only make golden supplies -update.
+func checkGolden(t *testing.T, filename string, doc Document) {
+	t.Helper()
+	raw, err := json.Marshal(doc)
 	if err != nil {
 		t.Fatal(err)
 	}
 	raw = append(raw, '\n')
-	path := filepath.Join("..", "..", "testdata", "golden", "summary.json")
+	path := filepath.Join("..", "..", "testdata", "golden", filename)
 	if *update {
 		if err := os.WriteFile(path, raw, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		t.Log("golden document rewritten")
+		t.Logf("rewrote %s", filename)
 	}
 	want, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("golden document missing; regenerate with: make golden (%v)", err)
+		t.Fatalf("read %s: %v (regenerate with make golden)", filename, err)
 	}
 	if !bytes.Equal(raw, want) {
-		t.Fatalf("built document differs from testdata/golden/summary.json.\n"+
-			"The web app develops against that file, so this is a contract change.\n"+
-			"Review it, then regenerate with: make golden\n\ngot %d bytes, want %d bytes", len(raw), len(want))
+		t.Fatalf("summary contract differs from %s: got %d bytes, want %d. Review the change before running make golden.", filename, len(raw), len(want))
 	}
 }
 
 func TestBuildIsDeterministic(t *testing.T) {
 	first, second := buildFixture(t), buildFixture(t)
-	a, _ := json.Marshal(first)
-	b, _ := json.Marshal(second)
-	if !bytes.Equal(a, b) {
+	if jsonOf(t, first) != jsonOf(t, second) {
 		t.Fatal("two builds of the same input differ; map iteration is leaking into the output")
 	}
 }
@@ -570,10 +553,8 @@ func TestDisabledCredentialStillCountsAndIsFlagged(t *testing.T) {
 	if len(doc.Credentials) != 2 {
 		t.Fatal("a disabled credential must still be listed")
 	}
-	for _, c := range doc.Credentials {
-		if c.ID == "claude-b@example.com.json" && c.Status != StatusDisabled {
-			t.Fatalf("status = %s", c.Status)
-		}
+	if c := credentialOf(t, doc, "claude-b@example.com.json"); c.Status != StatusDisabled {
+		t.Fatalf("status=%s", c.Status)
 	}
 }
 
@@ -675,10 +656,9 @@ func TestXAIProductWindowFoldsIntoCredits(t *testing.T) {
 	if credits.Aggregate.Trend != TrendUnknown {
 		t.Fatalf("trend = %q; the product's old samples must not feed the pool's", credits.Aggregate.Trend)
 	}
-	for _, sample := range SamplesFrom(doc, now) {
-		if sample.WindowKey != qc.WindowCredits {
-			t.Fatalf("sampled %q; only the Credits row exists", sample.WindowKey)
-		}
+	want := Sample{AuthIndex: grok, WindowKey: qc.WindowCredits, Remaining: .5, At: now}
+	if got := SamplesFrom(doc, now); len(got) != 1 || got[0] != want {
+		t.Fatalf("folded samples=%+v, want only %+v", got, want)
 	}
 	if !reflect.DeepEqual(windows, before) {
 		t.Fatalf("the snapshot's windows were modified: %+v", windows)
@@ -746,6 +726,7 @@ func TestFoldingXAIProductsLeavesOtherRawWindows(t *testing.T) {
 	if row.Matched || row.Aggregate.MemberCount != 1 || row.Aggregate.RemainingPercent != 90 {
 		t.Fatalf("cowork row = %+v", row)
 	}
+	rowOf(t, doc, "xai", qc.WindowCredits)
 	for _, provider := range doc.Providers {
 		if provider.ID == "xai" && (len(provider.Rows) != 1 || provider.Rows[0].RowID != qc.WindowCredits) {
 			t.Fatalf("xai rows = %v", rowIDsOf(provider.Rows))
@@ -881,6 +862,7 @@ func TestRowTitlesFallBackToCanonicalNames(t *testing.T) {
 				untitled(qc.WindowSession, "", 31),
 				untitled(qc.WindowWeekly, "", 76),
 				untitled(qc.WindowWeeklyFable, "", 100),
+				untitled(qc.WindowModelSession, "sonnet", 15),
 				untitled(qc.WindowModelWeekly, "sonnet", 10),
 				untitled("raw:claude:seven_day_cowork", "", 5),
 			},
@@ -889,11 +871,28 @@ func TestRowTitlesFallBackToCanonicalNames(t *testing.T) {
 	doc := Build(Input{Snapshot: snapshot,
 		Identities: []Identity{{AuthIndex: "claude-a@example.com.json", Provider: "claude"}},
 		StaleAfter: time.Hour}, now)
-	want := []string{"Session", "Weekly", "Weekly (Fable)", "Weekly (sonnet)", "seven_day_cowork"}
+	want := []string{"Session", "Weekly", "Weekly (Fable)", "Session (sonnet)", "Weekly (sonnet)", "seven_day_cowork"}
+	if got := len(doc.Providers[0].Rows); got != len(want) {
+		t.Fatalf("got %d untitled rows, want %d", got, len(want))
+	}
 	for i, row := range doc.Providers[0].Rows {
 		if row.Title != want[i] {
 			t.Fatalf("row %d title = %q; want %q", i, row.Title, want[i])
 		}
+	}
+}
+
+func TestFirstRowTitleSurvivesAnEmptySessionPool(t *testing.T) {
+	a := win(qc.WindowSession, 25, at(t, 3600))
+	b := a
+	a.Title, b.Title = "First session", "Other session"
+	doc := buildAccounts(t, map[string][]qc.EntryWindow{
+		"claude-one": {a, win(qc.WindowWeekly, 100, at(t, 7200))},
+		"claude-two": {b, win(qc.WindowWeekly, 100, at(t, 9800))},
+	}, nil)
+	row := rowOf(t, doc, "claude", qc.WindowSession)
+	if row.Title != a.Title || row.Aggregate.MemberCount != 0 || row.Aggregate.HeldOutCount != 2 || !epochIs(row.Aggregate.SoonestResetAtEpoch, at(t, 7200)) {
+		t.Fatalf("all-held session metadata or forecast changed: %+v", row)
 	}
 }
 
@@ -915,6 +914,35 @@ func TestNeverObservedCredentialIsPendingNotOK(t *testing.T) {
 	}
 	if doc.Counters.ObservedOK != 0 || doc.Counters.ObserveError != 0 {
 		t.Fatalf("counters = %+v; a credential awaiting its first poll is neither", doc.Counters)
+	}
+}
+
+func TestFirstFailedPollIsPendingUntilThereIsAReading(t *testing.T) {
+	const fresh, peer = "claude-new@example.com.json", "claude-peer@example.com.json"
+	now := at(t, 0)
+	seen := now.Add(-time.Minute)
+	retry := now.Add(5 * time.Minute)
+	reading := qc.EntryWindow{Key: qc.WindowSession, UsedPercent: 40, ObservedAt: seen}
+	in := Input{
+		Identities: []Identity{{AuthIndex: fresh, Provider: "claude"}, {AuthIndex: peer, Provider: "claude"}},
+		Snapshot: qc.Snapshot{Schema: 1, Entries: map[string]qc.Entry{
+			qc.Key("claude", peer): {Provider: "claude", AuthIndex: peer, ObservedAt: seen, Windows: []qc.EntryWindow{reading}},
+		}},
+	}
+	failed := qc.Entry{Provider: "claude", AuthIndex: fresh, Failures: 1, LastError: "poll failed", NextAttempt: retry}
+	for _, observed := range []bool{false, true} {
+		want, errors := StatusPending, 0
+		if observed {
+			failed.Windows = []qc.EntryWindow{reading}
+			want, errors = StatusError, 1
+		}
+		in.Snapshot.Entries[qc.Key("claude", fresh)] = failed
+		doc := Build(in, now)
+		row := entryOf(t, rowOf(t, doc, "claude", qc.WindowSession), fresh)
+		if credentialOf(t, doc, fresh).Status != want || row.State != want || row.HasReading != observed || row.NextAttemptEpoch != retry.Unix() ||
+			doc.Counters != (Counters{Credentials: 2, ObservedOK: 1, ObserveError: errors}) {
+			t.Fatalf("prior reading=%t: row=%+v counters=%+v", observed, row, doc.Counters)
+		}
 	}
 }
 
@@ -944,6 +972,49 @@ func TestOneCredentialContributesOncePerRow(t *testing.T) {
 	}
 	if row.Aggregate.RemainingPercent != 90 {
 		t.Fatalf("aggregate = %d%%; the first window wins", row.Aggregate.RemainingPercent)
+	}
+}
+
+func TestTrendRequiresThirtyMinutesOfMatchingSamples(t *testing.T) {
+	now := at(t, 0)
+	current := []observation{{"a", 0.5}, {"b", 0.9}}
+	first := Sample{AuthIndex: "a", WindowKey: "session", At: now.Add(-time.Hour), Remaining: 0.5}
+	last := first
+	last.At = last.At.Add(30 * time.Minute)
+	wrong := last
+	wrong.AuthIndex = "other"
+	for _, tc := range []struct {
+		samples []Sample
+		want    string
+	}{
+		{nil, TrendUnknown}, {[]Sample{first}, TrendUnknown}, {[]Sample{first, first}, TrendUnknown},
+		{[]Sample{first, wrong}, TrendUnknown}, {[]Sample{first, last}, TrendFlat},
+	} {
+		if got := trendOf(tc.samples, current, "session", now); got != tc.want {
+			t.Errorf("%v: trend %s, want %s", tc.samples, got, tc.want)
+		}
+	}
+}
+
+func TestTrendRequiresMoreThanTwoPercentagePoints(t *testing.T) {
+	const id = "codex-a@example.com.json"
+	for _, tc := range []struct {
+		past, used float64
+		want       string
+	}{
+		{.48, 50, TrendFlat}, {.50, 52, TrendFlat},
+		{.48, 49.999999, TrendUp}, {.50, 52.000001, TrendDown},
+		{.48, 50.000001, TrendFlat}, {.50, 51.999999, TrendFlat},
+	} {
+		samples := []Sample{
+			{AuthIndex: id, WindowKey: qc.WindowSession, At: at(t, -90*60), Remaining: tc.past},
+			{AuthIndex: id, WindowKey: qc.WindowSession, At: at(t, -40*60), Remaining: tc.past},
+		}
+		doc := buildAccounts(t, map[string][]qc.EntryWindow{id: {win(qc.WindowSession, tc.used, at(t, 3600))}}, samples)
+		got := rowOf(t, doc, "codex", qc.WindowSession).Aggregate
+		if got.Trend != tc.want || got.RemainingFraction != (100-tc.used)/100 {
+			t.Errorf("from %v to %v used: trend=%s fraction=%v, want %s", tc.past, tc.used, got.Trend, got.RemainingFraction, tc.want)
+		}
 	}
 }
 
@@ -1015,8 +1086,7 @@ func TestSnapshotEntryAbsentFromRosterIsIgnored(t *testing.T) {
 	}
 }
 
-// degradedRoster adds two credentials the snapshot does not know about, and
-// flags the disabled and unavailable ones.
+// degradedRoster includes unsupported, disabled and unavailable credentials.
 func degradedRoster() []Identity {
 	return []Identity{
 		{AuthIndex: "claude-fresh@example.com.json", Provider: "claude"},
@@ -1067,7 +1137,12 @@ func degradedSamples(t *testing.T) []Sample {
 
 func buildDegraded(t *testing.T) Document {
 	t.Helper()
-	return Build(Input{
+	return Build(degradedInput(t), at(t, 0))
+}
+
+func degradedInput(t *testing.T) Input {
+	t.Helper()
+	return Input{
 		Snapshot:         loadSnapshot(t, "degraded-states.json"),
 		Identities:       degradedRoster(),
 		Samples:          degradedSamples(t),
@@ -1077,35 +1152,14 @@ func buildDegraded(t *testing.T) Document {
 		Credits:          fixtureCredits(t, "degraded-states"),
 		OpenAICredits:    fixtureOpenAICredits(t, "degraded-states"),
 		GoogleCredits:    fixtureGoogleCredits(t, "degraded-states"),
-	}, at(t, 0))
+	}
 }
 
 // The second committed contract. The happy-path golden shows none of the
 // degraded states a real deployment produces, so the web app would have to
 // invent them; this one exercises every branch it has to render.
 func TestGoldenDegradedDocument(t *testing.T) {
-	doc := buildDegraded(t)
-	raw, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw = append(raw, '\n')
-	path := filepath.Join("..", "..", "testdata", "golden", "summary-degraded.json")
-	if *update {
-		if err := os.WriteFile(path, raw, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		t.Log("degraded golden document rewritten")
-	}
-	want, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("degraded golden missing; regenerate with: make golden (%v)", err)
-	}
-	if !bytes.Equal(raw, want) {
-		t.Fatalf("built document differs from testdata/golden/summary-degraded.json.\n" +
-			"The web app develops against that file too, so this is a contract change.\n" +
-			"Review it, then regenerate with: make golden")
-	}
+	checkGolden(t, "summary-degraded.json", buildDegraded(t))
 }
 
 // Every state the web app has to render must actually appear in the degraded
@@ -1168,29 +1222,18 @@ func TestDegradedContractCoversEveryRenderableState(t *testing.T) {
 	if !sawHeldOut || !sawCappedToZero {
 		t.Errorf("missing: heldOutSession=%v fableCappedToZero=%v", sawHeldOut, sawCappedToZero)
 	}
-	for name, set := range map[string][]string{
-		"level": {LevelOK, LevelLow, LevelCritical},
-		"trend": {TrendDown, TrendUnknown},
-		"state": {StatusOK, StatusError, StateStale, StateNoData, StatusPending},
-		"hint":  {HintCountdown, HintNone},
-	} {
-		var have map[string]bool
-		switch name {
-		case "level":
-			have = levels
-		case "trend":
-			have = trends
-		case "state":
-			have = states
-		case "hint":
-			have = hints
-		}
-		for _, want := range set {
+	check := func(name string, have map[string]bool, expected ...string) {
+		t.Helper()
+		for _, want := range expected {
 			if !have[want] {
 				t.Errorf("no %s = %q anywhere in the degraded contract", name, want)
 			}
 		}
 	}
+	check("level", levels, LevelOK, LevelLow, LevelCritical)
+	check("trend", trends, TrendDown, TrendUnknown)
+	check("state", states, StatusOK, StatusError, StateStale, StateNoData, StatusPending)
+	check("hint", hints, HintCountdown, HintNone)
 	for _, want := range []string{issueResetInPast, issueObserveError, issueStale} {
 		if !issues[want] {
 			t.Errorf("no dataIssue %q", want)
@@ -1233,9 +1276,12 @@ func TestPlanBadgesAreDisplayReadyInTheDocument(t *testing.T) {
 		"codex-noor@example.com.json":     "Pro 200",
 		"xai-noor@example.com.json":       "SuperGrok Heavy",
 	}
-	for _, c := range doc.Credentials {
-		if expected, ok := want[c.ID]; ok && c.Plan != expected {
-			t.Errorf("%s plan = %q; want %q", c.ID, c.Plan, expected)
+	if len(doc.Credentials) != len(want) {
+		t.Fatalf("got %d plan badges, want %d", len(doc.Credentials), len(want))
+	}
+	for id, expected := range want {
+		if c := credentialOf(t, doc, id); c.Plan != expected {
+			t.Errorf("%s plan = %q; want %q", id, c.Plan, expected)
 		}
 	}
 
@@ -1246,10 +1292,8 @@ func TestPlanBadgesAreDisplayReadyInTheDocument(t *testing.T) {
 		StaleAfter: 45 * time.Minute,
 		PlanLabels: NormalizePlanLabels(map[string]string{"pro": "Codex Pro"}),
 	}, at(t, 0))
-	for _, c := range doc.Credentials {
-		if c.ID == "codex-noor@example.com.json" && c.Plan != "Codex Pro" {
-			t.Fatalf("override did not reach the document: %q", c.Plan)
-		}
+	if c := credentialOf(t, doc, "codex-noor@example.com.json"); c.Plan != "Codex Pro" {
+		t.Fatalf("override did not reach the document: %q", c.Plan)
 	}
 }
 

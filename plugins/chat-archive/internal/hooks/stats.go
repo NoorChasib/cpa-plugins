@@ -161,7 +161,7 @@ func (s *Stats) Other() map[string]uint64 {
 // Call records one hook call: count, last time, latency.
 func (s *Stats) Call(h Hook, start time.Time, d time.Duration) {
 	s.calls[h].Add(1)
-	s.lastHook[h].Store(start.UnixNano())
+	storeMax(&s.lastHook[h], start.UnixNano()) // overlapping hooks can finish in reverse order
 	s.lat[h].add(d)
 }
 
@@ -294,9 +294,6 @@ func (h *histogram) quantiles() (uint32, uint32) {
 	}
 	q := func(p float64) uint32 {
 		want := uint64(float64(total)*p + 0.5)
-		if want == 0 {
-			want = 1
-		}
 		var run uint64
 		for i, c := range counts {
 			run += c
@@ -304,7 +301,7 @@ func (h *histogram) quantiles() (uint32, uint32) {
 				if i == 0 {
 					return 0
 				}
-				return uint32(min(uint64(1)<<i, 1<<31))
+				return uint32(1) << i
 			}
 		}
 		return 1 << 31

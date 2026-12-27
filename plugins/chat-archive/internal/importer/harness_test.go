@@ -3,7 +3,6 @@ package importer
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"flag"
 	"os"
 	"path/filepath"
@@ -87,6 +86,12 @@ func newH(t *testing.T) *h {
 		Sleep: func(context.Context, time.Duration) error { return nil },
 	}
 	return x
+}
+
+func (x *h) enrollWithLimits(lim wire.Limits) {
+	x.t.Helper()
+	x.srv.SetLimits(lim)
+	x.enroll()
 }
 
 // enroll enrolls the importer against the fake archive and pins the machine id for goldens.
@@ -177,11 +182,7 @@ func (x *h) meta() Meta {
 
 func decodeRecord(t *testing.T, e wire.Envelope) wire.ImportRecord {
 	t.Helper()
-	var r wire.ImportRecord
-	if err := json.Unmarshal(e.Body, &r); err != nil {
-		t.Fatal(err)
-	}
-	return r
+	return bodyRecord(t, e.Body)
 }
 
 func statuses(rs []clienttest.Received) map[wire.Status]int {

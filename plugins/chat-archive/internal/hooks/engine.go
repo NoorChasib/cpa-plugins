@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/carry"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/fixture"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
@@ -113,13 +114,19 @@ func (p *Pool) TryReserve(n int64) bool {
 	if n < 0 {
 		return false
 	}
+	return reserveWithPeak(&p.used, &p.peak, n, p.cap)
+}
+
+// Compare against remaining capacity before adding. A refusal must not
+// change the balance or either peak.
+func reserveWithPeak(used *atomic.Int64, peak *Peak, n, limit int64) bool {
 	for {
-		u := p.used.Load()
-		if u+n > p.cap {
+		u := used.Load()
+		if n > limit-u {
 			return false
 		}
-		if p.used.CompareAndSwap(u, u+n) {
-			p.peak.Observe(u + n)
+		if used.CompareAndSwap(u, u+n) {
+			peak.Observe(u + n)
 			return true
 		}
 	}
@@ -132,17 +139,7 @@ func (p *Pool) TryReserveRequest(n int64) bool {
 	if n < 0 {
 		return false
 	}
-	limit := p.cap * RequestPoolPermille / 1000
-	for {
-		u := p.used.Load()
-		if u+n > limit {
-			return false
-		}
-		if p.used.CompareAndSwap(u, u+n) {
-			p.peak.Observe(u + n)
-			return true
-		}
-	}
+	return reserveWithPeak(&p.used, &p.peak, n, p.cap*RequestPoolPermille/1000)
 }
 
 // Release returns n bytes.
@@ -156,7 +153,7 @@ func (p *Pool) Release(n int64) {
 func (p *Pool) TryReserveStream(n int64) bool {
 	for {
 		u := p.streamUsed.Load()
-		if u+n > p.streamCap {
+		if n < 0 || n > p.streamCap-u {
 			return false
 		}
 		if p.streamUsed.CompareAndSwap(u, u+n) {
@@ -323,7 +320,6 @@ type StreamItem struct {
 	At           time.Time
 	Reserved     int64
 	Meta         protocol.Meta
-	Truncate     bool // an oversize chunk was passed through: mark the stream truncated
 	// Charge is the stream sub-budget the hook took for the decoded fields the queued item holds
 	// besides its body (StreamItemCharge: the header-init's headers, the strings and Metadata).
 	// It is not part of Entry.StreamBytes; whoever takes the item off the queue returns it.
@@ -394,7 +390,6 @@ type Entry struct {
 	Overflow   bool
 	Losses     []StreamLoss
 	HookMicros [numHooks]uint32
-	Stream     bool
 
 	// Lifecycle evidence for a RequestID that CPA reuses (an in-place WebSocket failover since
 	// v8.0.76). Hook times are the synchronous CPA hooks' own start times (unix ns), set only in
@@ -531,8 +526,8 @@ func (e *Engine) Start() {
 	e.state.Store(StateRunning)
 }
 
-// BeginStop closes admission and waits (bounded) until no hook is inside an admitted section, so
-// no send can happen after it returns until the next Start.
+// BeginStop closes admission and waits up to two seconds for admitted hooks.
+// A hook delayed past that bound can still send after BeginStop returns.
 func (e *Engine) BeginStop() {
 	e.state.Store(StateStopping)
 	deadline := time.Now().Add(2 * time.Second)
@@ -545,7 +540,7 @@ func (e *Engine) BeginStop() {
 func (e *Engine) Stopped() { e.state.Store(StateStopped) }
 
 // IdlePoll is how often WaitOpen checks for open requests.
-var IdlePoll = 10 * time.Millisecond
+const IdlePoll = 10 * time.Millisecond
 
 // WaitOpen waits, while admission stays open, until every request open when it was called has
 // closed (its completion was taken, so its RequestID has no state) or deadline passes. It returns
@@ -586,16 +581,7 @@ func (e *Engine) WaitOpen(deadline time.Time) int {
 // version update, and sends the rest of every open exchange to it; with the carried state the
 // continuation gets the next input_seq, attempt ordinal and response index instead of numbering
 // from zero again and reusing keys the old instance already wrote.
-type Carried struct {
-	RequestID      string
-	NextInputSeq   uint32
-	NextOrdinal    uint32
-	NextResponse   uint32
-	Responses      uint32
-	BeforeAuthSeen bool
-	BeginWritten   bool
-	Touched        time.Time
-}
+type Carried = carry.OpenRequest
 
 // OpenRequests returns the carried state of every open request.
 func (e *Engine) OpenRequests() []Carried {
@@ -605,8 +591,8 @@ func (e *Engine) OpenRequests() []Carried {
 		s.mu.Lock()
 		for rid, en := range s.m {
 			out = append(out, Carried{RequestID: rid, NextInputSeq: en.NextInputSeq, NextOrdinal: en.NextOrdinal,
-				NextResponse: en.NextResponse, Responses: en.Responses, BeforeAuthSeen: en.BeforeAuthSeen,
-				BeginWritten: en.BeginWritten, Touched: time.Unix(0, en.Touched)})
+				NextResponse: en.NextResponse, Responses: en.Responses, BeforeAuth: en.BeforeAuthSeen,
+				BeginWritten: en.BeginWritten, TouchedAt: time.Unix(0, en.Touched)})
 		}
 		s.mu.Unlock()
 	}
@@ -622,14 +608,14 @@ func (e *Engine) Adopt(cs []Carried) int {
 		s.mu.Lock()
 		en := s.m[c.RequestID]
 		if en == nil {
-			en = &Entry{Touched: c.Touched.UnixNano()}
+			en = &Entry{Touched: c.TouchedAt.UnixNano()}
 			s.m[c.RequestID] = en
 		}
 		en.NextInputSeq = max(en.NextInputSeq, c.NextInputSeq)
 		en.NextOrdinal = max(en.NextOrdinal, c.NextOrdinal)
 		en.NextResponse = max(en.NextResponse, c.NextResponse)
 		en.Responses = max(en.Responses, c.Responses)
-		en.BeforeAuthSeen = en.BeforeAuthSeen || c.BeforeAuthSeen
+		en.BeforeAuthSeen = en.BeforeAuthSeen || c.BeforeAuth
 		en.BeginWritten = en.BeginWritten || c.BeginWritten
 		s.mu.Unlock()
 	}
@@ -639,13 +625,7 @@ func (e *Engine) Adopt(cs []Carried) int {
 // Numbering is the lifecycle evidence of one RequestID carried across a draining stop (the
 // completion_numbering table): an unexpired tombstone (ClosedAt set), or an open entry's hook times
 // (ClosedAt 0). The before-auth evidence is not carried: admittedSince makes it unproven anyway.
-type Numbering struct {
-	RequestID                               string
-	NextInputSeq, NextOrdinal, NextResponse uint32
-	FirstHookAt, LastHookAt                 int64
-	BareStart, TakenEnd                     int64
-	ClosedAt                                int64
-}
+type Numbering = carry.Numbering
 
 // Numbering returns every unexpired tombstone and every open entry's lifecycle evidence.
 func (e *Engine) Numbering() []Numbering {
@@ -775,7 +755,7 @@ func (e *Engine) With(rid string, create bool, fn func(*Entry)) bool {
 		en = &Entry{BASince: e.lostAt.Load()}
 		if tb := e.lookupClosed(s, rid, now); tb != nil {
 			seedFromClosed(en, tb)
-			s.dropClosed(rid)
+			delete(s.closed, rid)
 		}
 		s.m[rid] = en
 	}
@@ -803,13 +783,11 @@ func (e *Engine) lookupClosed(s *shard, rid string, now int64) *closedRID {
 	}
 	if now-tb.ClosedAt > int64(TombstoneTTL) {
 		storeMax(&e.lostAt, tb.ClosedAt)
-		s.dropClosed(rid)
+		delete(s.closed, rid)
 		return nil
 	}
 	return tb
 }
-
-func (s *shard) dropClosed(rid string) { delete(s.closed, rid) }
 
 // putClosed stores tb as rid's tombstone, dropping the shard's oldest when the ring is full
 // (counted numbering_evicted). The caller holds s.mu.
@@ -1005,7 +983,7 @@ func (e *Engine) Sweep(cutoff time.Time) int {
 	return n
 }
 
-// Tombstones returns the number of unexpired tombstones (tests and status).
+// Tombstones returns the number of unexpired tombstones.
 func (e *Engine) Tombstones() int {
 	now := e.Now().UnixNano()
 	n := 0
@@ -1031,11 +1009,7 @@ func (e *Engine) WorkDone(rid string, begin, written bool) []*Done {
 			en.Pending--
 		}
 		if written {
-			if begin {
-				en.BeginWritten = true
-			} else {
-				en.Responses++
-			}
+			en.noteWritten(begin)
 		}
 		if en.Pending == 0 && len(en.Deferred) > 0 {
 			d, en.Deferred = en.Deferred, nil
@@ -1088,13 +1062,15 @@ func (e *Engine) BeginQueued(rid string) uint32 {
 
 // NoteWritten records a begin or response written outside the Handoff path (metadata-only).
 func (e *Engine) NoteWritten(rid string, begin bool) {
-	e.With(rid, false, func(en *Entry) {
-		if begin {
-			en.BeginWritten = true
-		} else {
-			en.Responses++
-		}
-	})
+	e.With(rid, false, func(en *Entry) { en.noteWritten(begin) })
+}
+
+func (en *Entry) noteWritten(begin bool) {
+	if begin {
+		en.BeginWritten = true
+	} else {
+		en.Responses++
+	}
 }
 
 // CompletionState is what an exchange.completion needs from the entry.

@@ -1,10 +1,7 @@
 """Shared plumbing for chat-archive native acceptance: CPA processes, the fake archive, HTTP
 helpers and canary scans. Loopback only; runs inside a --network none container."""
-import base64
-import http.client
 import json
 import os
-from pathlib import Path
 import signal
 import socket
 import sqlite3
@@ -19,12 +16,17 @@ OPENER = build_opener(ProxyHandler({}))
 STATUS = "/v0/management/plugins/chat-archive/status"
 REQUEUE = "/v0/management/plugins/chat-archive/requeue"
 PUBLIC = "/v0/resource/plugins/chat-archive/status"
-VERSION = "0.1.7"
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 
 class Failure(AssertionError):
     pass
+
+
+class ManagementRefusal(Failure):
+    def __init__(self, status):
+        super().__init__(f"management status refused {status}")
+        self.status = status
 
 
 def check(condition, *what):
@@ -38,7 +40,8 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def request(base, path, key=None, body=None, headers=None, method=None, timeout=60, raw_body=None):
+def request(base, path, key=None, body=None, headers=None, method=None, timeout=60, raw_body=None, *,
+            expect_refusal=False):
     hdrs = dict(headers or {})
     if key:
         hdrs.setdefault("Authorization", "Bearer " + key)
@@ -48,16 +51,19 @@ def request(base, path, key=None, body=None, headers=None, method=None, timeout=
         data = json.dumps(body).encode()
     req = Request(base + path, data=data, headers=hdrs, method=method)
     try:
-        with OPENER.open(req, timeout=timeout) as response:
-            return response.status, response.headers, response.read()
+        response = OPENER.open(req, timeout=timeout)
     except HTTPError as error:
-        with error:
-            return error.code, error.headers, error.read()
+        response = error
+    with response:
+        # An interrupted error body would look like a retryable transport failure.
+        # Only the explicit negative fixtures need to inspect a refusal response.
+        if path.startswith("/v0/management/") and response.status in (401, 403) and not expect_refusal:
+            raise ManagementRefusal(response.status)
+        return response.status, response.headers, response.read()
 
 
 def wait_until(fn, timeout, what, interval=0.1):
     deadline = time.monotonic() + timeout
-    last = None
     while time.monotonic() < deadline:
         try:
             last = fn()
@@ -73,7 +79,6 @@ class Fake:
     """The clienttest fake archive in its own process (scripts/native/fakearchive)."""
 
     def __init__(self, binary, directory):
-        self.binary = binary
         state = directory / "fakearchive.json"
         self.log = (directory / "fakearchive.log").open("wb")
         self.proc = subprocess.Popen([str(binary), "serve", "-state", str(state)], stdout=self.log, stderr=subprocess.STDOUT)
@@ -95,19 +100,17 @@ class Fake:
         out = []
         for row in self.get("/envelopes") or []:
             env = row["envelope"]
-            env["body"] = env.get("body")
             out.append((row["status"], row.get("reason", ""), env))
         return out
-
-    def bodies_of(self, kind):
-        return [env["body"] for status, _, env in self.envelopes() if env["kind"] == kind]
 
     def unzstd(self, raw):
         return self.post("/unzstd", raw, raw=True)
 
     def scan(self, named):
         """{id: value} -> {id: {"bodies":n,"media_bodies":n,"pieces":n,"heartbeats":n}} summed over encodings."""
-        result = self.post("/scan", {"needles": canarylib.needles(named)})
+        needles = canarylib.needles(named)
+        result = self.post("/scan", {"needles": needles})
+        check(isinstance(result, dict) and result.keys() == needles.keys(), "incomplete scan result set")
         out = {}
         for key, hits in result.items():
             name = key.rsplit("/", 1)[0]
@@ -129,12 +132,11 @@ class Fake:
         self.log.close()
 
 
-def cpa_config(directory, port, mock, c, fake_url, extra_plugin=None, plugin_overrides=None, steering=False, plugins=True,
+def cpa_config(directory, port, mock, c, fake_url, extra_plugin=None, steering=False, plugins=True,
                codex_extra=None):
     models = lambda names: [{"name": n} for n in names]
     plugin = {"enabled": True, "priority": 100, "archive-url": fake_url, "source-token-env": "CA_TEST_SOURCE_TOKEN",
               "hmac-key-id": "k1", "hmac-key-env": "CA_TEST_HMAC_KEY", "workers": 2}
-    plugin.update(plugin_overrides or {})
     configs = {"chat-archive": plugin}
     if extra_plugin:
         configs.update(extra_plugin)
@@ -180,6 +182,16 @@ def cpa_config(directory, port, mock, c, fake_url, extra_plugin=None, plugin_ove
     }
 
 
+def running_status(reply):
+    """Only an authorized, running instance satisfies a readiness wait."""
+    code, _, raw = reply
+    check(code not in (401, 403), "management status refused", code)
+    if code != 200:
+        return None
+    status = json.loads(raw)
+    return status if status.get("state") in ("running", "degraded") else None
+
+
 class CPA:
     def __init__(self, binary, directory, config, c, env_extra=None):
         self.binary, self.directory, self.config, self.c = binary, directory, config, c
@@ -187,6 +199,7 @@ class CPA:
         self.env_extra = env_extra or {}
         self.generation = 0
         self.proc = None
+        self.status_refusal = None
 
     def start(self, wait_plugin=True):
         self.generation += 1
@@ -213,14 +226,20 @@ class CPA:
     def ready(self):
         if self.proc.poll() is not None:
             raise Failure("CPA exited during start: " + str(self.log_path))
-        code, _, raw = request(self.base, STATUS, key=self.c.management_key, timeout=5)
-        if code != 200:
-            return None
-        status = json.loads(raw)
-        return status if status.get("state") in ("running", "degraded") else None
+        return running_status(self._status_reply(timeout=5))
+
+    def _status_reply(self, timeout):
+        # Foreground cases and the sampler share this host. After a refusal,
+        # later cases must report it without submitting the same key again.
+        check(self.status_refusal is None, "management status refused", self.status_refusal)
+        try:
+            return request(self.base, STATUS, key=self.c.management_key, timeout=timeout)
+        except ManagementRefusal as error:
+            self.status_refusal = error.status
+            raise
 
     def status(self):
-        code, _, raw = request(self.base, STATUS, key=self.c.management_key, timeout=20)
+        code, _, raw = self._status_reply(timeout=20)
         check(code == 200, "status", code)
         return json.loads(raw), raw
 
@@ -263,15 +282,6 @@ def client_headers(c, key_header="authorization", extra=None):
     return h
 
 
-def stream_open(base, path, body, headers, timeout=60):
-    """POST and return (connection, response) without reading the body."""
-    host, port = base.split("//", 1)[1].split(":")
-    conn = http.client.HTTPConnection(host, int(port), timeout=timeout)
-    raw = json.dumps(body).encode()
-    conn.request("POST", path, body=raw, headers={**headers, "Content-Type": "application/json", "Content-Length": str(len(raw))})
-    return conn, conn.getresponse()
-
-
 def decoded_outbox(directory, fake):
     """Raw bytes of every outbox file plus every zstd value decoded (rows and blob files)."""
     raw_parts, decoded_parts, modes = [], [], []
@@ -302,7 +312,3 @@ def decoded_outbox(directory, fake):
 def body_text(env):
     """canon/v1 body of an envelope as compact JSON bytes (for structural checks only)."""
     return json.dumps(env.get("body"), separators=(",", ":")).encode()
-
-
-def b64d(s):
-    return base64.b64decode(s)

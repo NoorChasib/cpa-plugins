@@ -233,7 +233,7 @@
   // being edited the view neither updates on its timer nor on Refresh view,
   // so nothing replaces the rows being edited.
   let editor = null;
-  let again = false; // a reload asked for while a status request was under way
+  let again = false; // a reload deferred by a pending read or a visible edit
   let viewText = '';
   const editing = () => editor !== null && editor.editing();
   // A card being edited holds the view still, but only while the view is
@@ -280,10 +280,6 @@
     const reset = date(e.reset_at);
     return observed > 0 && observed <= now && now - observed <= 30 * 60000 && !e.last_error && (!reset || reset > now) && Number.isFinite(e.used_percent) && e.used_percent >= 0 && e.used_percent <= 100;
   }
-  // OpenRouter, OpenAI's cost report and Claude API credits have no weekly
-  // window, so their
-  // freshness is the nested observation's rather than the weekly observed_at,
-  // which stays empty.
   function freshBalance(e, now) {
     const observed = date(e.quota && e.quota.observed_at);
     return noWeekly.includes(e.provider) && observed > 0 && observed <= now && now - observed <= 30 * 60000 && !e.last_error;
@@ -292,17 +288,9 @@
   // least every 10 while it counts.
   function meterFresh(s, now) {
     const flushed = date(s.api_meter && s.api_meter.flushed_at);
-    return flushed > 0 && flushed <= now && now - flushed <= 30 * 60000;
+    return recentFlush(flushed, now);
   }
-  // The OpenAI API meter, which saves on the same schedule while it has a
-  // file, by the same rule.
-  function openAIMeterFresh(s, now) {
-    const flushed = date(s.openai_meter && s.openai_meter.flushed_at);
-    return flushed > 0 && flushed <= now && now - flushed <= 30 * 60000;
-  }
-  // The Google meter, by the same rule.
-  function googleMeterFresh(s, now) {
-    const flushed = date(s.google_meter && s.google_meter.flushed_at);
+  function recentFlush(flushed, now) {
     return flushed > 0 && flushed <= now && now - flushed <= 30 * 60000;
   }
   const metered = (e, s, now) => e.provider === 'anthropic-api' && meterFresh(s, now);
@@ -387,38 +375,49 @@
     if (q.truncated) details.append(node('p', 'Provider returned more entries than the cache limit; this list is incomplete.', 'secondary'));
     return details;
   }
+  function drawMeterRows(list, m, now, counters) {
+    const stopped = node('span');
+    if (m.stopped_at) { stopped.append(time(m.stopped_at, now)); stopped.append(node('span', m.stop_reason || 'reason not recorded', 'secondary')); } else stopped.textContent = 'Counting';
+    const rows = [
+      ['Counting since', time(m.since, now)], ['This run started', time(m.started_at, now)], ['Last saved', time(m.flushed_at, now)], ['Stopped', stopped],
+      ...counters
+    ];
+    list.replaceChildren();
+    for (const [label, value] of rows) { const item = node('div'); const dd = node('dd'); dd.append(value instanceof Node ? value : document.createTextNode(value)); item.append(node('dt', label), dd); list.append(item); }
+  }
+  function drawMeterGaps(m, now, list, empty) {
+    const gaps = Array.isArray(m.gaps) ? m.gaps : [];
+    list.replaceChildren();
+    for (const g of gaps) {
+      const item = node('li');
+      item.append(time(g.from, now)); item.append(node('span', ' to ')); item.append(time(g.to, now)); item.append(node('span', ' · ' + (g.reason || 'reason not recorded'), 'secondary'));
+      list.append(item);
+    }
+    empty.hidden = gaps.length > 0;
+  }
+  function drawUnlinkedOrganizations(m, now, list, empty) {
+    const unlinked = Array.isArray(m.unlinked) ? m.unlinked : [];
+    list.replaceChildren();
+    for (const u of unlinked) {
+      const item = node('li', (u.organization_id || 'unknown') + ' · ' + (u.requests || 0) + ' requests · last seen ');
+      item.append(time(u.last_seen_at, now));
+      list.append(item);
+    }
+    empty.hidden = unlinked.length > 0;
+  }
   // The meter file, as last saved: counters, gaps and the organizations no
   // item names. Everything is printed as counted; nothing is added up.
   function meterPanel(s, now) {
     const m = s.api_meter;
     $('meter-section').hidden = !object(m);
     if (!object(m)) return;
-    const stopped = node('span');
-    if (m.stopped_at) { stopped.append(time(m.stopped_at, now)); stopped.append(node('span', m.stop_reason || 'reason not recorded', 'secondary')); } else stopped.textContent = 'Counting';
-    const rows = [
-      ['Counting since', time(m.since, now)], ['This run started', time(m.started_at, now)], ['Last saved', time(m.flushed_at, now)], ['Stopped', stopped],
+    drawMeterRows($('meter'), m, now, [
       ['Records received', String(m.received || 0)], ['Counted', String(m.counted || 0)], ['Foreign (not Anthropic)', String(m.foreign || 0)],
       ['Rejected', String(m.rejected || 0)], ['Dropped', String(m.dropped || 0)], ['Unattributed', String(m.unattributed || 0)], ['Restarts', String(m.restarts || 0)]
-    ];
-    $('meter').replaceChildren();
-    for (const [label, value] of rows) { const item = node('div'); const dd = node('dd'); dd.append(value instanceof Node ? value : document.createTextNode(value)); item.append(node('dt', label), dd); $('meter').append(item); }
+    ]);
     $('meter-status').textContent = meterFresh(s, now) ? 'Saved within 30 minutes' : 'Not saved within 30 minutes';
-    const gaps = Array.isArray(m.gaps) ? m.gaps : [];
-    $('meter-gaps').replaceChildren();
-    for (const g of gaps) {
-      const item = node('li');
-      item.append(time(g.from, now)); item.append(node('span', ' to ')); item.append(time(g.to, now)); item.append(node('span', ' · ' + (g.reason || 'reason not recorded'), 'secondary'));
-      $('meter-gaps').append(item);
-    }
-    $('meter-gaps-empty').hidden = gaps.length > 0;
-    const unlinked = Array.isArray(m.unlinked) ? m.unlinked : [];
-    $('meter-unlinked').replaceChildren();
-    for (const u of unlinked) {
-      const item = node('li', (u.organization_id || 'unknown') + ' · ' + (u.requests || 0) + ' requests · last seen ');
-      item.append(time(u.last_seen_at, now));
-      $('meter-unlinked').append(item);
-    }
-    $('meter-unlinked-empty').hidden = unlinked.length > 0;
+    drawMeterGaps(m, now, $('meter-gaps'), $('meter-gaps-empty'));
+    drawUnlinkedOrganizations(m, now, $('meter-unlinked'), $('meter-unlinked-empty'));
   }
   // The OpenAI API meter file, as last saved, the same way. It counts no
   // record as foreign or unattributed, so it has no rows for them, and its
@@ -433,31 +432,12 @@
     $('openai-meter-section').hidden = !object(m) && $('openai-costs').hidden;
     $('openai-meter').hidden = $('openai-meter-lists').hidden = !object(m);
     if (!object(m)) { $('openai-meter-status').textContent = 'No meter file yet'; return; }
-    const stopped = node('span');
-    if (m.stopped_at) { stopped.append(time(m.stopped_at, now)); stopped.append(node('span', m.stop_reason || 'reason not recorded', 'secondary')); } else stopped.textContent = 'Counting';
-    const rows = [
-      ['Counting since', time(m.since, now)], ['This run started', time(m.started_at, now)], ['Last saved', time(m.flushed_at, now)], ['Stopped', stopped],
+    drawMeterRows($('openai-meter'), m, now, [
       ['Records received', String(m.received || 0)], ['Counted', String(m.counted || 0)], ['Rejected', String(m.rejected || 0)], ['Dropped', String(m.dropped || 0)], ['Restarts', String(m.restarts || 0)]
-    ];
-    $('openai-meter').replaceChildren();
-    for (const [label, value] of rows) { const item = node('div'); const dd = node('dd'); dd.append(value instanceof Node ? value : document.createTextNode(value)); item.append(node('dt', label), dd); $('openai-meter').append(item); }
-    $('openai-meter-status').textContent = openAIMeterFresh(s, now) ? 'Saved within 30 minutes' : 'Not saved within 30 minutes';
-    const gaps = Array.isArray(m.gaps) ? m.gaps : [];
-    $('openai-meter-gaps').replaceChildren();
-    for (const g of gaps) {
-      const item = node('li');
-      item.append(time(g.from, now)); item.append(node('span', ' to ')); item.append(time(g.to, now)); item.append(node('span', ' · ' + (g.reason || 'reason not recorded'), 'secondary'));
-      $('openai-meter-gaps').append(item);
-    }
-    $('openai-meter-gaps-empty').hidden = gaps.length > 0;
-    const unlinked = Array.isArray(m.unlinked) ? m.unlinked : [];
-    $('openai-meter-unlinked').replaceChildren();
-    for (const u of unlinked) {
-      const item = node('li', (u.organization_id || 'unknown') + ' · ' + (u.requests || 0) + ' requests · last seen ');
-      item.append(time(u.last_seen_at, now));
-      $('openai-meter-unlinked').append(item);
-    }
-    $('openai-meter-unlinked-empty').hidden = unlinked.length > 0;
+    ]);
+    $('openai-meter-status').textContent = recentFlush(date(m.flushed_at), now) ? 'Saved within 30 minutes' : 'Not saved within 30 minutes';
+    drawMeterGaps(m, now, $('openai-meter-gaps'), $('openai-meter-gaps-empty'));
+    drawUnlinkedOrganizations(m, now, $('openai-meter-unlinked'), $('openai-meter-unlinked-empty'));
   }
   // OpenAI's cost report as the OpenAI credit state last used it, while
   // openai-admin-key is configured: its last settled day, the organization it
@@ -506,23 +486,11 @@
     const m = s.google_meter;
     $('google-meter-section').hidden = !object(m);
     if (!object(m)) return;
-    const stopped = node('span');
-    if (m.stopped_at) { stopped.append(time(m.stopped_at, now)); stopped.append(node('span', m.stop_reason || 'reason not recorded', 'secondary')); } else stopped.textContent = 'Counting';
-    const rows = [
-      ['Counting since', time(m.since, now)], ['This run started', time(m.started_at, now)], ['Last saved', time(m.flushed_at, now)], ['Stopped', stopped],
+    drawMeterRows($('google-meter'), m, now, [
       ['Records received', String(m.received || 0)], ['Counted', String(m.counted || 0)], ['Rejected', String(m.rejected || 0)], ['Dropped', String(m.dropped || 0)], ['Restarts', String(m.restarts || 0)]
-    ];
-    $('google-meter').replaceChildren();
-    for (const [label, value] of rows) { const item = node('div'); const dd = node('dd'); dd.append(value instanceof Node ? value : document.createTextNode(value)); item.append(node('dt', label), dd); $('google-meter').append(item); }
-    $('google-meter-status').textContent = googleMeterFresh(s, now) ? 'Saved within 30 minutes' : 'Not saved within 30 minutes';
-    const gaps = Array.isArray(m.gaps) ? m.gaps : [];
-    $('google-meter-gaps').replaceChildren();
-    for (const g of gaps) {
-      const item = node('li');
-      item.append(time(g.from, now)); item.append(node('span', ' to ')); item.append(time(g.to, now)); item.append(node('span', ' · ' + (g.reason || 'reason not recorded'), 'secondary'));
-      $('google-meter-gaps').append(item);
-    }
-    $('google-meter-gaps-empty').hidden = gaps.length > 0;
+    ]);
+    $('google-meter-status').textContent = recentFlush(date(m.flushed_at), now) ? 'Saved within 30 minutes' : 'Not saved within 30 minutes';
+    drawMeterGaps(m, now, $('google-meter-gaps'), $('google-meter-gaps-empty'));
     const unlinked = Array.isArray(m.unlinked) ? m.unlinked : [];
     $('google-meter-unlinked').replaceChildren();
     for (const u of unlinked) {
@@ -612,7 +580,7 @@
     googleMeterPanel(s, now);
     $('accounts-empty').hidden = entries.length > 0;
     $('accounts-empty').textContent = all.length ? 'No accounts match this provider.' : EMPTY;
-    const history = (s.history || []).filter(p => selected === 'all' || p.provider === selected).slice().reverse();
+    const history = (s.history || []).filter(p => selected === 'all' || p.provider === selected).reverse();
     $('history').replaceChildren();
     $('history-count').textContent = history.length + ' recorded';
     for (const p of history) {
@@ -687,8 +655,15 @@
   // ends.
   function reload() {
     stopped = false;
-    if (busy) again = true;
+    if (busy || holding()) again = true;
     else refresh(false);
+  }
+  // A save may immediately request its own reload when the card closes.
+  // Let it consume a deferred one before starting another status request.
+  function resumeReload() {
+    if (again && !holding()) setTimeout(() => {
+      if (again && !holding()) refresh(false);
+    });
   }
   // A card opened or closed: Refresh view and the view's status follow, and
   // so does the banner of a refused save, which names the way to try again
@@ -697,11 +672,14 @@
     syncButton(refusal(readSession()));
     viewStatus(viewText);
     if (saveRefusal && stopped) sayRefusedSave();
+    resumeReload();
   }
   // manual is true only for Refresh view: the one action that resumes after a
   // refusal and the only way to present a refused key again.
   async function refresh(manual) {
     if (busy || (stopped && !manual)) return;
+    if (holding()) { again = true; return; }
+    again = false;
     if (!root) { unavailable('Open Quota Cache from CPA’s sidebar to load its status.', 'Status unavailable', 'View could not be updated'); return; }
     const session = readSession();
     let refused = refusal(session);
@@ -726,7 +704,11 @@
       }
       if (!sameSession(session, readSession())) throw new Error('The console session changed while the view was updating, so its result was discarded. The next update uses the current session.');
       if (!response.ok) throw new Error('Quota Cache status is unavailable (HTTP ' + response.status + '). Check that the plugin is enabled and registered in CPA, and inspect its logs.');
-      const data = decodeStatus(await response.json());
+      const raw = await response.json();
+      // A card can open during the read. A native date control may hold
+      // partly typed digits that cannot be reconstructed from its value.
+      if (holding()) { again = true; return; }
+      const data = decodeStatus(raw);
       if (!object(data) || data.schema !== 1 || !data.entries || !data.running) throw new Error('The cache has not supplied a running status. Check the plugin version and CPA logs.');
       // Shown before it is drawn, so a section a link names can be scrolled
       // to as the editor draws it.
@@ -747,7 +729,7 @@
       busy = false;
       if (refused) unavailable(refusalMessage(refused), 'Session refused', 'Updates paused after CPA refused the session');
       syncButton(refused);
-      if (again) { again = false; setTimeout(() => refresh(false)); }
+      resumeReload();
     }
   }
   $('refresh').addEventListener('click', () => refresh(true));

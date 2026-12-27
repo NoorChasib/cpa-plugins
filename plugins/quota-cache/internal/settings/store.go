@@ -35,7 +35,7 @@ var (
 	// whose credential is no longer listed, or the write needs a revision
 	// past the highest there is, which only a file edited by hand holds.
 	ErrFull = errors.New("settings_full")
-	// ErrTooManyWrites: writeLimit saves were committed in the last minute.
+	// ErrTooManyWrites: the write log or revision lead reached its limit.
 	ErrTooManyWrites = errors.New("too_many_writes")
 	// ErrClosed: the store was closed because the cache stopped, so nothing
 	// may be written without its writer lock.
@@ -100,7 +100,7 @@ func (s Status) Editable() bool { return s.State == client.CreditSettingsOK }
 // the store does nothing but read and write its own file. Readers never take
 // it: Current and Status return what the last commit or Sync swapped in.
 type Store struct {
-	dir, path string
+	path string
 	// provider gives the file's load rules, which every read and every
 	// commit applies.
 	provider *Provider
@@ -112,7 +112,7 @@ type Store struct {
 	// seen is the highest revision this store has read or written, kept
 	// across a delete, a move aside and a file put back with a lower
 	// revision, which nextRevision starts past. It is not kept across a
-	// reopen; the time in firstRevision covers that.
+	// reopen. The clock floor covers a restore after a minute of quiet.
 	seen uint64
 
 	view atomic.Pointer[view]
@@ -154,7 +154,6 @@ func Open(snapshotPath string) *Store { return OpenFor(Claude, snapshotPath) }
 // saves nothing, and never overwrites what is there. It writes nothing.
 func OpenFor(p *Provider, snapshotPath string) *Store {
 	s := &Store{
-		dir:      filepath.Dir(snapshotPath),
 		path:     p.settingsPath(snapshotPath),
 		provider: p,
 		write:    writeFile,
@@ -212,31 +211,29 @@ func (s *Store) setFile(f settingsFile) {
 	s.file, s.seen = f, max(s.seen, f.values.Revision)
 }
 
-// nextRevision is the revision the next commit writes, firstRevision: one
-// past every revision this store has seen, and at least the time, so a page
-// that read a file since deleted or moved aside, or since replaced by an older
-// copy, holds no row revision a new write can match, even when that happened
-// while the store was closed. False once the store has seen the highest revision there
-// is, which only a file edited by hand holds: none is past it, so nothing is
-// written (ErrFull), rather than a revision wrapped round below one a page may
-// hold. The caller holds s.mu and has read the file again if it changed.
-func (s *Store) nextRevision(now time.Time) (uint64, bool) {
-	if s.seen == math.MaxUint64 {
-		return 0, false
+// nextRevision advances the high watermark. Settings use the clock floor
+// on every save. Organizations use it on the first save after opening or
+// losing the file, then number consecutive edits one apart.
+//
+// With a nondecreasing clock, each write can gain at most one second on
+// the clock. Refuse the step across a minute of lead even when restarting
+// reset the in-memory write log. A clock rollback or hand-edited file may
+// already be beyond that boundary. Keep advancing from that known revision
+// rather than making the store unwritable until the clock catches up.
+func nextRevision(seen uint64, now time.Time, clockFloor bool) (uint64, error) {
+	if seen == math.MaxUint64 {
+		return 0, ErrFull
 	}
-	return firstRevision(s.seen, now), true
-}
-
-// firstRevision is the revision a commit writes: one past seen, the highest
-// revision its store has read or written, and at least now in Unix seconds.
-// The time covers revisions no store open now saw: those of a file deleted,
-// moved aside or replaced by an older copy while CPA was stopped or the cache
-// disabled.
-// Each was at least the time it was given out, then one more per commit, at
-// most writeLimit a minute, so none is past the time by more than a minute's
-// commits: a store opened a minute after the last gives none out again.
-func firstRevision(seen uint64, now time.Time) uint64 {
-	return max(seen+1, uint64(max(now.Unix(), 0)))
+	clock := uint64(max(now.Unix(), 0))
+	next := seen + 1
+	if clockFloor {
+		next = max(next, clock)
+	}
+	limit := clock + uint64(writeWindow/time.Second)
+	if seen < limit && next >= limit {
+		return 0, ErrTooManyWrites
+	}
+	return next, nil
 }
 
 // fileChanged reports whether the settings file must be read again: it
@@ -247,7 +244,7 @@ func (s *Store) fileChanged() bool {
 }
 
 // Dir is the snapshot's directory, where the settings file is.
-func (s *Store) Dir() string { return s.dir }
+func (s *Store) Dir() string { return filepath.Dir(s.path) }
 
 // Path is the settings file's path.
 func (s *Store) Path() string { return s.path }
@@ -386,9 +383,9 @@ func (s *Store) Apply(b Batch, meter *client.APIMeter, now time.Time) (Result, e
 	if !s.writes.allows(now) {
 		return Result{}, ErrTooManyWrites
 	}
-	revision, ok := s.nextRevision(now)
-	if !ok {
-		return Result{}, ErrFull
+	revision, err := nextRevision(s.seen, now, true)
+	if err != nil {
+		return Result{}, err
 	}
 
 	next := current.clone()

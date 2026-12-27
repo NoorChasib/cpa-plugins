@@ -91,7 +91,7 @@ func TestClaudeProfileRequestIdentifiesItself(t *testing.T) {
 	if !ok || len(doer.requests) != 1 {
 		t.Fatalf("requests = %+v", doer.requests)
 	}
-	if header(request, "Authorization") != "Bearer synthetic-secret" || header(request, "anthropic-beta") != claudeOAuthBeta ||
+	if header(request, "Authorization") != "Bearer synthetic-secret" || header(request, "anthropic-beta") != expectedClaudeOAuthBeta ||
 		header(request, "User-Agent") != claudeUserAgent {
 		t.Fatalf("profile headers = %v", request.Headers)
 	}
@@ -290,13 +290,14 @@ func TestAccountDetailsAreReadAtMostOncePerInterval(t *testing.T) {
 	}
 }
 
+func carriedDetails(renewal time.Time) *client.AccountDetails {
+	return &client.AccountDetails{CheckedAt: now.Add(-7 * time.Hour), Plan: "kept-plan", RenewalAt: &renewal}
+}
+
 // A read that fails keeps the last good value. The check time still advances,
 // so a failing endpoint is not asked on every poll.
 func TestAccountDetailFailuresKeepTheLastGoodValue(t *testing.T) {
 	renewal := time.Date(2026, time.October, 29, 10, 38, 0, 0, time.UTC)
-	previous := func() *client.AccountDetails {
-		return &client.AccountDetails{CheckedAt: now.Add(-7 * time.Hour), Plan: "kept-plan", RenewalAt: &renewal}
-	}
 	failures := map[string]func(url string) *routingDoer{
 		"transport error": func(url string) *routingDoer {
 			return &routingDoer{err: map[string]error{url: errors.New("unreachable")}}
@@ -326,7 +327,7 @@ func TestAccountDetailFailuresKeepTheLastGoodValue(t *testing.T) {
 						doer.bodies[xaiUserURL] = doer.bodies[tc.url]
 					}
 				}
-				details := RefreshDetails(context.Background(), doer, tc.provider, []byte(tc.auth), previous(), now)
+				details := RefreshDetails(context.Background(), doer, tc.provider, []byte(tc.auth), carriedDetails(renewal), now)
 				if details == nil || details.Plan != "kept-plan" || details.RenewalAt == nil || !details.RenewalAt.Equal(renewal) {
 					t.Fatalf("details = %+v; the last good value was lost", details)
 				}
@@ -345,9 +346,6 @@ func TestAccountDetailFailuresKeepTheLastGoodValue(t *testing.T) {
 // a past renewal, for as long as the endpoint keeps answering.
 func TestAnAnswerWithoutTheValueClearsIt(t *testing.T) {
 	renewal := time.Date(2026, time.October, 29, 10, 38, 0, 0, time.UTC)
-	previous := func() *client.AccountDetails {
-		return &client.AccountDetails{CheckedAt: now.Add(-7 * time.Hour), Plan: "kept-plan", RenewalAt: &renewal}
-	}
 	for name, body := range map[string]string{
 		"value missing": `{}`,
 		"value null":    `{"subscription_tier_display":null,"subscriptionTier":null,"active_until":null}`,
@@ -362,7 +360,7 @@ func TestAnAnswerWithoutTheValueClearsIt(t *testing.T) {
 			t.Run(name+"/"+tc.provider, func(t *testing.T) {
 				// Both Grok endpoints answer the same way.
 				doer := &routingDoer{bodies: map[string]string{tc.url: body, xaiUserURL: body}}
-				details := RefreshDetails(context.Background(), doer, tc.provider, []byte(tc.auth), previous(), now)
+				details := RefreshDetails(context.Background(), doer, tc.provider, []byte(tc.auth), carriedDetails(renewal), now)
 				if details == nil || !details.CheckedAt.Equal(now) {
 					t.Fatalf("details = %+v", details)
 				}
@@ -449,7 +447,7 @@ func TestCodexSubscriptionRenewal(t *testing.T) {
 // The subscription request is account-scoped twice over and identifies as the
 // CLI, like the usage request beside it.
 func TestCodexSubscriptionRequestCarriesTheAccountContext(t *testing.T) {
-	doer := &recordingDoer{routingDoer: routingDoer{bodies: map[string]string{codexSubscriptionURL: `{}`}}}
+	doer := &recordingDoer{}
 	RefreshDetails(context.Background(), doer, "codex", []byte(`{"access_token":"tok","account_id":"acct 1&x"}`), nil, now)
 	if len(doer.requests) != 1 {
 		t.Fatalf("requests = %+v", doer.requests)
@@ -461,30 +459,33 @@ func TestCodexSubscriptionRequestCarriesTheAccountContext(t *testing.T) {
 	}
 }
 
+func codexRenewal(t *testing.T, until string) Observation {
+	t.Helper()
+	auth := `{"access_token":"tok","account_id":"acct-1"}`
+	if until != "" {
+		claims := base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":` +
+			`{"chatgpt_account_id":"acct-jwt","chatgpt_subscription_active_until":"` + until + `"}}`))
+		auth = `{"access_token":"tok","id_token":"h.` + claims + `.s"}`
+	}
+	usage := `{"rate_limit":{"primary_window":{"used_percent":40,"limit_window_seconds":604800}},` +
+		`"spend_control":{"individual_limit":{"limit":"50.00","used":"10.00","reset_after_seconds":2592000}}}`
+	o, err := Fetch(context.Background(), &fakeDoer{response: protocol.HostHTTPResponse{StatusCode: 200, Body: []byte(usage)}}, "codex", []byte(auth), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
 // The renewal a card shows comes from the best source available: the
 // subscription endpoint, then the id_token claim the credential already
 // carries, then the spend-control reset the usage response implies.
 func TestCodexRenewalPrefersTheSubscriptionOverTheTokenOverSpendControl(t *testing.T) {
 	claim := time.Date(2026, time.October, 20, 0, 0, 0, 0, time.UTC)
 	endpoint := time.Date(2026, time.October, 29, 10, 38, 0, 0, time.UTC)
-	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":` +
-		`{"chatgpt_account_id":"acct-jwt","chatgpt_subscription_active_until":"2026-10-20T00:00:00+00:00"}}`))
-	withClaim := `{"access_token":"tok","id_token":"h.` + claims + `.s"}`
-	usage := `{"rate_limit":{"primary_window":{"used_percent":40,"limit_window_seconds":604800}},` +
-		`"spend_control":{"individual_limit":{"limit":"50.00","used":"10.00","reset_after_seconds":2592000}}}`
-
-	observe := func(auth string) Observation {
-		t.Helper()
-		o, err := Fetch(context.Background(), &fakeDoer{response: protocol.HostHTTPResponse{StatusCode: 200, Body: []byte(usage)}}, "codex", []byte(auth), now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return o
-	}
-	if o := observe(`{"access_token":"tok","account_id":"acct-1"}`); !o.RenewalAt.Equal(now.Add(30 * 24 * time.Hour)) {
+	if o := codexRenewal(t, ""); !o.RenewalAt.Equal(now.Add(30 * 24 * time.Hour)) {
 		t.Fatalf("renewal = %s; spend control is the last resort and must still be used", o.RenewalAt)
 	}
-	o := observe(withClaim)
+	o := codexRenewal(t, "2026-10-20T00:00:00+00:00")
 	if !o.RenewalAt.Equal(claim) {
 		t.Fatalf("renewal = %s, want the id_token claim %s", o.RenewalAt, claim)
 	}
@@ -500,25 +501,10 @@ func TestCodexRenewalPrefersTheSubscriptionOverTheTokenOverSpendControl(t *testi
 // future fallback, either would leave the card with no renewal at all, because
 // the dashboard drops a date that has passed.
 func TestAPastRenewalDoesNotOutrankAFutureOne(t *testing.T) {
-	usage := `{"rate_limit":{"primary_window":{"used_percent":40,"limit_window_seconds":604800}},` +
-		`"spend_control":{"individual_limit":{"limit":"50.00","used":"10.00","reset_after_seconds":2592000}}}`
-	withClaim := func(until string) string {
-		claims := base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":` +
-			`{"chatgpt_account_id":"acct-jwt","chatgpt_subscription_active_until":"` + until + `"}}`))
-		return `{"access_token":"tok","id_token":"h.` + claims + `.s"}`
-	}
-	observe := func(auth string) Observation {
-		t.Helper()
-		o, err := Fetch(context.Background(), &fakeDoer{response: protocol.HostHTTPResponse{StatusCode: 200, Body: []byte(usage)}}, "codex", []byte(auth), now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return o
-	}
 	spendControl := now.Add(30 * 24 * time.Hour)
 
 	// A claim minted before the last renewal names a date already gone.
-	o := observe(withClaim("2026-09-01T00:00:00+00:00"))
+	o := codexRenewal(t, "2026-09-01T00:00:00+00:00")
 	if !o.RenewalAt.Equal(spendControl) {
 		t.Fatalf("renewal = %s; a past id_token claim replaced the spend-control reset %s", o.RenewalAt, spendControl)
 	}
@@ -526,7 +512,7 @@ func TestAPastRenewalDoesNotOutrankAFutureOne(t *testing.T) {
 	// A stored endpoint date that has since passed does not outrank a fresh
 	// claim that is still ahead.
 	claim := time.Date(2026, time.November, 1, 0, 0, 0, 0, time.UTC)
-	o = observe(withClaim("2026-11-01T00:00:00+00:00"))
+	o = codexRenewal(t, "2026-11-01T00:00:00+00:00")
 	stale := time.Date(2026, time.September, 2, 0, 0, 0, 0, time.UTC)
 	o.ApplyDetails(&client.AccountDetails{CheckedAt: now.Add(-time.Hour), RenewalAt: &stale}, now)
 	if !o.RenewalAt.Equal(claim) {
@@ -537,17 +523,19 @@ func TestAPastRenewalDoesNotOutrankAFutureOne(t *testing.T) {
 // Grok's plan is the display name its own clients print. The user endpoint is
 // asked only when settings did not supply one.
 func TestXAIPlanNameFromSettingsThenUser(t *testing.T) {
+	const settingsURL = "https://cli-chat-proxy.grok.com/v1/settings"
+	const userURL = "https://cli-chat-proxy.grok.com/v1/user?include=subscription"
 	doer := &recordingDoer{routingDoer: routingDoer{bodies: map[string]string{
-		xaiSettingsURL: `{"subscription_tier_display":"SuperGrok Heavy","theme":"dark"}`,
+		settingsURL: `{"subscription_tier_display":"SuperGrok Heavy","theme":"dark"}`,
 	}}}
 	details := RefreshDetails(context.Background(), doer, "xai", []byte(xaiAuth), nil, now)
 	if details == nil || details.Plan != "SuperGrok Heavy" {
 		t.Fatalf("details = %+v", details)
 	}
-	if doer.asked(xaiUserURL) {
+	if doer.asked(userURL) {
 		t.Fatal("the user endpoint was asked although settings named the plan")
 	}
-	request, _ := doer.sent(xaiSettingsURL)
+	request, _ := doer.sent(settingsURL)
 	if header(request, "Authorization") != "Bearer synthetic-secret" || header(request, "X-XAI-Token-Auth") != xaiTokenAuthHeader ||
 		header(request, "X-Grok-Client-Version") != xaiClientVersion || header(request, "User-Agent") != xaiCLIUserAgent {
 		t.Fatalf("settings headers = %v", request.Headers)
@@ -555,11 +543,11 @@ func TestXAIPlanNameFromSettingsThenUser(t *testing.T) {
 
 	for name, settings := range map[string]string{"no display name": `{"theme":"dark"}`, "settings unreadable": `nope`} {
 		doer = &recordingDoer{routingDoer: routingDoer{bodies: map[string]string{
-			xaiSettingsURL: settings,
-			xaiUserURL:     `{"subscriptionTier":"SuperGrok","email":"synthetic@example.invalid"}`,
+			settingsURL: settings,
+			userURL:     `{"subscriptionTier":"SuperGrok","email":"synthetic@example.invalid"}`,
 		}}}
 		details = RefreshDetails(context.Background(), doer, "xai", []byte(xaiAuth), nil, now)
-		if details == nil || details.Plan != "SuperGrok" || !doer.asked(xaiUserURL) {
+		if details == nil || details.Plan != "SuperGrok" || !doer.asked(userURL) {
 			t.Fatalf("%s: details = %+v urls = %v", name, details, doer.urls)
 		}
 	}

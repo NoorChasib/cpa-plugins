@@ -97,7 +97,7 @@ func TestWriterRecordsCommits(t *testing.T) {
 		t.Fatalf("head age behind a held write %v", age)
 	}
 	close(rec.gate)
-	waitUntil(t, "every envelope written", 5*time.Second, func() bool { return rt.WritePath(time.Now(), false).Writer.Commits == 2 })
+	waitUntil(t, "every envelope written", 5*time.Second, func() bool { return rt.WritePath(time.Now(), false).Writer.Commits == 2 && rt.inflightAt.Load() == 0 })
 	wp := rt.WritePath(time.Now(), false)
 	if wp.Queue != 0 || wp.HeadAge != 0 || wp.HeadAgePeak < 50*time.Millisecond || wp.Writer.EnvelopesPerS != 10.0/60 {
 		t.Fatalf("after the writes: %+v", wp)

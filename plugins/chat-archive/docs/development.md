@@ -11,13 +11,23 @@ Run everything from `plugins/chat-archive`. On a shared host, keep the footprint
 | `make glibc-check` | fails if the library needs a glibc symbol newer than 2.36 (CPA's image is Debian 12) |
 | `make pure-check` | `pkg/` and the importer build without cgo for darwin/arm64 and linux/amd64; `pkg/` imports neither mattn/go-sqlite3 nor `internal/` |
 | `make importer-dist` | `dist/chat-archive-import_linux_amd64` and `_darwin_arm64` |
-| `make test` | Go tests plus `python3 -m unittest discover -s scripts/tests` |
+| `make test` | Go tests plus `python3 scripts/run-tests.py` for Python discovery and required acceptance modules |
 
 The sidebar tests in `internal/plugin/status_page_test.go` run the served script in Node's `vm` (console session codecs, 401/403 stop, counters-only rendering); they need `node` and skip without it outside CI.
 
 ## Browser gate
 
-`make browser-tools` installs the pinned test tools under `scripts/browser/` (Node 26.8.1 from `install-node.sh`, npm 11.19.0, agent-browser 0.37.1, Chrome for Testing 153.0.8010.36, all checksum-verified). `make browser` runs `TestSidebarBrowser`: the shipped page in a real browser against a synthetic loopback console (remembered session renders counters only; a 401 stops after one request; no session makes no request).
+The browser gate requires Node 26.8.1 and npm 11.19.0 on `PATH` before `make browser-tools` starts. From the plugin directory on Linux amd64, install the pinned toolchain in a new directory as CI does.
+
+```sh
+tools=$(mktemp -d)
+bash scripts/browser/install-node.sh "$tools/node"
+export PATH="$tools/node/bin:$PATH"
+make browser-tools
+make browser
+```
+
+`make browser-tools` installs the locked agent-browser 0.37.1 and Chrome for Testing 153.0.8010.36 under `scripts/browser/`. The installer checks the Node and Chrome archive digests. The tools check verifies the CLI digest and versions. `make browser` requires `TestSidebarBrowser` to pass against a synthetic loopback console. It covers remembered sessions, counters-only rendering, failure after a successful refresh, one request on a 401 or 403, and no request without a session.
 
 ## Native acceptance
 

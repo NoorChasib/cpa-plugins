@@ -2,7 +2,6 @@ package wire
 
 import (
 	"bufio"
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -163,12 +162,15 @@ func CAB1Size(b Batch) int {
 // bytes after the end record or a missing end record wraps ErrCAB1Framing. JSON inside records is not
 // validated here. Read errors of r other than io.EOF are returned as they are.
 //
-// Memory follows the bytes actually read, never a declared length, so a truncated stream that
-// declares a large record allocates only what it carries. Every record other than the end record is
+// A negative budget returns ErrCAB1TooLarge. Records start with at most 64 KiB
+// and grow only as bytes arrive, up to the exact record size. Every record other than the end record is
 // also charged CAB1RecordOverhead bytes against maxBytes for its decoded bookkeeping (slice headers,
 // BatchPiece), so a stream of tiny records cannot decode to many times maxBytes of memory: decoded
 // memory stays within about 1.5 × maxBytes.
 func ReadCAB1(r io.Reader, maxBytes int64) (Batch, error) {
+	if maxBytes < 0 {
+		return Batch{}, fmt.Errorf("%w: negative byte budget", ErrCAB1TooLarge)
+	}
 	var b Batch
 	cr := &capReader{r: r, left: maxBytes}
 	var magic [len(CAB1Magic)]byte
@@ -266,9 +268,7 @@ type capReader struct {
 func (c *capReader) readFull(buf []byte) error {
 	if int64(len(buf)) > c.left {
 		// Read what is there to tell a short stream (framing) from a long one (too large).
-		k, err := io.ReadFull(c.r, buf[:c.left])
-		c.left -= int64(k)
-		if err != nil {
+		if _, err := io.ReadFull(c.r, buf[:c.left]); err != nil {
 			return err
 		}
 		var one [1]byte
@@ -284,25 +284,24 @@ func (c *capReader) readFull(buf []byte) error {
 
 // readN reads exactly n <= c.left bytes, growing the buffer with the data actually read.
 func (c *capReader) readN(n int64) ([]byte, error) {
-	const chunk = 1 << 20
-	if n <= chunk {
-		buf := make([]byte, n)
-		if err := c.readFull(buf); err != nil {
-			return nil, err
-		}
-		return buf, nil
+	if n > math.MaxInt {
+		return nil, ErrCAB1TooLarge
 	}
-	var buf bytes.Buffer
-	buf.Grow(chunk)
-	k, err := io.CopyN(&buf, c.r, n)
-	c.left -= k
-	if err == io.EOF {
-		err = io.ErrUnexpectedEOF
-	}
-	if err != nil {
+	buf := make([]byte, min(n, 64<<10))
+	if err := c.readFull(buf); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	// Cap each doubling at n. A bytes.Buffer would retain almost twice
+	// the record for payloads just over a power of two.
+	for int64(len(buf)) < n {
+		next := make([]byte, min(n, 2*int64(len(buf))))
+		copy(next, buf)
+		if err := c.readFull(next[len(buf):]); err != nil {
+			return nil, err
+		}
+		buf = next
+	}
+	return buf, nil
 }
 
 // framingOr maps a short read to ErrCAB1Framing and keeps ErrCAB1TooLarge and real read errors.

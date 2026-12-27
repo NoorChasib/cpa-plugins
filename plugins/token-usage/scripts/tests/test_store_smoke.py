@@ -2,9 +2,11 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/native"))
@@ -15,12 +17,12 @@ SPEC.loader.exec_module(smoke)
 
 class StoreSmokeContracts(unittest.TestCase):
     def generated(self):
-        return {"enabled": True, "store": {"id": "token-usage", "version": "0.1.4",
+        return {"enabled": True, "store": {"id": "token-usage", "version": "0.2.0",
             "source-url": smoke.STORE_URL, "install": {"type": "direct"}}}
 
     def test_assertion_requires_actual_preserved_handler_config(self):
         with patch.object(smoke, "request_json", return_value=self.generated()) as request:
-            self.assertEqual(smoke.assert_generated_config("http://127.0.0.1:1", "0.1.4"), self.generated())
+            self.assertEqual(smoke.assert_generated_config("http://127.0.0.1:1", "0.2.0"), self.generated())
         request.assert_called_once_with("http://127.0.0.1:1", "/v0/management/plugins/token-usage/config")
 
     def test_config_regression_cannot_pass_with_missing_store_or_manual_database_override(self):
@@ -29,12 +31,51 @@ class StoreSmokeContracts(unittest.TestCase):
         for item in cases:
             with self.subTest(item=item), patch.object(smoke, "request_json", return_value=item):
                 with self.assertRaises((AssertionError, KeyError)):
-                    smoke.assert_generated_config("http://127.0.0.1:1", "0.1.4")
+                    smoke.assert_generated_config("http://127.0.0.1:1", "0.2.0")
 
     def test_inventory_does_not_confuse_configured_with_registered(self):
-        item = {"configured": True, "enabled": True, "registered": False, "effective_enabled": False}
-        with self.assertRaises(AssertionError):
-            smoke.assert_discovery(item)
+        item = {"configured": True, "enabled": True, "registered": True, "effective_enabled": True,
+                "metadata": {"version": smoke.VERSION}, "config_fields": [{"name": "database-path"}],
+                "menus": [{"menu": "Token Usage", "path": smoke.PUBLIC}]}
+        smoke.assert_discovery(item)
+        for field in ("configured", "enabled", "registered", "effective_enabled"):
+            with self.subTest(field=field), self.assertRaisesRegex(AssertionError, field):
+                smoke.assert_discovery({**item, field: False})
+
+    def test_cleanup_attempts_every_resource_and_preserves_primary_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for primary in (None, AssertionError("primary failure")):
+                with self.subTest(primary=primary):
+                    config = directory / "config"
+                    config.mkdir()
+                    (config / "config.yaml").write_text("synthetic")
+                    made = [("network", "net"), ("volume", "data"), ("container", "cpa"), ("container", "fixture")]
+                    ingress = Mock(), Mock()
+                    ingress[1].is_alive.return_value = False
+                    canary = smoke.production.CANARIES[0]
+                    responses = [subprocess.TimeoutExpired("docker logs", 60), RuntimeError("remove " + canary),
+                                 "log " + canary, "", "", ""]
+                    with patch.object(smoke, "docker", side_effect=responses) as docker:
+                        if primary is None:
+                            with self.assertRaisesRegex(RuntimeError, "timed out") as raised:
+                                smoke.cleanup_case(directory, made, "fixture", ingress, None)
+                            message = str(raised.exception)
+                        else:
+                            smoke.cleanup_case(directory, made, "fixture", ingress, primary)
+                            message = " ".join(primary.__notes__)
+                    self.assertIn("timed out", message)
+                    self.assertIn("remove <REDACTED>", message)
+                    self.assertNotIn(canary, message)
+                    self.assertEqual((directory / "cpa.log").read_text(), "log <REDACTED>")
+                    self.assertFalse(config.exists())
+                    self.assertEqual(docker.call_args_list, [
+                        call("logs", "fixture"), call("rm", "--force", "fixture"),
+                        call("logs", "cpa"), call("rm", "--force", "cpa"),
+                        call("volume", "rm", "data"), call("network", "rm", "net")])
+                    ingress[0].shutdown.assert_called_once()
+                    ingress[0].server_close.assert_called_once()
+                    ingress[1].join.assert_called_once()
 
     def test_synthetic_logs_strip_all_credential_canaries(self):
         raw = " ".join(smoke.production.CANARIES)

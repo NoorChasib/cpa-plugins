@@ -14,9 +14,7 @@ import (
 )
 
 func setStopDrain(t *testing.T, d time.Duration) {
-	old := plugin.StopDrainTimeout
-	plugin.StopDrainTimeout = d
-	t.Cleanup(func() { plugin.StopDrainTimeout = old })
+	setVar(t, &plugin.StopDrainTimeout, d)
 }
 
 func claudeEvent(typ, data string) []byte {
@@ -34,10 +32,9 @@ var claudeStop = append(claudeEvent("content_block_stop", `{"type":"content_bloc
 	claudeEvent("message_stop", `{"type":"message_stop"}`)...)
 
 // archived collects the uploaded responses (by key) and completions (by RequestID).
-func archived(h *plugintest.Harness) (map[string]wire.ExchangeResponse, map[string]wire.ExchangeCompletion, map[string]bool) {
-	resp, comp, keys := map[string]wire.ExchangeResponse{}, map[string]wire.ExchangeCompletion{}, map[string]bool{}
+func archived(h *plugintest.Harness) (map[string]wire.ExchangeResponse, map[string]wire.ExchangeCompletion) {
+	resp, comp := map[string]wire.ExchangeResponse{}, map[string]wire.ExchangeCompletion{}
 	for _, r := range h.Srv.Envelopes(h.SourceID) {
-		keys[r.Envelope.Key] = true
 		switch r.Envelope.Kind {
 		case wire.KindExchangeResponse:
 			var x wire.ExchangeResponse
@@ -49,7 +46,7 @@ func archived(h *plugintest.Harness) (map[string]wire.ExchangeResponse, map[stri
 			comp[x.RequestID] = x
 		}
 	}
-	return resp, comp, keys
+	return resp, comp
 }
 
 // TestQuiesceCapturesRepliesOfBegunExchanges: CPA keeps sending every hook to the old instance
@@ -110,7 +107,7 @@ func TestQuiesceCapturesRepliesOfBegunExchanges(t *testing.T) {
 	var rs map[string]wire.ExchangeResponse
 	var cs map[string]wire.ExchangeCompletion
 	plugintest.WaitFor(t, "replies archived", func() bool {
-		rs, cs, _ = archived(h)
+		rs, cs = archived(h)
 		return len(cs) == 2 && len(rs) == 2
 	})
 	for _, rid := range []string{"dr-ns", "dr-st"} {
@@ -154,7 +151,7 @@ func TestStopWritesOpenStreamAsPartial(t *testing.T) {
 	var rs map[string]wire.ExchangeResponse
 	var cs map[string]wire.ExchangeCompletion
 	plugintest.WaitFor(t, "completion archived", func() bool {
-		rs, cs, _ = archived(h)
+		rs, cs = archived(h)
 		return len(cs) == 1 && len(rs) == 2
 	})
 	head, tail := rs[wire.ExchangeResponseKey("dr-open", 0)], rs[wire.ExchangeResponseKey("dr-open", 1)]
@@ -187,7 +184,7 @@ func TestStreamPickedUpMidwayIsTruncated(t *testing.T) {
 	p.Hook(protocol.MethodRequestComplete, plugintest.Complete("dr-mid", "succeeded", meta))
 	var rs map[string]wire.ExchangeResponse
 	plugintest.WaitFor(t, "response archived", func() bool {
-		rs, _, _ = archived(h)
+		rs, _ = archived(h)
 		return len(rs) == 1
 	})
 	if r := rs[wire.ExchangeResponseKey("dr-mid", 0)]; !r.Truncated {

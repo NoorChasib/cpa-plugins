@@ -20,6 +20,7 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/plugin"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/plugin/plugintest"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
 )
 
 // uaScript offers a non-stream exchange with its usage record (5 hook events), a header-only
@@ -159,6 +160,32 @@ func TestStorageUnavailableDuringStalledStart(t *testing.T) {
 			}
 			after := uaCount(p)
 			uaScript(p, "run-"+c.name)
+			rid := "run-" + c.name + "-ns"
+			begin, resp := wire.ExchangeBeginKey(rid, 0), wire.ExchangeResponseKey(rid, 0)
+			accepted := map[string]wire.Envelope{}
+			plugintest.WaitFor(t, "captured exchange and usage after open", func() bool {
+				for _, rec := range h.Srv.Envelopes(h.SourceID) {
+					if rec.Status == wire.StatusOK || rec.Status == wire.StatusDuplicate {
+						accepted[rec.Envelope.Key] = rec.Envelope
+					}
+				}
+				for _, key := range []string{begin, "ex/" + rid + "/attempt/1", resp, wire.ExchangeCompletionKey(rid), "usage/u-" + rid} {
+					if _, ok := accepted[key]; !ok {
+						return false
+					}
+				}
+				return true
+			})
+			for _, key := range []string{begin, resp} {
+				env := accepted[key]
+				b := decode[struct {
+					Body wire.Body `json:"body"`
+				}](t, env.Body).Body
+				full := c.to == "full"
+				if b.Dropped != "" || b.RawLen == 0 || (len(env.Refs) > 0) != full || (b.N > 0) != full {
+					t.Fatalf("%s after %s open: body size %d, items %d, refs %d, dropped %q", key, c.to, b.RawLen, b.N, len(env.Refs), b.Dropped)
+				}
+			}
 			if uaCount(p) != after {
 				t.Fatalf("storage_unavailable counted while running: %d then %d", after, uaCount(p))
 			}

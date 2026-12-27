@@ -93,7 +93,7 @@ WantedBy=timers.target
 		if err := os.WriteFile(path, []byte(plist), 0o644); err != nil {
 			return err
 		}
-		fmt.Fprintf(e.Stdout, "wrote %s\nenable: launchctl bootstrap gui/$(id -u) %s\n", path, path)
+		fmt.Fprintf(e.Stdout, "wrote %s\nenable: launchctl bootstrap gui/$(id -u) '%s'\n", path, strings.ReplaceAll(path, "'", `'\''`))
 	default:
 		return fmt.Errorf("install-timer supports linux and darwin, not %s", e.goos())
 	}

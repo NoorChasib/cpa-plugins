@@ -87,6 +87,14 @@ class ReloadWaitTests(unittest.TestCase):
         with self.assertRaisesRegex(H.Failure, "status route gap during reload longer than 5 s"):
             self.wait([(404, None)] * 1000, step=0.5)
 
+    def test_successful_poll_still_obeys_gap_limit(self):
+        with self.assertRaisesRegex(H.Failure, "status route gap during reload longer than 5 s"):
+            self.wait([(404, None), (200, "9.9.9")], step=3)
+
+    def test_auth_failure_takes_precedence_over_gap_duration(self):
+        with self.assertRaisesRegex(H.Failure, "status during reload 403"):
+            self.wait([(404, None), (403, None)], step=3)
+
     def test_new_version_that_never_serves_times_out(self):
         with self.assertRaisesRegex(H.Failure, "timeout waiting for new version registered"):
             self.wait([(200, "0.1.7")] * 1000, step=0.5)

@@ -26,13 +26,20 @@ private final class RecordingWebView: WKWebView {
 
 final class DashboardLifecycleTests: XCTestCase {
     @MainActor
-    func testReopeningLoadedDashboardNeverNavigatesOrReloads() async throws {
+    private func dashboard() -> (RecordingWebView, DashboardViewController) {
         _ = NSApplication.shared
-        let location = try DashboardLocation("https://quota.example.com/v0/resource/plugins/quota-glance/app")
         let webView = RecordingWebView(frame: .zero, configuration: WKWebViewConfiguration())
-        let controller = DashboardViewController(webView: webView)
+        return (webView, DashboardViewController(webView: webView))
+    }
+
+    @MainActor
+    func testReopeningLoadedDashboardNeverNavigatesOrReloads() async throws {
+        let (webView, controller) = dashboard()
+        defer { controller.readout.stop() }
+        let location = try DashboardLocation("https://quota.example.com/v0/resource/plugins/quota-glance/app")
         controller.configure(location)
         webView.pageURL = location.url
+        controller.webView(webView, didFinish: nil)
         controller.prepareToShow()
         controller.prepareToShow()
         controller.configure(location) // Saving only the quota must preserve the page too.
@@ -41,10 +48,27 @@ final class DashboardLifecycleTests: XCTestCase {
     }
 
     @MainActor
+    func testWakeChecksExpiryOnceWhileTheDashboardIsLoading() async throws {
+        let (webView, controller) = dashboard()
+        let readout = controller.readout
+        defer { readout.stop() }
+        webView.stubLoading = true
+        controller.configure(try DashboardLocation("https://quota.example.com/app"))
+        readout.setEnabled(true)
+        var changes = 0
+        readout.onChange = { changes += 1 }
+        readout.didWake()
+        XCTAssertEqual(changes, 1, "Wake checks expiry even when the page cannot be polled")
+        XCTAssertEqual(webView.loads, 1)
+        readout.setEnabled(false)
+        readout.didWake()
+        XCTAssertEqual(changes, 1, "Icon only does not poll on wake")
+    }
+
+    @MainActor
     func testExplicitReloadStillReloadsThePage() async throws {
-        _ = NSApplication.shared
-        let webView = RecordingWebView(frame: .zero, configuration: WKWebViewConfiguration())
-        let controller = DashboardViewController(webView: webView)
+        let (webView, controller) = dashboard()
+        defer { controller.readout.stop() }
         let location = try DashboardLocation("https://quota.example.com/app")
         controller.configure(location)
         webView.pageURL = location.url
@@ -54,9 +78,8 @@ final class DashboardLifecycleTests: XCTestCase {
 
     @MainActor
     func testOpeningRetriesFailedLoadWithoutInterruptingActiveNavigation() async throws {
-        _ = NSApplication.shared
-        let webView = RecordingWebView(frame: .zero, configuration: WKWebViewConfiguration())
-        let controller = DashboardViewController(webView: webView)
+        let (webView, controller) = dashboard()
+        defer { controller.readout.stop() }
         controller.configure(try DashboardLocation("https://quota.example.com/app"))
         webView.stubLoading = true
         controller.prepareToShow()
@@ -69,9 +92,8 @@ final class DashboardLifecycleTests: XCTestCase {
 
     @MainActor
     func testDashboardLoadRevalidatesTheCachedPage() async throws {
-        _ = NSApplication.shared
-        let webView = RecordingWebView(frame: .zero, configuration: WKWebViewConfiguration())
-        let controller = DashboardViewController(webView: webView)
+        let (webView, controller) = dashboard()
+        defer { controller.readout.stop() }
         controller.configure(try DashboardLocation("https://quota.example.com/app"))
         // The page is served no-cache with an ETag: an unchanged page is a 304.
         XCTAssertEqual(webView.lastRequest?.cachePolicy, .useProtocolCachePolicy)
@@ -79,10 +101,9 @@ final class DashboardLifecycleTests: XCTestCase {
 
     @MainActor
     func testShowDashboardLeavesTheShowingDashboardAlone() async throws {
-        _ = NSApplication.shared
+        let (webView, controller) = dashboard()
+        defer { controller.readout.stop() }
         let location = try DashboardLocation("https://quota.example.com/cpa/v0/resource/plugins/quota-glance/app")
-        let webView = RecordingWebView(frame: .zero, configuration: WKWebViewConfiguration())
-        let controller = DashboardViewController(webView: webView)
         controller.configure(location)
         webView.pageURL = location.url
         controller.showDashboard()
@@ -103,9 +124,8 @@ final class DashboardLifecycleTests: XCTestCase {
 
     @MainActor
     func testFailuresAreScheduledOnceAndItsOwnCancelsNotAtAll() async throws {
-        _ = NSApplication.shared
-        let webView = RecordingWebView(frame: .zero, configuration: WKWebViewConfiguration())
-        let controller = DashboardViewController(webView: webView)
+        let (webView, controller) = dashboard()
+        defer { controller.readout.stop() }
         controller.configure(try DashboardLocation("https://quota.example.com/app"))
         // WebKit reports cancelling an HTTP error response, already shown and scheduled.
         controller.webView(webView, didFailProvisionalNavigation: nil, withError: NSError(domain: "WebKitErrorDomain", code: 102))
@@ -149,8 +169,7 @@ final class DashboardLifecycleTests: XCTestCase {
 
     @MainActor
     func testEscapeNothingElseUsedClosesThePopover() async throws {
-        _ = NSApplication.shared
-        let controller = DashboardViewController(webView: RecordingWebView(frame: .zero, configuration: WKWebViewConfiguration()))
+        let (_, controller) = dashboard()
         var escapes = 0
         controller.onEscape = { escapes += 1 }
         let above = KeyRecorder()
@@ -167,18 +186,24 @@ final class DashboardLifecycleTests: XCTestCase {
 
     @MainActor
     func testOpeningFocusesThePageOrTheStatusViewSoKeysArrive() async throws {
-        _ = NSApplication.shared
+        let (webView, controller) = dashboard()
+        defer { controller.readout.stop() }
         let location = try DashboardLocation("https://quota.example.com/app")
-        let webView = RecordingWebView(frame: .zero, configuration: WKWebViewConfiguration())
-        let controller = DashboardViewController(webView: webView)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 620), styleMask: [.borderless],
                               backing: .buffered, defer: true)
         window.contentViewController = controller
         controller.configure(location)
+        webView.stubLoading = true
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        XCTAssertTrue(window.firstResponder === window, "Discard the focus set while configuring")
         controller.prepareToShow()
         XCTAssertTrue(window.firstResponder === controller.view, "The loading view takes keys while the page is hidden")
+        XCTAssertEqual(webView.loads, 1)
+        webView.stubLoading = false
         webView.pageURL = location.url
         controller.webView(webView, didFinish: nil)
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        XCTAssertTrue(window.firstResponder === window, "Discard the focus set by didFinish")
         controller.prepareToShow()
         XCTAssertTrue(window.firstResponder === webView, "The page gets keys, and Escape, first")
         controller.webViewWebContentProcessDidTerminate(webView)

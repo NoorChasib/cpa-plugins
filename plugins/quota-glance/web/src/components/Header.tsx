@@ -58,11 +58,6 @@ export function Header({
 }: {
   summary: Summary | undefined
   offline: boolean
-  /**
-   * The header's control slot, at its far right. Empty today; it is where a
-   * settings or access control belongs when there is one, so the line it sits
-   * on is already laid out to take it.
-   */
   actions?: React.ReactNode
 }) {
   const now = useNowSeconds()

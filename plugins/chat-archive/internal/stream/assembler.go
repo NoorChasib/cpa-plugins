@@ -89,9 +89,6 @@ func (s *closeScan) advance(p []byte) int {
 	return -1
 }
 
-// Pending is the number of bytes held for an incomplete line or frame.
-func (a *Assembler) Pending() int { return len(a.pending) + len(a.data) }
-
 // Add feeds one chunk and returns the events it completed.
 func (a *Assembler) Add(chunk []byte) []Event {
 	if len(chunk) == 0 {
@@ -114,7 +111,7 @@ func (a *Assembler) Add(chunk []byte) []Event {
 	// pending never holds a newline between calls (every one was consumed), so only bytes from
 	// old on (an inserted newline and this chunk) need scanning.
 	old := len(a.pending)
-	if len(a.pending) > 0 && a.pending[len(a.pending)-1] != '\n' && chunk[0] != '\n' {
+	if old > 0 && chunk[0] != '\n' {
 		first := bytes.TrimSpace(bytes.SplitN(chunk, []byte("\n"), 2)[0])
 		if bytes.HasPrefix(first, []byte("data:")) || bytes.HasPrefix(first, []byte("event:")) {
 			a.pending = append(a.pending, '\n')
@@ -129,7 +126,7 @@ func (a *Assembler) Add(chunk []byte) []Event {
 			break
 		}
 		end := from + i
-		out = a.line(a.pending[start:end], out, true)
+		out = a.line(a.pending[start:end], out)
 		start, from = end+1, end+1
 	}
 	rest := a.pending[start:]
@@ -137,7 +134,7 @@ func (a *Assembler) Add(chunk []byte) []Event {
 		a.scan = closeScan{} // a new unterminated tail line
 	}
 	if len(rest) > 0 && a.completeAtEnd(rest) {
-		out = a.line(rest, out, false)
+		out = a.line(rest, out)
 		rest = nil
 	}
 	switch {
@@ -164,7 +161,7 @@ func mayClose(p []byte) bool {
 func (a *Assembler) Finish() []Event {
 	var out []Event
 	if len(bytes.TrimSpace(a.pending)) > 0 {
-		out = a.line(a.pending, out, false)
+		out = a.line(a.pending, out)
 	}
 	a.pending = nil
 	return a.dispatch(out)
@@ -195,10 +192,7 @@ func (a *Assembler) completeAtEnd(l []byte) bool {
 			return json.Valid(joined)
 		}
 		// p is right-trimmed: anything after the closing bracket is not JSON.
-		if k := a.scan.advance(p); k < 0 || k != len(p) {
-			return false
-		}
-		return json.Valid(p)
+		return a.scan.advance(p) == len(p) && json.Valid(p)
 	default:
 		q := t
 		if q[0] == '[' || q[0] == ',' {
@@ -217,13 +211,19 @@ func (a *Assembler) dispatch(out []Event) []Event {
 	if a.hasData {
 		d := bytes.TrimSpace(a.data)
 		if len(d) > 0 {
-			out = append(out, Event{Name: a.name, Data: append([]byte(nil), d...)})
+			// Transfer large payloads that already fit snugly. Copy a small
+			// or heavily padded event so it cannot pin a large allocation.
+			if len(d) > maxKeptData && cap(a.data)-len(d) <= maxKeptData {
+				a.data = nil
+			} else {
+				d = bytes.Clone(d)
+			}
+			out = append(out, Event{Name: a.name, Data: d})
 		}
 	}
 	a.data, a.hasData, a.name = a.data[:0], false, ""
 	if cap(a.data) > maxKeptData {
-		// The event was copied out: a large payload's buffer is not kept for the next one, so the
-		// assembler holds no more than maxKeptData once the stream charge for that payload is returned.
+		// Never retain a large scratch buffer after the stream charge is returned.
 		a.data = nil
 	}
 	return out
@@ -232,14 +232,11 @@ func (a *Assembler) dispatch(out []Event) []Event {
 // maxKeptData is the largest payload buffer the assembler reuses across events.
 const maxKeptData = 64 << 10
 
-func (a *Assembler) line(l []byte, out []Event, terminated bool) []Event {
+func (a *Assembler) line(l []byte, out []Event) []Event {
 	t := bytes.TrimRight(l, " \t")
 	switch {
 	case len(bytes.TrimSpace(t)) == 0:
-		if terminated {
-			out = a.dispatch(out)
-		}
-		return out
+		return a.dispatch(out)
 	case t[0] == ':':
 		return out
 	case bytes.HasPrefix(t, []byte("event:")):
@@ -269,7 +266,7 @@ func (a *Assembler) line(l []byte, out []Event, terminated bool) []Event {
 		if a.hasData {
 			out = a.dispatch(out)
 		}
-		if j, ok := bareJSON(bytes.TrimSpace(t)); ok {
+		if j, ok := bareJSON(t); ok {
 			out = append(out, Event{Data: append([]byte(nil), j...)})
 		}
 		return out

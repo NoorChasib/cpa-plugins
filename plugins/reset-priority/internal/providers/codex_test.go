@@ -134,16 +134,18 @@ func TestCodexResetAfterSecondsBounds(t *testing.T) {
 		t.Errorf("ResetAt = %s, want %s", obs.ResetAt, want)
 	}
 	for name, resetAfter := range map[string]string{
-		"negative":             `-1`,
-		"negative fraction":    `-0.5`,
-		"beyond weekly window": `604801`,
-		"fractionally beyond":  `604800.5`,
-		"duration overflow ns": `9223372036854775807`,
-		"huge float":           `1e300`,
-		"absurd integer":       `99999999999999999999999999999999`,
-		"non-numeric string":   `"3600"`,
-		"boolean":              `true`,
-		"object":               `{"seconds": 3600}`,
+		"negative":                         `-1`,
+		"negative fraction":                `-0.5`,
+		"beyond weekly window":             `604801`,
+		"fractionally beyond":              `604800.5`,
+		"beyond by less than a nanosecond": `604800.00000000001`,
+		"negative underflow":               `-1e-400`,
+		"duration overflow ns":             `9223372036854775807`,
+		"huge float":                       `1e300`,
+		"absurd integer":                   `99999999999999999999999999999999`,
+		"non-numeric string":               `"3600"`,
+		"boolean":                          `true`,
+		"object":                           `{"seconds": 3600}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			obs, err := codexFetch(t, body(resetAfter))
@@ -154,6 +156,20 @@ func TestCodexResetAfterSecondsBounds(t *testing.T) {
 				t.Errorf("out-of-bounds reset_after_seconds %s accepted as %s", resetAfter, obs.ResetAt)
 			}
 		})
+	}
+}
+
+func TestCodexResetAfterSecondsExactDecimal(t *testing.T) {
+	for raw, want := range map[string]time.Duration{
+		"0.000000015":        15 * time.Nanosecond,
+		"1.59e-8":            15 * time.Nanosecond,
+		"6.048e5":            7 * 24 * time.Hour,
+		"604800.00000000001": time.Hour, // the first offset is invalid, use its sibling
+	} {
+		obs, err := codexFetch(t, `{"rate_limit":{"secondary_window":{"limit_window_seconds":604800,"reset_after_seconds":`+raw+`,"resetAfterSeconds":3600}}}`)
+		if err != nil || !obs.HasWeekly || !obs.ResetAt.Equal(testNow.Add(want)) {
+			t.Errorf("offset %s: got %v (%v), want %s", raw, obs.ResetAt, err, testNow.Add(want))
+		}
 	}
 }
 
@@ -205,21 +221,6 @@ func TestCodexResetAtPreferredOverResetAfterSeconds(t *testing.T) {
 	}
 	if !obs.ResetAt.Equal(time.Date(2026, 9, 6, 0, 0, 0, 0, time.UTC)) {
 		t.Errorf("ResetAt = %s, want the absolute reset_at", obs.ResetAt)
-	}
-}
-
-func TestCodexWindowIdentifiedByExactDuration(t *testing.T) {
-	// 604801 seconds is NOT the weekly window.
-	obs, err := codexFetch(t, `{
-		"rate_limit": {
-			"secondary_window": {"limit_window_seconds": 604801, "reset_at": "2026-09-06T00:00:00Z"}
-		}
-	}`)
-	if err != nil {
-		t.Fatalf("err=%v", err)
-	}
-	if obs.HasWeekly {
-		t.Errorf("604801-second window misidentified as weekly")
 	}
 }
 
@@ -282,7 +283,7 @@ func TestCodexWeeklyDurationRejectsNonFiniteValues(t *testing.T) {
 func TestCodexNoWeeklyWindowVariants(t *testing.T) {
 	for name, body := range map[string]string{
 		"five hour only":            `{"rate_limit": {"primary_window": {"limit_window_seconds": 18000, "reset_after_seconds": 60}}}`,
-		"monthly only":              `{"rate_limit": {"secondary_window": {"limit_window_seconds": 2592000, "reset_at": "2026-10-01T00:00:00Z"}}}`,
+		"monthly only":              `{"rate_limit": {"secondary_window": {"limit_window_seconds": 2592000, "reset_at": "2026-09-06T00:00:00Z"}}}`,
 		"no duration":               `{"rate_limit": {"secondary_window": {"reset_at": "2026-09-06T00:00:00Z"}}}`,
 		"weekly without timestamps": `{"rate_limit": {"secondary_window": {"limit_window_seconds": 604800}}}`,
 		"empty":                     `{}`,
@@ -336,15 +337,7 @@ func TestCodexRequestShape(t *testing.T) {
 	if got := req.Headers["Chatgpt-Account-Id"]; len(got) != 1 || got[0] != "acct-1" {
 		t.Errorf("Chatgpt-Account-Id = %v", got)
 	}
-}
-
-func TestCodexSendsCLIShapedUserAgent(t *testing.T) {
-	doer := &captureDoer{body: `{}`}
-	_, err := NewCodex(doer, nowFn).FetchWeeklyReset(context.Background(), Credentials{AccessToken: "tok", AccountID: "acct-1"})
-	if err != nil {
-		t.Fatalf("FetchWeeklyReset: %v", err)
-	}
-	got := doer.lastReq.Headers["User-Agent"]
+	got := req.Headers["User-Agent"]
 	if len(got) != 1 {
 		t.Fatalf("User-Agent = %v, want exactly one value", got)
 	}

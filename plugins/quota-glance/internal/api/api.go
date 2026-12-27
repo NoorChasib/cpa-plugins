@@ -1,12 +1,6 @@
-// Package api serves the built document. It holds no file handle, no watcher,
-// and no clock of its own: the runtime publishes a finished document and this
-// package hands it out.
-//
-// That separation is enforced by a test — api must not import the source or
-// watch packages — so a request can never trigger a read, and a slow or broken
-// filesystem can never turn into a slow response. The press is the one route
-// that waits on anything: the provider, and after a spend the refresh request
-// to Quota Cache, both through interfaces the plugin installs.
+// Package api serves prebuilt summaries without importing source or watch.
+// Confirmed presses use a timed replay ledger, a provider adapter and an
+// optional refresh adapter that can read and write Quota Cache files.
 package api
 
 import (
@@ -158,14 +152,9 @@ func (a *API) SetRedeemer(r Redeemer) {
 	a.redeemer = r
 }
 
-// Refresher asks Quota Cache to poll one credential now, then every other one,
-// so the card shows what a spent reset changed within a minute rather than at
-// the next scheduled poll. It reports whether a Quota Cache that acts on the
-// request has it and can poll the account within about a minute, and if so
-// the instant, by CPA's clock, the request was made: Quota Cache polls the
-// account no earlier than that. It is an interface for the same reasons
-// Redeemer is: this package holds no file and no clock, and a test can see
-// what was asked.
+// Refresher asks Quota Cache to prioritize the named credential. When the
+// request was written and a poll looks likely within about a minute, it
+// returns the request instant on CPA's clock and true.
 type Refresher interface {
 	RequestRefresh(provider, authIndex string) (time.Time, bool)
 }
@@ -194,7 +183,7 @@ func (a *API) Enable() {
 }
 
 func New(pluginID, token string) *API {
-	a := &API{pluginID: pluginID, limiter: newLimiter(), ledger: newLedger()}
+	a := &API{pluginID: pluginID, limiter: new(limiter), ledger: newLedger()}
 	a.SetToken(token)
 	// Serve a valid, honest document before the first build completes rather
 	// than a null body.
@@ -209,12 +198,10 @@ func New(pluginID, token string) *API {
 // NewToken returns a fresh web token. The caller logs it exactly once, when the
 // configuration left it empty; it is never logged again and never stored here
 // in recoverable form.
-func NewToken() (string, error) {
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(raw), nil
+func NewToken() string {
+	var raw [32]byte
+	rand.Read(raw[:])
+	return base64.RawURLEncoding.EncodeToString(raw[:])
 }
 
 // SetToken stores only a digest. An empty token leaves the summary route
@@ -262,7 +249,7 @@ func (a *API) Publish(doc aggregate.Document, health Health) {
 
 // encodeDocument is doc as the summary routes serve it, and its ETag.
 func encodeDocument(doc aggregate.Document) ([]byte, string, error) {
-	body, err := json.MarshalIndent(doc, "", "  ")
+	body, err := json.Marshal(doc)
 	if err != nil {
 		return nil, "", err
 	}
@@ -433,9 +420,8 @@ func (a *API) redeemResponse(req protocol.ManagementRequest, now time.Time, viaT
 //     looked at. That costs the limiter nothing, because nothing was guessed.
 //   - Early data is refused outright, because it can be replayed by anyone on
 //     the path before the handshake proves who sent it.
-//   - Every press carries a single-use id, and the ledger answers any second
-//     copy of it with the first copy's answer, so a transport that resends a
-//     GET it thinks is safe gets an answer and not a second spend.
+//   - Every press carries an id. The ledger on this running instance
+//     answers a second copy within its window without spending again.
 //
 // After that it is the same press as the POST: the same confirmation, the same
 // document check, the same redeemer, and the same answer byte for byte.
@@ -498,8 +484,7 @@ const (
 	maxPressBytes = 4096
 )
 
-// pressIDPattern is the press id's shape: what the page draws is 22 base64url
-// characters, and nothing shorter is random enough to be single-use.
+// pressIDPattern accepts 16 to 64 base64url characters. The dashboard sends 22.
 var pressIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,64}$`)
 
 // press is one confirmed request to spend a reset, from either door.
@@ -932,7 +917,7 @@ func matchesETag(header, etag string) bool {
 	}
 	for _, candidate := range strings.Split(header, ",") {
 		candidate = strings.TrimSpace(candidate)
-		if candidate == "*" || candidate == etag || strings.TrimPrefix(candidate, "W/") == etag {
+		if candidate == "*" || strings.TrimPrefix(candidate, "W/") == etag {
 			return true
 		}
 	}
@@ -977,6 +962,9 @@ func (a *API) windowsResponse() protocol.ManagementResponse {
 		for _, row := range provider.Rows {
 			item := window{RowID: row.RowID, Provider: provider.ID, Matched: row.Matched, Credentials: []string{}}
 			for _, entry := range row.Entries {
+				if !entry.HasReading {
+					continue
+				}
 				item.WindowKey = entry.SourceWindowKey
 				item.Credentials = append(item.Credentials, entry.CredentialID)
 			}
@@ -1012,8 +1000,6 @@ type limiter struct {
 	start time.Time
 	count int
 }
-
-func newLimiter() *limiter { return &limiter{} }
 
 func (l *limiter) allowFailure(now time.Time) bool {
 	l.mu.Lock()

@@ -3,9 +3,6 @@
 // The shell is a fixed document that contains no runtime data, no credentials,
 // no configuration, and no query values. It is served unauthenticated, so it
 // must stay that way: the data lives behind the token on .../summary.
-//
-// handoff 2 replaces dist/index.html with the built application. Nothing else
-// in this package needs to change.
 package web
 
 import (

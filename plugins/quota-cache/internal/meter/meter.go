@@ -108,6 +108,7 @@ func (c *configAuthID) UnmarshalJSON(b []byte) error {
 // source, reduced to the facts the meter keeps. The failure body, the session
 // id and the headers are gone by the time one exists.
 type event struct {
+	linkVersion                          uint64    // which link update was in force when Offer began
 	at                                   time.Time // completion time, clamped to the received time, truncated to the second
 	authIndex                            string    // CPA's auth index, "" when absent or over maxAuthIndex bytes; always "" for Google, whose org it is
 	authID                               string    // CPA's auth ID when it has the config API-key shape, else ""; always "" for OpenAI and Google
@@ -200,6 +201,9 @@ type Meter struct {
 	dropped        atomic.Uint64
 	lastRejectedAt atomic.Int64 // unix seconds; zero when never
 	lastDroppedAt  atomic.Int64
+	// The worker can lag behind SetLinked. Sequence link updates separately
+	// from completion timestamps, which only have whole-second precision.
+	linkVersion atomic.Uint64
 
 	// intake is never closed, so a send can never panic; done tells the
 	// worker to drain it and write once more, and exited says it has.
@@ -211,12 +215,13 @@ type Meter struct {
 	// closed and read by the worker only after, so the close orders it.
 	stopAt time.Time
 
-	// mu guards data and what is derived from it. No I/O happens under it.
-	mu      sync.Mutex
-	data    client.APIMeter
-	dirty   bool
-	entries int       // usage entries across every bucket of every organization
-	pruned  time.Time // the latest time the count was pruned against
+	// mu guards data and derived state. Only startup restore performs I/O under it.
+	mu        sync.Mutex
+	data      client.APIMeter
+	dirty     bool
+	firstLink map[string]uint64 // first link version per organization created during this run
+	entries   int               // usage entries across every bucket of every organization
+	pruned    time.Time         // the latest time the count was pruned against
 
 	// The worker's own bookkeeping, touched by no other goroutine.
 	lastSaved     time.Time
@@ -247,10 +252,6 @@ func OpenFor(source Source, path string, linked []string, now time.Time, log Log
 	m.log.Log(context.Background(), "info", m.source.logs.started, map[string]any{"organizations": len(linked)})
 	go m.work()
 	return m
-}
-
-func newMeter(path string, log Logger) *Meter {
-	return newMeterFor(Claude, path, log)
 }
 
 func newMeterFor(source Source, path string, log Logger) *Meter {
@@ -302,6 +303,7 @@ func (m *Meter) restore(linked []string, now time.Time) {
 	m.warnedDropped = m.data.Dropped
 	m.lastRejectedAt.Store(unixOf(m.data.LastRejectedAt))
 	m.lastDroppedAt.Store(unixOf(m.data.LastDroppedAt))
+	m.firstLink = make(map[string]uint64)
 	m.entries = countEntries(m.data)
 	m.pruneLocked(now)
 	m.setLinkedLocked(linked, now)
@@ -311,7 +313,7 @@ func (m *Meter) restore(linked []string, now time.Time) {
 // fresh is an empty count starting at now. authIDs sets AuthIDsSince; the
 // AuthIDs map is never null either way.
 func fresh(now time.Time, authIDs bool) client.APIMeter {
-	data := client.APIMeter{Schema: client.MeterSchema, Since: now, StartedAt: now,
+	data := client.APIMeter{Schema: client.MeterSchema, Since: now,
 		Gaps: []client.MeterGap{}, Organizations: map[string]client.MeterOrganization{}, Unlinked: []client.MeterUnlinked{}, Auths: map[string]client.MeterAuth{},
 		AuthIDs: map[string]client.MeterAuthID{}}
 	if authIDs {
@@ -327,6 +329,7 @@ func (m *Meter) Offer(raw []byte, received time.Time) {
 	if m.stopped.Load() {
 		return
 	}
+	version := m.linkVersion.Load()
 	m.received.Add(1)
 	received = received.UTC().Truncate(time.Second)
 	e, keep, rejected := m.source.decode(raw, received)
@@ -338,6 +341,7 @@ func (m *Meter) Offer(raw []byte, received time.Time) {
 	if !keep {
 		return
 	}
+	e.linkVersion = version
 	select {
 	case m.intake <- e:
 	default:
@@ -348,8 +352,7 @@ func (m *Meter) Offer(raw []byte, received time.Time) {
 
 // decode reads one record. rejected is set when it cannot be read or carries
 // a negative token count; keep is set when it is a Claude API-key record,
-// the only kind the meter counts, with e filled in. An OAuth record is
-// dropped before anything but its provider and auth type is looked at.
+// the only kind the meter counts, with e filled in.
 func decode(raw []byte, received time.Time) (e event, keep, rejected bool) {
 	var w usageWire
 	if json.Unmarshal(raw, &w) != nil {
@@ -371,7 +374,7 @@ func decode(raw []byte, received time.Time) (e event, keep, rejected bool) {
 		e.org, _ = client.NormalizeOrganizationID(values[0])
 	}
 	e.model = client.NormalizeMeterModel(w.Model, w.ResponseModel)
-	e.prompt = client.MeterPromptClass(e.model, e.input+e.cacheRead+e.cacheWrite)
+	e.prompt = client.MeterPromptClass(e.model, addSaturating(e.input, e.cacheRead+e.cacheWrite))
 	if w.Failed {
 		// Anthropic's documented message, at whatever status it arrives:
 		// the 400 body, a 502 stream error event, or a client that echoes
@@ -394,8 +397,7 @@ func completedAt(requestedAt json.RawMessage, latency int64, received time.Time)
 	at := received
 	var stamp string
 	if json.Unmarshal(requestedAt, &stamp) == nil {
-		if t, err := time.Parse(time.RFC3339Nano, stamp); err == nil && latency >= 0 && latency <= int64(24*time.Hour) &&
-			!t.Before(received.Add(-24*time.Hour)) && !t.After(received.Add(5*time.Minute)) {
+		if t, err := time.Parse(time.RFC3339Nano, stamp); err == nil && latency >= 0 && !t.Before(received.Add(-24*time.Hour)) {
 			at = t.Add(time.Duration(latency))
 		}
 	}
@@ -505,14 +507,15 @@ func (m *Meter) SetLinked(orgIDs []string, now time.Time) {
 }
 
 func (m *Meter) setLinkedLocked(orgIDs []string, now time.Time) {
+	version := m.linkVersion.Add(1)
 	listed := map[string]bool{}
 	for _, id := range orgIDs {
 		listed[id] = true
 		o, known := m.data.Organizations[id]
 		switch {
 		case !known:
+			m.firstLink[id] = version
 			m.data.Organizations[id] = client.MeterOrganization{Since: now, Days: []client.MeterBucket{}, Hours: []client.MeterBucket{}}
-			m.evictDormantLocked()
 		case o.UnlinkedAt != nil:
 			o.UnlinkedAt = nil
 			m.data.Organizations[id] = o
@@ -529,6 +532,9 @@ func (m *Meter) setLinkedLocked(orgIDs []string, now time.Time) {
 			m.dirty = true
 		}
 	}
+	// Decide dormancy from the whole replacement list. An item that occurs
+	// after a new ID may itself be the oldest dormant entry until relinked.
+	m.evictDormantLocked()
 	if kept := slices.DeleteFunc(m.data.Unlinked, func(u client.MeterUnlinked) bool { return listed[u.OrganizationID] }); len(kept) != len(m.data.Unlinked) {
 		m.data.Unlinked, m.dirty = kept, true
 	}
@@ -549,6 +555,7 @@ func (m *Meter) evictDormantLocked() {
 		}
 		m.entries -= countOrganization(m.data.Organizations[oldest])
 		delete(m.data.Organizations, oldest)
+		delete(m.firstLink, oldest)
 	}
 }
 
@@ -563,21 +570,17 @@ func (m *Meter) apply(e event) {
 	if e.authID != "" && e.authIndex != "" {
 		m.learnAuthIDLocked(e)
 	}
-	var org string
-	if m.source.headerOnly {
-		org = m.attributeOpenAILocked(e)
-	} else {
-		org = m.attributeLocked(e)
-	}
-	if org == "" {
-		m.dirty = true
+	m.dirty = true
+	org := m.attributeLocked(e)
+	// Keep attribution learned from pre-link traffic, as if the worker had
+	// drained it before the add. Only an existing history spans a relink.
+	if org == "" || e.linkVersion < m.firstLink[org] {
 		return
 	}
 	o, known := m.data.Organizations[org]
 	if linked := known && o.UnlinkedAt == nil; !linked {
 		m.noteUnlinkedLocked(org, e.at)
 		if !known {
-			m.dirty = true
 			return
 		}
 	} else {
@@ -598,13 +601,11 @@ func (m *Meter) apply(e event) {
 	}
 	m.bucketLocked(&o, e)
 	m.data.Organizations[org] = o
-	m.dirty = true
 }
 
-// attributeLocked names the event's organization, teaching the auth map as
-// it goes, or "" when the event is not an organization's: a record from a
-// service that is not Anthropic (foreign), or a failure that nothing can
-// attribute (unattributed).
+// attributeLocked learns the organization on headed records. Without
+// a header, the source decides whether a mapping applies and how to count
+// foreign and unattributed attempts.
 func (m *Meter) attributeLocked(e event) string {
 	if e.org != "" {
 		if e.authIndex != "" {
@@ -612,14 +613,17 @@ func (m *Meter) attributeLocked(e event) string {
 		}
 		return e.org
 	}
+	if m.source.headerOnly {
+		return m.attributeOpenAILocked(e)
+	}
 	if a, known := m.data.Auths[e.authIndex]; known && e.authIndex != "" {
-		if a.OrganizationID == "" {
-			m.data.Foreign = addSaturating(m.data.Foreign, 1)
-			return ""
-		}
 		if e.at.After(a.SeenAt) {
 			a.SeenAt = e.at
 			m.data.Auths[e.authIndex] = a
+		}
+		if a.OrganizationID == "" {
+			m.data.Foreign = addSaturating(m.data.Foreign, 1)
+			return ""
 		}
 		return a.OrganizationID
 	}
@@ -634,14 +638,13 @@ func (m *Meter) attributeLocked(e event) string {
 		return ""
 	}
 	m.data.Unattributed = addSaturating(m.data.Unattributed, 1)
-	if e.input+e.output+e.cacheRead+e.cacheWrite > 0 {
+	if e.input != 0 || e.output != 0 || e.cacheRead != 0 || e.cacheWrite != 0 {
 		m.data.LastUnattributedAt = latest(m.data.LastUnattributedAt, e.at)
 	}
 	return ""
 }
 
-// attributeOpenAILocked names an OpenAI event's organization, teaching the
-// auth map from a headed record, or "" when the event is no organization's.
+// attributeOpenAILocked handles an OpenAI event without an organization.
 // A failure without the header goes to the organization a headed record last
 // showed on its auth, so a refusal that lacks the header still lands. Any
 // other headerless record is ignored, a success on a known auth included, and
@@ -652,12 +655,6 @@ func (m *Meter) attributeLocked(e event) string {
 // headerless success is another upstream's and would be priced at OpenAI's
 // rates.
 func (m *Meter) attributeOpenAILocked(e event) string {
-	if e.org != "" {
-		if e.authIndex != "" {
-			m.learnAuthLocked(e.authIndex, e.org, e.at)
-		}
-		return e.org
-	}
 	if !e.failed || e.authIndex == "" {
 		return ""
 	}
@@ -776,8 +773,8 @@ func (m *Meter) bucketLocked(o *client.MeterOrganization, e event) {
 	day, dayNew := bucketAt(&o.Days, dayStart)
 	hour, hourNew := bucketAt(&o.Hours, hourStart)
 	key := client.MeterUsage{Model: e.model, Prompt: e.prompt, Tier: e.tier}
-	if (!hasUsage(o.Days[day], key) && len(o.Days[day].Usage) >= client.MaxMeterUsagePerBucket) ||
-		(!hasUsage(o.Hours[hour], key) && len(o.Hours[hour].Usage) >= client.MaxMeterUsagePerBucket) {
+	if (len(o.Days[day].Usage) >= client.MaxMeterUsagePerBucket && !hasUsage(o.Days[day], key)) ||
+		(len(o.Hours[hour].Usage) >= client.MaxMeterUsagePerBucket && !hasUsage(o.Hours[hour], key)) {
 		key = client.MeterUsage{Model: client.MeterOtherModel}
 		o.LastOverflowAt = latest(o.LastOverflowAt, e.at)
 	}
@@ -848,61 +845,44 @@ func (m *Meter) pruneLocked(t time.Time) {
 		if o.UnlinkedAt != nil && o.UnlinkedAt.Before(ageCut) {
 			m.entries -= countOrganization(o)
 			delete(m.data.Organizations, id)
-			m.dirty = true
+			delete(m.firstLink, id)
 			continue
 		}
 		days, hours := dropBefore(o.Days, dayCut), dropBefore(o.Hours, hourCut)
-		if days < 0 && hours < 0 {
+		if days == 0 && hours == 0 {
 			continue
 		}
-		if days >= 0 {
+		if days > 0 {
 			m.entries -= countBuckets(o.Days[:days])
 			o.Days = slices.Delete(o.Days, 0, days)
 		}
-		if hours >= 0 {
+		if hours > 0 {
 			m.entries -= countBuckets(o.Hours[:hours])
 			o.Hours = slices.Delete(o.Hours, 0, hours)
 		}
 		m.data.Organizations[id] = o
-		m.dirty = true
 	}
-	if kept := slices.DeleteFunc(m.data.Unlinked, func(u client.MeterUnlinked) bool { return u.LastSeenAt.Before(ageCut) }); len(kept) != len(m.data.Unlinked) {
-		m.data.Unlinked, m.dirty = kept, true
-	}
+	m.data.Unlinked = slices.DeleteFunc(m.data.Unlinked, func(u client.MeterUnlinked) bool { return u.LastSeenAt.Before(ageCut) })
 	for index, a := range m.data.Auths {
 		if a.SeenAt.Before(ageCut) {
 			delete(m.data.Auths, index)
-			m.dirty = true
 		}
 	}
-	if before := len(m.data.Auths); before > client.MaxMeterAuths {
-		m.capAuthsLocked()
-		m.dirty = true
-	}
+	m.capAuthsLocked()
 	for id, a := range m.data.AuthIDs {
 		if a.SeenAt.Before(ageCut) {
 			delete(m.data.AuthIDs, id)
-			m.dirty = true
 		}
 	}
-	if len(m.data.AuthIDs) > client.MaxMeterAuthIDs {
-		m.capAuthIDsLocked()
-		m.dirty = true
-	}
-	if kept := capGaps(slices.DeleteFunc(m.data.Gaps, func(g client.MeterGap) bool { return g.To.Before(ageCut) })); len(kept) != len(m.data.Gaps) {
-		m.data.Gaps, m.dirty = kept, true
-	}
+	m.capAuthIDsLocked()
+	m.data.Gaps = capGaps(slices.DeleteFunc(m.data.Gaps, func(g client.MeterGap) bool { return g.To.Before(ageCut) }))
 }
 
-// dropBefore is how many leading buckets, oldest first, start before cutoff,
-// or -1 when none does.
+// dropBefore counts leading buckets strictly before cutoff.
 func dropBefore(buckets []client.MeterBucket, cutoff time.Time) int {
 	n := 0
 	for n < len(buckets) && buckets[n].Start.Before(cutoff) {
 		n++
-	}
-	if n == 0 {
-		return -1
 	}
 	return n
 }
@@ -933,7 +913,10 @@ func (m *Meter) flushIfDue(now time.Time) {
 		m.log.Log(context.Background(), "warn", m.source.logs.dropping, map[string]any{"dropped": dropped})
 	}
 	m.mu.Lock()
-	dirty := m.dirty
+	// Rejections and drops never reach apply. Their counters and timestamps
+	// can change independently while the previous export is being sampled.
+	dirty := m.dirty || m.rejected.Load() != m.data.Rejected || m.dropped.Load() != m.data.Dropped ||
+		m.lastRejectedAt.Load() != unixOf(m.data.LastRejectedAt) || m.lastDroppedAt.Load() != unixOf(m.data.LastDroppedAt)
 	m.mu.Unlock()
 	if !dirty && now.Sub(m.lastSaved) < heartbeat {
 		return

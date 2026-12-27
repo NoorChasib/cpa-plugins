@@ -131,6 +131,20 @@ func TestDropCountsSurviveCrash(t *testing.T) {
 	})
 }
 
+func seedBoots(t *testing.T, dir string, dropped map[string]uint64, ids ...string) {
+	t.Helper()
+	ob, err := outbox.Open(outbox.Options{Dir: dir, CapBytes: 1 << 40, Retention: 168 * time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ob.Close()
+	for _, id := range ids {
+		if err := ob.SaveBootCounters(t.Context(), outbox.BootCounters{BootID: id, Dropped: dropped}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestRecoveredCountsRetriedUntilTaken: a recovered heartbeat the archive refuses is sent again on
 // the next tick (the record stays until then), this boot's own heartbeat still goes out each tick,
 // and this boot's own record is never reported as a recovered one.
@@ -140,16 +154,7 @@ func TestRecoveredCountsRetriedUntilTaken(t *testing.T) {
 	t.Cleanup(srv.Close)
 	src, token := srv.AddSource("cpa-plugin", "test")
 	dir := filepath.Join(t.TempDir(), "d")
-	ob, err := outbox.Open(outbox.Options{Dir: dir, CapBytes: 1 << 40, Retention: 168 * time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{bootA, bootB} {
-		if err := ob.SaveBootCounters(context.Background(), outbox.BootCounters{BootID: id, Dropped: map[string]uint64{"disk_guard": 4}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	ob.Close()
+	seedBoots(t, dir, map[string]uint64{"disk_guard": 4}, bootA, bootB)
 	srv.FailNext("POST "+wire.PathHeartbeat, 503, 0)
 
 	b := startBoot(t, srv, token, dir, bootB)
@@ -158,6 +163,10 @@ func TestRecoveredCountsRetriedUntilTaken(t *testing.T) {
 		recs, err := b.ob.BootCounters(context.Background())
 		return err == nil && len(recs) == 1 && recs[0].BootID == bootB
 	})
+	all := srv.Heartbeats(src)
+	if len(all) < 2 || all[0].BootID != bootB || all[0].N != 1 || all[0].State != "running" || all[1].BootID != bootA || all[1].State != StateRecovered {
+		t.Fatal("the failed recovery tick did not send the current heartbeat before retrying A")
+	}
 	n := len(heartbeatsOf(srv, src, bootB))
 	waitFor(t, "two more B heartbeats", func() bool { return len(heartbeatsOf(srv, src, bootB)) >= n+2 })
 	if hbs := heartbeatsOf(srv, src, bootA); len(hbs) != 1 || hbs[0].Dropped["disk_guard"] != 4 {
@@ -182,13 +191,15 @@ func TestSaveDropsOnlyOnChange(t *testing.T) {
 	if err := b.up.SaveDrops(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if recs, _ := b.ob.BootCounters(context.Background()); len(recs) != 0 {
+	if recs, err := b.ob.BootCounters(context.Background()); err != nil {
+		t.Fatalf("read boot counters: %v", err)
+	} else if len(recs) != 0 {
 		t.Fatalf("saved without drops: %+v", recs)
 	}
 	b.stats.Drop("oversize")
 	waitFor(t, "saved", func() bool {
-		recs, _ := b.ob.BootCounters(context.Background())
-		return len(recs) == 1 && recs[0].Dropped["oversize"] == 1 && recs[0].N == 1
+		recs, err := b.ob.BootCounters(context.Background())
+		return err == nil && len(recs) == 1 && recs[0].Dropped["oversize"] == 1 && recs[0].N == 1
 	})
 	// Unchanged total: no write (a deleted record stays deleted).
 	if err := b.ob.DeleteBootCounters(context.Background(), bootA); err != nil {
@@ -197,7 +208,9 @@ func TestSaveDropsOnlyOnChange(t *testing.T) {
 	if err := b.up.SaveDrops(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if recs, _ := b.ob.BootCounters(context.Background()); len(recs) != 0 {
+	if recs, err := b.ob.BootCounters(context.Background()); err != nil {
+		t.Fatalf("read boot counters: %v", err)
+	} else if len(recs) != 0 {
 		t.Fatalf("unchanged counters saved again: %+v", recs)
 	}
 }
@@ -274,16 +287,7 @@ func TestRecoveredRefusedForGood(t *testing.T) {
 	t.Cleanup(srv.Close)
 	src, token := srv.AddSource("cpa-plugin", "test")
 	dir := filepath.Join(t.TempDir(), "d")
-	ob, err := outbox.Open(outbox.Options{Dir: dir, CapBytes: 1 << 40, Retention: 168 * time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{bootA, bootC} {
-		if err := ob.SaveBootCounters(context.Background(), outbox.BootCounters{BootID: id, Dropped: map[string]uint64{"oversize": 1}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	ob.Close()
+	seedBoots(t, dir, map[string]uint64{"oversize": 1}, bootA, bootC)
 	srv.FailNext("POST "+wire.PathHeartbeat, 400, 0) // A's recovered heartbeat
 
 	b := startBoot(t, srv, token, dir, bootB)

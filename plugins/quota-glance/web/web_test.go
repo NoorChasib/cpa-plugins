@@ -82,9 +82,11 @@ func styleOf(shell string) string {
 	return strings.Join(stylePattern.FindAllString(shell, -1), "\n")
 }
 
-// subresource matches an element that can pull in a second file, capturing the
-// URL it points at.
-var subresource = regexp.MustCompile(`(?i)<(?:script|link|img|iframe|source|video|audio|embed|object|track)\b[^>]*\b(?:src|href|data)\s*=\s*"([^"]*)"`)
+// Both attributes and CSS URLs may be unquoted, single- or double-quoted.
+var (
+	subresource = regexp.MustCompile(`(?i)<(?:script|link|img|iframe|source|video|audio|embed|object|track)\b[^>]*\s(?:src|href|data)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`)
+	cssURL      = regexp.MustCompile(`(?i)\burl\(\s*(?:"([^"]*)"|'([^']*)'|([^\s"')]+))\s*\)`)
+)
 
 // external reports whether a reference would make the browser fetch something.
 //
@@ -103,6 +105,47 @@ func external(reference string) bool {
 	return true
 }
 
+func externalAsset(shell string) string {
+	for _, probe := range []struct {
+		pattern *regexp.Regexp
+		source  string
+	}{{subresource, markupOf(shell)}, {cssURL, styleOf(shell)}} {
+		for _, match := range probe.pattern.FindAllStringSubmatch(probe.source, -1) {
+			for _, value := range match[1:] {
+				if external(value) {
+					return value
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func TestAssetChecksHandleInlineAndRelativeReferences(t *testing.T) {
+	for _, shell := range []string{
+		`<img src='icons/logo.svg'>`,
+		`<script src="./app.js"></script>`,
+		`<link href=/style.css rel=stylesheet>`,
+		`<style>@font-face{src:url(./font.woff2)}</style>`,
+		`<style>a{background:url( '../pattern tile.svg' )}</style>`,
+		`<style>a{background:url("https://example.invalid/asset")}</style>`,
+		`<style>a{background:url(//example.invalid/tile)}</style>`,
+	} {
+		if externalAsset(shell) == "" {
+			t.Errorf("missed external file in %s", shell)
+		}
+	}
+	for _, shell := range []string{
+		`<img src='data:image/svg+xml,inline'>`,
+		`<style>b{background:url(data:image/png;base64,eA==)} a{filter:url("#self")}</style>`,
+		`<script>let literal="<img src='icon.svg'>"</script>`,
+	} {
+		if hit := externalAsset(shell); hit != "" {
+			t.Errorf("inline content read as %q in %s", hit, shell)
+		}
+	}
+}
+
 // The bundle must issue no request but the one that fetched it.
 //
 // This is not only about weight. The access token arrives in this page's URL on
@@ -115,10 +158,8 @@ func TestShellFetchesNothingExternal(t *testing.T) {
 	shell := Shell()
 	markup := markupOf(shell)
 
-	for _, match := range subresource.FindAllStringSubmatch(markup, -1) {
-		if external(match[1]) {
-			t.Fatalf("the shell fetches %q; the bundle must be self-contained", match[1])
-		}
+	if reference := externalAsset(shell); reference != "" {
+		t.Fatalf("the shell fetches %q; the bundle must be self-contained", reference)
 	}
 
 	for _, probe := range []struct {
@@ -127,7 +168,6 @@ func TestShellFetchesNothingExternal(t *testing.T) {
 		pattern *regexp.Regexp
 	}{
 		{"a preload or prefetch hint", markup, regexp.MustCompile(`(?i)<link\b[^>]*\brel\s*=\s*['"]?(preload|prefetch|preconnect|dns-prefetch|modulepreload)`)},
-		{"a CSS url() reference", styleOf(shell), regexp.MustCompile(`(?i)url\(\s*['"]?(https?:)?//`)},
 		{"a CSS @import", styleOf(shell), regexp.MustCompile(`(?i)@import\s+(url\(|['"])`)},
 	} {
 		if found := probe.pattern.FindString(probe.where); found != "" {
@@ -171,12 +211,12 @@ func TestContentSecurityPolicyLocksDownTheDefault(t *testing.T) {
 // would let an operator update Quota Glance inside the window and press again
 // into a second spend, believing it could not happen.
 func TestRetryPromiseNamesEveryEventThatEndsIt(t *testing.T) {
-	promise := regexp.MustCompile(`cannot spend a second reset\. After that, or if ([^.]*) first, a press is a new claim\.`)
+	promise := regexp.MustCompile(`retries this pending claim only on the same running plugin\. Another press can spend a second reset ([^.]*)\.`)
 	match := promise.FindStringSubmatch(Shell())
 	if match == nil {
 		t.Fatal("the shell no longer carries the outcome_unknown retry promise")
 	}
-	for _, event := range []string{"CPA", "Quota Glance", "restarts", "updated"} {
+	for _, event := range []string{"after that time", "another server", "CPA", "Quota Glance", "restarts", "updated", "switched off and on"} {
 		if !strings.Contains(match[1], event) {
 			t.Errorf("the retry promise ends on %q alone; it must also name %q", match[1], event)
 		}

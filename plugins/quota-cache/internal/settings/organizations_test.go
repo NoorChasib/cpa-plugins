@@ -95,11 +95,11 @@ func TestOrganizationsFileLoads(t *testing.T) {
 		t.Fatalf("loaded\n%+v\nwant\n%+v", got, want)
 	}
 	// It encodes back to a file that loads the same.
-	raw, err := encodeOrganizations(got)
+	raw, err := encodeOrganizationsFor(Claude, got)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again, err := decodeOrganizations(raw); err != nil || !reflect.DeepEqual(again, want) {
+	if again, err := decodeOrganizationsFor(Claude, raw); err != nil || !reflect.DeepEqual(again, want) {
 		t.Fatalf("round trip: %+v, %v", again, err)
 	}
 	// A label with inner spaces and other scripts loads, and so does an empty
@@ -179,15 +179,7 @@ func TestEachOrganizationsLoadRule(t *testing.T) {
 		"trailing data": nil,
 	} {
 		snapshot := snapshotIn(t.TempDir())
-		f := validOrganizations()
-		var raw []byte
-		if break_ == nil {
-			raw, _ = json.Marshal(f)
-			raw = append(raw, []byte(` {}`)...)
-		} else {
-			break_(f)
-			raw, _ = json.Marshal(f)
-		}
+		raw := malformedFile(t, validOrganizations(), break_)
 		writeOrganizations(t, snapshot, raw)
 		checkUnreadableOrganizations(t, name, snapshot, raw)
 	}
@@ -242,7 +234,7 @@ func TestOrganizationsFirstAddCreatesTheFile(t *testing.T) {
 		t.Fatalf("missing: %+v", o)
 	}
 	result, err := s.Apply(OrganizationsBatch{Ops: []OrganizationOp{addOp("  team  ", " "+strings.ToUpper(orgOne)+" ")}}, orgNow)
-	if err != nil || result != (OrganizationsResult{Revision: orgFirst, Added: 1}) {
+	if err != nil || result.Revision != orgFirst || !reflect.DeepEqual(result, OrganizationsResult{Organizations: s.Current(), Added: 1}) {
 		t.Fatalf("result %+v, %v", result, err)
 	}
 	want := Organizations{State: client.OrganizationsStateOK, Revision: orgFirst, Items: []Organization{
@@ -277,7 +269,7 @@ func TestOrganizationsBatchRevisions(t *testing.T) {
 	}
 	later := orgNow.Add(time.Minute)
 	result, err := s.Apply(OrganizationsBatch{BaseRevision: orgRev(0), Ops: []OrganizationOp{renameOp(orgOne, "One")}}, later)
-	if err != nil || result != (OrganizationsResult{Revision: orgFirst + 1, Renamed: 1}) {
+	if err != nil || result.Revision != orgFirst+1 || !reflect.DeepEqual(result, OrganizationsResult{Organizations: s.Current(), Renamed: 1}) {
 		t.Fatalf("rename: %+v, %v", result, err)
 	}
 	o := s.Current()
@@ -286,7 +278,7 @@ func TestOrganizationsBatchRevisions(t *testing.T) {
 		t.Fatalf("after rename: %+v", o)
 	}
 	result, err = s.Apply(OrganizationsBatch{BaseRevision: orgRev(1), Ops: []OrganizationOp{removeOp(orgOne), addOp("three", orgThree)}}, later.Add(time.Minute))
-	if err != nil || result != (OrganizationsResult{Revision: orgFirst + 2, Added: 1, Removed: 1}) {
+	if err != nil || result.Revision != orgFirst+2 || !reflect.DeepEqual(result, OrganizationsResult{Organizations: s.Current(), Added: 1, Removed: 1}) {
 		t.Fatalf("remove: %+v, %v", result, err)
 	}
 	o = s.Current()
@@ -299,7 +291,7 @@ func TestOrganizationsBatchRevisions(t *testing.T) {
 	// A batch that leaves the list as it was writes nothing.
 	before := readFile(t, s.Path())
 	result, err = s.Apply(OrganizationsBatch{BaseRevision: orgRev(2), Ops: []OrganizationOp{renameOp(orgTwo, "two")}}, later.Add(2*time.Minute))
-	if err != nil || result != (OrganizationsResult{Revision: orgFirst + 2, Unchanged: true}) || !bytes.Equal(readFile(t, s.Path()), before) {
+	if err != nil || result.Revision != orgFirst+2 || !reflect.DeepEqual(result, OrganizationsResult{Organizations: s.Current(), Unchanged: true}) || !bytes.Equal(readFile(t, s.Path()), before) {
 		t.Fatalf("unchanged: %+v, %v", result, err)
 	}
 	// A removed organization added back keeps its account id, so the values
@@ -312,6 +304,26 @@ func TestOrganizationsBatchRevisions(t *testing.T) {
 	}
 	if items := s.Current().Items; items[len(items)-1].ID() != client.APICreditOrgAccount(orgTwo) {
 		t.Fatalf("added back as %+v", items)
+	}
+}
+
+type rejectedOperation struct {
+	op          OrganizationOp
+	code, field string
+}
+
+func checkRejectedOperations(t *testing.T, s *OrganizationStore, base string, cases map[string]rejectedOperation) {
+	t.Helper()
+	before := readFile(t, s.Path())
+	for name, tc := range cases {
+		_, err := s.Apply(OrganizationsBatch{BaseRevision: base, Ops: []OrganizationOp{tc.op}}, orgNow.Add(time.Second))
+		var fail *OpError
+		if !errors.As(err, &fail) || *fail != (OpError{Code: tc.code, Op: 0, Field: tc.field}) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if after := readFile(t, s.Path()); !bytes.Equal(after, before) {
+		t.Fatal("a refused batch wrote the file")
 	}
 }
 
@@ -394,13 +406,21 @@ func TestOrganizationsWritesAreThrottled(t *testing.T) {
 	if _, err := s.Apply(OrganizationsBatch{BaseRevision: base, Ops: []OrganizationOp{renameOp(orgOne, "late")}}, orgNow.Add(40*time.Second)); !errors.Is(err, ErrTooManyWrites) {
 		t.Fatalf("past the limit: %v", err)
 	}
-	// A clock set back forgets the commits it put ahead of now.
-	if _, err := s.Apply(OrganizationsBatch{BaseRevision: base, Ops: []OrganizationOp{renameOp(orgOne, "earlier")}}, orgNow.Add(-time.Hour)); err != nil {
-		t.Fatalf("a clock set back: %v", err)
+	save := func(label string, after time.Duration) (OrganizationsResult, error) {
+		return s.Apply(OrganizationsBatch{BaseRevision: RevisionText(s.Current().Revision), Ops: []OrganizationOp{renameOp(orgOne, label)}}, orgNow.Add(after))
 	}
-	base = RevisionText(s.Current().Revision)
-	if _, err := s.Apply(OrganizationsBatch{BaseRevision: base, Ops: []OrganizationOp{renameOp(orgOne, "later")}}, orgNow.Add(61*time.Second)); err != nil {
-		t.Fatalf("after the minute: %v", err)
+	if result, err := save(s.Current().Items[0].Label, 41*time.Second); err != nil || !result.Unchanged {
+		t.Fatalf("unchanged: %+v %v", result, err)
+	}
+	if _, err := save("before", 59*time.Second); !errors.Is(err, ErrTooManyWrites) {
+		t.Fatalf("before expiry: %v", err)
+	}
+	if _, err := save("later", 60*time.Second); err != nil {
+		t.Fatalf("at expiry: %v", err)
+	}
+	// The log is full again. A clock setback must independently release it.
+	if _, err := save("earlier", -time.Hour); err != nil {
+		t.Fatalf("clock rollback: %v", err)
 	}
 }
 
@@ -428,38 +448,21 @@ func TestOrganizationsCommitIsCheckedAndAtomic(t *testing.T) {
 	if o := s.Current(); o.Revision != orgFirst || len(o.Items) != 1 || !bytes.Equal(readFile(t, s.Path()), before) {
 		t.Fatalf("a failed commit moved something: %+v", o)
 	}
+	s.write = writeFile
+	replaced := checkReplacement(t, s.Path())
+	if _, err := s.Apply(OrganizationsBatch{BaseRevision: orgRev(0), Ops: []OrganizationOp{addOp("two", orgTwo)}}, orgNow); err != nil {
+		t.Fatal(err)
+	}
+	replaced()
 }
 
 // Close waits for a save in flight, then refuses every later write.
 func TestOrganizationsCloseWaitsAndRefuses(t *testing.T) {
 	s, _ := newOrganizationStore(t)
-	entered, release := make(chan struct{}), make(chan struct{})
-	s.write = func(path string, raw []byte) error {
-		close(entered)
-		<-release
-		return writeFile(path, raw)
-	}
-	saved := make(chan error, 1)
-	go func() {
+	checkCloseWaits(t, &s.write, s.Close, func() error {
 		_, err := s.Apply(OrganizationsBatch{Ops: []OrganizationOp{addOp("one", orgOne)}}, orgNow)
-		saved <- err
-	}()
-	<-entered
-	closed := make(chan struct{})
-	go func() {
-		s.Close()
-		close(closed)
-	}()
-	select {
-	case <-closed:
-		t.Fatal("Close returned while a save was in flight")
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(release)
-	if err := <-saved; err != nil {
-		t.Fatal(err)
-	}
-	<-closed
+		return err
+	})
 	if _, err := s.Apply(OrganizationsBatch{BaseRevision: "1", Ops: []OrganizationOp{addOp("two", orgTwo)}}, orgNow); !errors.Is(err, ErrClosed) {
 		t.Fatalf("a save after Close: %v", err)
 	}
@@ -683,7 +686,7 @@ func TestABatchOverAnOlderCopyGoesPastEveryRevisionSeen(t *testing.T) {
 	writeOrganizations(t, snapshot, validOrganizations())
 	s := OpenOrganizations(snapshot)
 	backup := readFile(t, s.Path())
-	// What a page read at revision 5, and holds while its card is open.
+	// What a page read at the first new revision, and holds while its card is open.
 	if _, err := s.Apply(OrganizationsBatch{BaseRevision: "4", Ops: []OrganizationOp{renameOp(orgOne, "uno")}}, orgNow); err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +696,7 @@ func TestABatchOverAnOlderCopyGoesPastEveryRevisionSeen(t *testing.T) {
 			t.Fatalf("batch %d: %v", i, err)
 		}
 	}
-	if s.Current().Revision != 9 {
+	if s.Current().Revision != orgFirst+4 {
 		t.Fatalf("after the batches: %+v", s.Current())
 	}
 
@@ -709,17 +712,17 @@ func TestABatchOverAnOlderCopyGoesPastEveryRevisionSeen(t *testing.T) {
 
 	// A page that read the copy saves, past every revision seen.
 	result, err := s.Apply(OrganizationsBatch{BaseRevision: "4", Ops: []OrganizationOp{addOp("three", orgThree)}}, orgNow)
-	if err != nil || result.Revision != 10 {
+	if err != nil || result.Revision != orgFirst+5 {
 		t.Fatalf("a batch over the copy: %+v, %v", result, err)
 	}
-	if o := LoadOrganizations(s.Path()); o.Revision != 10 || o.Items[len(o.Items)-1].Rev != 10 {
+	if o := LoadOrganizations(s.Path()); o.Revision != orgFirst+5 || o.Items[len(o.Items)-1].Rev != orgFirst+5 {
 		t.Fatalf("the file %+v", o)
 	}
 
-	// The page still holding revision 5 conflicts.
+	// The page still holding the first new revision conflicts.
 	var conflict *OrganizationsConflictError
-	if _, err := s.Apply(OrganizationsBatch{BaseRevision: held, Ops: []OrganizationOp{renameOp(orgOne, "staging")}}, orgNow); !errors.As(err, &conflict) || conflict.Revision != "10" {
-		t.Fatalf("a batch held across the put back: %v, want a conflict at 10", err)
+	if _, err := s.Apply(OrganizationsBatch{BaseRevision: held, Ops: []OrganizationOp{renameOp(orgOne, "staging")}}, orgNow); !errors.As(err, &conflict) || conflict.Revision != orgRev(5) {
+		t.Fatalf("a batch held across the put back: %v, want a conflict at %s", err, orgRev(5))
 	}
 	if label := s.Current().Items[0].Label; label == "staging" {
 		t.Fatalf("the held rename applied: %q", label)
@@ -806,5 +809,22 @@ func TestUnreadableOrganizationsReopenOnTheNextTick(t *testing.T) {
 	writeOrganizations(t, snapshot, validOrganizations())
 	if !s.Sync() || s.Current().State != client.OrganizationsStateOK || s.Current().Revision != 4 {
 		t.Fatalf("fixed: %+v", s.Current())
+	}
+}
+
+// Shared with the editor's add and rename cases. strings.ToLower maps
+// individual runes, so neither a final sigma nor a combining dot disappears.
+func TestOrganizationLabelCaseMapping(t *testing.T) {
+	for _, tc := range []struct {
+		existing, label string
+		duplicate       bool
+	}{{"ΟΣ", "Οσ", true}, {"ΟΣ", "Ος", false}, {"İ", "i", true}, {"İ", "i\u0307", false}} {
+		listed := []Organization{{Label: tc.existing, OrganizationID: orgOne}, {Label: "other", OrganizationID: orgTwo}}
+		for _, op := range []OrganizationOp{addOp(tc.label, orgThree), renameOp(orgTwo, tc.label)} {
+			_, _, err := (OrganizationsBatch{Ops: []OrganizationOp{op}}).apply(Claude, listed, 2, orgNow)
+			if (err != nil) != tc.duplicate || (err != nil && err.Code != CodeDuplicateLabel) {
+				t.Errorf("%s %q beside %q returned %v", op.Op, tc.label, tc.existing, err)
+			}
+		}
 	}
 }

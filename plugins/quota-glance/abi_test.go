@@ -12,10 +12,42 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	pluginimpl "github.com/NoorChasib/cpa-plugins/plugins/quota-glance/internal/plugin"
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-glance/internal/protocol"
 )
+
+func TestHostCallGateDrainsBeforeReuse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var gate hostCallGate
+		finish, ok := gate.begin()
+		if !ok {
+			t.Fatal("first callback was refused")
+		}
+		gate.stopAccepting()
+		if _, ok := gate.begin(); ok {
+			t.Fatal("callback admitted during shutdown")
+		}
+		drained := make(chan struct{})
+		go func() { gate.wait(); close(drained) }()
+		synctest.Wait()
+		select {
+		case <-drained:
+			t.Fatal("drained while a callback was active")
+		default:
+		}
+		finish()
+		<-drained
+		gate.reset()
+		finish, ok = gate.begin()
+		if !ok {
+			t.Fatal("gate stayed closed after reinitialization")
+		}
+		finish()
+		gate.wait()
+	})
+}
 
 // A method the plugin does not handle is answered as one, unknown_method
 // rather than plugin_error, with a fixed message: the method name is CPA's,
@@ -181,4 +213,34 @@ func TestACancelThatPanicsStaysOnItsGoroutine(t *testing.T) {
 	finished := make(chan struct{})
 	close(finished)
 	cancelOnDone(context.Background(), finished, func() { t.Fatal("a finished request was cancelled") })
+}
+
+func BenchmarkManagementEnvelope(b *testing.B) {
+	response := protocol.ManagementResponse{StatusCode: 200, Body: make([]byte, 400<<10)}
+	b.ReportAllocs()
+	for b.Loop() {
+		if encoded, err := okEnvelope(response); err != nil || len(encoded) < len(response.Body) {
+			b.Fatal("encode failed")
+		}
+	}
+}
+
+func TestSuccessEnvelopeMatchesProtocol(t *testing.T) {
+	for _, value := range []any{nil, struct{}{}, "<tag>&\u2028", json.RawMessage(` { "value" : true } `), protocol.ManagementResponse{StatusCode: 200, Body: []byte{0, 1, 255}}} {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := json.Marshal(protocol.Envelope{OK: true, Result: raw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := okEnvelope(value)
+		if err != nil || string(got) != string(want) {
+			t.Fatalf("result %T: got %s (%v), want %s", value, got, err, want)
+		}
+	}
+	if _, err := okEnvelope(json.RawMessage("{")); err == nil {
+		t.Fatal("accepted malformed result")
+	}
 }

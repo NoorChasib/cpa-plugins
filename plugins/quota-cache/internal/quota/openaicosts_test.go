@@ -174,9 +174,6 @@ func TestOpenAICostsOrganizationHeader(t *testing.T) {
 		{"empty", []string{""}, ""},
 	} {
 		doer := &pagesDoer{responses: []protocol.HostHTTPResponse{costsPage(`{"data":[]}`, tc.header...)}}
-		if tc.header == nil {
-			doer.responses[0].Headers = nil
-		}
 		observation, err := FetchOpenAICosts(context.Background(), doer, costsSecret, nil, now)
 		if err != nil || observation.OpenAICosts.Organization != tc.want {
 			t.Errorf("%s: %v %q", tc.name, err, observation.OpenAICosts)
@@ -198,6 +195,7 @@ func TestOpenAICostsRefusesWhatItCannotRead(t *testing.T) {
 		want      error
 		requests  int
 	}{
+		{"unencodable midnight", []protocol.HostHTTPResponse{page(`{"start_time":253402300800,"end_time":253402387200,"results":[]}`)}, nil, ErrInvalidResponse, 1},
 		{"not usd", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785110400,"results":[{"amount":{"value":1,"currency":"eur"}}]}`)}, nil, ErrInvalidResponse, 1},
 		{"no currency", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785110400,"results":[{"amount":{"value":1}}]}`)}, nil, ErrInvalidResponse, 1},
 		{"no amount", []protocol.HostHTTPResponse{page(`{"start_time":1785024000,"end_time":1785110400,"results":[{"amount":null}]}`)}, nil, ErrInvalidResponse, 1},
@@ -268,8 +266,8 @@ func TestOpenAICostsReportCarriesNothingElse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(observation.OpenAICosts)
-	quota, _ := json.Marshal(observation.Quota)
+	raw := mustJSON(t, observation.OpenAICosts)
+	quota := mustJSON(t, observation.Quota)
 	for _, secret := range []string{costsSecret, "gpt-6.3-astra", "proj_secret", "key_secret", "user@example.com"} {
 		if strings.Contains(string(raw)+string(quota), secret) {
 			t.Fatalf("the report carries %q: %s %s", secret, raw, quota)

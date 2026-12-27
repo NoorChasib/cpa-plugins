@@ -65,7 +65,7 @@ final class SettingsWindowController: NSWindowController {
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(urlField)
-        if !state.hasSummary { onNeedsWindows?() }
+        if state.windows.isEmpty { onNeedsWindows?() }
     }
 
     /// The saved windows were just swapped for a dashboard's own (its first
@@ -82,11 +82,11 @@ final class SettingsWindowController: NSWindowController {
     /// state: present() reads the saved choice and refreshes. While it is
     /// open, the user's edits are kept.
     func updateQuotas(_ state: QuotaReadoutState) {
-        let rowsChanged = state.windows.map(\.selection) != self.state.windows.map(\.selection)
-            || state.windows.map(\.title) != self.state.windows.map(\.title)
+        let previous = self.state
         self.state = state
         guard window?.isVisible == true else { return }
-        if rowsChanged {
+        if state.hasSummary != previous.hasSummary ||
+            !state.windows.elementsEqual(previous.windows, by: { $0.selection == $1.selection && $0.title == $1.title }) {
             refreshMenuBarSection()
         } else {
             // Same rows, new readings: leave the table (and any open pop-up) alone.
@@ -295,6 +295,7 @@ final class SettingsWindowController: NSWindowController {
 
     private func refreshPreviewAndWarnings() {
         let cells = state.cells(for: draft.windows)
+        let marks = lettered && draft.badgeVisible ? logos.marks(for: Set(draft.windows.map(\.providerID))) : [:]
         let images = [true, false].map { dark -> NSImage? in
             switch draft.style {
             case .iconOnly:
@@ -304,7 +305,7 @@ final class SettingsWindowController: NSWindowController {
             case .letteredPair, .splitPill, .stackedPair, .stackedPill:
                 let options = ReadoutRenderer.Options(style: draft.style, badges: draft.badgeVisible, appIcon: draft.showsAppIcon,
                                                       dark: dark, increasedContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast)
-                return ReadoutRenderer.image(cells: cells, options: options, marks: marks(for: cells))
+                return ReadoutRenderer.image(cells: cells, options: options, marks: marks)
             }
         }
         darkPreview.image = images[0]
@@ -315,7 +316,7 @@ final class SettingsWindowController: NSWindowController {
         // Two chosen windows with the same letters look alike when they share a
         // provider (the badge can't help) or when neither draws a badge: the
         // badge is off, or its provider has no bundled logo.
-        let badges = draft.windows.map { draft.badgeVisible && logos.mark(for: $0.providerID) != nil }
+        let badges = draft.windows.map { marks[$0.providerID] != nil }
         if lettered, let clash = ReadoutLetters.clash(draft.windows, letters: cells.map(\.letter), badges: badges) {
             let names = "\(Self.name(cells[clash.first])) and \(Self.name(cells[clash.second]))"
             let why = clash.sameProvider ? "They look the same in the menu bar whatever the badge setting."
@@ -325,7 +326,7 @@ final class SettingsWindowController: NSWindowController {
         } else {
             clashWarning.show(nil)
         }
-        if draft.style != .iconOnly, state.hasSummary, let gone = cells.first(where: { !$0.available }) {
+        if draft.style != .iconOnly, let gone = cells.first(where: { !$0.available }) {
             goneWarning.show("\(Self.name(gone)) isn’t in your dashboard any more. It shows “—” until it comes back, or pick another window.")
         } else {
             goneWarning.show(nil)
@@ -348,37 +349,21 @@ final class SettingsWindowController: NSWindowController {
 
     private static func name(_ cell: ReadoutCell) -> String { cell.title.replacingOccurrences(of: " · ", with: " ") }
 
-    private func marks(for cells: [ReadoutCell]) -> [String: LogoMark] {
-        var marks: [String: LogoMark] = [:]
-        for provider in Set(cells.map(\.selection.providerID)) { marks[provider] = logos.mark(for: provider) }
-        return marks
-    }
-
-    /// Every window the summary lists, plus chosen ones it no longer has.
-    private var choices: [QuotaWindow] { state.windows }
-
     private func nextAvailableWindow() -> QuotaSelection? {
-        choices.map(\.selection).first { !draft.windows.contains($0) }
-    }
-
-    fileprivate func letter(for selection: QuotaSelection) -> String {
-        ReadoutLetters.letter(for: selection, among: state.windows.map(\.selection))
-    }
-
-    fileprivate func title(for selection: QuotaSelection) -> String {
-        state.cells(for: [selection]).first?.title ?? selection.rowID
+        state.windows.first { !draft.windows.contains($0.selection) }?.selection
     }
 
     /// The pop-up for one row: every window, grouped by provider under its logo,
     /// each with its letter. Windows in another row are disabled and say which.
-    fileprivate func windowMenu(forRow row: Int) -> (NSMenu, NSMenuItem?) {
+    static func windowMenu(for current: ReadoutCell, windows: [QuotaWindow], chosen: [QuotaSelection],
+                           logos: ProviderLogos) -> (NSMenu, NSMenuItem?) {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let current = draft.windows[row]
         var selected: NSMenuItem?
         var lastProvider: String?
-        var entries = choices.map { ($0.selection, $0.title) }
-        if !entries.contains(where: { $0.0 == current }) { entries.append((current, title(for: current))) }
+        let rows = windows.map(\.selection)
+        var entries = windows.map { ($0.selection, $0.title) }
+        if !rows.contains(current.selection) { entries.append((current.selection, current.title)) }
         for (selection, fullTitle) in entries {
             let parts = fullTitle.components(separatedBy: " · ")
             if selection.providerID != lastProvider {
@@ -392,14 +377,15 @@ final class SettingsWindowController: NSWindowController {
                 lastProvider = selection.providerID
             }
             let rowTitle = parts.count == 2 ? parts[1] : fullTitle
-            let other = draft.windows.firstIndex(of: selection).flatMap { $0 == row ? nil : $0 }
-            let gone = !choices.contains { $0.selection == selection }
+            let isCurrent = selection == current.selection
+            let other = isCurrent ? nil : chosen.firstIndex(of: selection)
+            let letter = isCurrent ? current.letter : ReadoutLetters.letter(for: selection, among: rows)
             let item = NSMenuItem(title: fullTitle, action: nil, keyEquivalent: "")
-            let text = NSMutableAttributedString(string: letter(for: selection), attributes: [
+            let text = NSMutableAttributedString(string: letter, attributes: [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold)])
             var suffix = rowTitle
             if let other { suffix += " (in row \(other + 1))" }
-            if gone { suffix += " (unavailable)" }
+            if isCurrent && !current.available { suffix += " (unavailable)" }
             text.append(NSAttributedString(string: "\t" + suffix, attributes: [.font: NSFont.menuFont(ofSize: 13)]))
             let paragraph = NSMutableParagraphStyle()
             paragraph.tabStops = [NSTextTab(textAlignment: .left, location: 32)]
@@ -408,7 +394,7 @@ final class SettingsWindowController: NSWindowController {
             item.representedObject = selection
             item.isEnabled = other == nil
             menu.addItem(item)
-            if selection == current { selected = item }
+            if isCurrent { selected = item }
         }
         return (menu, selected)
     }
@@ -501,14 +487,6 @@ final class SettingsWindowController: NSWindowController {
         let status = SMAppService.mainApp.status
         loginCheckbox.state = (status == .enabled || status == .requiresApproval) ? .on : .off
     }
-
-    // Test hooks.
-    var draftForTesting: MenuBarReadout {
-        get { draft }
-        set { draft = newValue; refreshMenuBarSection() }
-    }
-    var clashMessageForTesting: String? { clashWarning.message }
-    var goneMessageForTesting: String? { goneWarning.message }
 }
 
 // MARK: - Windows table
@@ -519,10 +497,10 @@ extension SettingsWindowController: NSTableViewDataSource, NSTableViewDelegate {
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard draft.windows.indices.contains(row) else { return nil }
         let view = (tableView.makeView(withIdentifier: WindowRowView.identifier, owner: nil) as? WindowRowView) ?? WindowRowView()
-        let selection = draft.windows[row]
-        let (menu, selected) = windowMenu(forRow: row)
-        view.configure(letter: letter(for: selection), logo: logos.image(for: selection.providerID, size: 14),
-                       title: title(for: selection), available: !state.hasSummary || state.windows.contains { $0.selection == selection },
+        let cell = state.cells(for: [draft.windows[row]])[0]
+        let (menu, selected) = Self.windowMenu(for: cell, windows: state.windows, chosen: draft.windows, logos: logos)
+        view.configure(letter: cell.letter, logo: logos.image(for: cell.selection.providerID, size: 14),
+                       title: cell.title, available: cell.available,
                        menu: menu, selected: selected, row: row, enabled: draft.style != .iconOnly)
         view.onChoose = { [weak self] choice, row in self?.choose(choice, forRow: row) }
         return view

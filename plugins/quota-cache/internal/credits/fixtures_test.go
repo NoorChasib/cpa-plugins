@@ -1,7 +1,6 @@
 package credits
 
 import (
-	"encoding/json"
 	"maps"
 	"os"
 	"path/filepath"
@@ -162,64 +161,20 @@ func computeFixture(t *testing.T, name string) *client.CreditState {
 	return Compute(inputOf(t, fixtureNamed(t, name)))
 }
 
-// loadSettings reads testdata/settings/<name>.json, which is in Quota
-// Glance's settings.json schema, into Values the way the store decodes it,
-// without the store's checks: the store's own tests hold files to those.
+// A named fixture must exist even though the production loader treats
+// missing settings as empty.
 func loadSettings(t *testing.T, name string) settings.Values {
 	t.Helper()
-	values := settings.Values{APICredits: map[string]settings.APICredit{}, Renewals: map[string]settings.Renewal{}}
 	if name == "" {
-		return values
+		return settings.Values{APICredits: map[string]settings.APICredit{}, Renewals: map[string]settings.Renewal{}}
 	}
-	raw, err := os.ReadFile(filepath.Join("testdata", "settings", name+".json"))
-	if err != nil {
+	path := filepath.Join("testdata", "settings", name+".json")
+	if _, err := os.Stat(path); err != nil {
 		t.Fatal(err)
 	}
-	var file struct {
-		Revision   uint64 `json:"revision"`
-		APICredits map[string]struct {
-			MonthlyUSD string `json:"monthlyUsd"`
-			Renews     string `json:"renews"`
-			Reading    *struct {
-				RemainingUSD   string    `json:"remainingUsd"`
-				At             time.Time `json:"at"`
-				EnteredAt      time.Time `json:"enteredAt"`
-				OrganizationID string    `json:"organizationId"`
-				Baseline       struct {
-					DayStart time.Time           `json:"dayStart"`
-					Until    time.Time           `json:"until"`
-					Usage    []client.MeterUsage `json:"usage"`
-				} `json:"baseline"`
-			} `json:"reading"`
-			Rev       uint64    `json:"rev"`
-			UpdatedAt time.Time `json:"updatedAt"`
-		} `json:"apiCredits"`
-		Renewals map[string]struct {
-			Date      string    `json:"date"`
-			Rev       uint64    `json:"rev"`
-			UpdatedAt time.Time `json:"updatedAt"`
-		} `json:"renewals"`
-	}
-	if err := json.Unmarshal(raw, &file); err != nil {
-		t.Fatalf("testdata/settings/%s.json: %v", name, err)
-	}
-	values.Revision = file.Revision
-	for id, entry := range file.APICredits {
-		credit := settings.APICredit{MonthlyUSD: entry.MonthlyUSD, Renews: entry.Renews, Rev: entry.Rev, UpdatedAt: entry.UpdatedAt}
-		if r := entry.Reading; r != nil {
-			usage := []client.MeterUsage{}
-			for _, u := range r.Baseline.Usage {
-				usage = client.MergeMeterUsage(usage, u)
-			}
-			credit.Reading = &settings.Reading{
-				RemainingUSD: r.RemainingUSD, At: r.At, EnteredAt: r.EnteredAt, OrganizationID: r.OrganizationID,
-				Baseline: settings.Baseline{DayStart: r.Baseline.DayStart, Until: r.Baseline.Until, Usage: usage},
-			}
-		}
-		values.APICredits[id] = credit
-	}
-	for id, entry := range file.Renewals {
-		values.Renewals[id] = settings.Renewal{Date: entry.Date, Rev: entry.Rev, UpdatedAt: entry.UpdatedAt}
+	values := settings.Load(path)
+	if values.Unreadable {
+		t.Fatalf("unreadable settings fixture %s", path)
 	}
 	return values
 }

@@ -7,6 +7,7 @@
 package fingerprint
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -29,12 +30,21 @@ type Version struct {
 	Patch int
 }
 
-var versionPattern = regexp.MustCompile(`^v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})$`)
+var (
+	versionPattern = regexp.MustCompile(`^v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})$`)
+	// Observed UAs may carry any nonnegative int. Accept every component
+	// MarshalText can emit, retaining newVersion's platform overflow check.
+	storedVersionPattern = regexp.MustCompile(`^v?(\d{1,19})\.(\d{1,19})\.(\d{1,19})$`)
+)
 
 // ParseVersion parses "M.m.p" (an optional leading v is tolerated so
 // operators can paste either form into config).
 func ParseVersion(s string) (Version, error) {
-	m := versionPattern.FindStringSubmatch(strings.TrimSpace(s))
+	return parseVersion(s, versionPattern)
+}
+
+func parseVersion(s string, pattern *regexp.Regexp) (Version, error) {
+	m := pattern.FindStringSubmatch(strings.TrimSpace(s))
 	if m == nil {
 		return Version{}, fmt.Errorf("version %q is not M.m.p", s)
 	}
@@ -70,29 +80,15 @@ func (v Version) IsZero() bool { return v.Major == 0 && v.Minor == 0 && v.Patch 
 
 // Compare returns -1, 0, or 1.
 func (v Version) Compare(o Version) int {
-	switch {
-	case v.Major != o.Major:
-		return cmpInt(v.Major, o.Major)
-	case v.Minor != o.Minor:
-		return cmpInt(v.Minor, o.Minor)
-	default:
-		return cmpInt(v.Patch, o.Patch)
-	}
+	return cmp.Or(
+		cmp.Compare(v.Major, o.Major),
+		cmp.Compare(v.Minor, o.Minor),
+		cmp.Compare(v.Patch, o.Patch),
+	)
 }
 
 // Newer reports v > o.
 func (v Version) Newer(o Version) bool { return v.Compare(o) > 0 }
-
-func cmpInt(a, b int) int {
-	switch {
-	case a < b:
-		return -1
-	case a > b:
-		return 1
-	default:
-		return 0
-	}
-}
 
 // MarshalText renders the version as M.m.p for JSON status and state files.
 func (v Version) MarshalText() ([]byte, error) { return []byte(v.String()), nil }
@@ -103,7 +99,7 @@ func (v *Version) UnmarshalText(text []byte) error {
 		*v = Version{}
 		return nil
 	}
-	parsed, err := ParseVersion(string(text))
+	parsed, err := parseVersion(string(text), storedVersionPattern)
 	if err != nil {
 		return err
 	}

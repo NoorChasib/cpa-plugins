@@ -48,7 +48,7 @@ Invoke **Check now** through CPA's authenticated Management API, then verify:
 - CPA has finished loading the auth file;
 - `providers` includes the provider.
 
-The plugin does not call `host.auth.get`, does not scrape raw files, and does not read unrelated providers.
+Discovery uses the CPA roster and runtime callbacks. Only standalone weekly usage checks call `host.auth.get` to obtain the credential for a provider request.
 
 ## Account shows `quota_limited`
 
@@ -68,15 +68,16 @@ Check, in order:
 
 - `quota-alerts: true` is set and the status page's **Weekly quota alerts** tile is not `disabled`.
 - The status `warnings` list does not say the host lacks `host.auth.get`/`host.http.do`; that means an older or portable CPA build without those callbacks.
-- The account row's **Weekly usage** cell shows a percentage. A dash with an error means the last poll failed; the text is static and closed:
+- In cache-only mode, confirm that Quota Cache is running and both plugins use the same snapshot path. Check that the entry for the provider and auth index has no error, is at most 30 minutes old and has not reached its reset time. A failed cache read never triggers a direct provider request.
+- For standalone polling, check the **Weekly usage** cell. A prior percentage can remain visible after a failed poll. Use the row error to diagnose the failure.
   - `usage endpoint rejected the credential (HTTP 401/403)`: the stored access token is expired or revoked. CPA refreshes tokens on use; make one request through the account or reauthenticate.
   - `codex account id could not be resolved`: the Codex auth JSON has no `account_id`/`chatgpt_account_id` and no `id_token` claim. Re-login through CPA.
   - `usage endpoint rate limited the poll (HTTP 429)`: raise `quota-poll-interval`.
   - `usage endpoint did not report a weekly window`: the provider changed its response shape. Open an issue with the field names (never values) from a manual call.
   - `usage request timed out`: raise `quota-http-timeout` or check egress from the CPA container.
-- The threshold was actually crossed since the current window began: latches clear only when the provider reports a new reset instant. `warning_sent_at` / `exhausted_sent_at` in the JSON status show what was already sent for this window.
+- Check `warning_sent_at` and `exhausted_sent_at` in JSON status. A changed reset instant or a drop from at least the warning threshold to below it clears both. At a 95% threshold, 96%, 94%, then 96% can send two warnings even with the same reset or no reported reset.
 
-A warning can lag by up to `quota-poll-interval`; **Check now** queues an immediate poll.
+A successful **Check now** queues a poll without waiting for the result. In cache-only mode it reads the current snapshot, so a new observation also depends on the cache writer.
 
 ## Account shows `suspect`
 
@@ -104,11 +105,11 @@ For a custom auth directory with no files at startup, set `state-file` explicitl
 
 Current CPA lists every `*.json` beneath the auth directory, recursively, as an auth file. Plugin versions up to 0.3.0 stored `state.json` there, and because the plugin derived its state directory from the first listed auth file (which sorted to its own state file), every restart nested a new copy one level deeper. Each copy appeared in Auth Files as an "Other" credential with zero traffic.
 
-Upgrade to 0.3.1 or later and restart CPA. On first load the plugin adopts the newest legacy `state.json`, saves it as `state.ahp`, and removes the nested tree; the stale cards disappear after the next auth refresh. If you set `state-file` to a `*.json` path beneath the auth directory, the status page warns and the entry remains until you move it.
+Upgrade to 0.3.1 or later and restart CPA. On first load at the discovered default location, the plugin adopts the newest legacy `state.json`, saves it as `state.ahp`, and removes only verified copies and empty directories. The stale cards disappear after the next auth refresh. If you set `state-file` to a `*.json` path beneath the auth directory, the status page warns and the entry remains until you move it.
 
 ## State file is corrupt
 
-The plugin logs a sanitized warning, starts with an empty in-memory state, and does not crash CPA. Fix ownership/storage issues, optionally move the corrupt file aside, and run **Check now**. Existing broken accounts may alert once because their prior dedupe history cannot be trusted.
+If state is unreadable, corrupt, from a newer version, or could not be migrated, `load_error_in_memory_only` means the plugin continues monitoring without writing over the files. Existing failures may alert again because the plugin cannot read their delivery history. Stop CPA, back up the state tree, then repair permissions or restore a compatible copy. For a newer format, use a compatible plugin version. Restart CPA or reload the plugin to retry loading. **Check now** alone keeps the in-memory state.
 
 ## Monitoring snapshot is stale
 
@@ -118,7 +119,7 @@ A `host.auth.list` or one/more `host.auth.get_runtime` callback failed. The plug
 
 Current CPA resource routes are unauthenticated. The server response for the sidebar page is always the redacted, read-only view: it never solicits a management key and masks account labels/email addresses, auth indexes, reason diagnostics, notifier/monitoring errors, warnings, and state paths. It excludes tokens, raw auth JSON, and upstream response bodies. Keep CPA's port on the intended private network or protect it with the deployment reverse proxy.
 
-The redacted page's inline script upgrades the view client-side to the authenticated `status/html` page when the browser holds a same-origin management session (a management-console key remembered in localStorage on the same origin, ambient reverse-proxy auth, or cookies). The key is only ever sent to same-origin CPA management routes. The authenticated view retains exact safe labels/indexes and closed reason codes, and the **Check now** / **Test notification** buttons remain protected by CPA's management key plus the plugin's same-origin CSRF gate.
+A remembered management key on the same CPA origin loads the full status automatically. Without a remembered key the page makes no management request. If your proxy supplies management authentication, select **Use reverse proxy sign-in** for one same-origin request. Otherwise, sign in to the management console with **Remember password** enabled and reload. A refusal leaves the public view in place and stops the request. The authenticated view retains exact safe labels/indexes and closed reason codes, and the **Check now** / **Test notification** buttons remain protected by CPA's management key plus the plugin's same-origin CSRF gate.
 
 ## Sidebar page stays on the redacted view
 

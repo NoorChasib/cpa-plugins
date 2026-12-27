@@ -4,11 +4,9 @@ Keep CPA’s Claude Code and Codex CLI fingerprint baselines current by learning
 
 ## Install
 
-1. Ensure CPA supports this plugin's native ABI/platform and persist its plugin directory. In the standard Docker image, mount your existing plugins volume at `/CLIProxyAPI/plugins`.
-2. Add the store source below to the existing `plugins.store-sources` list, then install the plugin from CPA's Plugin Store.
-3. Merge the configuration below into your existing configuration, enable the plugin, and follow CPA's restart prompt. Do not create a second `plugins:` mapping.
+The 0.1.7 Store package targets Linux amd64 and requires CPA’s native plugin ABI v1. Persist CPA’s plugin directory, mounted at `/CLIProxyAPI/plugins` in the standard Docker image.
 
-This source lists all five plugins from this repository, including the optional quota-cache preview. If this plugin is already installed from an old source, follow the [migration guide](../../docs/migration.md) before switching; CPA v7.2.155 will otherwise reject the source change.
+**Before the first install**, merge the following settings into the existing `plugins` mapping in `config.yaml` and let CPA reload it. Append the catalog URL to any existing sources. The Store can enable the plugin immediately, and omitting `dry-run: true` allows live writes as soon as a candidate reaches quorum.
 
 ```yaml
 plugins:
@@ -21,9 +19,11 @@ plugins:
       dry-run: true
 ```
 
+Now install **Auto Baseline** from CPA’s Plugin Store and follow any restart prompt. On updates, retain the existing settings, including the current `dry-run` value. If you are switching from an older source, follow the [migration guide](../../docs/migration.md) first.
+
 ## First use and data
 
-CPA must be able to write its existing `config.yaml`. Send normal requests from your Claude Code/Codex clients, then inspect Auto Baseline's status page. Once it reports the expected candidate, set `dry-run: false` to allow promotion. Existing installations should retain their current dry-run setting during migration.
+Confirm that the status page shows **dry-run**. CPA needs write access to its existing `config.yaml` for promotion. Send normal requests from your Claude Code/Codex clients, then inspect Auto Baseline's status page. Once it reports the expected candidate, set `dry-run: false` to allow promotion.
 
 The plugin reads and writes both CPA config layouts, and status shows which keys it uses. **Upgrading from 0.1.4 on CPA v8:** switch to dry-run with the plugin's own switch *before* updating; see [the upgrade steps](docs/install-docker-compose.md#upgrading-from-014-to-015-cpa-v8).
 

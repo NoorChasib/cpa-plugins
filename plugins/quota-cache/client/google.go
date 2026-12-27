@@ -107,10 +107,6 @@ func GoogleCreditAccount(billingAccount string) string {
 	return GoogleCreditAccountPrefix + hex.EncodeToString(sum[:6])
 }
 
-// googleCredentialShape is CPA's auth index as the Google meter keys a
-// credential by it: 16 lower-case hex digits.
-var googleCredentialShape = regexp.MustCompile(`^[0-9a-f]{16}$`)
-
 // ValidGoogleCredential reports whether id is a credential the Google meter
 // counts and a billing account may list: CPA's auth index, 16 lower-case hex
 // digits. For a gemini-api-key or interactions-api-key it is the first 16 hex
@@ -119,7 +115,7 @@ var googleCredentialShape = regexp.MustCompile(`^[0-9a-f]{16}$`)
 // revealing it, and it stays the same across restarts and edits to the
 // entry's prefix, headers or proxy. Another key, base URL or connection-pool
 // setting is a new credential.
-func ValidGoogleCredential(id string) bool { return googleCredentialShape.MatchString(id) }
+func ValidGoogleCredential(id string) bool { return lowerHex16.MatchString(id) }
 
 // MaxGoogleCredentials is the most credentials the Google organizations file
 // lists, across every billing account, and so the most one lists. The Google

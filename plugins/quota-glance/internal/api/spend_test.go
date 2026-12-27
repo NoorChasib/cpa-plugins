@@ -158,6 +158,19 @@ func TestSpendRefusesAMalformedPressHeader(t *testing.T) {
 	for len(plain)%3 == 0 {
 		plain += " "
 	}
+	// Keep the credential and ID valid in both encodings. The ignored
+	// extra field forces a character outside the URL-safe alphabet.
+	special := []byte(strings.TrimSuffix(strings.TrimSpace(plain), "}") + `,"extra":"???>>>"}`)
+	standard := base64.RawStdEncoding.EncodeToString(special)
+	if !strings.ContainsAny(standard, "+/") {
+		t.Fatal("standard encoding did not exercise the alphabet")
+	}
+	control, accepted := redeemableAPI(t)
+	good := bearer(testToken)
+	good.Set(spendHeader, base64.RawURLEncoding.EncodeToString(special))
+	if res := spendGET(control, good); res.StatusCode != http.StatusOK || accepted.called() != 1 {
+		t.Fatalf("valid base64url control: %d, calls %d", res.StatusCode, accepted.called())
+	}
 	padded := base64.URLEncoding.EncodeToString([]byte(plain))
 	if !strings.HasSuffix(padded, "=") {
 		t.Fatalf("padded = %q carries no padding", padded)
@@ -166,14 +179,14 @@ func TestSpendRefusesAMalformedPressHeader(t *testing.T) {
 		"missing":                nil,
 		"empty":                  {""},
 		"oversized":              {encodePress(map[string]any{"credentialId": codexID, "confirmed": true, "pressId": pressID(1), "pad": strings.Repeat("x", 4096)})},
-		"standard alphabet":      {base64.StdEncoding.EncodeToString([]byte(`{"credentialId":"???>>>","confirmed":true}`))},
+		"standard alphabet":      {standard},
 		"padded":                 {padded},
 		"not base64":             {"{not base64}"},
 		"an array":               {base64.RawURLEncoding.EncodeToString([]byte(`[]`))},
 		"null":                   {base64.RawURLEncoding.EncodeToString([]byte(`null`))},
 		"a string":               {base64.RawURLEncoding.EncodeToString([]byte(`"press"`))},
 		"a number":               {base64.RawURLEncoding.EncodeToString([]byte(`7`))},
-		"trailing data":          {base64.RawURLEncoding.EncodeToString([]byte(`{"credentialId":"x","confirmed":true} {}`))},
+		"trailing data":          {base64.RawURLEncoding.EncodeToString([]byte(plain + " {}"))},
 		"truncated JSON":         {base64.RawURLEncoding.EncodeToString([]byte(`{"credentialId":`))},
 		"two copies":             {valid, valid},
 		"confirmed not boolean":  {encodePress(map[string]any{"credentialId": codexID, "confirmed": "yes", "pressId": pressID(1)})},
@@ -593,8 +606,12 @@ func TestAPressStaysSingleUseHoweverManyPressesFollowIt(t *testing.T) {
 	}
 	for i := range ledgerCapacity {
 		res := spendGET(a, spendHeaders(confirmedPress("not-offered.json", pressID(10_000+i))))
-		if res.StatusCode != http.StatusConflict {
-			t.Fatalf("press %d = %d %s, want a 409", i, res.StatusCode, res.Body)
+		want := "not_redeemable"
+		if i == ledgerCapacity-1 {
+			want = "already_in_flight"
+		}
+		if res.StatusCode != http.StatusConflict || decodeBody(t, res)["error"] != want {
+			t.Fatalf("press %d = %d %s, want 409 %s", i, res.StatusCode, res.Body, want)
 		}
 	}
 	copied := spendGET(a, headers)

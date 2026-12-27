@@ -5,11 +5,24 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+func carryOpener(t *testing.T, now func() time.Time) func() *Outbox {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "data")
+	return func() *Outbox {
+		t.Helper()
+		o, err := Open(Options{Dir: dir, CapBytes: 1 << 40, Retention: 168 * time.Hour, Now: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+}
 
 // TestOpenRequestsSaveTake: a save replaces the saved set, a take returns it once and deletes it,
 // and a set older than the take's max age is deleted without being returned. The set survives a
@@ -17,14 +30,7 @@ import (
 func TestOpenRequestsSaveTake(t *testing.T) {
 	ctx := context.Background()
 	c := &clock{t: time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC)}
-	dir := filepath.Join(t.TempDir(), "data")
-	open := func() *Outbox {
-		o, err := Open(Options{Dir: dir, CapBytes: 1 << 40, Retention: 168 * time.Hour, Now: c.now})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return o
-	}
+	open := carryOpener(t, c.now)
 	o := open()
 	touched := c.t.Add(-time.Minute)
 	reqs := []OpenRequest{
@@ -42,7 +48,7 @@ func TestOpenRequestsSaveTake(t *testing.T) {
 	o.Close()
 	o = open()
 	defer func() { o.Close() }()
-	got, err := o.TakeOpenRequests(ctx, time.Minute)
+	got, _, err := o.TakeCarry(ctx, time.Minute)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("take = %+v, %v", got, err)
 	}
@@ -56,14 +62,14 @@ func TestOpenRequestsSaveTake(t *testing.T) {
 	if b := byID["req-b"]; b != reqs[1] {
 		t.Fatalf("req-b = %+v, want %+v", b, reqs[1])
 	}
-	if again, err := o.TakeOpenRequests(ctx, time.Minute); err != nil || len(again) != 0 {
+	if again, _, err := o.TakeCarry(ctx, time.Minute); err != nil || len(again) != 0 {
 		t.Fatalf("second take = %+v, %v", again, err)
 	}
 	if _, err := o.SaveOpenRequests(ctx, reqs[:1]); err != nil {
 		t.Fatal(err)
 	}
 	c.t = c.t.Add(3 * time.Minute)
-	if old, err := o.TakeOpenRequests(ctx, 2*time.Minute); err != nil || len(old) != 0 {
+	if old, _, err := o.TakeCarry(ctx, 2*time.Minute); err != nil || len(old) != 0 {
 		t.Fatalf("take of an old set = %+v, %v", old, err)
 	}
 	var left int
@@ -110,14 +116,7 @@ func TestOpenRequestsTableAddedToOlderOutbox(t *testing.T) {
 func TestCompletionNumberingSaveTake(t *testing.T) {
 	ctx := context.Background()
 	c := &clock{t: time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)}
-	dir := filepath.Join(t.TempDir(), "data")
-	open := func() *Outbox {
-		o, err := Open(Options{Dir: dir, CapBytes: 1 << 40, Retention: 168 * time.Hour, Now: c.now})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return o
-	}
+	open := carryOpener(t, c.now)
 	o := open()
 	nums := []Numbering{
 		{RequestID: "closed", NextInputSeq: 1, NextOrdinal: 1, FirstHookAt: 10, LastHookAt: 20, BareStart: 5, TakenEnd: 30, ClosedAt: 40},
@@ -129,23 +128,21 @@ func TestCompletionNumberingSaveTake(t *testing.T) {
 	}
 	o.Close()
 	o = open()
-	got, err := o.TakeNumbering(ctx, time.Minute)
+	_, got, err := o.TakeCarry(ctx, time.Minute)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("take = %+v, %v", got, err)
 	}
-	for _, g := range got {
-		if g != nums[0] && g != nums[1] {
-			t.Fatalf("row %+v", g)
-		}
+	if !slices.Contains(got, nums[0]) || !slices.Contains(got, nums[1]) {
+		t.Fatalf("expected both distinct numbering rows once, got %+v", got)
 	}
-	if again, err := o.TakeNumbering(ctx, time.Minute); err != nil || len(again) != 0 {
+	if _, again, err := o.TakeCarry(ctx, time.Minute); err != nil || len(again) != 0 {
 		t.Fatalf("second take = %v, %v", again, err)
 	}
 	if _, err := o.SaveCarry(ctx, nil, nums[:1]); err != nil {
 		t.Fatal(err)
 	}
 	c.t = c.t.Add(3 * time.Minute)
-	if old, err := o.TakeNumbering(ctx, 2*time.Minute); err != nil || len(old) != 0 {
+	if _, old, err := o.TakeCarry(ctx, 2*time.Minute); err != nil || len(old) != 0 {
 		t.Fatalf("stale take = %v, %v", old, err)
 	}
 	o.Close()
@@ -178,13 +175,12 @@ func TestSaveCarryTruncationKeepsOpenAndNewestClosed(t *testing.T) {
 		nums = append(nums, Numbering{RequestID: id, ClosedAt: at})
 		closedAt = append(closedAt, at)
 	}
-	sort.Slice(closedAt, func(i, j int) bool { return closedAt[i] > closedAt[j] })
 	keepClosed := MaxNumbering - len(open)
 	cutoff := closedAt[keepClosed-1] // the oldest closed time that must survive
 	if _, err := o.SaveCarry(ctx, nil, nums); err != nil {
 		t.Fatal(err)
 	}
-	got, err := o.TakeNumbering(ctx, time.Minute)
+	_, got, err := o.TakeCarry(ctx, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,5 +204,41 @@ func TestSaveCarryTruncationKeepsOpenAndNewestClosed(t *testing.T) {
 	if openKept != len(open) || closedKept != keepClosed || tooOld != 0 {
 		t.Fatalf("kept %d open (want %d) and %d closed (want %d), %d of them older than the cutoff %d",
 			openKept, len(open), closedKept, keepClosed, tooOld, cutoff)
+	}
+}
+
+func TestCarryUsesOneFreshnessBoundary(t *testing.T) {
+	o, c := openTest(t)
+	open := []OpenRequest{{RequestID: "open", NextInputSeq: 4, TouchedAt: c.t}}
+	saved := []Numbering{{RequestID: "open", NextInputSeq: 4}, {RequestID: "closed", NextOrdinal: 6, ClosedAt: c.t.UnixNano()}}
+	if _, err := o.SaveCarry(ctx, open, saved); err != nil {
+		t.Fatal(err)
+	}
+	c.t = c.t.Add(2*time.Minute - 100*time.Millisecond)
+	o.opts.Now = func() time.Time { now := c.t; c.t = c.t.Add(200 * time.Millisecond); return now }
+	got, nums, err := o.TakeCarry(ctx, 2*time.Minute)
+	if err != nil || len(got) != 1 || got[0] != open[0] || len(nums) != 2 || !slices.Contains(nums, saved[0]) || !slices.Contains(nums, saved[1]) {
+		t.Fatalf("carry at expiry boundary: open=%+v numbering=%+v err=%v", got, nums, err)
+	}
+}
+
+func TestCarryRollsBackBothTablesOnFailure(t *testing.T) {
+	o, _ := openTest(t)
+	if _, err := o.SaveCarry(ctx, []OpenRequest{{RequestID: "open"}}, []Numbering{{RequestID: "closed", ClosedAt: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.db.Exec("CREATE TRIGGER refuse_take BEFORE DELETE ON completion_numbering BEGIN SELECT RAISE(ABORT, 'failed second take'); END"); err != nil {
+		t.Fatal(err)
+	}
+	open, nums, err := o.TakeCarry(ctx, 2*time.Minute)
+	if err == nil || !strings.Contains(err.Error(), "failed second take") || open != nil || nums != nil {
+		t.Fatalf("partial results: %v %v %v", open, nums, err)
+	}
+	if _, err := o.db.Exec("DROP TRIGGER refuse_take"); err != nil {
+		t.Fatal(err)
+	}
+	open, nums, err = o.TakeCarry(ctx, 2*time.Minute)
+	if err != nil || len(open) != 1 || open[0].RequestID != "open" || len(nums) != 1 || nums[0].RequestID != "closed" {
+		t.Fatalf("retry after rollback: %v %v %v", open, nums, err)
 	}
 }

@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"net/http"
-	"runtime/debug"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
 )
@@ -45,5 +44,3 @@ func sidebarResponse() protocol.ManagementResponse {
 		},
 	}
 }
-
-func debugMemLimit() int64 { return debug.SetMemoryLimit(-1) }

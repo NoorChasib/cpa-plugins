@@ -1,8 +1,8 @@
 package outbox
 
 import (
+	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"io/fs"
 	"os"
@@ -21,13 +21,7 @@ func (c *clock) now() time.Time { return c.t }
 
 func openTest(t *testing.T) (*Outbox, *clock) {
 	t.Helper()
-	c := &clock{t: time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC)}
-	o, err := Open(Options{Dir: filepath.Join(t.TempDir(), "data"), CapBytes: 1 << 40, Retention: 168 * time.Hour, Now: c.now})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { o.Close() })
-	return o, c
+	return openGC(t, 168*time.Hour, 1<<40)
 }
 
 func attemptEnv(t *testing.T, rid string, ord uint32, pieces ...canon.Piece) NewEnvelope {
@@ -61,7 +55,13 @@ func TestDuplicateKeySkippedWithoutSeqGap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(items) != 3 {
+		t.Fatalf("pending count=%d, want 3", len(items))
+	}
 	for i, it := range items {
+		if it.Key != wire.ExchangeAttemptKey([]string{"r1", "r2", "r3"}[i], 1) {
+			t.Fatalf("pending key at %d=%q", i, it.Key)
+		}
 		if it.Seq != uint64(i+1) {
 			t.Fatalf("seq gap: %d at %d", it.Seq, i)
 		}
@@ -84,7 +84,7 @@ func TestRequeueAgainstPartialUniqueIndex(t *testing.T) {
 	if err := o.Apply(ctx, 1, 0, []Outcome{{Seq: 1, Kind: OutDead, Reason: string(wire.ReasonMaskViolation)}}); err != nil {
 		t.Fatal(err)
 	}
-	dead, err := o.DeadLetters(ctx, string(wire.ReasonMaskViolation), 0, 10)
+	dead, err := o.DeadLetters(ctx, string(wire.ReasonMaskViolation), 0, o.Meta().NextSeq, 10)
 	if err != nil || len(dead) != 1 {
 		t.Fatalf("dead = %v %v", dead, err)
 	}
@@ -107,8 +107,8 @@ func TestRequeueAgainstPartialUniqueIndex(t *testing.T) {
 	if res, _ := o.Write(ctx, []NewEnvelope{e}); res.Duplicates != 1 {
 		t.Fatalf("duplicate after requeue: %+v", res)
 	}
-	if dead, _ := o.DeadLetters(ctx, "", 0, 10); len(dead) != 0 {
-		t.Fatalf("superseded listed as dead: %v", dead)
+	if dead, err := o.DeadLetters(ctx, "", 0, o.Meta().NextSeq, 10); err != nil || len(dead) != 0 {
+		t.Fatalf("superseded listing: %v, %v", dead, err)
 	}
 }
 
@@ -199,10 +199,7 @@ func mustJSON(t *testing.T, v any) []byte {
 
 func TestBlobsGCAndReplay(t *testing.T) {
 	o, c := openTest(t)
-	big := make([]byte, BlobThreshold+1024)
-	rand.Read(big)
-	bp := canon.NewPiece(wire.PieceAttachment, "image/png", big)
-	tp := canon.NewPiece(wire.PieceText, "", []byte("synthetic text piece"))
+	bp, tp := gcPiecesWithMargin(t, 1024)
 	if _, err := o.Write(ctx, []NewEnvelope{attemptEnv(t, "r1", 1, bp, tp), attemptEnv(t, "r2", 1, tp)}); err != nil {
 		t.Fatal(err)
 	}
@@ -210,72 +207,106 @@ func TestBlobsGCAndReplay(t *testing.T) {
 		t.Fatalf("blob file missing: %v", err)
 	}
 	kind, ct, raw, err := o.Piece(ctx, bp.Hash)
-	if err != nil || kind != wire.PieceAttachment || ct != "image/png" || len(raw) != len(big) {
+	if err != nil || kind != wire.PieceAttachment || ct != "image/png" || !bytes.Equal(raw, bp.Bytes) {
 		t.Fatalf("piece read back: %v %v %q %d", err, kind, ct, len(raw))
 	}
-	items, _ := o.Pending(ctx, time.Now(), 10, 1<<30)
+	items, err := o.Pending(ctx, time.Now(), 10, 1<<30)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("initial pending=%d: %v", len(items), err)
+	}
 	if len(items[0].Refs) != 2 || len(items[1].Refs) != 1 {
 		t.Fatalf("refs = %v / %v", items[0].Refs, items[1].Refs)
 	}
-	o.Apply(ctx, 1, 2, []Outcome{{Seq: 1, Kind: OutAck}, {Seq: 2, Kind: OutAck}})
+	if err := o.Apply(ctx, 1, 2, []Outcome{{Seq: 1, Kind: OutAck}, {Seq: 2, Kind: OutAck}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := o.Pending(ctx, time.Now(), 10, 1<<30); err != nil || len(got) != 0 {
+		t.Fatalf("pending after epoch 1 ack=%d: %v", len(got), err)
+	}
 	// Epoch change: every retained acked envelope is pending again; no gap.
 	from, to, err := o.Replay(ctx, 2, "archive-b", 0)
 	if err != nil || from != 0 || to != 0 {
 		t.Fatalf("replay gap %d-%d err %v", from, to, err)
 	}
-	if items, _ = o.Pending(ctx, time.Now(), 10, 1<<30); len(items) != 2 {
-		t.Fatalf("replayed = %d", len(items))
+	if items, err = o.Pending(ctx, time.Now(), 10, 1<<30); err != nil || len(items) != 2 || items[0].Seq != 1 || items[1].Seq != 2 {
+		t.Fatalf("replayed = %d: %v", len(items), err)
 	}
 	if m := o.Meta(); m.EpochSeen != 2 || m.ArchiveID != "archive-b" {
 		t.Fatalf("meta = %+v", m)
 	}
-	o.Apply(ctx, 2, 2, []Outcome{{Seq: 1, Kind: OutAck}, {Seq: 2, Kind: OutAck}})
+	if err := o.Apply(ctx, 2, 2, []Outcome{{Seq: 1, Kind: OutAck}, {Seq: 2, Kind: OutAck}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := o.Pending(ctx, time.Now(), 10, 1<<30); err != nil || len(got) != 0 {
+		t.Fatalf("pending after epoch 2 ack=%d: %v", len(got), err)
+	}
 	// Past the replay window acked rows and their pieces go; the blob file is unlinked.
 	c.t = c.t.Add(169 * time.Hour)
 	if _, err := o.Maintain(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var n int
-	o.db.QueryRow("SELECT count(*) FROM envelopes").Scan(&n)
+	if err := o.db.QueryRow("SELECT count(*) FROM envelopes").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
 	if n != 0 {
 		t.Fatalf("envelopes after GC = %d", n)
 	}
 	if _, err := o.Maintain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	o.db.QueryRow("SELECT count(*) FROM pieces").Scan(&n)
+	n = countPieces(t, o)
 	if _, err := os.Stat(o.blobPath(bp.Hash)); n != 0 || !os.IsNotExist(err) {
 		t.Fatalf("pieces after GC = %d, blob err %v", n, err)
 	}
 	// hw=0 with seq 1..2 gone: a restore to hw 0 is a replay gap.
-	from, to, _ = o.Replay(ctx, 3, "archive-b", 0)
-	if from != 1 || to != 2 {
-		t.Fatalf("gap = %d-%d", from, to)
+	from, to, err = o.Replay(ctx, 3, "archive-b", 0)
+	if err != nil || from != 1 || to != 2 {
+		t.Fatalf("gap = %d-%d, %v", from, to, err)
 	}
 }
 
 func TestPendingNeverEvictedAndModes(t *testing.T) {
-	o, c := openTest(t)
-	o.Write(ctx, []NewEnvelope{attemptEnv(t, "r1", 1)})
+	o, c := openGC(t, 168*time.Hour, 1)
+	mustWrite(t, o, attemptEnv(t, "r1", 1))
 	c.t = c.t.Add(10000 * time.Hour)
-	o.Maintain(ctx)
+	if _, err := o.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Only eviction can remove this newly acknowledged control.
+	mustWrite(t, o, attemptEnv(t, "control", 1))
+	if err := o.Apply(ctx, 1, 0, []Outcome{{Seq: 2, Kind: OutAck}}); err != nil {
+		t.Fatal(err)
+	}
+	if before, err := o.Stats(ctx); err != nil || before.AckedRetained != 1 || before.Pending != 1 || before.DiskBytes <= before.CapBytes {
+		t.Fatalf("eviction setup: %+v, %v", before, err)
+	}
 	if err := o.Evict(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if items, _ := o.Pending(ctx, c.t, 10, 1<<30); len(items) != 1 {
-		t.Fatal("pending envelope evicted")
+	if items, err := o.Pending(ctx, c.t, 10, 1<<30); err != nil || len(items) != 1 || items[0].Seq != 1 {
+		t.Fatalf("pending envelope evicted: %v", err)
 	}
 	s, err := o.Stats(ctx)
-	if err != nil || s.Pending != 1 || s.OldestPendingAgeS <= 0 {
+	if err != nil || s.Pending != 1 || s.AckedRetained != 0 || s.OldestPendingAgeS <= 0 {
 		t.Fatalf("stats = %+v err %v", s, err)
 	}
-	if v, _ := o.IntegrityCheck(ctx); v != "ok" {
-		t.Fatalf("integrity = %s", v)
+	if v, err := o.IntegrityCheck(ctx); err != nil || v != "ok" {
+		t.Fatalf("integrity = %s, %v", v, err)
 	}
 	root := filepath.Dir(o.Path())
-	o.Close()
-	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		info, _ := os.Lstat(p)
+	identity := o.Meta().OutboxID
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
 		want := os.FileMode(0o600)
 		if d.IsDir() {
 			want = 0o700
@@ -284,14 +315,16 @@ func TestPendingNeverEvictedAndModes(t *testing.T) {
 			t.Errorf("%s mode %v", filepath.Base(p), info.Mode().Perm())
 		}
 		return nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	// Reopen keeps identity and seq.
 	o2, err := Open(Options{Dir: root, CapBytes: 1 << 40, Retention: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer o2.Close()
-	if o2.Meta().NextSeq != 2 || o2.Meta().UncleanRuns != 0 {
+	if o2.Meta().OutboxID != identity || o2.Meta().NextSeq != 3 || o2.Meta().UncleanRuns != 0 {
 		t.Fatalf("reopened meta = %+v", o2.Meta())
 	}
 	// A second open of the same directory is refused (flock).
@@ -304,29 +337,29 @@ func TestPendingNeverEvictedAndModes(t *testing.T) {
 // so a table scan walks every body's overflow chain), and Open adds the index to an older file.
 func TestStatsUsesCoveringIndex(t *testing.T) {
 	o, _ := openTest(t)
-	for _, q := range []string{
-		"SELECT count(*), sum(bytes_total), min(created_at) FROM envelopes INDEXED BY envelopes_stats WHERE state=0",
-		"SELECT count(*), sum(bytes_total), min(acked_at) FROM envelopes INDEXED BY envelopes_stats WHERE state=2",
-		"SELECT dead_reason,count(*) FROM envelopes INDEXED BY envelopes_stats WHERE state=3 AND dead_reason IS NOT 'superseded' GROUP BY dead_reason",
-	} {
-		rows, err := o.read.Query("EXPLAIN QUERY PLAN " + q)
-		if err != nil {
+	rows, err := o.read.Query("EXPLAIN QUERY PLAN " + statsQuery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
 			t.Fatal(err)
 		}
-		plan := ""
-		for rows.Next() {
-			var id, parent, unused int
-			var detail string
-			rows.Scan(&id, &parent, &unused, &detail)
-			plan += detail + "; "
-		}
-		rows.Close()
-		if !strings.Contains(plan, "COVERING INDEX envelopes_stats") {
-			t.Fatalf("plan for %q = %s", q, plan)
-		}
+		plan += detail + "; "
 	}
-	o.Write(ctx, []NewEnvelope{attemptEnv(t, "r1", 1), attemptEnv(t, "r2", 1)})
-	o.Apply(ctx, 1, 0, []Outcome{{Seq: 1, Kind: OutAck}})
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(plan, "COVERING INDEX envelopes_stats") != 3 {
+		t.Fatalf("expected all three covering scans, plan = %s", plan)
+	}
+	mustWrite(t, o, attemptEnv(t, "r1", 1), attemptEnv(t, "r2", 1))
+	if err := o.Apply(ctx, 1, 0, []Outcome{{Seq: 1, Kind: OutAck}}); err != nil {
+		t.Fatal(err)
+	}
 	s, err := o.Stats(ctx)
 	if err != nil || s.Pending != 1 || s.AckedRetained != 1 || s.PendingBytes == 0 || s.AckedRetainedBytes == 0 {
 		t.Fatalf("stats = %+v err %v", s, err)
@@ -353,10 +386,28 @@ func TestPendingRespectsBytes(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		envs = append(envs, attemptEnv(t, "r", uint32(i+1)))
 	}
-	o.Write(ctx, envs)
-	items, _ := o.Pending(ctx, time.Now(), 100, 3*(200+wire.CAB1RecordOverhead))
-	if len(items) == 0 || len(items) >= 10 {
-		t.Fatalf("byte bound ignored: %d items", len(items))
+	mustWrite(t, o, envs...)
+	all, err := o.Pending(ctx, time.Now(), 100, 1<<30)
+	if err != nil || len(all) != 10 {
+		t.Fatalf("unbounded page=%d err=%v", len(all), err)
+	}
+	var budget int64
+	for _, it := range all[:3] {
+		budget += int64(len(it.Envelope)) + wire.CAB1RecordOverhead
+	}
+	for _, tc := range []struct {
+		bytes int64
+		n     int
+	}{{budget, 3}, {budget - 1, 2}, {1, 1}} {
+		items, err := o.Pending(ctx, time.Now(), 100, tc.bytes)
+		if err != nil || len(items) != tc.n {
+			t.Fatalf("%d bytes: got %d items, want %d (%v)", tc.bytes, len(items), tc.n, err)
+		}
+		for i, it := range items {
+			if it.Seq != all[i].Seq {
+				t.Fatalf("wrong sequence at %d: %d", i, it.Seq)
+			}
+		}
 	}
 }
 
@@ -396,11 +447,14 @@ func TestBootCountersPersist(t *testing.T) {
 	if r := recs[0]; r.N != 9 || r.Dropped["parse_error"] != 5 || r.Dropped["stopped"] != 2 || r.Version != "0.1.0" || !r.StartedAt.Equal(b.StartedAt) {
 		t.Fatalf("record = %+v", r)
 	}
-	if err := o.DeleteBootCounters(ctx, id(1)); err != nil {
-		t.Fatal(err)
-	}
-	if err := o.DeleteBootCounters(ctx, id(1)); err != nil {
-		t.Fatal("deleting a missing record:", err)
+	for attempt := 1; attempt <= 2; attempt++ {
+		if err := o.DeleteBootCounters(ctx, id(1)); err != nil {
+			t.Fatal(err)
+		}
+		remaining, err := o.BootCounters(ctx)
+		if err != nil || len(remaining) != 1 || remaining[0].BootID != id(2) || remaining[0].Dropped["oversize"] != 1 {
+			t.Fatalf("delete %d: retained=%v err=%v", attempt, remaining, err)
+		}
 	}
 	for i := 3; i < 3+MaxBootRecords+5; i++ {
 		if err := o.SaveBootCounters(ctx, BootCounters{BootID: id(i), Dropped: map[string]uint64{"oversize": uint64(i)}}); err != nil {
@@ -409,8 +463,11 @@ func TestBootCountersPersist(t *testing.T) {
 	}
 	// The newest MaxBootRecords saves are kept: id(2) and the oldest of the loop are gone.
 	last := 3 + MaxBootRecords + 4
-	recs, _ = o.BootCounters(ctx)
-	if len(recs) != MaxBootRecords || recs[0].BootID != id(last-MaxBootRecords+1) || recs[len(recs)-1].BootID != id(last) {
+	recs, err = o.BootCounters(ctx)
+	if err != nil || len(recs) != MaxBootRecords {
+		t.Fatalf("bounded records: %d err=%v", len(recs), err)
+	}
+	if recs[0].BootID != id(last-MaxBootRecords+1) || recs[len(recs)-1].BootID != id(last) {
 		t.Fatalf("bounded records: %d, first %s, last %s", len(recs), recs[0].BootID, recs[len(recs)-1].BootID)
 	}
 	if m := o.Meta(); m.NextSeq != 1 || len(m.OutboxID) != 32 {
@@ -451,5 +508,44 @@ func TestCloseContextBounded(t *testing.T) {
 	defer o2.Close()
 	if o2.Meta().UncleanRuns != 1 {
 		t.Fatalf("unclean runs = %d, want 1", o2.Meta().UncleanRuns)
+	}
+}
+
+func TestLocalRejectionRollsBackWithTombstone(t *testing.T) {
+	o, _ := openTest(t)
+	if _, err := o.Write(ctx, []NewEnvelope{attemptEnv(t, "piece", 1)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.db.Exec("CREATE TRIGGER fail_tomb BEFORE INSERT ON tombstones BEGIN SELECT RAISE(ABORT, 'test failure'); END"); err != nil {
+		t.Fatal(err)
+	}
+	oc := Outcome{Seq: 1, Kind: OutDeadLocal, Reason: string(wire.ReasonMaskViolation), TombReason: wire.TombRejectedLocal}
+	if err := o.Apply(ctx, 1, 0, []Outcome{oc}); err == nil || !strings.Contains(err.Error(), "test failure") {
+		t.Fatalf("tombstone failure = %v", err)
+	}
+	items, err := o.Pending(ctx, time.Now(), 2, 1<<20)
+	if err != nil || len(items) != 1 || items[0].Seq != 1 || items[0].Tomb != nil {
+		t.Fatalf("original envelope no longer pending after rollback: %+v, %v", items, err)
+	}
+}
+
+func TestActiveRunSurvivesClockRollback(t *testing.T) {
+	o, c := openTest(t)
+	if _, err := o.db.Exec(`WITH RECURSIVE history(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM history WHERE i<128)
+INSERT INTO runs SELECT 'future-'||i,?+i,NULL,1 FROM history`, c.t.UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c.t = c.t.Add(-time.Hour)
+	reopened, err := Open(o.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var total, active int
+	if err := reopened.db.QueryRow("SELECT count(*),count(*) FILTER (WHERE id=? AND clean=0) FROM runs", reopened.run).Scan(&total, &active); err != nil || total != 128 || active != 1 {
+		t.Fatalf("runs=%d active=%d err=%v", total, active, err)
 	}
 }

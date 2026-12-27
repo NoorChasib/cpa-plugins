@@ -79,9 +79,12 @@ func TestWriteFingerprintTracksWriteFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	same, err := Parse([]byte("enabled: true\ndisplay-timezone: UTC\npromotion-cooldown: 9s\nmin-observations: 9\n"))
+	same, err := Parse([]byte("enabled: true\ndisplay-timezone: Local\npromotion-cooldown: 9s\nmin-observations: 9\n"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if base.DisplayTimezone == same.DisplayTimezone {
+		t.Fatal("display-only control must use a different timezone")
 	}
 	if base.WriteFingerprint() != same.WriteFingerprint() {
 		t.Error("non-write fields changed the write fingerprint")
@@ -260,9 +263,12 @@ func TestClassifierFingerprintTracksRuleFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	same, err := Parse([]byte("enabled: true\ndry-run: true\npromotion-cooldown: 5s\ndisplay-timezone: UTC\n"))
+	same, err := Parse([]byte("enabled: true\ndry-run: true\npromotion-cooldown: 5s\ndisplay-timezone: Local\n"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if base.DisplayTimezone == same.DisplayTimezone {
+		t.Fatal("display-only control must use a different timezone")
 	}
 	if base.ClassifierFingerprint() != same.ClassifierFingerprint() {
 		t.Error("non-classifier fields changed the fingerprint")
@@ -283,5 +289,19 @@ func TestClassifierFingerprintTracksRuleFields(t *testing.T) {
 		if cfg.ClassifierFingerprint() == base.ClassifierFingerprint() {
 			t.Errorf("%q did not change the fingerprint", raw)
 		}
+	}
+}
+
+func TestWriteFingerprintSeparatesPaths(t *testing.T) {
+	a, err := Parse([]byte("config-path: a bak=b\nbackup-dir: c\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Parse([]byte("config-path: a\nbackup-dir: b bak=c\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.WriteFingerprint() == b.WriteFingerprint() {
+		t.Fatal("different config and backup paths share a write fingerprint")
 	}
 }

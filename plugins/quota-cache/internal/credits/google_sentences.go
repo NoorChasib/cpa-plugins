@@ -32,13 +32,14 @@ func googleSentenceOf(a *creditAccount, issue string) (string, bool) {
 		}
 		return "Set the grant date, so the grants after your AI Studio reading are added.", true
 	case client.CreditIssueNeedsReading:
+		if a.unused == client.CreditReadingBaselineIncomplete {
+			return googleReadingUnusedSentenceOf(a.unused), true
+		}
 		return "Enter an AI Studio reading of the credit left. Google's credit carries over from month to month, so it cannot be worked out from the monthly credit alone.", true
 	case client.CreditIssuePrepayEmpty:
 		return "Google refused a request with 402 Payment Required: this billing account's Prepay balance is $0, so its credit is paused and its Gemini API requests fail until you add funds.", true
 	case client.CreditIssueMeterStartedLate:
-		if out.Basis == client.CreditBasisReading {
-			return "Counting began after your AI Studio reading, so spend in between is missing.", true
-		}
+		return "Counting began after your AI Studio reading, so spend in between is missing.", true
 	case client.CreditIssueMeterGap:
 		return client.CreditSentenceGoogleMeterGap, true
 	case client.CreditIssueZeroCredit:
@@ -71,6 +72,8 @@ func googleReadingUnusedSentenceOf(reason string) string {
 		return "Your AI Studio reading is over 40 days old, older than the meter keeps, so it is not used."
 	case client.CreditReadingFuture:
 		return "Your AI Studio reading is dated in the future, so it is not used."
+	case client.CreditReadingBaselineIncomplete:
+		return "The saved baseline may combine earlier usage at different prices. Enter a new AI Studio reading after the next UTC midnight."
 	case client.CreditReadingCredentialsChanged:
 		return "This billing account's keys changed after your AI Studio reading, so it is not used. Enter a new one."
 	}

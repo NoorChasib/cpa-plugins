@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/account-health-pushover/internal/config"
@@ -19,6 +20,7 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/account-health-pushover/internal/monitor"
 	"github.com/NoorChasib/cpa-plugins/plugins/account-health-pushover/internal/notifier"
 	"github.com/NoorChasib/cpa-plugins/plugins/account-health-pushover/internal/protocol"
+	"github.com/NoorChasib/cpa-plugins/plugins/account-health-pushover/internal/testutil"
 )
 
 type pluginFakeHost struct {
@@ -45,10 +47,106 @@ func (h *pluginFakeHost) GetRuntime(context.Context, string) (protocol.HostAuthF
 
 func (h *pluginFakeHost) Log(context.Context, string, string, map[string]any) {}
 
-func configurePlugin(t *testing.T, host *pluginFakeHost, endpoint string) *Plugin {
+func setTestCredentials(t *testing.T) {
 	t.Helper()
 	t.Setenv(config.DefaultAppTokenEnv, strings.Repeat("A", 30))
 	t.Setenv(config.DefaultUserKeyEnv, strings.Repeat("B", 30))
+}
+
+func registerLifecycle(t *testing.T, p *Plugin) []byte {
+	t.Helper()
+	lifecycleRequest, err := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte(
+		"enabled: true\nstartup-grace: 24h\nscan-interval: 24h\nstate-file: " + filepath.Join(t.TempDir(), "state.json") + "\n",
+	), SchemaVersion: protocol.SchemaVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Handle(protocol.MethodPluginRegister, lifecycleRequest); err != nil {
+		t.Fatal(err)
+	}
+	return lifecycleRequest
+}
+
+func handleAsync(p *Plugin, method string, raw []byte) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Handle(method, raw)
+		done <- err
+	}()
+	return done
+}
+
+func waitForResult(t *testing.T, done <-chan error, timeout time.Duration, message string) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(timeout):
+		t.Fatal(message)
+	}
+}
+
+func newBlockingHost() *reconfigureBlockingHost {
+	return &reconfigureBlockingHost{
+		entry: protocol.HostAuthFileEntry{
+			AuthIndex: "one", Provider: "claude", Type: "claude", AccountType: "oauth", Email: "a@example.com", Status: "active",
+		},
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func startBlockedCheck(t *testing.T, p *Plugin, host *reconfigureBlockingHost) <-chan error {
+	t.Helper()
+	request, err := json.Marshal(protocol.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/account-health-pushover/check"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := handleAsync(p, protocol.MethodManagementHandle, request)
+	select {
+	case <-host.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("management check did not enter blocked runtime callback")
+	}
+	return done
+}
+
+func pauseCapturedCheck(t *testing.T, p *Plugin) (func(), <-chan protocol.ManagementResponse) {
+	t.Helper()
+	capturedOld := make(chan struct{})
+	releaseCheck := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseCheck) })
+	p.beforeManagementCheck = func() {
+		close(capturedOld)
+		<-releaseCheck
+	}
+	checkRequest, err := json.Marshal(protocol.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/account-health-pushover/check"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDone := make(chan protocol.ManagementResponse, 1)
+	go func() {
+		value, err := p.Handle(protocol.MethodManagementHandle, checkRequest)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		checkDone <- value.(protocol.ManagementResponse)
+	}()
+	select {
+	case <-capturedOld:
+	case <-time.After(5 * time.Second):
+		release()
+		t.Fatal("management check did not capture the old monitor")
+	}
+	return release, checkDone
+}
+
+func configurePlugin(t *testing.T, host *pluginFakeHost, endpoint string) *Plugin {
+	t.Helper()
+	setTestCredentials(t)
 	p := New(host, endpoint)
 	request, err := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte(
 		"enabled: true\nstartup-grace: 24h\nscan-interval: 24h\nnotification-coalesce-window: 0\nstate-file: " + filepath.Join(t.TempDir(), "state.json") + "\n",
@@ -172,52 +270,24 @@ func (t *pluginCancellationIgnoringTransport) RoundTrip(request *http.Request) (
 }
 
 func TestReconfigureWaitsForManagementCheckAndDeliversItsAlert(t *testing.T) {
-	t.Setenv(config.DefaultAppTokenEnv, strings.Repeat("A", 30))
-	t.Setenv(config.DefaultUserKeyEnv, strings.Repeat("B", 30))
-	host := &reconfigureBlockingHost{
-		entry: protocol.HostAuthFileEntry{
-			AuthIndex: "one", Provider: "claude", Type: "claude", AccountType: "oauth", Email: "a@example.com", Status: "active",
-		},
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-	}
+	setTestCredentials(t)
+	host := newBlockingHost()
+	release := sync.OnceFunc(func() { close(host.release) })
 	notification := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		notification <- struct{}{}
 		_, _ = io.WriteString(w, `{"status":1}`)
 	}))
-	defer server.Close()
+	t.Cleanup(server.Close)
 
 	p := New(host, server.URL)
 	t.Cleanup(p.Shutdown)
-	statePath := filepath.Join(t.TempDir(), "state.json")
-	lifecycleRequest, err := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte(
-		"enabled: true\nstartup-grace: 24h\nscan-interval: 24h\nstate-file: " + statePath + "\n",
-	), SchemaVersion: protocol.SchemaVersion})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Handle(protocol.MethodPluginRegister, lifecycleRequest); err != nil {
-		t.Fatal(err)
-	}
+	defer release()
+	lifecycleRequest := registerLifecycle(t, p)
 
-	checkRequest, _ := json.Marshal(protocol.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/account-health-pushover/check"})
-	checkDone := make(chan error, 1)
-	go func() {
-		_, err := p.Handle(protocol.MethodManagementHandle, checkRequest)
-		checkDone <- err
-	}()
-	select {
-	case <-host.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("management check did not block in the old runtime callback")
-	}
+	checkDone := startBlockedCheck(t, p, host)
 
-	reconfigureDone := make(chan error, 1)
-	go func() {
-		_, err := p.Handle(protocol.MethodPluginReconfigure, lifecycleRequest)
-		reconfigureDone <- err
-	}()
+	reconfigureDone := handleAsync(p, protocol.MethodPluginReconfigure, lifecycleRequest)
 	select {
 	case err := <-reconfigureDone:
 		t.Fatalf("reconfigure returned before the old management check: %v", err)
@@ -242,83 +312,29 @@ func TestReconfigureWaitsForManagementCheckAndDeliversItsAlert(t *testing.T) {
 	host.entry.StatusMessage = "unauthorized"
 	host.entry.Unavailable = true
 	host.mu.Unlock()
-	close(host.release)
-	select {
-	case err := <-checkDone:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("management check did not finish after runtime release")
-	}
-	select {
-	case <-notification:
-	case <-time.After(5 * time.Second):
-		t.Fatal("alert from the admitted old-monitor check was stranded during reconfigure")
-	}
-	select {
-	case err := <-reconfigureDone:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("reconfigure did not finish after the management check")
-	}
+	release()
+	waitForResult(t, checkDone, 5*time.Second, "management check did not finish after runtime release")
+	testutil.Wait(t, notification, 5*time.Second, "alert from the admitted old-monitor check was stranded during reconfigure")
+	waitForResult(t, reconfigureDone, 5*time.Second, "reconfigure did not finish after the management check")
 }
 
 func TestReconfigureDetachesStuckHostCallbackAndPublishesReplacement(t *testing.T) {
-	t.Setenv(config.DefaultAppTokenEnv, strings.Repeat("A", 30))
-	t.Setenv(config.DefaultUserKeyEnv, strings.Repeat("B", 30))
-	host := &reconfigureBlockingHost{
-		entry: protocol.HostAuthFileEntry{
-			AuthIndex: "one", Provider: "claude", Type: "claude", AccountType: "oauth", Email: "a@example.com", Status: "active",
-		},
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(host.release) }) }
+	setTestCredentials(t)
+	host := newBlockingHost()
+	release := sync.OnceFunc(func() { close(host.release) })
 	defer release()
 	p := New(host, "")
+	t.Cleanup(p.Shutdown)
 	p.monitorStopTimeout = 20 * time.Millisecond
-	lifecycleRequest, err := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte(
-		"enabled: true\nstartup-grace: 24h\nscan-interval: 24h\nstate-file: " + filepath.Join(t.TempDir(), "state.json") + "\n",
-	), SchemaVersion: protocol.SchemaVersion})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Handle(protocol.MethodPluginRegister, lifecycleRequest); err != nil {
-		t.Fatal(err)
-	}
+	lifecycleRequest := registerLifecycle(t, p)
 	p.mu.RLock()
 	oldMonitor := p.monitor
 	p.mu.RUnlock()
 
-	checkRequest, _ := json.Marshal(protocol.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/account-health-pushover/check"})
-	checkDone := make(chan error, 1)
-	go func() {
-		_, err := p.Handle(protocol.MethodManagementHandle, checkRequest)
-		checkDone <- err
-	}()
-	select {
-	case <-host.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("management check did not enter the stuck host callback")
-	}
+	checkDone := startBlockedCheck(t, p, host)
 
-	reconfigureDone := make(chan error, 1)
-	go func() {
-		_, err := p.Handle(protocol.MethodPluginReconfigure, lifecycleRequest)
-		reconfigureDone <- err
-	}()
-	select {
-	case err := <-reconfigureDone:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("reconfigure hung behind a host callback that ignored cancellation")
-	}
+	reconfigureDone := handleAsync(p, protocol.MethodPluginReconfigure, lifecycleRequest)
+	waitForResult(t, reconfigureDone, 2*time.Second, "reconfigure hung behind a host callback that ignored cancellation")
 	p.mu.RLock()
 	replacement := p.monitor
 	p.mu.RUnlock()
@@ -330,75 +346,28 @@ func TestReconfigureDetachesStuckHostCallbackAndPublishesReplacement(t *testing.
 	}
 
 	release()
-	select {
-	case err := <-checkDone:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("management check did not unwind after host release")
-	}
+	waitForResult(t, checkDone, 5*time.Second, "management check did not unwind after host release")
 	shutdownDone := make(chan struct{})
 	go func() {
 		p.Shutdown()
 		close(shutdownDone)
 	}()
-	select {
-	case <-shutdownDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("final shutdown did not reap the detached monitor")
-	}
+	testutil.Wait(t, shutdownDone, 5*time.Second, "final shutdown did not reap the detached monitor")
 }
 
 func TestQuiesceDetachesStuckHostCallbackButFinalShutdownWaits(t *testing.T) {
-	t.Setenv(config.DefaultAppTokenEnv, strings.Repeat("A", 30))
-	t.Setenv(config.DefaultUserKeyEnv, strings.Repeat("B", 30))
-	host := &reconfigureBlockingHost{
-		entry: protocol.HostAuthFileEntry{
-			AuthIndex: "one", Provider: "claude", Type: "claude", AccountType: "oauth", Email: "a@example.com", Status: "active",
-		},
-		started: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(host.release) }) }
+	setTestCredentials(t)
+	host := newBlockingHost()
+	release := sync.OnceFunc(func() { close(host.release) })
 	defer release()
 	p := New(host, "")
+	t.Cleanup(p.Shutdown)
 	p.monitorStopTimeout = 20 * time.Millisecond
-	lifecycleRequest, err := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte(
-		"enabled: true\nstartup-grace: 24h\nscan-interval: 24h\nstate-file: " + filepath.Join(t.TempDir(), "state.json") + "\n",
-	), SchemaVersion: protocol.SchemaVersion})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Handle(protocol.MethodPluginRegister, lifecycleRequest); err != nil {
-		t.Fatal(err)
-	}
+	registerLifecycle(t, p)
 
-	checkRequest, _ := json.Marshal(protocol.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/account-health-pushover/check"})
-	checkDone := make(chan error, 1)
-	go func() {
-		_, err := p.Handle(protocol.MethodManagementHandle, checkRequest)
-		checkDone <- err
-	}()
-	select {
-	case <-host.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("management check did not enter the stuck host callback")
-	}
-	quiesceDone := make(chan error, 1)
-	go func() {
-		_, err := p.Handle(protocol.MethodPluginQuiesce, nil)
-		quiesceDone <- err
-	}()
-	select {
-	case err := <-quiesceDone:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("quiesce hung behind a host callback that ignored cancellation")
-	}
+	checkDone := startBlockedCheck(t, p, host)
+	quiesceDone := handleAsync(p, protocol.MethodPluginQuiesce, nil)
+	waitForResult(t, quiesceDone, 2*time.Second, "quiesce hung behind a host callback that ignored cancellation")
 	p.mu.RLock()
 	current := p.monitor
 	p.mu.RUnlock()
@@ -407,17 +376,13 @@ func TestQuiesceDetachesStuckHostCallbackButFinalShutdownWaits(t *testing.T) {
 	}
 
 	finalWaitStarted := make(chan struct{})
-	p.beforeFinalMonitorWait = func() { close(finalWaitStarted) }
+	p.beforeFinalMonitorWait = sync.OnceFunc(func() { close(finalWaitStarted) })
 	shutdownDone := make(chan struct{})
 	go func() {
 		p.Shutdown()
 		close(shutdownDone)
 	}()
-	select {
-	case <-finalWaitStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("final shutdown did not reach the detached-monitor wait")
-	}
+	testutil.Wait(t, finalWaitStarted, 5*time.Second, "final shutdown did not reach the detached-monitor wait")
 	select {
 	case <-shutdownDone:
 		t.Fatal("final shutdown returned while the detached host callback was in flight")
@@ -425,75 +390,61 @@ func TestQuiesceDetachesStuckHostCallbackButFinalShutdownWaits(t *testing.T) {
 	}
 
 	release()
-	select {
-	case err := <-checkDone:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("management check did not unwind after host release")
-	}
-	select {
-	case <-shutdownDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("final shutdown did not finish after host release")
-	}
+	waitForResult(t, checkDone, 5*time.Second, "management check did not unwind after host release")
+	testutil.Wait(t, shutdownDone, 5*time.Second, "final shutdown did not finish after host release")
 }
 
 func TestQuiesceRetainsDrainedMonitorUntilDeliveryWorkerExits(t *testing.T) {
-	t.Setenv(config.DefaultAppTokenEnv, strings.Repeat("A", 30))
-	t.Setenv(config.DefaultUserKeyEnv, strings.Repeat("B", 30))
-	host := &pluginFakeHost{entry: protocol.HostAuthFileEntry{
-		AuthIndex: "one", Provider: "claude", Type: "claude", AccountType: "oauth", Email: "a@example.com",
-		Status: "error", StatusMessage: "unauthorized", Unavailable: true,
-	}}
-	cfg := config.Default()
-	cfg.Enabled = true
-	cfg.StartupGrace = 24 * time.Hour
-	cfg.ScanInterval = 24 * time.Hour
-	cfg.NotificationCoalesceWindow = 0
-	cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
-	transport := &pluginCancellationIgnoringTransport{started: make(chan struct{}), release: make(chan struct{})}
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(transport.release) }) }
-	defer release()
-	client := notifier.NewClient(cfg, notifier.ProductionEndpoint, &http.Client{Transport: transport})
-	dispatcher := notifier.NewDispatcher(client, 4, 0)
-	oldMonitor := monitor.New(cfg, host, client, dispatcher)
-	oldMonitor.Start()
-	if err := oldMonitor.Reconcile(context.Background(), "failure"); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-transport.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("delivery worker did not start")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		setTestCredentials(t)
+		host := &pluginFakeHost{entry: protocol.HostAuthFileEntry{
+			AuthIndex: "one", Provider: "claude", Type: "claude", AccountType: "oauth", Email: "a@example.com",
+			Status: "error", StatusMessage: "unauthorized", Unavailable: true,
+		}}
+		cfg := config.Default()
+		cfg.Enabled = true
+		cfg.StartupGrace = 24 * time.Hour
+		cfg.ScanInterval = 24 * time.Hour
+		cfg.NotificationCoalesceWindow = 0
+		cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
+		transport := &pluginCancellationIgnoringTransport{started: make(chan struct{}), release: make(chan struct{})}
+		release := sync.OnceFunc(func() { close(transport.release) })
+		defer release()
+		client := notifier.NewClient(cfg, notifier.ProductionEndpoint, &http.Client{Transport: transport})
+		dispatcher := notifier.NewDispatcher(client, 4, 0)
+		oldMonitor := monitor.New(cfg, host, client, dispatcher)
+		oldMonitor.Start()
+		t.Cleanup(oldMonitor.Stop)
+		if err := oldMonitor.Reconcile(context.Background(), "failure"); err != nil {
+			t.Fatal(err)
+		}
+		testutil.Wait(t, transport.started, 5*time.Second, "delivery worker did not start")
 
-	p := New(host, "")
-	p.monitor = oldMonitor
-	p.monitorStopTimeout = 20 * time.Millisecond
-	p.quiesce()
-	if len(p.detached) != 1 || p.detached[0] != oldMonitor {
-		t.Fatalf("quiesce discarded a drained monitor with live delivery work: %+v", p.detached)
-	}
+		p := New(host, "")
+		p.monitor = oldMonitor
+		p.monitorStopTimeout = 20 * time.Millisecond
+		p.quiesce()
+		if len(p.detached) != 1 || p.detached[0] != oldMonitor {
+			t.Fatalf("quiesce discarded a drained monitor with live delivery work: %+v", p.detached)
+		}
 
-	shutdownDone := make(chan struct{})
-	go func() {
-		p.Shutdown()
-		close(shutdownDone)
-	}()
-	select {
-	case <-shutdownDone:
-		t.Fatal("final shutdown returned while retired delivery code was in flight")
-	default:
-	}
-	release()
-	select {
-	case <-shutdownDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("final shutdown did not finish after retired delivery worker exited")
-	}
+		joining := make(chan struct{})
+		p.beforeFinalMonitorWait = func() { close(joining) }
+		shutdownDone := make(chan struct{})
+		go func() {
+			p.Shutdown()
+			close(shutdownDone)
+		}()
+		testutil.Wait(t, joining, 5*time.Second, "shutdown never reached monitor join")
+		synctest.Wait()
+		select {
+		case <-shutdownDone:
+			t.Fatal("final shutdown returned while retired delivery code was in flight")
+		default:
+		}
+		release()
+		testutil.Wait(t, shutdownDone, 5*time.Second, "final shutdown did not finish after retired delivery worker exited")
+	})
 }
 
 func TestManagementCheckTimeoutIsRetryable(t *testing.T) {
@@ -508,20 +459,11 @@ func TestManagementCheckTimeoutIsRetryable(t *testing.T) {
 		{name: "runtime auth", host: &deadlineRuntimeHost{entry: runtimeEntry}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			t.Setenv(config.DefaultAppTokenEnv, strings.Repeat("A", 30))
-			t.Setenv(config.DefaultUserKeyEnv, strings.Repeat("B", 30))
+			setTestCredentials(t)
 			p := New(test.host, "")
 			p.managementCheckTimeout = 20 * time.Millisecond
 			defer p.Shutdown()
-			lifecycleRequest, err := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte(
-				"enabled: true\nstartup-grace: 24h\nscan-interval: 24h\nstate-file: " + filepath.Join(t.TempDir(), "state.json") + "\n",
-			), SchemaVersion: protocol.SchemaVersion})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := p.Handle(protocol.MethodPluginRegister, lifecycleRequest); err != nil {
-				t.Fatal(err)
-			}
+			registerLifecycle(t, p)
 
 			checkRequest, _ := json.Marshal(protocol.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/account-health-pushover/check"})
 			value, err := p.Handle(protocol.MethodManagementHandle, checkRequest)
@@ -537,8 +479,7 @@ func TestManagementCheckTimeoutIsRetryable(t *testing.T) {
 }
 
 func TestManagementCheckUsesFreshTimeoutWhenRetryingReplacement(t *testing.T) {
-	t.Setenv(config.DefaultAppTokenEnv, strings.Repeat("A", 30))
-	t.Setenv(config.DefaultUserKeyEnv, strings.Repeat("B", 30))
+	setTestCredentials(t)
 	host := &expiredRetryHost{
 		entry: protocol.HostAuthFileEntry{
 			AuthIndex: "one", Provider: "claude", Type: "claude", AccountType: "oauth", Email: "a@example.com", Status: "active",
@@ -547,22 +488,13 @@ func TestManagementCheckUsesFreshTimeoutWhenRetryingReplacement(t *testing.T) {
 		firstExpired: make(chan struct{}),
 		releaseFirst: make(chan struct{}),
 	}
-	var releaseOnce sync.Once
-	releaseFirst := func() { releaseOnce.Do(func() { close(host.releaseFirst) }) }
+	releaseFirst := sync.OnceFunc(func() { close(host.releaseFirst) })
 	defer releaseFirst()
 	p := New(host, "")
 	p.monitorStopTimeout = 5 * time.Millisecond
 	p.managementCheckTimeout = 20 * time.Millisecond
-	defer p.Shutdown()
-	lifecycleRequest, err := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte(
-		"enabled: true\nstartup-grace: 24h\nscan-interval: 24h\nstate-file: " + filepath.Join(t.TempDir(), "state.json") + "\n",
-	), SchemaVersion: protocol.SchemaVersion})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Handle(protocol.MethodPluginRegister, lifecycleRequest); err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(p.Shutdown)
+	lifecycleRequest := registerLifecycle(t, p)
 
 	checkRequest, _ := json.Marshal(protocol.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/account-health-pushover/check"})
 	checkDone := make(chan protocol.ManagementResponse, 1)
@@ -570,19 +502,11 @@ func TestManagementCheckUsesFreshTimeoutWhenRetryingReplacement(t *testing.T) {
 		value, _ := p.Handle(protocol.MethodManagementHandle, checkRequest)
 		checkDone <- value.(protocol.ManagementResponse)
 	}()
-	select {
-	case <-host.firstStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("old management check did not start")
-	}
+	testutil.Wait(t, host.firstStarted, 5*time.Second, "old management check did not start")
 	if _, err := p.Handle(protocol.MethodPluginReconfigure, lifecycleRequest); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-host.firstExpired:
-	case <-time.After(5 * time.Second):
-		t.Fatal("old management timeout did not expire")
-	}
+	testutil.Wait(t, host.firstExpired, 5*time.Second, "old management timeout did not expire")
 	releaseFirst()
 
 	select {
@@ -604,42 +528,24 @@ func TestManagementCheckUsesFreshTimeoutWhenRetryingReplacement(t *testing.T) {
 }
 
 func TestManagementCheckDuringReconfigureSwapIsRetryable(t *testing.T) {
-	t.Setenv(config.DefaultAppTokenEnv, strings.Repeat("A", 30))
-	t.Setenv(config.DefaultUserKeyEnv, strings.Repeat("B", 30))
+	setTestCredentials(t)
 	host := &pluginFakeHost{entry: protocol.HostAuthFileEntry{
 		AuthIndex: "one", Provider: "claude", Type: "claude", AccountType: "oauth", Email: "a@example.com", Status: "active",
 	}}
 	p := New(host, "")
 	defer p.Shutdown()
-	lifecycleRequest, err := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte(
-		"enabled: true\nstartup-grace: 24h\nscan-interval: 24h\nstate-file: " + filepath.Join(t.TempDir(), "state.json") + "\n",
-	), SchemaVersion: protocol.SchemaVersion})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Handle(protocol.MethodPluginRegister, lifecycleRequest); err != nil {
-		t.Fatal(err)
-	}
+	lifecycleRequest := registerLifecycle(t, p)
 
 	swapStarted := make(chan struct{})
 	releaseSwap := make(chan struct{})
-	var releaseOnce sync.Once
-	release := func() { releaseOnce.Do(func() { close(releaseSwap) }) }
+	release := sync.OnceFunc(func() { close(releaseSwap) })
 	defer release()
 	p.beforeMonitorPublish = func() {
 		close(swapStarted)
 		<-releaseSwap
 	}
-	reconfigureDone := make(chan error, 1)
-	go func() {
-		_, err := p.Handle(protocol.MethodPluginReconfigure, lifecycleRequest)
-		reconfigureDone <- err
-	}()
-	select {
-	case <-swapStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("reconfigure did not enter the unpublished swap window")
-	}
+	reconfigureDone := handleAsync(p, protocol.MethodPluginReconfigure, lifecycleRequest)
+	testutil.Wait(t, swapStarted, 5*time.Second, "reconfigure did not enter the unpublished swap window")
 
 	checkRequest, _ := json.Marshal(protocol.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/account-health-pushover/check"})
 	value, err := p.Handle(protocol.MethodManagementHandle, checkRequest)
@@ -652,19 +558,11 @@ func TestManagementCheckDuringReconfigureSwapIsRetryable(t *testing.T) {
 		t.Fatalf("swap-window check was not retryable: status=%d headers=%v body=%s", response.StatusCode, response.Headers, body)
 	}
 	release()
-	select {
-	case err := <-reconfigureDone:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("reconfigure did not finish after releasing publication")
-	}
+	waitForResult(t, reconfigureDone, 5*time.Second, "reconfigure did not finish after releasing publication")
 }
 
 func TestManagementCheckRetriesReplacementWhenReconfigureWins(t *testing.T) {
-	t.Setenv(config.DefaultAppTokenEnv, strings.Repeat("A", 30))
-	t.Setenv(config.DefaultUserKeyEnv, strings.Repeat("B", 30))
+	setTestCredentials(t)
 	host := &pluginFakeHost{entry: protocol.HostAuthFileEntry{
 		AuthIndex: "one", Provider: "claude", Type: "claude", AccountType: "oauth", Email: "a@example.com", Status: "active",
 	}}
@@ -684,23 +582,8 @@ func TestManagementCheckRetriesReplacementWhenReconfigureWins(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	capturedOld := make(chan struct{})
-	releaseCheck := make(chan struct{})
-	p.beforeManagementCheck = func() {
-		close(capturedOld)
-		<-releaseCheck
-	}
-	checkRequest, _ := json.Marshal(protocol.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/account-health-pushover/check"})
-	checkDone := make(chan protocol.ManagementResponse, 1)
-	go func() {
-		value, _ := p.Handle(protocol.MethodManagementHandle, checkRequest)
-		checkDone <- value.(protocol.ManagementResponse)
-	}()
-	select {
-	case <-capturedOld:
-	case <-time.After(5 * time.Second):
-		t.Fatal("management check did not capture the old monitor")
-	}
+	releaseCheck, checkDone := pauseCapturedCheck(t, p)
+	defer releaseCheck()
 
 	host.mu.Lock()
 	host.entry.Status = "error"
@@ -710,7 +593,7 @@ func TestManagementCheckRetriesReplacementWhenReconfigureWins(t *testing.T) {
 	if _, err := p.Handle(protocol.MethodPluginReconfigure, lifecycleRequest); err != nil {
 		t.Fatal(err)
 	}
-	close(releaseCheck)
+	releaseCheck()
 
 	select {
 	case response := <-checkDone:
@@ -729,43 +612,20 @@ func TestManagementCheckRetriesReplacementWhenReconfigureWins(t *testing.T) {
 }
 
 func TestManagementCheckReturnsRetryable503WhenQuiesceWins(t *testing.T) {
-	t.Setenv(config.DefaultAppTokenEnv, strings.Repeat("A", 30))
-	t.Setenv(config.DefaultUserKeyEnv, strings.Repeat("B", 30))
+	setTestCredentials(t)
 	host := &pluginFakeHost{entry: protocol.HostAuthFileEntry{
 		AuthIndex: "one", Provider: "claude", Type: "claude", AccountType: "oauth", Email: "a@example.com", Status: "active",
 	}}
 	p := New(host, "")
-	lifecycleRequest, err := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte(
-		"enabled: true\nstartup-grace: 24h\nscan-interval: 24h\nstate-file: " + filepath.Join(t.TempDir(), "state.json") + "\n",
-	), SchemaVersion: protocol.SchemaVersion})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Handle(protocol.MethodPluginRegister, lifecycleRequest); err != nil {
-		t.Fatal(err)
-	}
+	defer p.Shutdown()
+	registerLifecycle(t, p)
 
-	capturedOld := make(chan struct{})
-	releaseCheck := make(chan struct{})
-	p.beforeManagementCheck = func() {
-		close(capturedOld)
-		<-releaseCheck
-	}
-	checkRequest, _ := json.Marshal(protocol.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/account-health-pushover/check"})
-	checkDone := make(chan protocol.ManagementResponse, 1)
-	go func() {
-		value, _ := p.Handle(protocol.MethodManagementHandle, checkRequest)
-		checkDone <- value.(protocol.ManagementResponse)
-	}()
-	select {
-	case <-capturedOld:
-	case <-time.After(5 * time.Second):
-		t.Fatal("management check did not capture the old monitor")
-	}
+	releaseCheck, checkDone := pauseCapturedCheck(t, p)
+	defer releaseCheck()
 	if _, err := p.Handle(protocol.MethodPluginQuiesce, nil); err != nil {
 		t.Fatal(err)
 	}
-	close(releaseCheck)
+	releaseCheck()
 
 	select {
 	case response := <-checkDone:
@@ -785,38 +645,39 @@ func TestManagementCheckReturnsRetryable503WhenQuiesceWins(t *testing.T) {
 }
 
 func TestRegistrationUsesCurrentABIContract(t *testing.T) {
-	p := New(&pluginFakeHost{}, "")
-	request, _ := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte("enabled: false\n")})
-	value, err := p.Handle(protocol.MethodPluginRegister, request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	registration := value.(protocol.Registration)
-	if registration.SchemaVersion != 4 || !registration.Capabilities.UsagePlugin || !registration.Capabilities.ManagementAPI {
-		t.Fatalf("registration=%+v", registration)
-	}
-	if registration.Metadata.Version != Version || registration.Metadata.GitHubRepository != "https://github.com/NoorChasib/cpa-plugins" {
-		t.Fatalf("metadata=%+v", registration.Metadata)
-	}
-	fieldNames := make(map[string]bool)
-	for _, field := range registration.Metadata.ConfigFields {
-		fieldNames[field.Name] = true
-	}
-	for _, field := range registration.Metadata.ConfigFields {
-		if field.Name == "providers" && !strings.Contains(field.Description, "xai") {
-			t.Fatalf("providers field does not document xai: %q", field.Description)
+	synctest.Test(t, func(t *testing.T) {
+		p := New(&pluginFakeHost{}, "")
+		t.Cleanup(p.Shutdown)
+		request, _ := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte("enabled: false\n")})
+		value, err := p.Handle(protocol.MethodPluginRegister, request)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	for _, required := range []string{"providers", "scan-interval", "startup-grace", "transient-confirm-after", "unauthorized-confirm-after", "usage-recheck-delay", "notify-recovery", "reminder-interval", "pushover-app-token-env", "pushover-user-key-env", "management-url", "quota-alerts", "quota-poll-interval", "quota-warning-percent", "quota-exhausted-percent", "quota-notification-priority", "quota-http-timeout"} {
-		if !fieldNames[required] {
-			t.Fatalf("missing ConfigField %q", required)
+		registration := value.(protocol.Registration)
+		if registration.SchemaVersion != 4 || !registration.Capabilities.UsagePlugin || !registration.Capabilities.ManagementAPI {
+			t.Fatalf("registration=%+v", registration)
 		}
-	}
-	for _, forbidden := range []string{"pushover-app-token", "pushover-user-key"} {
-		if fieldNames[forbidden] {
-			t.Fatalf("direct secret field %q must not be exposed", forbidden)
+		if registration.Metadata.Version != Version || registration.Metadata.GitHubRepository != "https://github.com/NoorChasib/cpa-plugins" {
+			t.Fatalf("metadata=%+v", registration.Metadata)
 		}
-	}
+		fieldNames := make(map[string]bool)
+		for _, field := range registration.Metadata.ConfigFields {
+			fieldNames[field.Name] = true
+			if field.Name == "providers" && !strings.Contains(field.Description, "xai") {
+				t.Fatalf("providers field does not document xai: %q", field.Description)
+			}
+		}
+		for _, required := range []string{"providers", "scan-interval", "startup-grace", "transient-confirm-after", "unauthorized-confirm-after", "usage-recheck-delay", "notify-recovery", "reminder-interval", "pushover-app-token-env", "pushover-user-key-env", "management-url", "quota-alerts", "quota-poll-interval", "quota-warning-percent", "quota-exhausted-percent", "quota-notification-priority", "quota-http-timeout"} {
+			if !fieldNames[required] {
+				t.Fatalf("missing ConfigField %q", required)
+			}
+		}
+		for _, forbidden := range []string{"pushover-app-token", "pushover-user-key"} {
+			if fieldNames[forbidden] {
+				t.Fatalf("direct secret field %q must not be exposed", forbidden)
+			}
+		}
+	})
 }
 
 func TestManagementRegistrationPaths(t *testing.T) {
@@ -828,10 +689,19 @@ func TestManagementRegistrationPaths(t *testing.T) {
 	if len(registration.Routes) != 4 || len(registration.Resources) != 1 {
 		t.Fatalf("management registration=%+v", registration)
 	}
-	if registration.Routes[0].Path != "/plugins/account-health-pushover/status" || registration.Routes[1].Path != "/plugins/account-health-pushover/status/html" || registration.Resources[0].Path != "/status" {
+	if registration.Resources[0].Path != "/status" {
 		t.Fatalf("unexpected paths: %+v", registration)
 	}
-	for _, route := range registration.Routes {
+	want := []string{
+		"GET /plugins/account-health-pushover/status",
+		"GET /plugins/account-health-pushover/status/html",
+		"POST /plugins/account-health-pushover/check",
+		"POST /plugins/account-health-pushover/test",
+	}
+	for i, route := range registration.Routes {
+		if got := route.Method + " " + route.Path; got != want[i] {
+			t.Errorf("route %d=%q want %q", i, got, want[i])
+		}
 		// Authenticated GET routes must not carry Menu: the host converts
 		// GET+Menu routes into unauthenticated legacy resources.
 		if route.Menu != "" {
@@ -846,7 +716,7 @@ func TestManagementRegistrationPaths(t *testing.T) {
 func TestUsageEvidenceIsDelayedByStartupGraceAndBodyIsDiscarded(t *testing.T) {
 	bodySecret := "RAW-USAGE-BODY-SECRET-SENTINEL"
 	host := &pluginFakeHost{entry: protocol.HostAuthFileEntry{
-		AuthIndex: "one", Provider: "claude", Type: "claude", AccountType: "oauth", Email: "a@example.com", Status: "active",
+		AuthIndex: "one", Provider: "claude", Type: "claude", AccountType: "oauth", Email: "a@example.com", Status: "error", Unavailable: true, StatusMessage: `{"provider":"opaque text"}`, NextRetryAfter: time.Now().Add(time.Hour),
 	}}
 	var notificationCount atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -869,6 +739,19 @@ func TestUsageEvidenceIsDelayedByStartupGraceAndBodyIsDiscarded(t *testing.T) {
 
 	checkRequest, _ := json.Marshal(protocol.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/account-health-pushover/check"})
 	value, err := p.Handle(protocol.MethodManagementHandle, checkRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := string(value.(protocol.ManagementResponse).Body); !strings.Contains(body, `"reason_code": "unauthorized_request"`) || !strings.Contains(body, `"health": "suspect"`) || strings.Contains(body, bodySecret) {
+		t.Fatalf("401 evidence missing or leaked body: %s", body)
+	}
+	host.mu.Lock()
+	host.entry.Status = "active"
+	host.entry.Unavailable = false
+	host.entry.StatusMessage = ""
+	host.entry.NextRetryAfter = time.Time{}
+	host.mu.Unlock()
+	value, err = p.Handle(protocol.MethodManagementHandle, checkRequest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -902,6 +785,7 @@ func TestUsageEvidenceIsDelayedByStartupGraceAndBodyIsDiscarded(t *testing.T) {
 	if resourceBody := string(resource.(protocol.ManagementResponse).Body); strings.Contains(resourceBody, bodySecret) || strings.Contains(resourceBody, "http_429_quota") {
 		t.Fatalf("resource page leaked diagnostics: %s", resourceBody)
 	}
+	p.Shutdown()
 	if count := notificationCount.Load(); count != 0 {
 		t.Fatalf("401/429 evidence sent %d credential notifications", count)
 	}
@@ -913,10 +797,11 @@ func TestManagementStatusAndTestNotificationAreSecretSafe(t *testing.T) {
 	host := &pluginFakeHost{entry: protocol.HostAuthFileEntry{
 		AuthIndex: "one", Provider: "codex", Type: "codex", AccountType: "oauth", Email: "safe@example.com", Status: "active", Account: "OAUTH-OR-API-SECRET-MUST-NOT-RENDER",
 	}}
-	var receivedMessage string
+	var receivedMessage, receivedTitle string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		receivedMessage = r.PostForm.Get("message")
+		receivedTitle = r.PostForm.Get("title")
 		_, _ = io.WriteString(w, `{"status":1}`)
 	}))
 	defer server.Close()
@@ -962,9 +847,13 @@ func TestManagementStatusAndTestNotificationAreSecretSafe(t *testing.T) {
 	if value.(protocol.ManagementResponse).StatusCode != http.StatusOK || receivedMessage != "CLIProxyAPI Pushover test successful" {
 		t.Fatalf("test response=%+v message=%q", value, receivedMessage)
 	}
+	if receivedTitle != "CLIProxyAPI Pushover test" {
+		t.Fatal("unexpected notification title")
+	}
+	responseBody := string(value.(protocol.ManagementResponse).Body)
 	for _, forbidden := range []string{"safe@example.com", host.entry.Account, appSecret, userSecret} {
-		if strings.Contains(receivedMessage, forbidden) {
-			t.Fatalf("test message leaked %q", forbidden)
+		if strings.Contains(responseBody, forbidden) {
+			t.Fatal("management response leaked account or credential data")
 		}
 	}
 }
@@ -983,11 +872,14 @@ func TestResourceStatusRedactsAllDiagnosticsAndUsesClosedProviderNames(t *testin
 		QuotaWarningPercent: 95,
 		LastQuotaPollError:  secret,
 		Accounts: []monitor.AccountStatus{
-			{Provider: "claude", Label: "person@example.com", AuthIndex: "secret-index", Health: health.Suspect, ReasonCode: secret, Quota: &monitor.QuotaStatus{Percent: floatPtr(97), LastError: secret, ObservedAt: time.Now()}},
+			{Provider: "claude", Label: "person@example.com", AuthIndex: "secret-index", Health: health.Suspect, ReasonCode: secret, Quota: &monitor.QuotaStatus{Percent: new(97.0), LastError: secret, ObservedAt: time.Now()}},
 			{Provider: "ßprovider", Label: "second@example.com", AuthIndex: "other-index", Health: health.Healthy, ReasonCode: secret},
 		},
 	}
 	redacted := redactResourceStatus(status)
+	if len(redacted.Accounts) != 2 || redacted.Accounts[0].Label != "Claude OAuth account 1" || redacted.Accounts[1].Label != "OAuth account 1" {
+		t.Fatal("redacted provider labels do not match the closed display set")
+	}
 	encoded, err := json.Marshal(redacted)
 	if err != nil {
 		t.Fatal(err)
@@ -1003,7 +895,7 @@ func TestResourceStatusRedactsAllDiagnosticsAndUsesClosedProviderNames(t *testin
 			t.Fatalf("redacted page rendered %q: %s", forbidden, page)
 		}
 	}
-	if !strings.Contains(page, "Claude OAuth account 1") || !strings.Contains(page, "OAuth account 1") {
+	if !strings.Contains(page, `<span class="name">Claude OAuth account 1</span>`) || !strings.Contains(page, `<span class="name">OAuth account 1</span>`) || strings.Contains(page, "ßprovider") {
 		t.Fatalf("provider names were not mapped to the closed display set: %s", page)
 	}
 	// Usage percentages are not identifying and stay visible; poll errors do not.
@@ -1019,8 +911,6 @@ func TestResourceStatusRedactsAllDiagnosticsAndUsesClosedProviderNames(t *testin
 		t.Fatalf("resource page missing stale marker or exposing actions: %s", page)
 	}
 }
-
-func floatPtr(value float64) *float64 { return &value }
 
 func TestResourcePageCarriesSameOriginUpgradeScript(t *testing.T) {
 	host := &pluginFakeHost{}
@@ -1059,8 +949,7 @@ func TestAuthenticatedHTMLViewShowsIdentityActionsAndDisplayTimezone(t *testing.
 	host := &pluginFakeHost{entry: protocol.HostAuthFileEntry{
 		AuthIndex: "idx-one", Provider: "claude", Type: "claude", AccountType: "oauth", Email: "person@example.com", Status: "active", Account: "RAW-ACCOUNT-SECRET",
 	}}
-	t.Setenv(config.DefaultAppTokenEnv, strings.Repeat("A", 30))
-	t.Setenv(config.DefaultUserKeyEnv, strings.Repeat("B", 30))
+	setTestCredentials(t)
 	p := New(host, "")
 	request, _ := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte(
 		"enabled: true\nstartup-grace: 24h\nscan-interval: 24h\nnotification-coalesce-window: 0\ndisplay-timezone: America/Los_Angeles\nstate-file: " + filepath.Join(t.TempDir(), "state.json") + "\n",
@@ -1117,7 +1006,13 @@ func TestAuthenticatedHTMLViewShowsIdentityActionsAndDisplayTimezone(t *testing.
 
 func TestManagementActionsRejectCrossSiteBrowserRequests(t *testing.T) {
 	host := &pluginFakeHost{}
-	p := configurePlugin(t, host, "")
+	var deliveries atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		deliveries.Add(1)
+		_, _ = io.WriteString(w, `{"status":1}`)
+	}))
+	t.Cleanup(server.Close)
+	p := configurePlugin(t, host, server.URL)
 	call := func(path string, headers http.Header) int {
 		t.Helper()
 		request, _ := json.Marshal(protocol.ManagementRequest{Method: http.MethodPost, Path: path, Headers: headers})
@@ -1164,8 +1059,146 @@ func TestManagementActionsRejectCrossSiteBrowserRequests(t *testing.T) {
 	// same-origin page served over http:// arrives as Origin + action header.
 	plainHTTP := http.Header{"Origin": {"http://vps.example.ts.net:8317"}, "X-Account-Health-Action": {"1"}}
 	for _, path := range []string{check, test} {
-		if status := call(path, plainHTTP); status == http.StatusForbidden {
-			t.Fatalf("%s from plain-http browser page = 403, want accepted", path)
+		if status := call(path, plainHTTP); status != http.StatusOK {
+			t.Fatalf("%s from plain-http browser page = %d, want 200", path, status)
+		}
+	}
+	if got := deliveries.Load(); got != 1 {
+		t.Fatalf("got %d Pushover deliveries, want only the permitted test", got)
+	}
+}
+
+func TestWeeklyQuotaSummaryAndBarUseConfiguredThresholds(t *testing.T) {
+	for _, tc := range []struct {
+		limit, usage   float64
+		summary, class string
+	}{
+		{99.5, 89.9, "0 exhausted · 0 near limit", ""},
+		{99.5, 90, "0 exhausted · 1 near limit", "warn"},
+		{99.5, 99.4, "0 exhausted · 1 near limit", "warn"},
+		{99.5, 99.5, "1 exhausted · 0 near limit", "err"},
+		{99.5, 99.6, "1 exhausted · 0 near limit", "err"},
+		{0, 99.9, "0 exhausted · 1 near limit", "warn"},
+		{0, 100, "1 exhausted · 0 near limit", "err"},
+	} {
+		cfg := config.Default()
+		cfg.QuotaWarningPercent = 90
+		cfg.QuotaExhaustedPercent = tc.limit
+		client := notifier.NewClient(cfg, "", nil)
+		m := monitor.New(cfg, &pluginFakeHost{}, client, notifier.NewDispatcher(client, 1, 0))
+		status := m.Snapshot()
+		m.Stop()
+		status.QuotaAlerts = true
+		status.Accounts = []monitor.AccountStatus{{Provider: "claude", Health: health.Healthy, Quota: &monitor.QuotaStatus{Percent: &tc.usage}}}
+		for _, authenticated := range []bool{true, false} {
+			view := status
+			if !authenticated {
+				view = redactResourceStatus(status)
+			}
+			page := string(renderStatusPage(view, authenticated, time.Now()))
+			if !strings.Contains(page, tc.summary) || !strings.Contains(page, `class="bar `+tc.class+`"`) {
+				t.Errorf("usage=%v limit=%v authenticated=%v want %q and bar %q", tc.usage, tc.limit, authenticated, tc.summary, tc.class)
+			}
+		}
+	}
+}
+
+func TestTestNotificationSeparatesLocalConfigurationFromGatewayFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, app string
+		file      bool
+		code      int
+		calls     int32
+	}{
+		{"missing", "", false, 503, 0},
+		{"invalid", "short", false, 503, 0},
+		{"unreadable file", "", true, 503, 0},
+		{"gateway rejected", strings.Repeat("A", 30), false, 502, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"status":0}`)
+			}))
+			t.Cleanup(server.Close)
+			t.Setenv(config.DefaultAppTokenEnv, tc.app)
+			t.Setenv(config.DefaultUserKeyEnv, strings.Repeat("B", 30))
+			p := New(&pluginFakeHost{}, server.URL)
+			t.Cleanup(p.Shutdown)
+			yaml := "enabled: false\n"
+			if tc.file {
+				yaml += "pushover-app-token-file: " + filepath.Join(t.TempDir(), "missing") + "\n"
+			}
+			request, err := json.Marshal(protocol.LifecycleRequest{ConfigYAML: []byte(yaml), SchemaVersion: protocol.SchemaVersion})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.Handle(protocol.MethodPluginRegister, request); err != nil {
+				t.Fatal(err)
+			}
+			action, err := json.Marshal(protocol.ManagementRequest{Method: http.MethodPost, Path: "/v0/management/plugins/account-health-pushover/test", Headers: http.Header{"Authorization": {"Bearer fixture"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			value, err := p.Handle(protocol.MethodManagementHandle, action)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := value.(protocol.ManagementResponse)
+			if got.StatusCode != tc.code || calls.Load() != tc.calls || !strings.Contains(string(got.Body), `"accepted": false`) {
+				t.Fatalf("status=%d calls=%d want %d and %d", got.StatusCode, calls.Load(), tc.code, tc.calls)
+			}
+		})
+	}
+}
+
+func TestActionHeadersPreservePresenceAndHandleRepeatedValues(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers http.Header
+		want    bool
+	}{
+		{"no browser metadata", nil, true},
+		{"present empty Origin", http.Header{" Origin ": nil}, false},
+		{"present empty metadata", http.Header{"SEC-FETCH-SITE": {", "}, "X-Account-Health-Action": {"1"}}, false},
+		{"repeated tokens", http.Header{" sec-fetch-site ": {" SAME-ORIGIN, none"}, "x-account-health-action": {"no", ", 1, ignored"}}, true},
+		{"conflicting sites", http.Header{"Sec-Fetch-Site": {"same-origin", "cross-site"}, "X-Account-Health-Action": {"1"}}, false},
+		{"plain origin and empty action", http.Header{"Origin": {"http://example.test"}, "X-Account-Health-Action": {" , "}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := actionRequestAllowed(tc.headers); got != tc.want {
+				t.Fatalf("allowed=%t want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFinalShutdownJoinsActiveAndRetiredMonitors(t *testing.T) {
+	p := New(&pluginFakeHost{}, "")
+	t.Cleanup(p.Shutdown)
+	raw := registerLifecycle(t, p)
+	monitors := []*monitor.Monitor{p.monitor}
+	for range 2 {
+		if _, err := p.Handle(protocol.MethodPluginReconfigure, raw); err != nil {
+			t.Fatal(err)
+		}
+		monitors = append(monitors, p.monitor)
+	}
+	p.quiesce()
+	if len(p.detached) != 3 || p.monitor != nil {
+		t.Fatal("quiesce did not retain each prior monitor")
+	}
+	registerLifecycle(t, p)
+	monitors = append(monitors, p.monitor)
+	p.Shutdown()
+	if p.detached != nil || p.monitor != nil {
+		t.Fatal("final shutdown retained monitor references")
+	}
+	for i, m := range monitors {
+		if err := m.Reconcile(t.Context(), "after shutdown"); !errors.Is(err, monitor.ErrStopping) {
+			t.Fatalf("monitor %d remained active", i)
 		}
 	}
 }

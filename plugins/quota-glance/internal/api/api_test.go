@@ -1,12 +1,16 @@
 package api
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,9 +40,6 @@ func newTestAPI() *API {
 }
 
 func get(a *API, path string, headers http.Header) protocol.ManagementResponse {
-	if headers == nil {
-		headers = http.Header{}
-	}
 	return a.Handle(protocol.ManagementRequest{Method: "GET", Path: path, Headers: headers}, time.Now())
 }
 
@@ -94,9 +95,19 @@ func TestTheConsoleSummarySaysWhenCPAEscapesIt(t *testing.T) {
 		if !reflect.DeepEqual(console, token) {
 			t.Fatalf("escaped %v: the doors serve different documents", escaped)
 		}
-		same := string(viaCPA.Body) == string(viaToken.Body) && viaCPA.Headers.Get("ETag") == viaToken.Headers.Get("ETag")
-		if same == escaped {
-			t.Fatalf("escaped %v: same bytes and ETag on both doors is %v", escaped, same)
+		if bytes.Equal(viaCPA.Body, viaToken.Body) == escaped {
+			t.Errorf("escaped %v: wrong body equality", escaped)
+		}
+		plain, consoleTag := viaToken.Headers.Get("ETag"), viaCPA.Headers.Get("ETag")
+		if plain == "" || consoleTag == "" || (consoleTag == plain) == escaped {
+			t.Errorf("escaped %v: console tag %q, plain tag %q", escaped, consoleTag, plain)
+		}
+		if escaped {
+			headers := bearer(testToken)
+			headers.Set("If-None-Match", plain)
+			if res := get(a, summaryPath, headers); res.StatusCode != http.StatusOK || !bytes.Equal(res.Body, viaCPA.Body) {
+				t.Errorf("request with plain tag did not return the escaped document: %d", res.StatusCode)
+			}
 		}
 		// A conditional request is answered against the copy its door serves.
 		if res := get(a, summaryPath, http.Header{"If-None-Match": {viaCPA.Headers.Get("ETag")}}); res.StatusCode != http.StatusNotModified {
@@ -105,23 +116,34 @@ func TestTheConsoleSummarySaysWhenCPAEscapesIt(t *testing.T) {
 	}
 }
 
+func checkRevalidation(t *testing.T, a *API, path, etag string, headers http.Header) {
+	t.Helper()
+	if len(etag) < 3 || etag[0] != '"' || etag[len(etag)-1] != '"' {
+		t.Fatalf("%s returned a non-strong tag %q", path, etag)
+	}
+	for _, value := range []string{etag, "W/" + etag, "*", `"old", W/` + etag + ` , "other"`} {
+		headers.Set("If-None-Match", value)
+		res := get(a, path, headers)
+		if res.StatusCode != http.StatusNotModified || len(res.Body) != 0 || res.Headers.Get("ETag") != etag {
+			t.Fatalf("%s for %q returned %d, %d bytes and ETag %q", path, value, res.StatusCode, len(res.Body), res.Headers.Get("ETag"))
+		}
+	}
+}
+
 func TestETagYields304(t *testing.T) {
 	a := newTestAPI()
-	first := get(a, summaryPath, nil)
+	headers := bearer(testToken)
+	first := get(a, summaryPath, headers)
 	etag := first.Headers.Get("ETag")
-	if etag == "" {
-		t.Fatal("no ETag")
-	}
-	headers := http.Header{"If-None-Match": {etag}}
-	second := get(a, summaryPath, headers)
-	if second.StatusCode != http.StatusNotModified || len(second.Body) != 0 {
-		t.Fatalf("status = %d, body = %d bytes; want 304 and no body", second.StatusCode, len(second.Body))
-	}
+	checkRevalidation(t, a, summaryPath, etag, headers.Clone())
+	checkRevalidation(t, a, tokenPath, etag, headers.Clone())
+	headers.Set("If-None-Match", etag)
 	// A new document must invalidate the old tag.
 	a.Publish(aggregate.Document{SchemaVersion: 1, GeneratedAtEpoch: 1789012900}, Health{})
-	third := get(a, summaryPath, headers)
-	if third.StatusCode != http.StatusOK {
-		t.Fatalf("stale ETag still matched: %d", third.StatusCode)
+	for _, path := range []string{summaryPath, tokenPath} {
+		if updated := get(a, path, headers); updated.StatusCode != http.StatusOK || updated.Headers.Get("ETag") == etag {
+			t.Fatalf("%s did not invalidate the old tag: %d", path, updated.StatusCode)
+		}
 	}
 }
 
@@ -153,7 +175,6 @@ func TestRoutesAreExactAndGETOnly(t *testing.T) {
 
 func TestSummaryRequiresTheTokenAndFailsBare(t *testing.T) {
 	a := newTestAPI()
-	const path = tokenPath
 
 	for _, tc := range []struct {
 		name    string
@@ -167,7 +188,7 @@ func TestSummaryRequiresTheTokenAndFailsBare(t *testing.T) {
 		{"prefix", bearer(testToken[:len(testToken)-1])},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			res := get(a, path, tc.headers)
+			res := get(a, tokenPath, tc.headers)
 			if res.StatusCode != http.StatusUnauthorized {
 				t.Fatalf("status = %d; want 401", res.StatusCode)
 			}
@@ -178,7 +199,7 @@ func TestSummaryRequiresTheTokenAndFailsBare(t *testing.T) {
 		})
 	}
 
-	res := get(a, path, bearer(testToken))
+	res := get(a, tokenPath, bearer(testToken))
 	if res.StatusCode != http.StatusOK || len(res.Body) == 0 {
 		t.Fatalf("valid token rejected: %d", res.StatusCode)
 	}
@@ -194,19 +215,21 @@ func TestValidTokenIsNeverThrottledAndFailuresAreLimited(t *testing.T) {
 	const path = tokenPath
 	start := time.Unix(1789012800, 0)
 
-	limited := 0
-	for i := 0; i < failureLimit*20; i++ {
+	// All three resource routes must share the same twenty-failure window.
+	routes := []struct{ method, path string }{{"GET", path}, {"GET", spendPath}, {"POST", redeemTokenPath}}
+	for i := 1; i <= 400; i++ {
 		headers := bearer("wrong")
-		// Rotate every header an attacker controls.
-		headers.Set("X-Forwarded-For", "203.0.113."+string(rune('0'+i%10)))
-		headers.Set("X-Real-Ip", "198.51.100.1")
-		res := a.Handle(protocol.ManagementRequest{Method: "GET", Path: path, Headers: headers}, start)
-		if res.StatusCode == http.StatusTooManyRequests {
-			limited++
+		headers.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i%254+1))
+		headers.Set("X-Real-Ip", fmt.Sprintf("198.51.100.%d", i%254+1))
+		route := routes[(i-1)%len(routes)]
+		res := a.Handle(protocol.ManagementRequest{Method: route.method, Path: route.path, Headers: headers}, start)
+		want := http.StatusUnauthorized
+		if i > 20 {
+			want = http.StatusTooManyRequests
 		}
-	}
-	if limited == 0 {
-		t.Fatal("rotating caller-supplied headers bypassed the limit entirely")
+		if res.StatusCode != want {
+			t.Fatalf("failure %d on %s: got %d, want %d", i, route.path, res.StatusCode, want)
+		}
 	}
 
 	// The operator, mid-flood, with the correct token. This must always work.
@@ -236,11 +259,18 @@ func TestValidTokenIsNeverThrottledAndFailuresAreLimited(t *testing.T) {
 func TestLimiterRetainsNoCallerSuppliedData(t *testing.T) {
 	a := newTestAPI()
 	const path = tokenPath
-	huge := strings.Repeat("a", 256*1024)
-	for i := 0; i < 200; i++ {
-		headers := bearer("wrong")
-		headers.Set("X-Forwarded-For", huge+string(rune(i)))
-		a.Handle(protocol.ManagementRequest{Method: "GET", Path: path, Headers: headers}, time.Unix(1789012800, 0))
+	headers := bearer("wrong")
+	headers.Set("X-Forwarded-For", "synthetic-address")
+	a.Handle(protocol.ManagementRequest{Method: "GET", Path: path, Headers: headers}, time.Unix(1789012800, 0))
+	// This is the complete retained state. A new input-bearing field must
+	// trigger review even if all the counting checks continue to pass.
+	type counter struct {
+		mu    sync.Mutex
+		start time.Time
+		count int
+	}
+	if !reflect.TypeFor[limiter]().ConvertibleTo(reflect.TypeFor[counter]()) {
+		t.Error("unexpected retained limiter state")
 	}
 	// A counter, not a map keyed on unbounded input.
 	if a.limiter.count == 0 {
@@ -259,9 +289,24 @@ func TestTokenIsHashedComparedInConstantTimeAndNeverEmitted(t *testing.T) {
 	}
 
 	a := newTestAPI()
-	// Only a digest is retained: the struct holds no copy of the token bytes.
-	if strings.Contains(string(a.tokenHash[:]), testToken) {
-		t.Fatal("the token itself is retained")
+	if a.tokenHash != sha256.Sum256([]byte(testToken)) {
+		t.Fatal("wrong configured digest")
+	}
+	// Check direct fields independently of the digest. A second plaintext
+	// field alongside a correct digest must still fail.
+	state := reflect.ValueOf(a).Elem()
+	for i := range state.NumField() {
+		field := state.Field(i)
+		switch field.Kind() {
+		case reflect.String:
+			if strings.Contains(field.String(), testToken) {
+				t.Errorf("configured token retained in %s", state.Type().Field(i).Name)
+			}
+		case reflect.Array, reflect.Slice:
+			if field.Type().Elem().Kind() == reflect.Uint8 && bytes.Contains(field.Bytes(), []byte(testToken)) {
+				t.Errorf("configured bytes retained in %s", state.Type().Field(i).Name)
+			}
+		}
 	}
 	// Nothing the API emits on any route contains the token.
 	for _, path := range []string{
@@ -288,19 +333,18 @@ func TestTokenIsHashedComparedInConstantTimeAndNeverEmitted(t *testing.T) {
 // empty string.
 func TestUnconfiguredTokenClosesTheRouteRatherThanOpeningIt(t *testing.T) {
 	a := New("quota-glance", "")
-	const path = tokenPath
 	for _, value := range []string{"", " ", "   ", "\t"} {
-		res := get(a, path, http.Header{"Authorization": {"Bearer " + value}})
+		res := get(a, tokenPath, http.Header{"Authorization": {"Bearer " + value}})
 		if res.StatusCode != http.StatusUnauthorized {
 			t.Fatalf("Bearer %q -> %d; an unset token must not authenticate", value, res.StatusCode)
 		}
 	}
 	// And a blank value is still refused once a real token exists.
 	a.SetToken(testToken)
-	if res := get(a, path, http.Header{"Authorization": {"Bearer  "}}); res.StatusCode != http.StatusUnauthorized {
+	if res := get(a, tokenPath, http.Header{"Authorization": {"Bearer  "}}); res.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status = %d", res.StatusCode)
 	}
-	if res := get(a, path, bearer(testToken)); res.StatusCode != http.StatusOK {
+	if res := get(a, tokenPath, bearer(testToken)); res.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", res.StatusCode)
 	}
 }
@@ -340,13 +384,51 @@ func TestManagementRoutesServeDiagnostics(t *testing.T) {
 	}
 }
 
-// api serves what the runtime published. It must not be able to read a file or
-// start a watch, so a request can never trigger I/O.
-func TestAPIDoesNotDependOnSourceOrWatch(t *testing.T) {
-	out, err := exec.Command("go", "list", "-deps",
-		"github.com/NoorChasib/cpa-plugins/plugins/quota-glance/internal/api").Output()
+func TestWindowsListOnlyReportingCredentials(t *testing.T) {
+	data, err := os.ReadFile("../../testdata/golden/summary-degraded.json")
 	if err != nil {
-		t.Skipf("go list unavailable: %v", err)
+		t.Fatal(err)
+	}
+	var doc aggregate.Document
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	a := newTestAPI()
+	a.Publish(doc, Health{})
+	res := get(a, "/v0/management/plugins/quota-glance/windows", bearer(testToken))
+	var body struct {
+		Windows []struct {
+			Provider string   `json:"provider"`
+			RowID    string   `json:"row_id"`
+			Key      string   `json:"window_key"`
+			IDs      []string `json:"credentials"`
+		} `json:"windows"`
+	}
+	if res.StatusCode != 200 || json.Unmarshal(res.Body, &body) != nil {
+		t.Fatalf("windows=%d %s", res.StatusCode, res.Body)
+	}
+	expected := map[string][]string{
+		"weekly_fable": {"claude-fresh@example.com.json", "claude-weekly-spent@example.com.json"},
+		"session":      {"claude-fresh@example.com.json", "claude-weekly-spent@example.com.json", "claude-stale@example.com.json", "claude-failing@example.com.json", "claude-disabled@example.com.json", "claude-unavailable@example.com.json"},
+	}
+	for _, w := range body.Windows {
+		if ids, ok := expected[w.RowID]; ok && w.Provider == "claude" {
+			if w.Key != w.RowID || !reflect.DeepEqual(w.IDs, ids) {
+				t.Errorf("unexpected reporters for %s: %+v", w.RowID, w)
+			}
+			delete(expected, w.RowID)
+		}
+	}
+	if len(expected) > 0 {
+		t.Errorf("missing Claude windows %v", expected)
+	}
+}
+
+// Serving a summary must not depend on the file readers or watcher.
+func TestAPIDoesNotDependOnSourceOrWatch(t *testing.T) {
+	out, err := exec.Command("go", "list", "-deps", ".").CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -deps . failed: %v\n%s", err, out)
 	}
 	for _, forbidden := range []string{
 		"github.com/NoorChasib/cpa-plugins/plugins/quota-glance/internal/source",
@@ -372,10 +454,7 @@ func TestAppShellRevalidates(t *testing.T) {
 	if got := first.Headers.Get("Cache-Control"); got == "no-store" {
 		t.Fatalf("Cache-Control = %q; no-store prevents revalidation entirely", got)
 	}
-	second := get(a, path, http.Header{"If-None-Match": {etag}})
-	if second.StatusCode != http.StatusNotModified || len(second.Body) != 0 {
-		t.Fatalf("status = %d with %d bytes; want 304 and no body", second.StatusCode, len(second.Body))
-	}
+	checkRevalidation(t, a, path, etag, http.Header{})
 	// Revalidation must stay unauthenticated, like the shell itself.
 	if third := get(a, path, http.Header{"If-None-Match": {`"stale"`}}); third.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", third.StatusCode)

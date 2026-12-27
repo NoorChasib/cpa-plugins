@@ -16,3 +16,13 @@ func SetCloseOutbox(t *testing.T, f func(*outbox.Outbox, context.Context) error)
 
 // SetDefaultDataDir replaces the plugin's default data directory (empty: no working directory).
 func SetDefaultDataDir(p *Plugin, dir string) { p.defaultDataDir = dir }
+
+// OpenRetryDone identifies the running attempt without exposing its config.
+func (p *Plugin) OpenRetryDone() <-chan struct{} {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
+	if p.retry == nil {
+		return nil
+	}
+	return p.retry.done
+}

@@ -1,16 +1,21 @@
 package outbox
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -83,6 +88,23 @@ func (o *Outbox) compress(b []byte) ([]byte, int) {
 	return c, 1
 }
 
+// commitPending is used by every transaction that can add pending work.
+// Invalidate before SQLite can publish the change. Do not hold mu over disk
+// I/O, even during a stalled commit. An ambiguous failure stays invalidated.
+func (o *Outbox) commitPending(tx *sql.Tx) error {
+	o.mu.Lock()
+	o.pendingGeneration++
+	o.pendingCommits++
+	o.pendingEmpty = false
+	o.mu.Unlock()
+	defer func() {
+		o.mu.Lock()
+		o.pendingCommits--
+		o.mu.Unlock()
+	}()
+	return tx.Commit()
+}
+
 // Write queues envs in one transaction. Each envelope is inserted with INSERT … ON CONFLICT(key)
 // DO NOTHING against the partial unique index; seq comes from next_seq only for inserted rows, so a
 // skipped duplicate never leaves a gap. Pieces and refs are written only for inserted
@@ -95,23 +117,41 @@ func (o *Outbox) Write(ctx context.Context, envs []NewEnvelope) (WriteResult, er
 	}
 	o.writeMu.Lock()
 	defer o.writeMu.Unlock()
-	o.mu.Lock()
-	meta := o.meta
-	o.mu.Unlock()
-	now := o.opts.Now().UTC().UnixNano()
-	tx, err := o.db.BeginTx(ctx, nil)
+	started := o.opts.Now()
+	now := started.UTC().UnixNano()
+	previous := o.lastHistory
+	o.lastHistory = time.Time{}
+	recent := refRefresh > 0 && recentHistory(previous, started)
+	batch, err := o.beginBatch(ctx)
 	if err != nil {
 		return res, err
 	}
-	defer tx.Rollback()
+	defer batch.close()
+	tx := batch.tx
+	o.mu.Lock()
+	meta := o.meta
+	o.lastBurst = time.Time{}
+	if !recent {
+		o.fresh = nil
+	} else if o.fresh == nil {
+		o.fresh = make(freshPieces)
+	}
+	fresh := o.fresh
+	o.mu.Unlock()
 	next := meta.NextSeq
 	var blobAdded int64
 	var newBlobs []string
-	seen := make(map[wire.Hash]struct{})
+	var historyRefs int
+	pieces := pieceSet{seen: make(map[wire.Hash]bool), fresh: fresh}
 	defer func() {
 		if err != nil {
+			if fresh != nil {
+				o.mu.Lock()
+				o.fresh = nil
+				o.mu.Unlock()
+			}
 			for _, p := range newBlobs {
-				_ = os.Remove(p)
+				_ = o.removeBlob(p)
 			}
 		}
 	}()
@@ -136,7 +176,8 @@ func (o *Outbox) Write(ctx context.Context, envs []NewEnvelope) (WriteResult, er
 		}
 		var added int64
 		var paths []string
-		added, paths, err = o.putPieces(ctx, tx, e.Pieces, now, seen)
+		reused := pieces.reused
+		added, paths, err = o.putPieces(ctx, tx, e.Pieces, now, &pieces)
 		newBlobs = append(newBlobs, paths...)
 		if err != nil {
 			return res, err
@@ -145,25 +186,49 @@ func (o *Outbox) Write(ctx context.Context, envs []NewEnvelope) (WriteResult, er
 		if err = putRefs(ctx, tx, next, e.Refs); err != nil {
 			return res, err
 		}
+		if e.Kind == wire.KindExchangeBegin {
+			historyRefs += min(len(e.Refs), pieces.reused-reused)
+		}
 		res.Inserted = append(res.Inserted, Inserted{Seq: next, Key: e.Key})
 		next++
 	}
 	if err = put(ctx, tx, "next_seq", strconv.FormatUint(next, 10)); err != nil {
 		return res, err
 	}
-	if err = tx.Commit(); err != nil {
+	// A full-history benchmark batch typically reuses thousands of pieces.
+	// Require 1,024 distinct stored pieces so a delta, retries of one piece
+	// or a large first import cannot raise the checkpoint threshold.
+	history := historyRefs >= 1024
+	if history && recent {
+		if err = o.extendCheckpoint(ctx, batch, blobAdded); err != nil {
+			return res, err
+		}
+	}
+	if err = o.commitPending(tx); err != nil {
 		return res, err
+	}
+	if history {
+		o.lastHistory = started
 	}
 	o.blobBytes.Add(blobAdded)
 	o.mu.Lock()
+	if !history {
+		o.fresh = nil
+	}
+	if batch.extended {
+		o.lastBurst = started
+	}
 	o.meta.NextSeq = next
 	o.mu.Unlock()
 	return res, nil
 }
 
+// The writer caches this single-row statement. With immediate foreign
+// keys, even INSERT OR IGNORE needs a statement journal for a multi-row
+// insert. Updating both reference indexes can spill it on every keyframe.
 func putRefs(ctx context.Context, tx *sql.Tx, seq uint64, refs []wire.Hash) error {
-	for _, h := range refs {
-		if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO envelope_refs(seq,hash) VALUES(?,?)", seq, h[:]); err != nil {
+	for i := range refs {
+		if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO envelope_refs(seq,hash) VALUES(?,?)", seq, refs[i][:]); err != nil {
 			return err
 		}
 	}
@@ -182,38 +247,125 @@ func putRefs(ctx context.Context, tx *sql.Tx, seq uint64, refs []wire.Hash) erro
 // every occurrence of a piece, so the throughput gate can measure both in one run.
 var refRefresh = time.Hour
 
+// placeholders returns a nonempty list of bind parameters for IN queries.
+func placeholders(n int) string {
+	return "(?" + strings.Repeat(",?", n-1) + ")"
+}
+
+// Only timestamps read from existing rows enter this map, never a new
+// insert or refresh that might be rolled back. Limit the cache to bursts.
+type freshPieces map[wire.Hash]int64
+
+const maxFreshPieces = 12 << 10
+
+type pieceSet struct {
+	fresh  freshPieces
+	seen   map[wire.Hash]bool
+	reused int // distinct pieces already on disk before this transaction
+}
+
+// Each hash is looked up once per transaction, even if missing and
+// repeated across lookup groups. A false value reserves the first insert.
+// Only stale rows need an UPDATE, and the lookup never copies piece data.
+func resolveStored(ctx context.Context, tx *sql.Tx, pieces []canon.Piece, now int64, set *pieceSet) error {
+	seen := set.seen
+	stale := now - int64(refRefresh)
+	var args []any
+	for i := range pieces {
+		h := pieces[i].Hash
+		if _, ok := seen[h]; ok {
+			continue
+		}
+		if last, known := set.fresh[h]; known && last >= stale && last <= now {
+			seen[h] = true
+			set.reused++
+			continue
+		}
+		seen[h] = false
+		if args == nil {
+			args = make([]any, 0, len(pieces)-i)
+		}
+		args = append(args, pieces[i].Hash[:])
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT hash,last_ref_at FROM pieces WHERE hash IN "+placeholders(len(args)), args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var raw sql.RawBytes
+	var last int64
+	var refresh []any
+	for rows.Next() {
+		if err := rows.Scan(&raw, &last); err != nil {
+			return err
+		}
+		var h wire.Hash
+		copy(h[:], raw)
+		seen[h] = true
+		set.reused++
+		if last < stale {
+			if len(refresh) == 0 {
+				refresh = append(refresh, now)
+			}
+			refresh = append(refresh, bytes.Clone(raw))
+		} else if set.fresh != nil && last <= now {
+			if len(set.fresh) >= maxFreshPieces {
+				clear(set.fresh)
+			}
+			set.fresh[h] = last
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(refresh) > 0 {
+		_, err = tx.ExecContext(ctx, "UPDATE OR ROLLBACK pieces SET last_ref_at=? WHERE hash IN "+placeholders(len(refresh)-1), refresh...)
+	}
+	return err
+}
+
 // putPieces inserts pieces not yet stored and refreshes last_ref_at of stored pieces older than
-// refRefresh. seen holds the hashes this transaction already resolved; it is updated. It returns
+// refRefresh. set holds the hashes this transaction already resolved; it is updated. It returns
 // the blob bytes added and the paths of blob files it created.
-func (o *Outbox) putPieces(ctx context.Context, tx *sql.Tx, pieces []canon.Piece, now int64, seen map[wire.Hash]struct{}) (int64, []string, error) {
+func (o *Outbox) putPieces(ctx context.Context, tx *sql.Tx, pieces []canon.Piece, now int64, set *pieceSet) (int64, []string, error) {
 	var added int64
 	var paths []string
 	legacy := refRefresh <= 0
-	stale := now - int64(refRefresh)
-	if legacy {
-		stale = math.MaxInt64
+	if !legacy {
+		for group := range slices.Chunk(pieces, 256) {
+			if err := resolveStored(ctx, tx, group, now, set); err != nil {
+				return 0, nil, err
+			}
+		}
 	}
-	for _, p := range pieces {
-		if !legacy {
-			if _, ok := seen[p.Hash]; ok {
+	// Each new piece gets its own cached INSERT. Even small multi-row
+	// INSERTs can spill SQLite statement journals as the piece tree grows.
+	for i := range pieces {
+		p := &pieces[i]
+		if legacy {
+			// Retain the throughput gate's per-occurrence refresh and lookup.
+			r, err := tx.ExecContext(ctx, "UPDATE pieces SET last_ref_at=? WHERE hash=? AND last_ref_at<?", now, p.Hash[:], int64(math.MaxInt64))
+			if err != nil {
+				return added, paths, err
+			}
+			if n, _ := r.RowsAffected(); n == 1 {
 				continue
 			}
-			seen[p.Hash] = struct{}{}
-		}
-		r, err := tx.ExecContext(ctx, "UPDATE pieces SET last_ref_at=? WHERE hash=? AND last_ref_at<?", now, p.Hash[:], stale)
-		if err != nil {
-			return added, paths, err
-		}
-		if n, _ := r.RowsAffected(); n == 1 {
-			continue
-		}
-		// No row changed: the piece is either stored and fresh, or absent.
-		var one int
-		switch err := tx.QueryRowContext(ctx, "SELECT 1 FROM pieces WHERE hash=?", p.Hash[:]).Scan(&one); {
-		case err == nil:
-			continue
-		case !errors.Is(err, sql.ErrNoRows):
-			return added, paths, err
+			var one int
+			switch err := tx.QueryRowContext(ctx, "SELECT 1 FROM pieces WHERE hash=?", p.Hash[:]).Scan(&one); {
+			case err == nil:
+				continue
+			case !errors.Is(err, sql.ErrNoRows):
+				return added, paths, err
+			}
+		} else {
+			if set.seen[p.Hash] {
+				continue
+			}
+			set.seen[p.Hash] = true
 		}
 		stored, codec := o.compress(p.Bytes)
 		var inline []byte
@@ -224,6 +376,9 @@ func (o *Outbox) putPieces(ctx context.Context, tx *sql.Tx, pieces []canon.Piece
 			}
 			paths = append(paths, path)
 			added += int64(len(stored))
+		} else if stored == nil {
+			// SQL NULL points to a blob file. Empty content is an inline BLOB.
+			inline = []byte{}
 		} else {
 			inline = stored
 		}
@@ -231,19 +386,12 @@ func (o *Outbox) putPieces(ctx context.Context, tx *sql.Tx, pieces []canon.Piece
 		if p.ContentType != "" {
 			ct = p.ContentType
 		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO pieces(hash,kind,content_type,raw_len,stored_len,codec,inline,last_ref_at) VALUES(?,?,?,?,?,?,?,?)",
-			p.Hash[:], int(p.Kind), ct, len(p.Bytes), len(stored), codec, nullBlob(inline), now); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO pieces(hash,kind,content_type,raw_len,stored_len,codec,inline,last_ref_at) VALUES(?,?,?,?,?,?,?,?)",
+			p.Hash[:], int(p.Kind), ct, len(p.Bytes), len(stored), codec, inline, now); err != nil {
 			return added, paths, err
 		}
 	}
 	return added, paths, nil
-}
-
-func nullBlob(b []byte) any {
-	if b == nil {
-		return nil
-	}
-	return b
 }
 
 func (o *Outbox) blobPath(h wire.Hash) string {
@@ -277,11 +425,20 @@ func (o *Outbox) writeBlob(h wire.Hash, data []byte) (string, error) {
 		_ = os.Remove(tmp)
 		return "", err
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		d.Close()
+	if err = o.syncBlobDir(dir); err != nil {
+		_ = o.removeBlob(final)
+		return "", err
 	}
 	return final, nil
+}
+
+func syncDirectory(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // StoredPiece is one piece as the outbox stores it. With Zstd set, Data is one zstd frame (level 3,
@@ -306,23 +463,30 @@ func (o *Outbox) StoredPiece(ctx context.Context, h wire.Hash) (StoredPiece, err
 	if err != nil {
 		return StoredPiece{}, err
 	}
-	data := inline
-	if data == nil {
-		f, err := os.OpenFile(o.blobPath(h), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if inline == nil {
+		inline, err = o.readBlob(h)
 		if err != nil {
-			return StoredPiece{}, err
-		}
-		defer f.Close()
-		info, err := f.Stat()
-		if err != nil {
-			return StoredPiece{}, err
-		}
-		data = make([]byte, info.Size())
-		if _, err := ioReadFull(f, data); err != nil {
 			return StoredPiece{}, err
 		}
 	}
-	return StoredPiece{Kind: wire.PieceKind(kind), ContentType: ct.String, RawLen: rawLen, Zstd: codec == 1, Data: data}, nil
+	return StoredPiece{Kind: wire.PieceKind(kind), ContentType: ct.String, RawLen: rawLen, Zstd: codec == 1, Data: inline}, nil
+}
+
+func (o *Outbox) readBlob(h wire.Hash) ([]byte, error) {
+	f, err := os.OpenFile(o.blobPath(h), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	data := make([]byte, info.Size())
+	if _, err := io.ReadFull(f, data); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // Raw returns sp's raw piece bytes, decoding them when they are stored compressed.
@@ -346,21 +510,6 @@ func (o *Outbox) Piece(ctx context.Context, h wire.Hash) (wire.PieceKind, string
 	return sp.Kind, sp.ContentType, raw, nil
 }
 
-func ioReadFull(f *os.File, b []byte) (int, error) {
-	n := 0
-	for n < len(b) {
-		m, err := f.Read(b[n:])
-		n += m
-		if err != nil {
-			if n == len(b) {
-				return n, nil
-			}
-			return n, err
-		}
-	}
-	return n, nil
-}
-
 // Item is one pending envelope or tombstone for the uploader.
 type Item struct {
 	Seq      uint64
@@ -380,34 +529,69 @@ func (it Item) Size() int64 {
 	return int64(len(it.Envelope)) + wire.CAB1RecordOverhead
 }
 
+// Fresh and replayed envelopes have next_attempt_at=0, so the pending index
+// can stream them in sequence order and stop at the page boundary. Sort only
+// the sequence numbers of due retries, never their bodies. Keep pre-epoch
+// timestamps in their own range so neither retry scan visits the zeroes.
+// LIMIT -1 keeps SQLite from flattening the retry union and sorting
+// each arm separately. The outer limit still caps the whole page.
+// Casting the limits prevents recompiling the cached plan on each bind.
+const pendingQuery = `SELECT seq,key,kind,attempts,body,body_len,NULL FROM envelopes
+ WHERE state=0 AND next_attempt_at=0 AND ?1>=0
+UNION ALL SELECT seq,key,kind,attempts,body,body_len,NULL FROM envelopes
+ WHERE seq IN (SELECT seq FROM (
+   SELECT seq FROM envelopes WHERE state=0 AND next_attempt_at>0 AND next_attempt_at<=?1
+   UNION ALL SELECT seq FROM envelopes WHERE state=0 AND next_attempt_at<=min(-1,?1)
+   LIMIT -1)
+   ORDER BY seq LIMIT CAST(?2 AS INTEGER))
+UNION ALL SELECT seq,key,'',0,NULL,0,reason FROM tombstones WHERE state=0
+ORDER BY 1 LIMIT CAST(?2 AS INTEGER)`
+
 // Pending returns up to maxItems pending envelopes and tombstones due at now, in seq order,
 // stopping before maxBytes of records.
 func (o *Outbox) Pending(ctx context.Context, now time.Time, maxItems int, maxBytes int64) ([]Item, error) {
-	rows, err := o.read.QueryContext(ctx, `SELECT seq,key,kind,attempts,body,0 FROM envelopes WHERE state=0 AND next_attempt_at<=?
-UNION ALL SELECT seq,key,'',0,NULL,1 FROM tombstones WHERE state=0 ORDER BY 1 LIMIT ?`, now.UTC().UnixNano(), maxItems)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if o.closed.Load() {
+		return nil, ErrClosed
+	}
+	o.mu.Lock()
+	empty, meta := o.pendingEmpty, o.meta
+	o.mu.Unlock()
+	if empty {
+		return nil, nil
+	}
+	rows, err := o.read.QueryContext(ctx, pendingQuery, now.UTC().UnixNano(), maxItems)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []Item
 	var total int64
-	meta := o.Meta()
+
+	var body sql.RawBytes
+	var length int64
+	var reason sql.NullString
+	var kind string
 	for rows.Next() {
 		var it Item
-		var kind string
-		var body []byte
-		var tomb int
-		if err := rows.Scan(&it.Seq, &it.Key, &kind, &it.Attempts, &body, &tomb); err != nil {
+		if err := rows.Scan(&it.Seq, &it.Key, &kind, &it.Attempts, &body, &length, &reason); err != nil {
 			return nil, err
 		}
-		if tomb == 1 {
-			it.Tomb = &wire.Tombstone{V: wire.ProtocolV1, OutboxID: meta.OutboxID, Seq: it.Seq, Key: it.Key}
+		if reason.Valid {
+			it.Tomb = &wire.Tombstone{V: wire.ProtocolV1, OutboxID: meta.OutboxID, Seq: it.Seq, Key: it.Key, Reason: reason.String}
 		} else {
+			// Both writers store the uncompressed length. Do not inflate the
+			// overflow row. The first item still goes through even if oversized.
+			if len(out) > 0 && (total >= maxBytes || length > maxBytes-total-wire.CAB1RecordOverhead) {
+				break
+			}
 			it.Kind = wire.Kind(kind)
-			it.Envelope, err = o.dec.DecodeAll(body, nil)
-			if err != nil {
-				// Not zstd (stored raw because compression did not help).
-				it.Envelope = body
+			if int64(len(body)) == length {
+				it.Envelope = bytes.Clone(body)
+			} else {
+				it.Envelope = o.decodeStoredEnvelope(body)
 			}
 		}
 		if len(out) > 0 && total+it.Size() > maxBytes {
@@ -419,42 +603,77 @@ UNION ALL SELECT seq,key,'',0,NULL,1 FROM tombstones WHERE state=0 ORDER BY 1 LI
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows.Close()
-	for i := range out {
-		if out[i].Tomb != nil {
-			var reason string
-			if err := o.read.QueryRowContext(ctx, "SELECT reason FROM tombstones WHERE seq=?", out[i].Seq).Scan(&reason); err != nil {
-				return nil, err
-			}
-			out[i].Tomb.Reason = reason
-			continue
-		}
-		refs, err := o.refs(ctx, out[i].Seq)
-		if err != nil {
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	for group := range slices.Chunk(out, 512) {
+		if err := o.loadRefs(ctx, group); err != nil {
 			return nil, err
 		}
-		out[i].Refs = refs
 	}
 	return out, nil
 }
 
-func (o *Outbox) refs(ctx context.Context, seq uint64) ([]wire.Hash, error) {
-	rows, err := o.read.QueryContext(ctx, "SELECT hash FROM envelope_refs WHERE seq=?", seq)
+// Fetch refs only for accepted envelopes. Joining them to the first query
+// would repeat each envelope body once for every piece of its history.
+func (o *Outbox) loadRefs(ctx context.Context, items []Item) error {
+	// A contiguous page needs just two binds and one index range. An
+	// excluded or tombstoned envelope can still have a large history.
+	contiguous := len(items) > 1
+	for i := range items {
+		if items[i].Tomb != nil || items[i].Seq != items[0].Seq+uint64(i) {
+			contiguous = false
+			break
+		}
+	}
+	const selectRefs = "SELECT seq,hash FROM envelope_refs WHERE seq "
+	const order = " ORDER BY seq,hash"
+	query := selectRefs + "BETWEEN ? AND ?" + order
+	var args []any
+	if contiguous {
+		args = []any{items[0].Seq, items[len(items)-1].Seq}
+	} else {
+		args = make([]any, 0, len(items))
+		for i := range items {
+			if items[i].Tomb == nil {
+				args = append(args, items[i].Seq)
+			}
+		}
+		if len(args) == 0 {
+			return nil
+		}
+		if len(args) == 1 {
+			query = selectRefs + "IN (?)" + order
+		} else {
+			query = selectRefs + "IN " + placeholders(len(args)) + order
+		}
+	}
+	rows, err := o.read.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	var out []wire.Hash
+	// Scan the driver's native integer type. Converting it through Scan
+	// to uint64 would format and parse a decimal string for every hash.
+	var id int64
+	var raw sql.RawBytes
 	for rows.Next() {
-		var b []byte
-		if err := rows.Scan(&b); err != nil {
-			return nil, err
+		if err := rows.Scan(&id, &raw); err != nil {
+			return err
 		}
+		seq := uint64(id)
 		var h wire.Hash
-		copy(h[:], b)
-		out = append(out, h)
+		copy(h[:], raw)
+		// Both streams are sorted. Skip items without any references.
+		for len(items) > 0 && (items[0].Tomb != nil || items[0].Seq < seq) {
+			items = items[1:]
+		}
+		if len(items) == 0 || items[0].Seq != seq {
+			return ErrUnavailable
+		}
+		items[0].Refs = append(items[0].Refs, h)
 	}
-	return out, rows.Err()
+	return rows.Err()
 }
 
 // Outcome kinds for Apply.
@@ -470,8 +689,36 @@ type Outcome struct {
 	Seq         uint64
 	Tomb        bool
 	Kind        int
-	Reason      string    // OutDead: the server reason; OutDeadLocal: the tombstone reason
+	Reason      string    // local dead-letter reason
+	TombReason  string    // OutDeadLocal wire reason, defaults to Reason
 	NextAttempt time.Time // OutRetry
+}
+
+// NOT INDEXED still permits rowid seeks. Without it SQLite can walk every
+// pending envelope via (state, next_attempt_at, seq) to acknowledge two IDs.
+// Apply already rolls back the whole transaction on error. OR ROLLBACK lets
+// SQLite skip a separate statement journal for the multi-row update.
+const ackEnvelopes = "UPDATE OR ROLLBACK envelopes NOT INDEXED SET state=2,acked_at=?,acked_epoch=?,attempts=0 WHERE state=0 AND seq "
+
+// Only collapse a complete, ordered run of positive SQLite rowids. A gap
+// can be an unacknowledged retry, even if the two endpoints look right.
+func ackStatement(now int64, epoch uint64, acks []Outcome) (string, []any) {
+	first := acks[0].Seq
+	if len(acks) > 2 && first > 0 && first <= math.MaxInt64-uint64(len(acks)-1) {
+		i := 1
+		for i < len(acks) && acks[i].Seq == first+uint64(i) {
+			i++
+		}
+		if i == len(acks) {
+			return ackEnvelopes + "BETWEEN ? AND ?", []any{now, epoch, first, acks[i-1].Seq}
+		}
+	}
+	args := make([]any, 0, len(acks)+2)
+	args = append(args, now, epoch)
+	for _, ack := range acks {
+		args = append(args, ack.Seq)
+	}
+	return ackEnvelopes + "IN " + placeholders(len(acks)), args
 }
 
 // Apply records outcomes in one transaction. A local dead letter inserts its tombstone (state 0)
@@ -481,13 +728,18 @@ func (o *Outbox) Apply(ctx context.Context, epoch, hw uint64, outs []Outcome) er
 		return ErrClosed
 	}
 	now := o.opts.Now().UTC().UnixNano()
-	tx, err := o.db.BeginTx(ctx, nil)
+	batch, err := o.beginBatch(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer batch.close()
+	tx := batch.tx
+	onlyAcks := len(outs) > 1
 	acked := false
-	for _, oc := range outs {
+	for len(outs) > 0 {
+		oc := outs[0]
+		onlyAcks = onlyAcks && !oc.Tomb && oc.Kind == OutAck
+		n := 1
 		switch {
 		case oc.Tomb && oc.Kind == OutAck:
 			_, err = tx.ExecContext(ctx, "UPDATE tombstones SET state=2 WHERE seq=?", oc.Seq)
@@ -495,16 +747,20 @@ func (o *Outbox) Apply(ctx context.Context, epoch, hw uint64, outs []Outcome) er
 		case oc.Tomb:
 			// A tombstone is never dead-lettered; it stays pending.
 		case oc.Kind == OutAck:
-			_, err = tx.ExecContext(ctx, "UPDATE envelopes SET state=2,acked_at=?,acked_epoch=?,attempts=0 WHERE seq=? AND state=0", now, epoch, oc.Seq)
+			// Only coalesce adjacent envelope acks. A retry or dead letter
+			// for the same seq must still see the preceding outcome.
+			for n < len(outs) && n < 512 && !outs[n].Tomb && outs[n].Kind == OutAck {
+				n++
+			}
+			statement, args := ackStatement(now, epoch, outs[:n])
+			_, err = tx.ExecContext(ctx, statement, args...)
 			acked = true
-		case oc.Kind == OutDead:
-			_, err = tx.ExecContext(ctx, "UPDATE envelopes SET state=3,dead_reason=?,dead_at=? WHERE seq=? AND state=0", oc.Reason, now, oc.Seq)
-		case oc.Kind == OutDeadLocal:
+		case oc.Kind == OutDead || oc.Kind == OutDeadLocal:
 			var r sql.Result
 			r, err = tx.ExecContext(ctx, "UPDATE envelopes SET state=3,dead_reason=?,dead_at=? WHERE seq=? AND state=0", oc.Reason, now, oc.Seq)
-			if err == nil {
+			if err == nil && oc.Kind == OutDeadLocal {
 				if n, _ := r.RowsAffected(); n == 1 {
-					_, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO tombstones(seq,key,reason,state,created_at) SELECT seq,key,?,0,? FROM envelopes WHERE seq=?", oc.Reason, now, oc.Seq)
+					_, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO tombstones(seq,key,reason,state,created_at) SELECT seq,key,?,0,? FROM envelopes WHERE seq=?", cmp.Or(oc.TombReason, oc.Reason), now, oc.Seq)
 				}
 			}
 		case oc.Kind == OutRetry:
@@ -513,6 +769,7 @@ func (o *Outbox) Apply(ctx context.Context, epoch, hw uint64, outs []Outcome) er
 		if err != nil {
 			return err
 		}
+		outs = outs[n:]
 	}
 	if hw > 0 {
 		if err = put(ctx, tx, "hw", strconv.FormatUint(hw, 10)); err != nil {
@@ -524,7 +781,20 @@ func (o *Outbox) Apply(ctx context.Context, epoch, hw uint64, outs []Outcome) er
 			return err
 		}
 	}
-	if err = tx.Commit(); err != nil {
+	// A fast uploader can acknowledge each group before the next Write.
+	// Joining an existing burst avoids checkpointing that group's pages
+	// immediately. ACKs never start a new burst or move its deadline.
+	if onlyAcks && o.bulkWAL.Load() {
+		o.mu.Lock()
+		burst := o.lastBurst
+		o.mu.Unlock()
+		if recentHistory(burst, o.opts.Now()) {
+			if err = o.extendCheckpoint(ctx, batch, 0); err != nil {
+				return err
+			}
+		}
+	}
+	if err = o.commitPending(tx); err != nil {
 		return err
 	}
 	o.mu.Lock()
@@ -580,7 +850,7 @@ func (o *Outbox) Replay(ctx context.Context, epoch uint64, archiveID string, hw 
 		return 0, 0, err
 	}
 	var oldest sql.NullInt64
-	if err = tx.QueryRowContext(ctx, "SELECT min(seq) FROM (SELECT seq FROM envelopes UNION ALL SELECT seq FROM tombstones)").Scan(&oldest); err != nil {
+	if err = tx.QueryRowContext(ctx, "SELECT min(seq) FROM (SELECT min(seq) AS seq FROM envelopes UNION ALL SELECT min(seq) FROM tombstones)").Scan(&oldest); err != nil {
 		return 0, 0, err
 	}
 	o.mu.Lock()
@@ -601,7 +871,7 @@ func (o *Outbox) Replay(ctx context.Context, epoch uint64, archiveID string, hw 
 			return 0, 0, err
 		}
 	}
-	if err = tx.Commit(); err != nil {
+	if err = o.commitPending(tx); err != nil {
 		return 0, 0, err
 	}
 	o.mu.Lock()
@@ -611,19 +881,27 @@ func (o *Outbox) Replay(ctx context.Context, epoch uint64, archiveID string, hw 
 	return gapFrom, gapTo, nil
 }
 
+// Envelopes have no codec column. If decoding fails, retain the raw
+// bytes, copying them before the SQLite cursor can reuse the buffer.
+func (o *Outbox) decodeStoredEnvelope(body []byte) []byte {
+	raw, err := o.dec.DecodeAll(body, nil)
+	if err != nil {
+		return bytes.Clone(body)
+	}
+	return raw
+}
+
 // Dead is one dead letter.
 type Dead struct {
 	Seq      uint64
-	Key      string
-	Reason   string
 	Envelope []byte
 }
 
 // DeadLetters returns up to limit dead letters with reason (all reasons but superseded when
-// reason is ""), with seq > after, in seq order.
-func (o *Outbox) DeadLetters(ctx context.Context, reason string, after uint64, limit int) ([]Dead, error) {
-	rows, err := o.read.QueryContext(ctx, `SELECT seq,key,dead_reason,body FROM envelopes WHERE state=3 AND dead_reason IS NOT 'superseded'
-AND (?='' OR dead_reason=?) AND seq>? ORDER BY seq LIMIT ?`, reason, reason, after, limit)
+// reason is ""), with after < seq < before, in seq order.
+func (o *Outbox) DeadLetters(ctx context.Context, reason string, after, before uint64, limit int) ([]Dead, error) {
+	rows, err := o.read.QueryContext(ctx, `SELECT seq,body FROM envelopes WHERE state=3 AND dead_reason IS NOT 'superseded'
+AND (?='' OR dead_reason=?) AND seq>? AND seq<? ORDER BY seq LIMIT ?`, reason, reason, after, before, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -631,15 +909,11 @@ AND (?='' OR dead_reason=?) AND seq>? ORDER BY seq LIMIT ?`, reason, reason, aft
 	var out []Dead
 	for rows.Next() {
 		var d Dead
-		var body []byte
-		var r sql.NullString
-		if err := rows.Scan(&d.Seq, &d.Key, &r, &body); err != nil {
+		var body sql.RawBytes
+		if err := rows.Scan(&d.Seq, &body); err != nil {
 			return nil, err
 		}
-		d.Reason = r.String
-		if d.Envelope, err = o.dec.DecodeAll(body, nil); err != nil {
-			d.Envelope = body
-		}
+		d.Envelope = o.decodeStoredEnvelope(body)
 		out = append(out, d)
 	}
 	return out, rows.Err()
@@ -657,8 +931,9 @@ func (o *Outbox) Requeue(ctx context.Context, oldSeq uint64, e NewEnvelope) (uin
 	}
 	o.writeMu.Lock()
 	defer o.writeMu.Unlock()
+	meta := o.Meta()
 	o.mu.Lock()
-	meta := o.meta
+	o.fresh = nil
 	o.mu.Unlock()
 	now := o.opts.Now().UTC().UnixNano()
 	tx, err := o.db.BeginTx(ctx, nil)
@@ -683,11 +958,15 @@ func (o *Outbox) Requeue(ctx context.Context, oldSeq uint64, e NewEnvelope) (uin
 VALUES(?,?,?,?,0,0,0,?,?,?)`, seq, string(e.Kind), e.Key, e.CreatedAt.UTC().UnixNano(), stored, len(body), len(stored)); err != nil {
 		return 0, err
 	}
-	added, paths, err := o.putPieces(ctx, tx, e.Pieces, now, make(map[wire.Hash]struct{}))
-	if err != nil {
-		for _, p := range paths {
-			_ = os.Remove(p)
+	added, paths, err := o.putPieces(ctx, tx, e.Pieces, now, &pieceSet{seen: make(map[wire.Hash]bool)})
+	defer func() {
+		if err != nil {
+			for _, path := range paths {
+				_ = o.removeBlob(path)
+			}
 		}
+	}()
+	if err != nil {
 		return 0, err
 	}
 	if err = putRefs(ctx, tx, seq, e.Refs); err != nil {
@@ -696,10 +975,7 @@ VALUES(?,?,?,?,0,0,0,?,?,?)`, seq, string(e.Kind), e.Key, e.CreatedAt.UTC().Unix
 	if err = put(ctx, tx, "next_seq", strconv.FormatUint(seq+1, 10)); err != nil {
 		return 0, err
 	}
-	if err = tx.Commit(); err != nil {
-		for _, p := range paths {
-			_ = os.Remove(p)
-		}
+	if err = o.commitPending(tx); err != nil {
 		return 0, err
 	}
 	o.blobBytes.Add(added)
@@ -726,11 +1002,7 @@ func (o *Outbox) Rekey(ctx context.Context, seq uint64) (bool, uint32, error) {
 		}
 		return false, 0, err
 	}
-	raw, err := o.dec.DecodeAll(stored, nil)
-	if err != nil {
-		raw = stored // stored raw because compression did not help
-	}
-	env, err := wire.DecodeEnvelope(raw)
+	env, err := wire.DecodeEnvelope(o.decodeStoredEnvelope(stored))
 	if err != nil {
 		return false, 0, err
 	}

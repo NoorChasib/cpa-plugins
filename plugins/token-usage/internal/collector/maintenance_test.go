@@ -26,6 +26,28 @@ func (s *observedMaintenance) Maintain(ctx context.Context, at time.Time) (bool,
 	return more, err
 }
 
+func TestCleanupPendingReflectsLastSuccessfulStep(t *testing.T) {
+	var step maintenanceStep
+	c := manualCollector(&fakeStore{maintain: func(context.Context, time.Time) (bool, error) {
+		return step.more, step.err
+	}})
+	for _, tc := range []struct {
+		step    maintenanceStep
+		pending bool
+		delay   time.Duration
+	}{
+		{maintenanceStep{more: true}, true, cleanupDelay},
+		{maintenanceStep{err: store.ErrUnavailable}, true, c.cfg.MaintenanceInterval},
+		{maintenanceStep{}, false, c.cfg.MaintenanceInterval},
+	} {
+		step = tc.step
+		delay := c.maintain()
+		if got := c.Snapshot()["retention_cleanup_pending"]; got != tc.pending || delay != tc.delay {
+			t.Fatalf("step %+v: pending=%v delay=%v, want %t/%v", step, got, delay, tc.pending, tc.delay)
+		}
+	}
+}
+
 func TestWorkerContinuesSustainedExpiryWithoutWaitingFullIntervals(t *testing.T) {
 	cfg := testConfig()
 	cfg.DatabasePath = filepath.Join(t.TempDir(), "private", "usage.sqlite")

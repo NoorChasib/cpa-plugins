@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
 	"os"
 	"time"
 )
@@ -179,19 +178,32 @@ type Poll struct {
 
 func Key(provider, authIndex string) string { return provider + ":" + authIndex }
 
-func Load(path string) (Snapshot, error) {
+// readRegular only reports the caller's missing-file error when Lstat
+// finds no file. A failure after that, even a disappearance, is an outage.
+func readRegular(path string, limit int, missing error) ([]byte, error) {
 	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, missing
+	}
 	if err != nil || !info.Mode().IsRegular() {
-		return Snapshot{}, ErrUnavailable
+		return nil, ErrUnavailable
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return Snapshot{}, ErrUnavailable
+		return nil, ErrUnavailable
 	}
 	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, MaxBytes+1))
-	if err != nil || len(raw) > MaxBytes {
-		return Snapshot{}, ErrUnavailable
+	raw, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
+	if err != nil || len(raw) > limit {
+		return nil, ErrUnavailable
+	}
+	return raw, nil
+}
+
+func Load(path string) (Snapshot, error) {
+	raw, err := readRegular(path, MaxBytes, ErrUnavailable)
+	if err != nil {
+		return Snapshot{}, err
 	}
 	var snapshot Snapshot
 	if json.Unmarshal(raw, &snapshot) != nil || snapshot.Schema != 1 || snapshot.Entries == nil || snapshot.ProviderCooldown == nil {
@@ -207,10 +219,16 @@ func ReadFresh(path, provider, authIndex string, now time.Time, maxAge time.Dura
 	if err != nil {
 		return Entry{}, err
 	}
+	return snapshot.Fresh(provider, authIndex, now, maxAge)
+}
+
+// Fresh checks one weekly observation in an already loaded snapshot. A poll
+// may use the same snapshot for multiple accounts at the same observation time.
+func (snapshot Snapshot) Fresh(provider, authIndex string, now time.Time, maxAge time.Duration) (Entry, error) {
 	entry, ok := snapshot.Entries[Key(provider, authIndex)]
 	if !ok || entry.Provider != provider || entry.AuthIndex != authIndex || maxAge <= 0 ||
 		entry.ObservedAt.IsZero() || entry.ObservedAt.After(now) || now.Sub(entry.ObservedAt) > maxAge ||
-		entry.LastError != "" || math.IsNaN(entry.Percent) || math.IsInf(entry.Percent, 0) || entry.Percent < 0 || entry.Percent > 100 ||
+		entry.LastError != "" || !(entry.Percent >= 0 && entry.Percent <= 100) ||
 		(!entry.ResetAt.IsZero() && !entry.ResetAt.After(now)) {
 		return Entry{}, ErrUnavailable
 	}

@@ -138,3 +138,38 @@ func TestPersistedHistoryNeverExceedsTheReadCap(t *testing.T) {
 		t.Fatal("history reloaded as empty; the write exceeded what Open accepts")
 	}
 }
+
+func TestOversizedSingletonCannotStallHistory(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1789012800, 0).UTC()
+	// HTML escaping expands this single key beyond the encoded cap.
+	huge := sample("a", now, 0.2)
+	huge.WindowKey = strings.Repeat("<", maxBytes/6+1)
+	done := make(chan error, 1)
+	go func() { done <- s.Append([]aggregate.Sample{huge}, now) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("history trimming did not finish on a single oversized sample")
+	}
+	if len(s.Samples()) != 0 {
+		t.Fatal("unreadable sample survived trimming")
+	}
+	if err := s.Append([]aggregate.Sample{sample("b", now, 0.5)}, now); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reopened.Samples(); len(got) != 1 || got[0].AuthIndex != "b" {
+		t.Fatal("subsequent history did not survive reopening")
+	}
+}

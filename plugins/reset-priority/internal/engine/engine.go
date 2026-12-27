@@ -66,10 +66,9 @@ var resetRetryDelays = []time.Duration{
 // cheap local manager lookup, never a provider request and never credential
 // JSON) so CPA self-recovery — a successful token refresh or an operator
 // re-enabling/re-authenticating an auth — is detected within about a minute
-// instead of waiting for the next hourly reconciliation. The bounded
-// resetRetryDelays ladder is deliberately NOT reused here: it ends ~22
-// minutes after the triggering event, while self-recovery can happen hours
-// later, which would reintroduce the reconcile-interval detection latency.
+// instead of waiting for the next hourly reconciliation. The last bounded
+// retry runs at +15 minutes. Recovery can happen hours later, so the local
+// health poll recurs for as long as it is needed.
 const healthPollInterval = time.Minute
 
 // HostAuth is the subset of host callbacks the engine needs.
@@ -115,9 +114,9 @@ type Engine struct {
 	// a slow provider fetch inside a reconcile must never delay the
 	// synchronous local demotion at a reset deadline.
 	reconcileMu sync.Mutex
-	// writeMu serializes performWrites passes so overlapping flushes cannot
-	// interleave read-mutate-save cycles for the same account. It only
-	// guards local host get/save callbacks, never provider network work.
+	// writeMu serializes write planning through save publication. Even a
+	// no-op plan must observe the last completed write. Provider calls and
+	// immediate retry dispatch stay outside this lock.
 	writeMu sync.Mutex
 	// saveMu makes a reconfiguration barrier mutually exclusive with the final
 	// dry-run check and host.auth.save. This lets Reconfigure return while a
@@ -239,11 +238,7 @@ func (e *Engine) stopLocked() {
 		e.deadlineTimer = nil
 	}
 	e.nextDeadlineAt = time.Time{}
-	e.healthPollSeq++
-	if e.healthPollTimer != nil {
-		e.healthPollTimer.Stop()
-		e.healthPollTimer = nil
-	}
+	e.scheduleHealthPollLocked()
 	e.cancelConfirmWaveLocked()
 	for _, acct := range e.accounts {
 		acct.cancelRetriesLocked()
@@ -359,14 +354,6 @@ func (e *Engine) Reconcile(ctx context.Context) (result ReconcileResult) {
 	defer e.reconcileMu.Unlock()
 	defer e.rearmReconcileOnPanic()
 
-	e.mu.Lock()
-	if e.stopped {
-		e.mu.Unlock()
-		return
-	}
-	e.mu.Unlock()
-	result = ReconcileResultSuccess
-
 	// Claim the current roster's immediate provider attempts before any blocking
 	// local write, list, or validation callback. Otherwise an exact deadline
 	// reached while this pass waits can launch a detached retry, followed by a
@@ -376,6 +363,7 @@ func (e *Engine) Reconcile(ctx context.Context) (result ReconcileResult) {
 		e.mu.Unlock()
 		return ReconcileResultNoOp
 	}
+	result = ReconcileResultSuccess
 	reservedTargets := e.reconcileFetchTargetsLocked()
 	e.reserveReconcileFetchesLocked(reservedTargets)
 	// This pass reads every account itself, so it replaces any first-confirmation
@@ -474,7 +462,7 @@ func (e *Engine) Reconcile(ctx context.Context) (result ReconcileResult) {
 		e.fetchAll(ctx, fetchTargets)
 		e.releaseReconcileFetches(fetchTargets)
 		reservationsHeld = false
-		e.flushAfterFetch(ctx)
+		e.flush(ctx)
 	}
 
 	// Released by defer, so a panic here leaves e.mu free for
@@ -508,7 +496,6 @@ func (e *Engine) pruneUnmanagedAccounts() {
 			continue
 		}
 		acct.cancelRetriesLocked()
-		acct.fetchEpoch++
 		delete(e.accounts, authIndex)
 	}
 }
@@ -529,12 +516,12 @@ func (e *Engine) reconcileFetchTargetsLocked() []string {
 // reserveReconcileFetchesLocked gives this full pass ownership of each target's
 // immediate provider attempt. Existing bounded retries are invalidated; an exact
 // deadline may still demote/write synchronously, but collectAwaitingRetriesLocked
-// leaves its retry intent pending for this pass. Caller holds e.mu.
+// leaves its retry intent pending for this pass. Callers hold e.mu from
+// selection of the installed, managed, nonquarantined targets through here.
 func (e *Engine) reserveReconcileFetchesLocked(authIndexes []string) {
 	for _, authIndex := range authIndexes {
 		acct := e.accounts[authIndex]
-		if acct == nil || !e.cfg.Manages(acct.provider) || acct.health == HealthQuarantined ||
-			acct.reconcileFetchPending {
+		if acct.reconcileFetchPending {
 			continue
 		}
 		// The full pass replaces any live ladder with its own immediate attempt.
@@ -685,25 +672,17 @@ func (e *Engine) applyRosterLocked(entries []hostapi.AuthEntry, now time.Time) (
 		if !e.cfg.Manages(provider) {
 			continue // unrelated providers are never touched
 		}
-		if entry.RuntimeOnly {
-			continue // no physical file; cannot be read or saved safely
-		}
-		if entry.AuthIndex == "" || entry.Name == "" {
-			continue
-		}
 		managed[entry.AuthIndex] = true
 
 		acct := e.accounts[entry.AuthIndex]
 		if acct == nil {
 			acct = &account{
 				authIndex:  entry.AuthIndex,
-				provider:   provider,
 				health:     HealthHealthy,
 				resetState: ResetUnknown,
 			}
 			e.accounts[entry.AuthIndex] = acct
 		}
-		acct.id = entry.ID
 		acct.name = entry.Name
 		acct.provider = provider
 		acct.label = accountLabel(entry)
@@ -712,7 +691,9 @@ func (e *Engine) applyRosterLocked(entries []hostapi.AuthEntry, now time.Time) (
 		// Priority uses omitempty on the wire, so zero is ambiguous
 		// (missing vs. physical zero). It must explicitly invalidate any
 		// cached nonzero value so drift to zero is re-read and corrected.
-		if entry.Priority == 0 {
+		// A list value at or above 2^53 can also mask a neighboring integer
+		// after the host decodes the document through float64.
+		if entry.Priority == 0 || int64(entry.Priority) >= 1<<53 {
 			acct.currentKnown = false
 		} else {
 			acct.currentPriority = entry.Priority
@@ -733,14 +714,13 @@ func (e *Engine) applyRosterLocked(entries []hostapi.AuthEntry, now time.Time) (
 			acct.wantRetrySchedule = false
 			acct.wantAwaitingRetry = false
 			acct.awaitingNeedsImmediate = false
-		case acct.health == HealthQuarantined && acct.hasPostSentinelRecoveryEvidence(entry):
+		case acct.health == HealthQuarantined && hasPostSentinelRecoveryEvidence(acct.quarantineSentinelWrittenAt, entry):
 			// CPA reports the credential healthy again with evidence newer than any
 			// plugin-written sentinel. Discard all pre-failure reset/fetch state and
 			// force a physical sentinel verification before a recovery request may
 			// promote the account.
 			acct.health = HealthRecovering
 			acct.recoveredAt = now
-			acct.recoverySentinelReady = false
 			acct.quarantineSentinelWrittenAt = time.Time{}
 			acct.fetchEpoch++
 			acct.resetAt = time.Time{}
@@ -750,9 +730,9 @@ func (e *Engine) applyRosterLocked(entries []hostapi.AuthEntry, now time.Time) (
 			acct.wantRetrySchedule = true
 			acct.wantAwaitingRetry = false
 			acct.awaitingNeedsImmediate = false
-			recoveryNeedsFlush = true
 		}
-		if acct.health == HealthRecovering && (!acct.currentKnown || acct.currentPriority != e.cfg.QuarantinePriority) {
+		if acct.health == HealthRecovering && (!acct.currentKnown || acct.currentPriority != e.cfg.QuarantinePriority ||
+			e.recoverySentinelPendingLocked(acct)) {
 			acct.recoverySentinelReady = false
 			recoveryNeedsFlush = true
 		}
@@ -790,7 +770,7 @@ func accountLabel(entry hostapi.AuthEntry) string {
 	return entry.Name
 }
 
-// fetchAll refreshes weekly-reset observations. fetchOne owns the engine-wide
+// fetchAll refreshes weekly-reset observations. fetchOneInternal owns the
 // semaphore, so full reconciliations, exact-deadline fetches, and retry waves
 // all share the same bounded-concurrency limit.
 func (e *Engine) fetchAll(ctx context.Context, authIndexes []string) {
@@ -815,13 +795,6 @@ type fetchAttempt struct {
 // promote. Caller holds e.mu.
 func (e *Engine) recoverySentinelPendingLocked(acct *account) bool {
 	return acct.health == HealthRecovering && !e.cfg.DryRun && !acct.recoverySentinelReady
-}
-
-// fetchOne is the direct/retry fetch path. Full reconciliations use
-// fetchOneInternal with reconcileOwned=true so a delayed deadline callback can
-// hand its immediate attempt to the already-running pass without duplication.
-func (e *Engine) fetchOne(ctx context.Context, authIndex string) {
-	e.fetchOneInternal(ctx, authIndex, false, noRetrySequence)
 }
 
 // fetchOneInternal reads the latest credential JSON, performs the provider
@@ -866,16 +839,13 @@ func (e *Engine) fetchOneInternal(
 			return
 		}
 		now := e.clk.Now()
-		if acct.health == HealthHealthy &&
-			(acct.resetState == ResetConfirmed || acct.resetState == ResetStale) &&
-			!acct.resetAt.After(now) {
+		if acct.knownResetPassed(now) {
 			e.enterAwaitingNewWindowLocked(acct)
 			e.mu.Unlock()
 			e.flushBeforeReconcile(ctx)
 			continue
 		}
-		acct.nextFetchSeq++
-		acct.latestStartedFetchSeq = acct.nextFetchSeq
+		acct.latestStartedFetchSeq++
 		attempt := fetchAttempt{
 			authIndex:        authIndex,
 			epoch:            acct.fetchEpoch,
@@ -936,9 +906,7 @@ func (e *Engine) fetchOneInternal(
 			return
 		}
 		now = e.clk.Now()
-		if acct.health == HealthHealthy &&
-			(acct.resetState == ResetConfirmed || acct.resetState == ResetStale) &&
-			!acct.resetAt.After(now) {
+		if acct.knownResetPassed(now) {
 			e.enterAwaitingNewWindowLocked(acct)
 			e.mu.Unlock()
 			e.providerCallMu.RUnlock()
@@ -995,22 +963,12 @@ func (e *Engine) fetchFailureCurrentLocked(acct *account, attempt fetchAttempt) 
 	return e.fetchAttemptCurrentLocked(acct, attempt) && acct.latestStartedFetchSeq == attempt.seq
 }
 
-// A valid weekly observation is allowed to complete after a later-started
-// attempt fails. Only a newer valid weekly observation blocks it; this avoids
-// losing fresh rollover data solely because an overlapping retry timed out.
-func (e *Engine) weeklyObservationCurrentLocked(acct *account, attempt fetchAttempt) bool {
-	return e.fetchAttemptCurrentLocked(acct, attempt) && attempt.seq >= acct.latestWeeklyFetchSeq
-}
-
 // fetchCrossedKnownDeadlineLocked rejects a request that began before the
 // account's then-current weekly deadline but completed after it. This closes
 // the race where the provider result acquires the state lock before the exact
 // deadline callback has had a chance to bump the fetch epoch.
 func (e *Engine) fetchCrossedKnownDeadlineLocked(acct *account, attempt fetchAttempt, now time.Time) bool {
-	if acct.health != HealthHealthy || (acct.resetState != ResetConfirmed && acct.resetState != ResetStale) {
-		return false
-	}
-	return !acct.resetAt.After(now) && attempt.startedAt.Before(acct.resetAt)
+	return acct.knownResetPassed(now) && attempt.startedAt.Before(acct.resetAt)
 }
 
 // enterAwaitingNewWindowLocked records one expiry transition and invalidates
@@ -1020,14 +978,14 @@ func (e *Engine) enterAwaitingNewWindowLocked(acct *account) bool {
 	if acct.resetState == ResetAwaitingNewWindow {
 		return false
 	}
+	// A known deadline can pass after the last fetch or while an unrelated
+	// cache wave writes. Only provider/cache admission after this transition
+	// can cover its immediate attempt. Keep the full pass's reservation when
+	// the first observation itself reports an expired window.
+	acct.awaitingNeedsImmediate = acct.resetState == ResetConfirmed || acct.resetState == ResetStale || acct.reconcileFetchPending
 	acct.resetState = ResetAwaitingNewWindow
 	acct.fetchEpoch++
 	acct.wantAwaitingRetry = true
-	// If a full-pass request was already reserved, it may have begun before this
-	// demotion. Provider admission clears the flag only for a request that reaches
-	// the provider after entering awaiting_new_window; otherwise the post-fetch
-	// flush restores the required immediate attempt.
-	acct.awaitingNeedsImmediate = acct.reconcileFetchPending
 	acct.wantRetrySchedule = false
 	return true
 }
@@ -1060,7 +1018,6 @@ func (e *Engine) applyFetchFailure(attempt fetchAttempt, message string) {
 	acct.lastError = message
 	if e.fetchCrossedKnownDeadlineLocked(acct, attempt, now) {
 		e.enterAwaitingNewWindowLocked(acct)
-		acct.awaitingNeedsImmediate = true
 		return
 	}
 	e.degradeResetAfterRefreshFailureLocked(acct, now)
@@ -1078,7 +1035,9 @@ func (e *Engine) applyObservation(attempt fetchAttempt, obs providers.Observatio
 		return
 	}
 	if obs.HasWeekly {
-		if !e.weeklyObservationCurrentLocked(acct, attempt) {
+		// A later-started failure cannot invalidate a valid weekly observation.
+		// Only a newer weekly result supersedes it.
+		if attempt.seq < acct.latestWeeklyFetchSeq {
 			return
 		}
 		acct.latestWeeklyFetchSeq = attempt.seq
@@ -1092,7 +1051,6 @@ func (e *Engine) applyObservation(attempt fetchAttempt, obs providers.Observatio
 	if e.fetchCrossedKnownDeadlineLocked(acct, attempt, now) {
 		acct.lastError = "discarded provider result from request begun before the expired weekly reset"
 		e.enterAwaitingNewWindowLocked(acct)
-		acct.awaitingNeedsImmediate = true
 		return
 	}
 
@@ -1149,16 +1107,12 @@ type retrySchedule struct {
 // any reset-specific network fetch is armed. If another exact deadline passes
 // while host writeback is in progress, the loop demotes and writes that account
 // too; rescheduling must never silently discard a deadline crossed mid-write.
-type awaitingRetryMode uint8
-
-const (
-	awaitingRetryNone awaitingRetryMode = iota
-	awaitingRetryImmediate
-	awaitingRetryDelayed
-)
-
 func (e *Engine) flush(ctx context.Context) {
-	e.flushInternal(ctx, awaitingRetryImmediate)
+	// RunAsync can run inline. Dispatch after releasing both writeMu and mu,
+	// using the same generation check and shutdown tracking as queued work.
+	for _, retry := range e.flushWrites(ctx, true) {
+		e.runAsync(retry)
+	}
 }
 
 // flushBeforeReconcile performs the same local demotion and writeback but leaves
@@ -1168,56 +1122,62 @@ func (e *Engine) flush(ctx context.Context) {
 // callback context. The ordinary post-fetch flush either clears the intent after
 // a fresh observation or arms retries if the account still awaits a new window.
 func (e *Engine) flushBeforeReconcile(ctx context.Context) {
-	e.flushInternal(ctx, awaitingRetryNone)
+	e.flushWrites(ctx, false)
 }
 
-// flushAfterFetch treats the just-completed provider request as the immediate
-// rollover attempt. If the account still awaits a new window, only the
-// documented +5s/+30s/+2m/+5m/+15m delayed attempts are armed.
-func (e *Engine) flushAfterFetch(ctx context.Context) {
-	e.flushInternal(ctx, awaitingRetryDelayed)
-}
+// flushWrites waits for any in-flight save before comparing desired and
+// physical priorities. Otherwise a matching cached priority could hide the
+// older write, leaving the files out of order when the retry starts.
+func (e *Engine) flushWrites(ctx context.Context, scheduleRetries bool) []func() {
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
 
-func (e *Engine) flushInternal(ctx context.Context, retryMode awaitingRetryMode) {
 	var pendingRetries []retrySchedule
 	for {
-		e.mu.Lock()
-		if e.stopped {
-			e.mu.Unlock()
-			return
+		plan, retries, stopped := e.planFlush(scheduleRetries)
+		if stopped {
+			return nil
 		}
-		now := e.clk.Now()
-		e.demoteExpiredLocked(now)
-		e.recomputeDesiredLocked(now)
-		plan := e.writePlanLocked()
-		if retryMode != awaitingRetryNone {
-			pendingRetries = append(pendingRetries, e.collectAwaitingRetriesLocked()...)
-		}
-		e.mu.Unlock()
-
+		pendingRetries = append(pendingRetries, retries...)
 		e.performWrites(ctx, plan)
-
-		e.mu.Lock()
-		if e.stopped {
-			e.mu.Unlock()
-			return
+		if immediate, again := e.finishFlush(pendingRetries); !again {
+			return immediate
 		}
-		now = e.clk.Now()
-		if e.demoteExpiredLocked(now) {
-			// A deadline crossed while writes were in progress. Do not arm provider
-			// reads yet: the newly expired account's local demotion must be written
-			// first on the next iteration.
-			e.mu.Unlock()
-			continue
-		}
-		if retryMode != awaitingRetryNone {
-			e.armAwaitingRetriesLocked(pendingRetries, retryMode == awaitingRetryImmediate)
-		}
-		e.rescheduleDeadlineLocked(now)
-		e.publishStatusLocked(now)
-		e.mu.Unlock()
-		return
 	}
+}
+
+func (e *Engine) planFlush(scheduleRetries bool) (plan []writeItem, retries []retrySchedule, stopped bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopped {
+		return nil, nil, true
+	}
+	now := e.clk.Now()
+	e.demoteExpiredLocked(now)
+	e.recomputeDesiredLocked(now)
+	plan = e.writePlanLocked()
+	if scheduleRetries {
+		retries = e.collectAwaitingRetriesLocked()
+	}
+	return plan, retries, false
+}
+
+func (e *Engine) finishFlush(pending []retrySchedule) (immediate []func(), again bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopped {
+		return nil, false
+	}
+	now := e.clk.Now()
+	if e.demoteExpiredLocked(now) {
+		// A deadline crossed during writeback. Persist the newly expired
+		// account's local demotion before arming provider reads.
+		return nil, true
+	}
+	immediate = e.armAwaitingRetriesLocked(pending)
+	e.rescheduleDeadlineLocked(now)
+	e.publishStatusLocked(now)
+	return immediate, false
 }
 
 // demoteExpiredLocked applies the critical rollover rule locally: any
@@ -1263,7 +1223,8 @@ func (e *Engine) collectAwaitingRetriesLocked() []retrySchedule {
 	return retries
 }
 
-func (e *Engine) armAwaitingRetriesLocked(retries []retrySchedule, immediate bool) {
+func (e *Engine) armAwaitingRetriesLocked(retries []retrySchedule) []func() {
+	var immediate []func()
 	for _, retry := range retries {
 		acct := e.accounts[retry.authIndex]
 		if acct == nil || !e.cfg.Manages(acct.provider) || acct.fetchEpoch != retry.epoch ||
@@ -1272,8 +1233,12 @@ func (e *Engine) armAwaitingRetriesLocked(retries []retrySchedule, immediate boo
 			continue
 		}
 		acct.wantRetrySchedule = false
-		e.startRetrySequenceLocked(acct, immediate || retry.immediate)
+		attempt := e.startRetrySequenceLocked(acct)
+		if retry.immediate {
+			immediate = append(immediate, attempt)
+		}
 	}
+	return immediate
 }
 
 // recomputeDesiredLocked ranks each provider group independently (spec
@@ -1292,7 +1257,7 @@ func (e *Engine) recomputeDesiredLocked(now time.Time) {
 		entries := make([]RankEntry, 0, len(group))
 		byKey := make(map[string]*account, len(group))
 		for _, acct := range group {
-			key := acct.stableKey()
+			key := acct.name // validated, unique physical name
 			byKey[key] = acct
 			entries = append(entries, RankEntry{
 				Key:            key,
@@ -1314,10 +1279,7 @@ func (e *Engine) scheduleRecoveryRetriesLocked() {
 			continue
 		}
 		acct.wantRetrySchedule = false
-		if acct.health != HealthRecovering {
-			continue
-		}
-		e.startRetrySequenceLocked(acct, false)
+		e.startRetrySequenceLocked(acct)
 	}
 }
 
@@ -1370,10 +1332,9 @@ func (e *Engine) cancelConfirmWaveLocked() {
 //
 // It is called after this pass's fetches, so the wave has no immediate step.
 // It never touches per-account ladders, so the awaiting_new_window and
-// recovery ladders that flushAfterFetch and scheduleRecoveryRetriesLocked just
+// recovery ladders that flush and scheduleRecoveryRetriesLocked just
 // armed, including an awaiting account's immediate attempt, are left alone.
 func (e *Engine) scheduleConfirmWaveLocked() {
-	e.cancelConfirmWaveLocked()
 	if e.stopped || !e.anyUnconfirmedCacheAccountLocked() {
 		return
 	}
@@ -1482,7 +1443,7 @@ func (e *Engine) confirmWaveStep(seq uint64, last bool) {
 	e.confirmHeld = false
 	e.mu.Unlock()
 
-	e.flushAfterFetch(ctx)
+	e.flush(ctx)
 
 	e.mu.Lock()
 	if !e.stopped && seq == e.confirmSeq && (last || !e.anyUnconfirmedCacheAccountLocked()) {
@@ -1501,23 +1462,18 @@ func (e *Engine) retryReasonLocked(acct *account) bool {
 		e.unconfirmedCacheAccountLocked(acct)
 }
 
-// startRetrySequenceLocked schedules the bounded +5s/+30s/+2m/+5m/+15m retry
-// sequence for one account, optionally with an immediate asynchronous first
-// attempt (used at reset deadlines). Callers arm it for awaiting_new_window
-// and recovering accounts; each attempt re-checks retryReasonLocked, so the
-// ladder goes quiet once its reason is gone. Retries only ever try to obtain a
-// fresh observation; they never re-promote with stale data.
-func (e *Engine) startRetrySequenceLocked(acct *account, immediate bool) {
+// startRetrySequenceLocked arms the bounded +5s/+30s/+2m/+5m/+15m
+// retries and returns the same generation-checked callback for callers
+// that also owe an immediate attempt after unlocking.
+func (e *Engine) startRetrySequenceLocked(acct *account) func() {
 	acct.cancelRetriesLocked()
 	seq := acct.retrySeq
 	authIndex := acct.authIndex
-	if immediate {
-		e.runAsync(func() { e.retryFetch(authIndex, seq) })
-	}
+	retry := func() { e.retryFetch(authIndex, seq) }
 	for _, delay := range resetRetryDelays {
-		timer := e.afterFunc(delay, func() { e.retryFetch(authIndex, seq) })
-		acct.retryTimers = append(acct.retryTimers, timer)
+		acct.retryTimers = append(acct.retryTimers, e.afterFunc(delay, retry))
 	}
+	return retry
 }
 
 // retryFetch is one bounded retry attempt. It validates the sequence and the
@@ -1534,7 +1490,7 @@ func (e *Engine) retryFetch(authIndex string, seq int) {
 		return
 	}
 	e.fetchOneInternal(ctx, authIndex, false, seq)
-	e.flushAfterFetch(ctx)
+	e.flush(ctx)
 }
 
 // retryStillNeeded reports whether retry generation seq is still current and
@@ -1677,12 +1633,8 @@ func (e *Engine) onHealthPoll(seq uint64) {
 			continue
 		}
 		quarantined, _ := quarantineReasonFor(entry)
-		if p.health == HealthQuarantined && !quarantined && !p.quarantineSentinelWrittenAt.IsZero() {
-			if !entry.LastRefresh.After(p.quarantineSentinelWrittenAt) && !entry.ModTime.After(p.quarantineSentinelWrittenAt) {
-				// host.auth.save itself rebuilds the runtime record as active. Do not
-				// mistake that plugin-created state for external recovery.
-				continue
-			}
+		if p.health == HealthQuarantined && !quarantined && !hasPostSentinelRecoveryEvidence(p.quarantineSentinelWrittenAt, entry) {
+			continue
 		}
 		if (p.health == HealthQuarantined) != quarantined {
 			changed = true
@@ -1702,10 +1654,8 @@ func (e *Engine) onHealthPoll(seq uint64) {
 }
 
 // scheduleNextReconcileLocked arms the background reconciliation interval.
+// Both callers hold mu and have already checked that the engine is running.
 func (e *Engine) scheduleNextReconcileLocked() {
-	if e.stopped {
-		return
-	}
 	if e.reconcileTimer != nil {
 		e.reconcileTimer.Stop()
 	}

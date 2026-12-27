@@ -25,13 +25,12 @@ func runtimeSnapshot(now time.Time, status, message string, unavailable bool, re
 func TestClassifierUsesProductionAvailableEvidence(t *testing.T) {
 	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
 	tests := []struct {
-		name        string
-		snapshot    RuntimeSnapshot
-		want        State
-		reason      ReasonCode
-		confirm     ConfirmationClass
-		confirmAs   State
-		forbidQuota bool
+		name      string
+		snapshot  RuntimeSnapshot
+		want      State
+		reason    ReasonCode
+		confirm   ConfirmationClass
+		confirmAs State
 	}{
 		{
 			name:     "healthy enabled auth",
@@ -45,13 +44,12 @@ func TestClassifierUsesProductionAvailableEvidence(t *testing.T) {
 			reason:   ReasonHTTP429Quota,
 		},
 		{
-			name:        "401 body containing quota words is not quota",
-			snapshot:    runtimeSnapshot(now, "error", "quota exhausted unauthorized provider prose", true, now.Add(time.Minute), 401),
-			want:        Suspect,
-			reason:      ReasonUnauthorizedRequest,
-			confirm:     ConfirmationUnauthorized,
-			confirmAs:   ReauthRequired,
-			forbidQuota: true,
+			name:      "401 body containing quota words is not quota",
+			snapshot:  runtimeSnapshot(now, "error", "quota exhausted unauthorized provider prose", true, now.Add(time.Minute), 401),
+			want:      Suspect,
+			reason:    ReasonUnauthorizedRequest,
+			confirm:   ConfirmationUnauthorized,
+			confirmAs: ReauthRequired,
 		},
 		{
 			name:     "active runtime overrides stale 401",
@@ -67,6 +65,14 @@ func TestClassifierUsesProductionAvailableEvidence(t *testing.T) {
 		{
 			name:      "request unauthorized inside retry window needs confirmation",
 			snapshot:  runtimeSnapshot(now, "error", "unauthorized", true, now.Add(time.Minute), 401),
+			want:      Suspect,
+			reason:    ReasonUnauthorizedRequest,
+			confirm:   ConfirmationUnauthorized,
+			confirmAs: ReauthRequired,
+		},
+		{
+			name:      "canonical unauthorized without request evidence inside retry window",
+			snapshot:  runtimeSnapshot(now, "error", "unauthorized", true, now.Add(time.Minute), 0),
 			want:      Suspect,
 			reason:    ReasonUnauthorizedRequest,
 			confirm:   ConfirmationUnauthorized,
@@ -135,9 +141,6 @@ func TestClassifierUsesProductionAvailableEvidence(t *testing.T) {
 			got := ClaudeClassifier().Classify(test.snapshot)
 			if got.State != test.want || got.ReasonCode != test.reason || got.Confirmation != test.confirm || got.ConfirmAs != test.confirmAs {
 				t.Fatalf("observation=%+v, want state=%q reason=%q confirmation=%q target=%q", got, test.want, test.reason, test.confirm, test.confirmAs)
-			}
-			if test.forbidQuota && got.State == QuotaLimited {
-				t.Fatal("401 was incorrectly classified as quota")
 			}
 			if strings.Contains(got.Detail, "provider prose") || strings.Contains(string(got.ReasonCode), "provider prose") {
 				t.Fatalf("raw provider text escaped classifier: %+v", got)

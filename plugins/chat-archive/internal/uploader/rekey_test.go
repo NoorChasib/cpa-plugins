@@ -26,8 +26,7 @@ func TestCompletionConflictRekeyed(t *testing.T) {
 	s1 := time.Date(2026, 11, 18, 6, 0, 0, 0, time.UTC)
 	s2 := s1.Add(2 * time.Second)
 	archived := func(key string) bool { return archivedOK(srv, src, key) }
-	// run uploads env from a fresh outbox until it is drained and until holds (the re-keyed row is
-	// queued only after the conflict was acked).
+	// Wait for both the archive condition and a drained outbox, including any re-keyed row.
 	run := func(env outbox.NewEnvelope, until func() bool) *hooks.Stats {
 		ob, err := outbox.Open(outbox.Options{Dir: filepath.Join(t.TempDir(), "d"), CapBytes: 1 << 40, Retention: 168 * time.Hour})
 		if err != nil {

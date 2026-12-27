@@ -24,7 +24,6 @@ const (
 // rule are String's Hits. It is a separate code path: String, StringContext and Detect pay nothing
 // for it.
 func (m *Masker) ProfileRules(s string, acc map[string]time.Duration) {
-	rs := m.rs
 	t0 := time.Now()
 	v := decodeView(s)
 	acc[profilePrefilter] += time.Since(t0)
@@ -36,16 +35,11 @@ func (m *Masker) ProfileRules(s string, acc map[string]time.Duration) {
 		}
 	}
 	t0 = time.Now()
-	accepted := resolve(rs, cands)
+	accepted := resolve(cands)
 	acc[profilePrefilter] += time.Since(t0)
 	if m.exactEnabled() {
 		t0 = time.Now()
-		if len(s) >= exactMinLen {
-			accepted = m.addExact(s, accepted)
-		}
-		if v != nil && len(v.text) >= exactMinLen {
-			m.addExactMapped(v.text, accepted, v)
-		}
+		m.addExact(s, accepted, v)
 		acc[profileExact] += time.Since(t0)
 	}
 }

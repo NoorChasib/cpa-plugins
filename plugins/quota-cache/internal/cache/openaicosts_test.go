@@ -1,7 +1,6 @@
 package cache
 
 import (
-	"context"
 	"errors"
 	"reflect"
 	"testing"
@@ -30,36 +29,27 @@ func TestOpenAICostsEntryKeepsItsReportOnFailure(t *testing.T) {
 	c, path := creditCache(t, f)
 	entry := func() client.Entry {
 		t.Helper()
-		snapshot, err := client.Load(path)
-		if err != nil {
-			t.Fatal(err)
-		}
+		snapshot := load(t, path)
 		return snapshot.Entries[client.Key(client.ProviderOpenAICosts, "key-0123456789ab")]
 	}
 
 	first := report("2026-10-08", "1.25")
 	next = first
-	if err := c.Step(context.Background(), creditStart); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, creditStart)
 	if e := entry(); e.Provider != client.ProviderOpenAICosts || !reflect.DeepEqual(e.OpenAICosts, first) || e.LastError != "" || !e.ObservedAt.IsZero() {
 		t.Fatalf("after a success: %+v", e)
 	}
 
 	next, failure = report("2026-10-09", "9"), errors.New("quota fetch failed")
 	failed := creditStart.Add(15 * time.Minute)
-	if err := c.Step(context.Background(), failed); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, failed)
 	if e := entry(); !reflect.DeepEqual(e.OpenAICosts, first) || e.LastError != "quota fetch failed" || !e.LastAttempt.Equal(failed) {
 		t.Fatalf("a failed poll changed the report: %+v", e)
 	}
 
 	second := report("2026-10-10", "2")
 	next, failure = second, nil
-	if err := c.Step(context.Background(), failed.Add(time.Hour)); err != nil {
-		t.Fatal(err)
-	}
+	step(t, c, failed.Add(time.Hour))
 	if e := entry(); !reflect.DeepEqual(e.OpenAICosts, second) || e.LastError != "" {
 		t.Fatalf("a later success kept the old report: %+v", e)
 	}

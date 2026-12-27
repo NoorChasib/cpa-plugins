@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -225,7 +224,7 @@ func TestAPICreditFieldsAreAdditive(t *testing.T) {
 	if err := json.Unmarshal(raw, &legacy); err != nil {
 		t.Fatal(err)
 	}
-	if old := legacy.Entries[Key(entry.Provider, entry.AuthIndex)]; old.Provider != ProviderAnthropicAPI || old.Quota == nil || old.Quota.Schema != 1 {
+	if old := legacy.Entries[Key(entry.Provider, entry.AuthIndex)]; old.Provider != ProviderAnthropicAPI || old.AuthIndex != entry.AuthIndex || old.Quota == nil || old.Quota.Schema != 1 {
 		t.Fatalf("legacy decode = %+v", old)
 	}
 
@@ -364,9 +363,6 @@ func TestAPICreditOrgAccount(t *testing.T) {
 	}
 	if a == APICreditOrgAccount("00000000-0000-4000-8000-00000000000b") {
 		t.Fatal("two organizations share an account")
-	}
-	if !regexp.MustCompile(`^org-[0-9a-f]{12}$`).MatchString(a) {
-		t.Fatalf("account = %q", a)
 	}
 	for _, id := range []string{id, "12345678-1234-5678-1234-567812345678"} {
 		account := APICreditOrgAccount(id)

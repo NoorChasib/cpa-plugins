@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -39,6 +40,11 @@ func TestManagementRegistrationRouteCasing(t *testing.T) {
 	if len(routes) != 3 {
 		t.Fatalf("routes = %d, want 3", len(routes))
 	}
+	want := map[string]bool{
+		"GET /plugins/reset-priority/status":      true,
+		"GET /plugins/reset-priority/status/html": true,
+		"POST /plugins/reset-priority/refresh":    true,
+	}
 	for _, route := range routes {
 		for _, key := range []string{"Method", "Path"} {
 			if _, present := route[key]; !present {
@@ -50,21 +56,14 @@ func TestManagementRegistrationRouteCasing(t *testing.T) {
 		if menu, present := route["Menu"]; present && string(menu) != `""` {
 			t.Errorf("management route declares Menu %s; it would become unauthenticated", menu)
 		}
-	}
-
-	var seen []string
-	for _, route := range routes {
 		var method, path string
-		_ = json.Unmarshal(route["Method"], &method)
-		_ = json.Unmarshal(route["Path"], &path)
-		seen = append(seen, method+" "+path)
-	}
-	want := map[string]bool{
-		"GET /plugins/reset-priority/status":      true,
-		"GET /plugins/reset-priority/status/html": true,
-		"POST /plugins/reset-priority/refresh":    true,
-	}
-	for _, s := range seen {
+		if err := json.Unmarshal(route["Method"], &method); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(route["Path"], &path); err != nil {
+			t.Fatal(err)
+		}
+		s := method + " " + path
 		if !want[s] {
 			t.Errorf("unexpected route %q", s)
 		}
@@ -142,33 +141,15 @@ func TestManagementStatusRouteReturnsSanitizedJSON(t *testing.T) {
 	}
 }
 
-func TestManagementRefreshRouteTriggersReconcile(t *testing.T) {
-	caller := newFakeHostCaller()
-	caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
-	rt := newTestRuntime(t, caller)
-	registerRuntime(t, rt, "enabled: true\n")
-
-	before := caller.httpCallCount()
-	resp := refreshCall(t, rt, nil, "")
-	if resp.StatusCode != 200 {
-		t.Fatalf("refresh = %d, want 200", resp.StatusCode)
-	}
-	if !strings.Contains(string(resp.Body), `"status":"ok"`) {
-		t.Errorf("refresh body = %s", resp.Body)
-	}
-	if caller.httpCallCount() <= before {
-		t.Errorf("refresh did not trigger provider fetches")
-	}
-}
-
 func TestManagementRefreshPropagatesHostCallbackID(t *testing.T) {
-	caller := newFakeHostCaller()
-	caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
-	rt := newTestRuntime(t, caller)
-	registerRuntime(t, rt, "enabled: true\n")
+	rt, caller := registeredClaudeRuntime(t)
 
 	before := caller.httpCallCount()
-	resp := refreshCall(t, rt, nil, "request-context-123")
+	resp := dispatchManagement(t, rt, []byte(`{
+		"Method":"POST","Path":"/v0/management/plugins/reset-priority/refresh",
+		"Headers":{"X-Management-Key":["synthetic"],"X-Reset-Priority-Refresh":["1"]},
+		"host_callback_id":"request-context-123"
+	}`))
 	if resp.StatusCode != 200 {
 		t.Fatalf("refresh = %d, want 200", resp.StatusCode)
 	}
@@ -184,10 +165,7 @@ func TestManagementRefreshPropagatesHostCallbackID(t *testing.T) {
 }
 
 func TestManagementRefreshReportsRosterFailure(t *testing.T) {
-	caller := newFakeHostCaller()
-	caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
-	rt := newTestRuntime(t, caller)
-	registerRuntime(t, rt, "enabled: true\n")
+	rt, caller := registeredClaudeRuntime(t)
 	caller.setListError(fmt.Errorf("roster unavailable"))
 
 	resp := refreshCall(t, rt, nil, "")
@@ -200,10 +178,7 @@ func TestManagementRefreshReportsRosterFailure(t *testing.T) {
 }
 
 func TestManagementRefreshRequiresCSRFHeader(t *testing.T) {
-	caller := newFakeHostCaller()
-	caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
-	rt := newTestRuntime(t, caller)
-	registerRuntime(t, rt, "enabled: true\n")
+	rt, caller := registeredClaudeRuntime(t)
 	before := caller.httpCallCount()
 
 	resp := managementRequest(t, rt, hostapi.ManagementRequest{
@@ -220,10 +195,7 @@ func TestManagementRefreshRequiresCSRFHeader(t *testing.T) {
 }
 
 func TestManagementRefreshRejectsCrossSiteFetch(t *testing.T) {
-	caller := newFakeHostCaller()
-	caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
-	rt := newTestRuntime(t, caller)
-	registerRuntime(t, rt, "enabled: true\n")
+	rt, caller := registeredClaudeRuntime(t)
 	before := caller.httpCallCount()
 
 	resp := refreshCall(t, rt, map[string][]string{
@@ -238,10 +210,7 @@ func TestManagementRefreshRejectsCrossSiteFetch(t *testing.T) {
 }
 
 func TestManagementRefreshRejectsSameSiteSiblingOrigin(t *testing.T) {
-	caller := newFakeHostCaller()
-	caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
-	rt := newTestRuntime(t, caller)
-	registerRuntime(t, rt, "enabled: true\n")
+	rt, caller := registeredClaudeRuntime(t)
 	before := caller.httpCallCount()
 
 	resp := refreshCall(t, rt, map[string][]string{
@@ -273,10 +242,7 @@ func TestManagementRefreshRejectsNonPlainHTTPOriginWithoutFetchMetadata(t *testi
 		"http://a.example, http://b.example",
 	} {
 		t.Run(origin, func(t *testing.T) {
-			caller := newFakeHostCaller()
-			caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
-			rt := newTestRuntime(t, caller)
-			registerRuntime(t, rt, "enabled: true\n")
+			rt, caller := registeredClaudeRuntime(t)
 			before := caller.httpCallCount()
 
 			resp := refreshCall(t, rt, map[string][]string{
@@ -302,10 +268,7 @@ func TestManagementRefreshAllowsPlainHTTPSameOriginPageWithoutFetchMetadata(t *t
 		"HTTP://CPA.EXAMPLE",
 	} {
 		t.Run(origin, func(t *testing.T) {
-			caller := newFakeHostCaller()
-			caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
-			rt := newTestRuntime(t, caller)
-			registerRuntime(t, rt, "enabled: true\n")
+			rt, _ := registeredClaudeRuntime(t)
 
 			resp := refreshCall(t, rt, map[string][]string{
 				"Origin":         {origin},
@@ -322,10 +285,7 @@ func TestManagementRefreshAllowsPlainHTTPSameOriginPageWithoutFetchMetadata(t *t
 	}
 
 	// The CSRF header is still mandatory on that path.
-	caller := newFakeHostCaller()
-	caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
-	rt := newTestRuntime(t, caller)
-	registerRuntime(t, rt, "enabled: true\n")
+	rt, caller := registeredClaudeRuntime(t)
 	before := caller.httpCallCount()
 	resp := managementRequest(t, rt, hostapi.ManagementRequest{
 		Method:  "POST",
@@ -343,10 +303,7 @@ func TestManagementRefreshAllowsPlainHTTPSameOriginPageWithoutFetchMetadata(t *t
 func TestManagementRefreshRejectsInvalidFetchMetadata(t *testing.T) {
 	for _, value := range []string{"", "unknown", "same-origin, cross-site"} {
 		t.Run(value, func(t *testing.T) {
-			caller := newFakeHostCaller()
-			caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
-			rt := newTestRuntime(t, caller)
-			registerRuntime(t, rt, "enabled: true\n")
+			rt, caller := registeredClaudeRuntime(t)
 			before := caller.httpCallCount()
 
 			resp := refreshCall(t, rt, map[string][]string{
@@ -377,15 +334,15 @@ func TestManagementRefreshAllowsSameOriginBrowserAndHeaderClient(t *testing.T) {
 		{name: "non-browser management client"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			caller := newFakeHostCaller()
-			caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
-			rt := newTestRuntime(t, caller)
-			registerRuntime(t, rt, "enabled: true\n")
+			rt, caller := registeredClaudeRuntime(t)
 			before := caller.httpCallCount()
 
 			resp := refreshCall(t, rt, tc.headers, "")
 			if resp.StatusCode != 200 {
 				t.Fatalf("refresh = %d, want 200", resp.StatusCode)
+			}
+			if !strings.Contains(string(resp.Body), `"status":"ok"`) {
+				t.Errorf("refresh body = %s", resp.Body)
 			}
 			if caller.httpCallCount() <= before {
 				t.Fatalf("allowed refresh did not trigger provider traffic")
@@ -548,6 +505,23 @@ func TestResourceStatusPageSameOriginUpgradeScript(t *testing.T) {
 	}
 }
 
+// statusFragment limits a timestamp assertion to a single card or row. The
+// same instant may also appear elsewhere on the page.
+func statusFragment(t *testing.T, page, start, end string) string {
+	t.Helper()
+	_, rest, found := strings.Cut(page, start)
+	fragment, _, closed := strings.Cut(rest, end)
+	if !found || !closed {
+		t.Fatalf("missing status section between %q and %q", start, end)
+	}
+	return fragment
+}
+
+func statusCard(t *testing.T, page, label string) string {
+	t.Helper()
+	return statusFragment(t, page, `<div class="label">`+label+`</div>`, "</div>")
+}
+
 func TestManagementStatusPageRendersSanitizedHTML(t *testing.T) {
 	caller := newFakeHostCaller()
 	caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
@@ -597,7 +571,8 @@ func TestManagementStatusPageRendersSanitizedHTML(t *testing.T) {
 	// fixture) must never be rendered.
 	for _, group := range snap.Providers {
 		for _, account := range group.Accounts {
-			if account.ResetAtUTC == "" || !strings.Contains(page, `datetime="`+account.ResetAtUTC+`"`) {
+			row := statusFragment(t, page, "<code>"+account.Name+"</code>", "</tr>")
+			if account.ResetAtUTC == "" || !strings.Contains(row, `datetime="`+account.ResetAtUTC+`"`) {
 				t.Errorf("status page missing exact reset timestamp %q", account.ResetAtUTC)
 			}
 			resetAt, errParse := time.Parse(time.RFC3339Nano, account.ResetAtUTC)
@@ -605,7 +580,7 @@ func TestManagementStatusPageRendersSanitizedHTML(t *testing.T) {
 				t.Fatalf("fixture reset timestamp %q: %v", account.ResetAtUTC, errParse)
 			}
 			readable := `<span class="d">` + resetAt.UTC().Format(displayDateLayout) + `</span> - <span class="t">` + resetAt.UTC().Format(displayClockLayout) + `</span>`
-			if !strings.Contains(page, readable) {
+			if !strings.Contains(row, readable) {
 				t.Errorf("status page missing readable reset timestamp %q", readable)
 			}
 			if account.Label == "" {
@@ -640,11 +615,14 @@ func TestManagementStatusPageShowsDryRunAndStopped(t *testing.T) {
 		">dry-run<",
 		">enabled<",
 		">running<",
-		testBase.Add(48 * time.Hour).UTC().Format(time.RFC3339Nano), // next deadline
 	} {
 		if !strings.Contains(page, marker) {
 			t.Errorf("dry-run status page missing %q", marker)
 		}
+	}
+	deadline := statusCard(t, page, "Next reset deadline")
+	if !strings.Contains(deadline, `datetime="`+testBase.Add(48*time.Hour).Format(time.RFC3339Nano)+`"`) {
+		t.Errorf("incorrect dry-run deadline card: %s", deadline)
 	}
 
 	env := decodeEnvelope(t, rt.Dispatch(hostapi.MethodPluginReconfigure,
@@ -723,11 +701,13 @@ func TestRenderManagementStatusPageUsesDisplayTimezone(t *testing.T) {
 	// 2026-09-02T01:25:36Z is Tue Sep 1 2026 6:25:36 PM in Los Angeles (PDT).
 	generated := time.Date(2026, 9, 2, 1, 25, 36, 804808364, time.UTC)
 	deadline := generated.Add(8*time.Hour + 34*time.Minute + 23*time.Second)
+	reconcile := generated.Add(time.Hour)
 	current := 100
 	snap := engine.Snapshot{
 		GeneratedAt:     generated,
 		DisplayTimezone: "America/Los_Angeles",
 		NextDeadlineAt:  &deadline,
+		NextReconcileAt: &reconcile,
 		Providers: []engine.ProviderGroup{{
 			Provider: "claude",
 			Accounts: []engine.AccountStatus{{
@@ -746,12 +726,26 @@ func TestRenderManagementStatusPageUsesDisplayTimezone(t *testing.T) {
 		t.Fatalf("render: %v", err)
 	}
 	page := string(raw)
+	for _, tc := range []struct {
+		label       string
+		at          time.Time
+		date, clock string
+	}{
+		{"Generated", generated, "Tue Sep 1 2026", "6:25:36 PM PDT"},
+		{"Next reconcile", reconcile, "Tue Sep 1 2026", "7:25:36 PM PDT"},
+		{"Next reset deadline", deadline, "Wed Sep 2 2026", "2:59:59 AM PDT"},
+	} {
+		card := statusCard(t, page, tc.label)
+		if !strings.Contains(card, `datetime="`+tc.at.Format(time.RFC3339Nano)+`"`) ||
+			!strings.Contains(card, `<span class="d">`+tc.date+`</span> - <span class="t">`+tc.clock+`</span>`) {
+			t.Errorf("incorrect %s time: %s", tc.label, card)
+		}
+	}
+	if !strings.Contains(statusCard(t, page, "Next reset deadline"), "in 8h 34m") {
+		t.Error("missing relative deadline hint")
+	}
 	for _, marker := range []string{
-		`<span class="d">Tue Sep 1 2026</span> - <span class="t">6:25:36 PM PDT</span>`, // generated, in display zone
-		`<span class="d">Wed Sep 2 2026</span> - <span class="t">2:59:59 AM PDT</span>`, // deadline / reset, in display zone
-		`datetime="2026-09-02T01:25:36.804808364Z"`,                                     // exact UTC instant kept
 		"Times shown in America/Los_Angeles",
-		"in 8h 34m", // relative hint for the deadline
 		`<span class="pill ok">healthy</span>`,
 		`<span class="pill ok">confirmed</span>`,
 	} {
@@ -770,7 +764,7 @@ func TestRenderManagementStatusPageUsesDisplayTimezone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("render with unknown zone: %v", err)
 	}
-	if !strings.Contains(string(raw), `<span class="d">Wed Sep 2 2026</span> - <span class="t">1:25:36 AM UTC</span>`) {
+	if !strings.Contains(statusCard(t, string(raw), "Generated"), `<span class="d">Wed Sep 2 2026</span> - <span class="t">1:25:36 AM UTC</span>`) {
 		t.Errorf("unknown display zone did not fall back to UTC")
 	}
 }
@@ -793,7 +787,9 @@ func TestManagementStatusPageHonoursConfiguredTimezone(t *testing.T) {
 	resp := managementCall(t, rt, "GET", "/v0/management/plugins/reset-priority/status/html", nil)
 	page := string(resp.Body)
 	want := testBase.Add(48 * time.Hour).In(mustLoadLocation(t, "America/New_York")).Format(displayClockLayout)
-	if !strings.Contains(page, `<span class="t">`+want+`</span>`) {
+	card := statusCard(t, page, "Next reset deadline")
+	if !strings.Contains(card, `<span class="t">`+want+`</span>`) ||
+		!strings.Contains(card, `datetime="`+testBase.Add(48*time.Hour).Format(time.RFC3339Nano)+`"`) {
 		t.Errorf("status page missing New York deadline %q", want)
 	}
 	if !strings.Contains(page, "Times shown in America/New_York") {
@@ -811,10 +807,7 @@ func mustLoadLocation(t *testing.T, name string) *time.Location {
 }
 
 func TestManagementStatusPagePathOnResourceRouteStaysStatic(t *testing.T) {
-	caller := newFakeHostCaller()
-	caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
-	rt := newTestRuntime(t, caller)
-	registerRuntime(t, rt, "enabled: true\n")
+	rt, _ := registeredClaudeRuntime(t)
 
 	// A GET outside /v0/management must always fall back to the static
 	// account-free shell, even with the HTML page's path suffix.
@@ -880,6 +873,8 @@ func TestAuthenticatedStatusShowsDryRunAndDeadline(t *testing.T) {
 	caller := newFakeHostCaller()
 	caller.addClaudeAccount("a", testBase.Add(48*time.Hour))
 	rt := newTestRuntime(t, caller)
+	const path = "/v0/resource/plugins/reset-priority/status"
+	before := managementCall(t, rt, "GET", path, nil)
 	registerRuntime(t, rt, "enabled: true\ndry-run: true\n")
 
 	if caller.saveCount() != 0 {
@@ -896,11 +891,20 @@ func TestAuthenticatedStatusShowsDryRunAndDeadline(t *testing.T) {
 		t.Errorf("next reconcile missing from status")
 	}
 
-	page := managementCall(t, rt, "GET", "/v0/resource/plugins/reset-priority/status", nil)
+	page := managementCall(t, rt, "GET", path, nil)
 	if strings.Contains(string(page.Body), "Dry-run: <strong>true</strong>") {
 		t.Errorf("public resource exposes the configured dry-run value")
 	}
 	if !strings.Contains(string(page.Body), `data-reset-priority-status="ready"`) {
 		t.Errorf("public resource missing smoke-compatible readiness marker")
+	}
+	configureRuntime(t, rt, "enabled: true\ndry-run: false\n")
+	if statusSnapshot(t, rt).DryRun {
+		t.Fatal("live control still reports dry-run")
+	}
+	live := managementCall(t, rt, "GET", path, nil)
+	if before.StatusCode != 200 || page.StatusCode != 200 || live.StatusCode != 200 ||
+		!bytes.Equal(before.Body, page.Body) || !bytes.Equal(before.Body, live.Body) {
+		t.Error("public shell changed between unregistered, dry-run and live configurations")
 	}
 }

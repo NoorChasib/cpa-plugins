@@ -19,7 +19,7 @@ function fixture({session = {key: 'fixture-key'}, refused = null, status = 202} 
   const context = vm.createContext({window: {QuotaCachePage: page}, document: {getElementById: get, createTextNode: value => value},
     fetch: async (...args) => { calls.push(args); return {status} }, AbortSignal, Map, Date, Boolean, Object})
   vm.runInContext(script, context)
-  const render = (enabled = true) => context.window.QuotaCacheWarmup.render({warmup: {enabled, model: 'claude-future-model', effort: 'low', hours: '09:00-17:00', timezone: 'UTC', accounts: []}})
+  const render = (enabled = true, last_error = '') => context.window.QuotaCacheWarmup.render({warmup: {enabled, last_error, model: 'claude-future-model', effort: 'low', hours: '09:00-17:00', timezone: 'UTC', accounts: []}})
   return {get, calls, render, rejected: () => rejected}
 }
 
@@ -53,14 +53,22 @@ test('a refused warm-up is remembered before any later press', async () => {
 })
 
 test('every warm-up code the plugin stores has its own explanation', () => {
-  const codes = ['identity_unknown', 'subscription_login_required', 'account_unavailable', 'host_unsupported', 'runner_unavailable', 'runner_busy', 'outcome_unknown', 'request_failed', 'unconfirmed']
-  const shown = new Map()
-  let rows = 0
+  const expected = {
+    identity_unknown: 'different credential',
+    subscription_login_required: 'no paid Claude subscription',
+    account_unavailable: 'disabled, unavailable or no longer listed',
+    host_unsupported: 'cannot pin a request',
+    runner_unavailable: 'could not start',
+    runner_busy: 'still running in CPA',
+    outcome_unknown: 'may have succeeded',
+    request_failed: 'selected model and effort',
+    unconfirmed: 'no session started',
+  }
+  const codes = Object.keys(expected)
+  const rows = []
   const node = (tag, text) => {
-    const made = {tag, text, append(...items) {
-      for (const item of items) if (item?.tag === 'span' && !/^(Auth index|Reset)/.test(item.text)) shown.set(this.code, item.text)
-    }}
-    if (tag === 'li') made.code = codes[rows++]
+    const made = {tag, text, children: [], append(...items) { this.children.push(...items) }}
+    if (tag === 'li') rows.push(made)
     return made
   }
   const element = () => ({append() {}, replaceChildren() {}, addEventListener() {}})
@@ -71,5 +79,33 @@ test('every warm-up code the plugin stores has its own explanation', () => {
   vm.runInContext(script, context)
   context.window.QuotaCacheWarmup.render({warmup: {enabled: true, model: 'm', effort: 'low', hours: '00:00-24:00', timezone: 'UTC',
     accounts: codes.map((code, i) => ({auth_index: String(i).padStart(16, '0'), state: 'failed', error: code}))}})
-  for (const code of codes) assert.ok(shown.has(code) && shown.get(code) !== 'Warm-up unavailable', code)
+  const shown = new Map()
+  for (const row of rows) {
+    const spans = row.children.filter(child => child.tag === 'span').map(child => child.text)
+    const id = spans.find(value => value.startsWith('Auth index: ')).slice('Auth index: '.length)
+    shown.set(id, spans.find(value => !value.startsWith('Auth index: ')))
+  }
+  assert.equal(shown.size, codes.length)
+  for (const [i, code] of codes.entries()) {
+    const text = shown.get(String(i).padStart(16, '0'))
+    assert.ok(text && text !== 'Warm-up unavailable' && text.includes(expected[code]), code)
+  }
+})
+
+test('a healthy journal clears only its stale warning and keeps the queue confirmation', async () => {
+  const f = fixture()
+  f.render(true, 'warmup_journal_full')
+  assert.equal(f.get('warm-all').disabled, true)
+  assert.match(f.get('warmup-result').textContent, /256.*No prompts/)
+  f.render()
+  assert.equal(f.get('warmup-result').textContent, '')
+  f.render(true, 'warmup_journal_unavailable')
+  assert.equal(f.get('warm-all').disabled, true)
+  assert.match(f.get('warmup-result').textContent, /No prompts/)
+  f.render()
+  assert.equal(f.get('warm-all').disabled, false)
+  assert.equal(f.get('warmup-result').textContent, '')
+  await f.get('warm-all').click()
+  f.render()
+  assert.match(f.get('warmup-result').textContent, /Queued idle accounts/)
 })

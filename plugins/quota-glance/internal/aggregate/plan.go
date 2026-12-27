@@ -74,9 +74,6 @@ var planTables = map[string]map[string]string{
 	"claude": claudePlanLabels,
 }
 
-// planLabelsFor is the token table for one provider, or nil.
-func planLabelsFor(provider string) map[string]string { return planTables[provider] }
-
 // bareKeyReaches reports whether an override keyed by the token alone applies
 // to this provider's token.
 //
@@ -113,9 +110,6 @@ const (
 // something written for a person to read: lowercase letters, digits and
 // underscores only.
 func enumToken(value string) bool {
-	if value == "" {
-		return false
-	}
 	for _, r := range value {
 		switch {
 		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_':
@@ -194,7 +188,7 @@ func planLabelOf(provider, raw string, overrides map[string]string) string {
 	}
 	// Each provider's own table and no other's. Applying the Codex table to
 	// Claude would rename Claude's "Pro" tier to OpenAI's "Pro 200".
-	if label, ok := planLabelsFor(provider)[key]; ok {
+	if label, ok := planTables[provider][key]; ok {
 		return label
 	}
 	if enumToken(trimmed) {

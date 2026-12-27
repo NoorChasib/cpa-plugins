@@ -121,7 +121,9 @@ Sources: [Claude stream parser][parsers], [Claude stream execution][claude-strea
 ### Reproduction and validation commands
 
 ```bash
-# Run from this repository. Requires Linux amd64, Go/CGO, GCC, curl, tar,
+# In the combined repository, first run cd plugins/token-usage.
+# In the historical standalone checkout, use its root.
+# Requires Linux amd64, Go/CGO, GCC, curl, tar,
 # sha256sum and Docker. Downloads source, module dependencies and a pinned image.
 go test ./...
 go test -race ./...

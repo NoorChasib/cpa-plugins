@@ -2,8 +2,10 @@ package client
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +34,9 @@ func TestFreshnessIdentityAndExpiredWindow(t *testing.T) {
 			if err := os.WriteFile(path, raw, 0600); err != nil {
 				t.Fatal(err)
 			}
+			if _, err := snapshot.Fresh("claude", "one", now, 30*time.Minute); err == nil {
+				t.Fatal("in-memory reader accepted invalid observation")
+			}
 			if _, err := ReadFresh(path, "claude", "one", now, 30*time.Minute); err == nil {
 				t.Fatal("invalid observation accepted")
 			}
@@ -57,6 +62,9 @@ func TestExtendedAndLegacyFreshnessRemainIndependent(t *testing.T) {
 	}
 	if _, err := ReadWindow(path, "claude", "one", "five_hour", now, time.Hour); err != nil {
 		t.Fatal(err)
+	}
+	if q, err := ReadQuota(path, "claude", "one", reset, time.Hour); err != nil || q.Windows["five_hour"].ResetsAt == nil || !q.Windows["five_hour"].ResetsAt.Equal(reset) {
+		t.Fatalf("recent quota should retain its expired window: %+v %v", q, err)
 	}
 	if _, err := ReadWindow(path, "claude", "one", "five_hour", reset, time.Hour); err == nil {
 		t.Fatal("expired individual window accepted")
@@ -118,6 +126,9 @@ func TestNewFieldsAreAdditiveForConsumersBuiltBeforeThem(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if loaded, err := snapshot.Fresh("claude", entry.AuthIndex, now, 30*time.Minute); err != nil || !reflect.DeepEqual(loaded, fresh) {
+		t.Fatal("Fresh and ReadFresh disagree")
+	}
 	if fresh.Percent != 76 || !fresh.ResetAt.Equal(reset) || !fresh.ObservedAt.Equal(observed) {
 		t.Fatalf("weekly observation changed meaning: %+v", fresh)
 	}
@@ -137,8 +148,24 @@ func TestNewFieldsAreAdditiveForConsumersBuiltBeforeThem(t *testing.T) {
 		t.Fatalf("snapshot is undecodable by a consumer built before the new fields: %v", err)
 	}
 	old := legacy.Entries[Key("claude", entry.AuthIndex)]
-	if old.Percent != 76 || !old.ResetAt.Equal(reset) || !old.ObservedAt.Equal(observed) {
+	if old.Provider != "claude" || old.AuthIndex != entry.AuthIndex || old.Percent != 76 || !old.ResetAt.Equal(reset) || !old.ObservedAt.Equal(observed) {
 		t.Fatalf("legacy decode differs: %+v", old)
+	}
+
+	// Check the nested field independently of the same-named headline.
+	var modern struct {
+		Entries map[string]struct {
+			Windows []struct {
+				Key  string  `json:"key"`
+				Used float64 `json:"used_percent"`
+			} `json:"windows"`
+		} `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &modern); err != nil {
+		t.Fatal(err)
+	}
+	if windows := modern.Entries[Key("claude", entry.AuthIndex)].Windows; len(windows) != 3 || windows[0].Key != "session" || windows[0].Used != 31 || windows[1].Key != "weekly" || windows[1].Used != 76 {
+		t.Fatalf("canonical fields: %+v", windows)
 	}
 
 	// Wire names are the contract quota-glance reads; assert them literally.
@@ -174,5 +201,22 @@ func TestTheRenewalEstimateInputsAreAdditive(t *testing.T) {
 	bare, _ := json.Marshal(Entry{Provider: "claude", AuthIndex: "one", Quota: &Quota{Schema: 1}, AccountDetails: &AccountDetails{}})
 	if strings.Contains(string(bare), "subscription_started_at") || strings.Contains(string(bare), "billing_period") {
 		t.Fatalf("empty estimate inputs serialized: %s", bare)
+	}
+}
+
+// A caller can reuse an in-memory snapshot with values JSON cannot encode.
+func TestFreshRequiresFiniteInRangePercentage(t *testing.T) {
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		pct float64
+		ok  bool
+	}{
+		{0, true}, {math.Copysign(0, -1), true}, {100, true}, {-0.1, false}, {100.1, false},
+		{math.NaN(), false}, {math.Inf(-1), false}, {math.Inf(1), false},
+	} {
+		s := Snapshot{Entries: map[string]Entry{"claude:one": {Provider: "claude", AuthIndex: "one", Percent: tc.pct, ObservedAt: now}}}
+		if _, err := s.Fresh("claude", "one", now, time.Minute); (err == nil) != tc.ok {
+			t.Errorf("Fresh(%v): %v", tc.pct, err)
+		}
 	}
 }

@@ -64,7 +64,17 @@ func (rt *Runtime) hmac(v string) string {
 // splitResult is what a split contributes to an envelope.
 type splitResult struct {
 	sp      *canon.Split
+	state   *MaskerState // the exact set and memo that produced the item IDs
 	dropped string
+}
+
+// Metadata-only records can be built without a split. A successful split
+// must retain its own masker, even across a swap with the same revision.
+func (sr splitResult) masker(h *MaskerHolder) *MaskerState {
+	if sr.state != nil {
+		return sr.state
+	}
+	return h.Get()
 }
 
 // split runs one canon split with the body budget and the masking deadline. A nil sp with dropped set means
@@ -124,7 +134,7 @@ func (rt *Runtime) split(ctx context.Context, in canon.Input, reserved int64, re
 	for i := 0; i < sp.Oversize; i++ {
 		rt.stats().Drop("oversize")
 	}
-	return splitResult{sp: sp}, nil
+	return splitResult{sp: sp, state: ms}, nil
 }
 
 func piecesFor(sp *canon.Split, refs []wire.Hash) []canon.Piece {
@@ -158,6 +168,9 @@ func piecesFor(sp *canon.Split, refs []wire.Hash) []canon.Piece {
 }
 
 func metaBody(format string, rawLen int64, dropped string) wire.Body {
+	if dropped == "metadata" {
+		dropped = ""
+	} // configured metadata capture is not a drop
 	return wire.Body{Format: format, RawLen: rawLen, Dropped: dropped, ListSHA: canon.ListSHA(nil)}
 }
 
@@ -192,25 +205,22 @@ func (rt *Runtime) buildBeginFB(b *hooks.Begin, sr splitResult, kept []wire.Head
 	var pieces []canon.Piece
 	var commit *beginCommit
 	if sr.sp == nil {
-		dropped := sr.dropped
-		if dropped == "metadata" {
-			dropped = ""
-		}
-		eb.Body = metaBody(format, int64(req.BodyLen), dropped)
+		eb.Body = metaBody(format, int64(req.BodyLen), sr.dropped)
 	} else {
 		sp := sr.sp
-		top := topOf(sp, req.Body)
-		if t := top("type"); strings.HasPrefix(t, "response.") && cls.Transport == "ws" {
-			eb.InputType = t
-		}
 		ids := canon.ItemIDs(sp.Items)
 		ckey := ConvKey(callerFP, req.SourceFormat, req.Meta.ExecutionSessionID, req.Headers, ids)
 		prev := ""
 		if cls.Transport == "ws" {
+			top := topOf(sp, req.Body)
+			if t := top("type"); strings.HasPrefix(t, "response.") {
+				eb.InputType = t
+			}
 			prev = top("previous_response_id")
 		}
 		dropped := rt.stats().DroppedTotal()
 		d := rt.prefix.Choose(ckey, ids, req.Meta.ExecutionSessionID, prev, dropped)
+		d.alignMessage(sp.Items)
 		if d.Keyframe == "" {
 			rt.stats().Count("begin_delta", 1)
 		} else {
@@ -229,7 +239,7 @@ func (rt *Runtime) buildBeginFB(b *hooks.Begin, sr splitResult, kept []wire.Head
 		pieces = piecesFor(sp, refs)
 		commit = &beginCommit{conv: ckey, ids: d.Expanded, dropped: dropped}
 	}
-	ms := rt.opts.Masker.Get()
+	ms := sr.masker(rt.opts.Masker)
 	raw, err := finalBody(eb, ms.Masker)
 	if err != nil {
 		rt.stats().Drop("encode_error")
@@ -320,7 +330,7 @@ func (rt *Runtime) buildResponse(r *hooks.Response, sr splitResult) (outbox.NewE
 // returns the response's fallback for the pop-time shed, as buildBeginFB does: the same response (its
 // ids and statuses included) with the metadata-only body (body_budget).
 func (rt *Runtime) buildResponseFB(r *hooks.Response, sr splitResult, fallback bool) (outbox.NewEnvelope, *outbox.NewEnvelope, *respCommit, []canon.MediaURL, error) {
-	ms := rt.opts.Masker.Get()
+	ms := sr.masker(rt.opts.Masker)
 	er := wire.ExchangeResponse{
 		RequestID: r.RequestID, Index: r.Index, ResponseID: r.ResponseID, PrevResponseID: r.PrevResponseID,
 		ObservedAt: r.ObservedAt.UTC(), StatusCode: r.StatusCode, Stream: r.Stream, TerminalStatus: r.TerminalStatus,
@@ -349,11 +359,7 @@ func (rt *Runtime) buildResponseFB(r *hooks.Response, sr splitResult, fallback b
 	var urls []canon.MediaURL
 	var commit *respCommit
 	if sr.sp == nil {
-		dropped := sr.dropped
-		if dropped == "metadata" {
-			dropped = ""
-		}
-		er.Body = metaBody(format, max(int64(len(r.Body)), r.RawLen), dropped)
+		er.Body = metaBody(format, max(int64(len(r.Body)), r.RawLen), sr.dropped)
 	} else {
 		sp := sr.sp
 		body := sp.Body()
@@ -373,9 +379,7 @@ func (rt *Runtime) buildResponseFB(r *hooks.Response, sr splitResult, fallback b
 		urls = sp.MediaURLs
 		commit = &respCommit{ids: canon.ItemIDs(sp.Items), responseID: er.ResponseID, execSession: r.Meta.ExecutionSessionID}
 	}
-	if er.ResponseID != "" {
-		er.ResponseID = maskCut(ms.Masker, er.ResponseID, 256)
-	}
+	er.ResponseID = maskCut(ms.Masker, er.ResponseID, 256)
 	raw, err := finalBody(er, ms.Masker)
 	if err != nil {
 		rt.stats().Drop("encode_error")

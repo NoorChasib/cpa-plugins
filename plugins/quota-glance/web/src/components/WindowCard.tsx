@@ -2,6 +2,7 @@ import { useId } from "react"
 
 import { CredentialRow } from "./CredentialRow"
 import { Flags, FoldButton } from "./Fold"
+import { LEVEL_CLASS, LEVEL_WORD } from "../lib/levels"
 import { useNowSeconds } from "../lib/now"
 import {
   type AccountName,
@@ -10,31 +11,12 @@ import {
   foldNotes,
   nameText,
   recoveryNames,
+  recoveryVerb,
   shortName,
   weeklyNote,
 } from "../lib/pool"
 import { formatDuration, secondsUntil } from "../lib/time"
 import type { Credential, Row } from "../lib/types"
-
-/** The big number's ink, from the level the server computed. */
-const LEVEL_CLASS: Record<string, string> = {
-  ok: "is-ok",
-  low: "is-low",
-  critical: "is-crit",
-}
-
-/**
- * The level in words, beside the number its colour already marks.
- *
- * Colour alone cannot be the signal: a reader who cannot tell amber from green
- * would otherwise see "32% left" and "62% left" judged identically. Nothing is
- * printed at `ok`, which is the ordinary state and would only add a word to
- * every card.
- */
-const LEVEL_WORD: Record<string, string> = {
-  low: "low",
-  critical: "critical",
-}
 
 const plural = (n: number, one: string) => `${n} ${n === 1 ? one : `${one}s`}`
 
@@ -57,9 +39,6 @@ function TrendChip({ trend }: { trend: string }) {
     </span>
   )
 }
-
-/** What a row's readers call its accounts, in entry order. */
-type Named = { name: string }
 
 /**
  * The pool, as one bar in one colour.
@@ -99,19 +78,13 @@ export function PoolBar({
   )
 }
 
-function recoveryVerb(aggregate: Row["aggregate"], plural: boolean): string {
-  return (aggregate.returningAccountCount ?? 0) > 0
-    ? (plural ? "become available" : "becomes available")
-    : (plural ? "reset" : "resets")
-}
-
 /**
  * When this window next recovers, from the structured fields rather than the
  * server's sentence: the gain in large type, who resets, and a countdown that
  * ticks. A plugin too old to say who resets gets its own sentence printed
  * whole, which is still the truth, only plainer.
  */
-function Recovery({ row, named, now }: { row: Row; named: Named[]; now: number }) {
+function Recovery({ row, named, now }: { row: Row; named: string[]; now: number }) {
   const aggregate = row.aggregate
   if (aggregate.soonestResetAtEpoch === null) return null
   if (!row.entries.every((entry) => typeof entry.resetsNext === "boolean")) {
@@ -119,10 +92,10 @@ function Recovery({ row, named, now }: { row: Row; named: Named[]; now: number }
     // figures' monospace.
     return aggregate.subtext ? <p className="qg-rec">{aggregate.subtext}</p> : null
   }
-  const who = recoveryNames(row.entries.flatMap((entry, index) => (entry.resetsNext ? [named[index]!.name] : [])))
+  const who = recoveryNames(row.entries.flatMap((entry, index) => (entry.resetsNext ? [named[index]!] : [])))
   if (!who) return null
   const remaining = secondsUntil(aggregate.soonestResetAtEpoch, now)
-  const verb = recoveryVerb(aggregate, who.plural)
+  const verb = recoveryVerb(row.entries, aggregate.returningAccountCount)
 
   return (
     <p className="qg-rec">
@@ -144,14 +117,14 @@ function Recovery({ row, named, now }: { row: Row; named: Named[]; now: number }
 }
 
 /** The same recovery, as one sentence for the bar's label. */
-function recoverySentence(row: Row, named: Named[], now: number): string {
+function recoverySentence(row: Row, named: string[], now: number): string {
   const aggregate = row.aggregate
   if (aggregate.soonestResetAtEpoch === null) return ""
-  const who = recoveryNames(row.entries.flatMap((entry, index) => (entry.resetsNext ? [named[index]!.name] : [])))
+  const who = recoveryNames(row.entries.flatMap((entry, index) => (entry.resetsNext ? [named[index]!] : [])))
   if (!who) return aggregate.subtext
   const remaining = secondsUntil(aggregate.soonestResetAtEpoch, now)
   const when = remaining > 0 ? `in ${formatDuration(remaining)}` : "now"
-  const verb = recoveryVerb(aggregate, who.plural)
+  const verb = recoveryVerb(row.entries, aggregate.returningAccountCount)
   return aggregate.projectedGainPercent > 0
     ? `Plus ${aggregate.projectedGainPercent}% when ${who.who} ${verb} ${when}.`
     : `${who.who} ${verb} ${when}.`
@@ -165,7 +138,7 @@ function recoverySentence(row: Row, named: Named[], now: number): string {
 const SOLO_STATE: Record<string, string> = {
   error: "the last reading failed · these figures are from the one before",
   noData: "not reported for this account",
-  pending: "not polled yet",
+  pending: "no successful poll yet",
   unsupported: "quota-cache does not poll this provider",
 }
 
@@ -218,14 +191,14 @@ export function WindowCard({
   const now = useNowSeconds()
   const aggregate = row.aggregate
 
-  const named: Named[] = row.entries.map((entry) => ({
-    name: nameText(
+  const named = row.entries.map((entry) =>
+    nameText(
       names.get(entry.credentialId) ?? {
         local: shortName(credentials.get(entry.credentialId), entry.credentialId),
         qualifier: "",
       },
     ),
-  }))
+  )
   const levelWord = LEVEL_WORD[aggregate.level]
 
   // Each account's own figure, with the reason when the pool counts it as
@@ -237,7 +210,7 @@ export function WindowCard({
   const figures = row.entries
     .map((entry, index) => {
       const weekly = weeklyNote(entry)
-      return `${named[index]!.name} ${entry.hasReading ? `${entry.remainingPercent}%` : "no reading"}${
+      return `${named[index]!} ${entry.hasReading ? `${entry.remainingPercent}%` : "no reading"}${
         weekly ? ` (${weekly.text})` : ""
       }`
     })
@@ -262,10 +235,7 @@ export function WindowCard({
   // each reading 100% — and on Fable, how many it counts at their weekly.
   const capped = cappedByWeekly(row.entries)
   const foldNote = [...foldNotes(aggregate), ...(capped > 0 ? [`${capped} capped by weekly`] : [])]
-  const flags = foldFlags(
-    row.entries,
-    named.map((item) => item.name),
-  )
+  const flags = foldFlags(row.entries, named)
   // The far end of the recovery: when every account below full has reset.
   // Shown only when it says something the recovery line has not — with one
   // account, or one account below full, it is the same instant.
@@ -357,10 +327,8 @@ export function WindowCard({
             </span>
           </FoldButton>
 
-          {/* Rendered in the order received. credentials[] is pre-sorted by
-            * soonest weekly reset and every row repeats that order, so the top
-            * line is the credential that recovers next — in this card and in
-            * every other.
+          {/* Rows keep the catalog's weekly order. A different account
+            * may recover first on this card.
             *
             * Unmounted rather than hidden when folded. Each row runs its own
             * countdown off the shared clock, and keeping a dozen invisible ones
@@ -372,7 +340,7 @@ export function WindowCard({
                   key={entry.credentialId}
                   entry={entry}
                   credential={credentials.get(entry.credentialId)}
-                  name={named[index]!.name}
+                  name={named[index]!}
                 />
               ))}
           </div>

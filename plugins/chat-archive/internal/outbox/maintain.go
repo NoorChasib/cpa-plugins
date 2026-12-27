@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -13,7 +14,6 @@ import (
 
 const chunk = 512
 
-// deadRetention: dead letters are deleted after 90 days.
 const deadRetention = 90 * 24 * time.Hour
 
 // Maintain runs one bounded GC pass: acked envelopes and acked tombstones
@@ -26,12 +26,11 @@ func (o *Outbox) Maintain(ctx context.Context) (bool, error) {
 	}
 	now := o.opts.Now().UTC()
 	cutoff := now.Add(-o.opts.Retention).UnixNano()
-	more := false
 	n, err := o.execN(ctx, "DELETE FROM envelopes WHERE seq IN (SELECT seq FROM envelopes WHERE state=2 AND acked_at<? ORDER BY acked_at LIMIT ?)", cutoff, chunk)
 	if err != nil {
 		return false, err
 	}
-	more = more || n == chunk
+	more := n == chunk
 	if n, err = o.execN(ctx, "DELETE FROM tombstones WHERE seq IN (SELECT seq FROM tombstones WHERE state=2 AND created_at<? LIMIT ?)", cutoff, chunk); err != nil {
 		return false, err
 	}
@@ -46,11 +45,24 @@ func (o *Outbox) Maintain(ctx context.Context) (bool, error) {
 	}
 	more = more || full
 	o.gcOrphanBlobs(now)
-	if _, err = o.db.ExecContext(ctx, "PRAGMA incremental_vacuum(128)"); err != nil {
+	if err = o.incrementalVacuum(ctx, 128); err != nil {
 		return more, err
 	}
 	_, _ = o.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
 	return more, nil
+}
+
+// SQLite returns one zero-column row per reclaimed page. Exec would stop
+// after the first step and leave the rest of the budget unused.
+func (o *Outbox) incrementalVacuum(ctx context.Context, pages int) error {
+	rows, err := o.db.QueryContext(ctx, "PRAGMA incremental_vacuum("+strconv.Itoa(pages)+")")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+	}
+	return rows.Err()
 }
 
 func (o *Outbox) execN(ctx context.Context, q string, args ...any) (int64, error) {
@@ -64,6 +76,10 @@ func (o *Outbox) execN(ctx context.Context, q string, args ...any) (int64, error
 // gcPieces deletes up to one chunk of unreferenced pieces whose last_ref_at is older than cutoff;
 // blob files are unlinked after the commit.
 func (o *Outbox) gcPieces(ctx context.Context, cutoff int64) (bool, error) {
+	// A writer can recreate a deleted hash as soon as Commit releases
+	// the SQLite connection. Retain ownership until its old file is gone.
+	o.writeMu.Lock()
+	defer o.writeMu.Unlock()
 	tx, err := o.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -90,7 +106,19 @@ AND NOT EXISTS(SELECT 1 FROM envelope_refs r WHERE r.hash=p.hash) LIMIT ?`, cuto
 		copy(g.h[:], b)
 		victims = append(victims, g)
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	// Invalidate before deleting any piece, while we still own the
+	// writer. A failed commit can only cost us a cold cache.
+	if len(victims) > 0 {
+		o.mu.Lock()
+		o.fresh = nil
+		o.mu.Unlock()
+	}
 	for _, v := range victims {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM pieces WHERE hash=?", v.h[:]); err != nil {
 			return false, err
@@ -101,7 +129,7 @@ AND NOT EXISTS(SELECT 1 FROM envelope_refs r WHERE r.hash=p.hash) LIMIT ?`, cuto
 	}
 	for _, v := range victims {
 		if v.blob {
-			if os.Remove(o.blobPath(v.h)) == nil {
+			if o.removeBlob(o.blobPath(v.h)) == nil {
 				o.blobBytes.Add(-v.stored)
 			}
 		}
@@ -144,12 +172,19 @@ func (o *Outbox) gcOrphanBlobs(now time.Time) {
 			if err != nil || now.Sub(info.ModTime()) < time.Hour {
 				continue
 			}
-			var one int
-			err = o.read.QueryRow("SELECT 1 FROM pieces WHERE hash=? AND inline IS NULL", h[:]).Scan(&one)
-			if err == sql.ErrNoRows {
-				_ = os.Remove(filepath.Join(o.blobDir, d.Name(), name))
-			}
+			o.removeOrphan(h, filepath.Join(o.blobDir, d.Name(), name))
 		}
+	}
+}
+
+// Directory enumeration need not hold up capture. Only the final ownership
+// check and unlink must be atomic with respect to Write and Requeue.
+func (o *Outbox) removeOrphan(h wire.Hash, path string) {
+	o.writeMu.Lock()
+	defer o.writeMu.Unlock()
+	var one int
+	if err := o.read.QueryRow("SELECT 1 FROM pieces WHERE hash=? AND inline IS NULL", h[:]).Scan(&one); err == sql.ErrNoRows {
+		_ = o.removeBlob(path)
 	}
 }
 
@@ -173,9 +208,17 @@ type PressureState struct {
 	FSBytes int64
 }
 
+func (o *Outbox) freeSpaceGuard(fsBytes int64) int64 {
+	return max(o.opts.MinFreeBytes, fsBytes*int64(o.opts.MinFreePercent)/100)
+}
+
 // Pressure computes the cap and free-space ladder.
 func (o *Outbox) Pressure() PressureState {
-	ps := PressureState{Total: o.TotalBytes(), Cap: o.opts.CapBytes}
+	return o.pressure(o.TotalBytes())
+}
+
+func (o *Outbox) pressure(total int64) PressureState {
+	ps := PressureState{Total: total, Cap: o.opts.CapBytes}
 	var fs syscall.Statfs_t
 	if err := syscall.Statfs(filepath.Dir(o.path), &fs); err == nil {
 		ps.Free = int64(fs.Bavail) * int64(fs.Bsize)
@@ -183,7 +226,7 @@ func (o *Outbox) Pressure() PressureState {
 	} else {
 		ps.Free = 1 << 62
 	}
-	guard := max(o.opts.MinFreeBytes, ps.FSBytes*int64(o.opts.MinFreePercent)/100)
+	guard := o.freeSpaceGuard(ps.FSBytes)
 	switch {
 	case ps.Free < 1<<30 || ps.Total > ps.Cap+(1<<30):
 		ps.Level, ps.ByCap = PressureHard, ps.Total > ps.Cap+(1<<30)
@@ -199,6 +242,17 @@ func (o *Outbox) Pressure() PressureState {
 // below 70% of the cap, then dead letters older than 30 days. Pending data is never evicted.
 func (o *Outbox) Evict(ctx context.Context) error {
 	target := o.opts.CapBytes * 7 / 10
+	// A previous process may have left a large log behind. Count the WAL
+	// on disk before sacrificing replay history, including after recovery.
+	size, wal, err := o.diskUsage()
+	if err != nil {
+		return err
+	}
+	if (o.bulkWAL.Load() || wal > 1<<20) && size+o.blobBytes.Load() > target {
+		if _, err := o.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+			return err
+		}
+	}
 	for i := 0; i < 64 && o.TotalBytes() > target; i++ {
 		n, err := o.execN(ctx, "DELETE FROM envelopes WHERE seq IN (SELECT seq FROM envelopes WHERE state=2 ORDER BY acked_at LIMIT ?)", chunk)
 		if err != nil {
@@ -207,7 +261,7 @@ func (o *Outbox) Evict(ctx context.Context) error {
 		if _, err := o.gcPieces(ctx, o.opts.Now().UTC().UnixNano()); err != nil {
 			return err
 		}
-		if _, err := o.db.ExecContext(ctx, "PRAGMA incremental_vacuum(1024)"); err != nil {
+		if err := o.incrementalVacuum(ctx, 1024); err != nil {
 			return err
 		}
 		if n == 0 {
@@ -230,58 +284,70 @@ type Stats struct {
 	UncleanRuns  uint64
 }
 
-// Stats reads counts through the reader pool. Only the maintenance goroutine calls it; the
-// status route serves its cached result.
+// One snapshot for all counts. The three envelope scans use the covering
+// index, so a status refresh never reads the envelope bodies.
+const statsQuery = `SELECT 'pending',NULL,count(*),sum(bytes_total),min(created_at) FROM envelopes INDEXED BY envelopes_stats WHERE state=0
+UNION ALL SELECT 'acked',NULL,count(*),sum(bytes_total),min(acked_at) FROM envelopes INDEXED BY envelopes_stats WHERE state=2
+UNION ALL SELECT 'tombs',NULL,count(*),NULL,NULL FROM tombstones WHERE state=0
+UNION ALL SELECT 'dead',dead_reason,count(*),NULL,NULL FROM envelopes INDEXED BY envelopes_stats WHERE state=3 AND dead_reason IS NOT 'superseded' GROUP BY dead_reason`
+
+func (o *Outbox) readCounts(ctx context.Context, s *Stats) error {
+	now := o.opts.Now().UTC()
+	rows, err := o.read.QueryContext(ctx, statsQuery)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	s.DeadByReason = map[string]uint64{}
+	s.ReplayWindowH = o.opts.Retention.Hours()
+	for rows.Next() {
+		var group string
+		var reason sql.NullString
+		var count uint64
+		var size, oldest sql.NullInt64
+		if err := rows.Scan(&group, &reason, &count, &size, &oldest); err != nil {
+			return err
+		}
+		switch group {
+		case "pending":
+			s.Pending += count
+			s.PendingBytes = uint64(size.Int64)
+			if oldest.Valid {
+				s.OldestPendingAgeS = max(int64(now.Sub(time.Unix(0, oldest.Int64)).Seconds()), 0)
+			}
+		case "tombs":
+			s.Pending += count
+		case "acked":
+			s.AckedRetained = count
+			s.AckedRetainedBytes = uint64(size.Int64)
+			if oldest.Valid {
+				s.ReplayWindowH = now.Sub(time.Unix(0, oldest.Int64)).Hours()
+			}
+		case "dead":
+			s.DeadByReason[reason.String] = count
+			s.Dead += count
+		}
+	}
+	return rows.Err()
+}
+
+// Stats reads counts through the reader pool. The status route uses a cached snapshot.
 func (o *Outbox) Stats(ctx context.Context) (Stats, error) {
 	o.StatsCalls.Add(1)
 	var s Stats
 	if o.closed.Load() {
 		return s, ErrClosed
 	}
-	now := o.opts.Now().UTC()
-	var pending, pendingBytes, acked, ackedBytes sql.NullInt64
-	var oldest, oldestAck sql.NullInt64
-	// Both aggregates are range scans of envelopes_stats (covering), never of the table rows.
-	if err := o.read.QueryRowContext(ctx, "SELECT count(*), sum(bytes_total), min(created_at) FROM envelopes INDEXED BY envelopes_stats WHERE state=0").
-		Scan(&pending, &pendingBytes, &oldest); err != nil {
-		return s, err
-	}
-	if err := o.read.QueryRowContext(ctx, "SELECT count(*), sum(bytes_total), min(acked_at) FROM envelopes INDEXED BY envelopes_stats WHERE state=2").
-		Scan(&acked, &ackedBytes, &oldestAck); err != nil {
-		return s, err
-	}
-	var tombs sql.NullInt64
-	if err := o.read.QueryRowContext(ctx, "SELECT count(*) FROM tombstones WHERE state=0").Scan(&tombs); err != nil {
-		return s, err
-	}
-	s.Pending = uint64(pending.Int64 + tombs.Int64)
-	s.PendingBytes = uint64(pendingBytes.Int64)
-	s.AckedRetained = uint64(acked.Int64)
-	s.AckedRetainedBytes = uint64(ackedBytes.Int64)
-	if oldest.Valid {
-		s.OldestPendingAgeS = max(int64(now.Sub(time.Unix(0, oldest.Int64)).Seconds()), 0)
-	}
-	if oldestAck.Valid {
-		s.ReplayWindowH = now.Sub(time.Unix(0, oldestAck.Int64)).Hours()
-	} else {
-		s.ReplayWindowH = o.opts.Retention.Hours()
-	}
-	rows, err := o.read.QueryContext(ctx, "SELECT dead_reason,count(*) FROM envelopes INDEXED BY envelopes_stats WHERE state=3 AND dead_reason IS NOT 'superseded' GROUP BY dead_reason")
+	o.mu.Lock()
+	generation, stable := o.pendingGeneration, o.pendingCommits == 0
+	o.mu.Unlock()
+	err := o.readCounts(ctx, &s)
+	o.mu.Lock()
+	o.pendingEmpty = err == nil && s.Pending == 0 && stable && generation == o.pendingGeneration
+	o.mu.Unlock()
 	if err != nil {
 		return s, err
 	}
-	s.DeadByReason = map[string]uint64{}
-	for rows.Next() {
-		var r sql.NullString
-		var n uint64
-		if err := rows.Scan(&r, &n); err != nil {
-			rows.Close()
-			return s, err
-		}
-		s.DeadByReason[r.String] = n
-		s.Dead += n
-	}
-	rows.Close()
 	ps := o.Pressure()
 	s.DiskBytes, s.CapBytes, s.FreeBytes, s.Pressure = uint64(ps.Total), uint64(ps.Cap), uint64(max(ps.Free, 0)), ps.Level
 	m := o.Meta()

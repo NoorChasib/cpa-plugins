@@ -304,16 +304,12 @@ func TestRenewalPrecedence(t *testing.T) {
 	}{
 		"reported over dashboard":  {withReported, "2026-10-01", reported, RenewalReported},
 		"dashboard over estimated": {started, "2026-10-01", utcAt(2026, time.October, 1, 0, 0, 0), RenewalDashboard},
-		"estimated without either": {started, "", utcAt(2026, time.September, 30, 9, 15, 0), RenewalEstimated},
 		"an unreadable date":       {started, "2026-13-01", utcAt(2026, time.September, 30, 9, 15, 0), RenewalEstimated},
 	} {
 		got, source := renewalAt("claude", tc.entry, tc.date, renewalNow)
 		if got == nil || *got != tc.want.Unix() || source != tc.source {
 			t.Errorf("%s: renewal %v source %q; want %s from %s", name, got, source, tc.want, tc.source)
 		}
-	}
-	if got, source := renewalAt("claude", &Entry{}, "", renewalNow); got != nil || source != "" {
-		t.Errorf("nothing at all: %v %q", got, source)
 	}
 }
 

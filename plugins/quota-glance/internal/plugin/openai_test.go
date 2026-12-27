@@ -17,19 +17,8 @@ import (
 
 // openAIHealth is the parts of /health about the OpenAI API credit.
 type openAIHealth struct {
-	OpenAIMeter struct {
-		Path      string    `json:"path"`
-		FlushedAt time.Time `json:"flushed_at"`
-		LastError string    `json:"last_error"`
-	} `json:"openai_meter"`
-	OpenAICreditState struct {
-		Path              string     `json:"path"`
-		LastError         string     `json:"last_error"`
-		ComputedAt        *time.Time `json:"computed_at"`
-		ValidUntil        *time.Time `json:"valid_until"`
-		SettingsState     string     `json:"settings_state"`
-		QuotaCacheVersion string     `json:"quota_cache_version"`
-	} `json:"openai_credit_state"`
+	OpenAIMeter       meterFields       `json:"openai_meter"`
+	OpenAICreditState creditStateFields `json:"openai_credit_state"`
 }
 
 func openAIHealthOf(t *testing.T, p *Plugin) openAIHealth {
@@ -39,19 +28,6 @@ func openAIHealthOf(t *testing.T, p *Plugin) openAIHealth {
 		t.Fatal(err)
 	}
 	return h
-}
-
-// commitOpenAIState writes raw where Quota Cache publishes the OpenAI API
-// credit state, as its publisher does: a new file renamed over the old.
-func commitOpenAIState(t *testing.T, cachePath string, raw []byte) {
-	t.Helper()
-	temp := qc.OpenAICreditsPath(cachePath) + ".tmp"
-	if err := os.WriteFile(temp, raw, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(temp, qc.OpenAICreditsPath(cachePath)); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func openAICreditsOf(doc map[string]any) (map[string]any, bool) {
@@ -65,7 +41,7 @@ func openAICreditsOf(doc map[string]any) (map[string]any, bool) {
 // when it cannot be read. A write to the state alone rebuilds the document,
 // and the Claude state's report never moves with it.
 func TestHealthReportsTheOpenAIState(t *testing.T) {
-	p, _, cachePath, _ := newPublishedPlugin(t, "")
+	p, _, cachePath, _ := newPublishedPlugin(t)
 	doc := waitForDocument(t, p, publishedDocument)
 	if _, ok := doc["openaiApiCredits"]; ok {
 		t.Fatalf("a Claude-only install has an OpenAI card: %v", doc["openaiApiCredits"])
@@ -81,7 +57,7 @@ func TestHealthReportsTheOpenAIState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	commitOpenAIState(t, cachePath, raw)
+	commitState(t, qc.OpenAICreditsPath(cachePath), raw)
 	doc = waitForDocument(t, p, func(doc map[string]any) bool {
 		_, ok := openAICreditsOf(doc)
 		return ok
@@ -103,7 +79,7 @@ func TestHealthReportsTheOpenAIState(t *testing.T) {
 		t.Fatalf("the Claude state's report moved with the OpenAI state: %+v, was %+v", now, claude)
 	}
 
-	commitOpenAIState(t, cachePath, []byte(`{"schema":1,`))
+	commitState(t, qc.OpenAICreditsPath(cachePath), []byte(`{"schema":1,`))
 	doc = waitForDocument(t, p, func(doc map[string]any) bool {
 		_, ok := openAICreditsOf(doc)
 		return !ok

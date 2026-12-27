@@ -106,7 +106,7 @@ type rawConfig struct {
 	QuotaCachePath string `yaml:"quota-cache-path"`
 	UseQuotaCache  *bool  `yaml:"use-quota-cache"`
 
-	Enabled           *bool      `yaml:"enabled"`
+	Enabled           bool       `yaml:"enabled"`
 	LoadPriority      any        `yaml:"priority"` // host-owned; ignored
 	ReconcileInterval *duration  `yaml:"reconcile-interval"`
 	RefreshInterval   *duration  `yaml:"refresh-interval"` // alias
@@ -117,16 +117,13 @@ type rawConfig struct {
 	ManageClaude      *bool      `yaml:"manage-claude"`
 	ManageCodex       *bool      `yaml:"manage-codex"`
 	Providers         *[]string  `yaml:"providers"` // alias for manage-*
-	DryRun            *bool      `yaml:"dry-run"`
+	DryRun            bool       `yaml:"dry-run"`
 	DisplayTimezone   *string    `yaml:"display-timezone"`
-	// codex-reset-window-activation is a documented phase-2 option. v0.1.0
-	// deliberately does not implement active Codex reset-window activation
-	// (it can consume quota); a true value is accepted but ignored with a
-	// warning so operators are not surprised.
-	CodexActivation *bool `yaml:"codex-reset-window-activation"`
-	// route-api-credits is a plain boolean. Absent or null is off; anything
-	// that is not a boolean fails the decode like any other bad value.
-	RouteAPICredits *bool `yaml:"route-api-credits"`
+	// Activation can consume quota. Accept true for compatibility and warn
+	// that recovery only performs passive reads.
+	CodexActivation bool `yaml:"codex-reset-window-activation"`
+	// yaml.v3 also accepts legacy yes/no, on/off and y/n, even quoted.
+	RouteAPICredits bool `yaml:"route-api-credits"`
 }
 
 // Keys lists every configuration key Parse decodes, as YAML spells it, in
@@ -236,13 +233,11 @@ func Parse(configYAML []byte) (Config, error) {
 	if raw.UseQuotaCache != nil {
 		if !*raw.UseQuotaCache {
 			cfg.QuotaCachePath = ""
-		} else if cfg.QuotaCachePath == "" {
-			cfg.QuotaCachePath = "plugins/data/quota-cache/snapshot.json"
+		} else {
+			cfg.QuotaCachePath = cfg.RouterQuotaCachePath
 		}
 	}
-	if raw.Enabled != nil {
-		cfg.Enabled = *raw.Enabled
-	}
+	cfg.Enabled = raw.Enabled
 	if raw.ReconcileInterval != nil {
 		cfg.ReconcileInterval = raw.ReconcileInterval.d
 	} else if raw.RefreshInterval != nil {
@@ -281,12 +276,8 @@ func Parse(configYAML []byte) (Config, error) {
 	if raw.ManageCodex != nil {
 		cfg.ManageCodex = *raw.ManageCodex
 	}
-	if raw.DryRun != nil {
-		cfg.DryRun = *raw.DryRun
-	}
-	if raw.RouteAPICredits != nil {
-		cfg.RouteAPICredits = *raw.RouteAPICredits
-	}
+	cfg.DryRun = raw.DryRun
+	cfg.RouteAPICredits = raw.RouteAPICredits
 	if raw.DisplayTimezone != nil {
 		name, warning := resolveDisplayTimezone(*raw.DisplayTimezone)
 		cfg.DisplayTimezone = name
@@ -294,9 +285,9 @@ func Parse(configYAML []byte) (Config, error) {
 			cfg.Warnings = append(cfg.Warnings, warning)
 		}
 	}
-	if raw.CodexActivation != nil && *raw.CodexActivation {
+	if raw.CodexActivation {
 		cfg.Warnings = append(cfg.Warnings,
-			"codex-reset-window-activation is not implemented in v0.1.0 and is ignored; accounts in awaiting_new_window recover via passive re-reads only")
+			"codex-reset-window-activation is not implemented and is ignored. Accounts in awaiting_new_window recover via passive re-reads only.")
 	}
 
 	if err := validate(cfg); err != nil {
@@ -323,12 +314,6 @@ func resolveDisplayTimezone(value string) (string, string) {
 			"display-timezone %q is not a known IANA zone; timestamps are shown in UTC", trimmed)
 	}
 	return loc.String(), ""
-}
-
-// DisplayLocation returns the *time.Location for DisplayTimezone, falling
-// back to UTC when the name is empty or cannot be loaded.
-func (c Config) DisplayLocation() *time.Location {
-	return LoadDisplayLocation(c.DisplayTimezone)
 }
 
 // LoadDisplayLocation resolves a validated display zone name to a location,

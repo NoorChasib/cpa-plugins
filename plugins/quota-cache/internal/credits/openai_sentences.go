@@ -32,6 +32,10 @@ func openAISentenceOf(a *creditAccount, issue string) (string, bool) {
 		}
 	case client.CreditIssueMeterGap:
 		return client.CreditSentenceOpenAIMeterGap, true
+	case client.CreditIssueUnpricedModel:
+		if len(out.Unpriced) == 0 {
+			return "Some requests have no usable model name, so their spend is missing from the estimate.", true
+		}
 	case client.CreditIssueOverCredit:
 		return "Spend is " + out.OverageText + " past the monthly credit. OpenAI bills purchased credits after the monthly credit; if there are none, enter an API Platform reading.", true
 	case client.CreditIssueReadingAboveCredit:
@@ -43,7 +47,7 @@ func openAISentenceOf(a *creditAccount, issue string) (string, bool) {
 	case client.CreditIssueNoTraffic:
 		return "No traffic from this organization has reached CPA through an openai-compatibility entry since counting began.", true
 	case client.CreditIssueCostsFailing:
-		if v := a.costs; v != nil && v.report != nil && v.covers() {
+		if v := a.costs; v != nil && v.covers() {
 			return "Quota Cache could not read OpenAI's cost report at its last try, so spend after " + formatUTCDate(v.until.Add(-24*time.Hour)) + " is metered.", true
 		}
 		return "Quota Cache could not read OpenAI's cost report, so spend is metered.", true
@@ -61,11 +65,8 @@ func openAISentenceOf(a *creditAccount, issue string) (string, bool) {
 func openAIReadingUnusedSentenceOf(reason string, reading *client.StoredReading) string {
 	switch reason {
 	case client.CreditReadingBeforeRefill:
-		amount, at := "", time.Time{}
-		if reading != nil {
-			amount = moneyOf(exactDollars(reading.RemainingUSD))
-			at = time.Unix(reading.AtEpoch, 0)
-		}
+		amount := moneyOf(exactDollars(reading.RemainingUSD))
+		at := time.Unix(reading.AtEpoch, 0)
 		return "Your API Platform reading of " + amount + " on " + formatUTCDate(at) + " was before the last refill, so it is not used."
 	case client.CreditReadingOtherOrganization:
 		return "Your API Platform reading was for a different organization, so it is not used."

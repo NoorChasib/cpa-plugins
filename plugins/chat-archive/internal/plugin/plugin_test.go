@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/capture"
-	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/plugin"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/plugin/plugintest"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/protocol"
@@ -99,7 +98,7 @@ func TestRegistrationReconfigureQuiesce(t *testing.T) {
 		t.Fatalf("state after rollback = %s", st)
 	}
 	// Bad config: error names the key, never the value.
-	if _, err := p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML+"workers: 99\n")); err == nil || strings.Contains(err.Error(), "99") {
+	if _, err := p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML+"workers: 99\n")); err == nil || !strings.Contains(err.Error(), "workers") || strings.Contains(err.Error(), "99") {
 		t.Fatalf("bad config err = %v", err)
 	}
 	if _, err := p.Handle(protocol.MethodPluginRegister, []byte(`{"config_yaml":"","schema_version":6}`)); err == nil {
@@ -107,22 +106,31 @@ func TestRegistrationReconfigureQuiesce(t *testing.T) {
 	}
 }
 
+// A group-readable data directory makes the next hardened open fail.
+func refuseOutboxOpen(t *testing.T, h *plugintest.Harness) (*plugin.Plugin, string) {
+	t.Helper()
+	p := h.Plugin
+	data := filepath.Join(h.Dir, "data")
+	if _, err := p.Handle(protocol.MethodPluginQuiesce, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p, data
+}
+
 // TestOutboxOpenRetriedInBackground: a failed outbox open leaves the plugin storage_unavailable
 // (hooks pass through) and a background loop retries it, so capture comes back without a config
 // change. A lifecycle call during the retry cancels it without blocking.
 func TestOutboxOpenRetriedInBackground(t *testing.T) {
-	old := plugin.OpenRetryMin
-	plugin.OpenRetryMin = 20 * time.Millisecond
-	defer func() { plugin.OpenRetryMin = old }()
+	setVar(t, &plugin.OpenRetryMin, 20*time.Millisecond)
 	h := plugintest.New(t, nil, "")
-	p := h.Plugin
-	data := filepath.Join(h.Dir, "data")
-	p.Handle(protocol.MethodPluginQuiesce, nil)
-	if err := os.Chmod(data, 0o755); err != nil { // the hardened open refuses a group-readable directory
+	p, data := refuseOutboxOpen(t, h)
+	start := time.Now()
+	if _, err := p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML)); err != nil {
 		t.Fatal(err)
 	}
-	start := time.Now()
-	p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML))
 	if st, why := p.State(); st != plugin.StateUnavailable || why != "outbox_unavailable" {
 		t.Fatalf("state %s %s", st, why)
 	}
@@ -131,13 +139,31 @@ func TestOutboxOpenRetriedInBackground(t *testing.T) {
 	}
 	// An identical reconfigure while the retry runs is idempotent and returns at once; a changed
 	// one cancels the retry and starts a new one without deadlock.
+	first := p.OpenRetryDone()
+	if first == nil {
+		t.Fatal("no background retry")
+	}
 	start = time.Now()
-	p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML))
+	if _, err := p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML)); err != nil {
+		t.Fatal(err)
+	}
 	if time.Since(start) > 500*time.Millisecond {
 		t.Fatalf("identical reconfigure during the retry took %v", time.Since(start))
 	}
-	p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML+"workers: 1\n"))
-	time.Sleep(100 * time.Millisecond)
+	if p.OpenRetryDone() != first {
+		t.Fatal("identical config replaced the retry")
+	}
+	if _, err := p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML+"workers: 1\n")); err != nil {
+		t.Fatal(err)
+	}
+	if next := p.OpenRetryDone(); next == nil || next == first {
+		t.Fatal("changed config did not replace the retry")
+	}
+	select {
+	case <-first:
+	default:
+		t.Fatal("previous retry still running")
+	}
 	if st, _ := p.State(); st != plugin.StateUnavailable {
 		t.Fatalf("state while the directory is refused = %s", st)
 	}
@@ -145,15 +171,34 @@ func TestOutboxOpenRetriedInBackground(t *testing.T) {
 		t.Fatal(err)
 	}
 	plugintest.WaitFor(t, "background open", func() bool { st, _ := p.State(); return st == plugin.StateRunning })
+	if got := statusJSON(t, p)["config"].(map[string]any)["workers"]; got != float64(1) {
+		t.Fatalf("recovered workers=%v", got)
+	}
 	p.Hook(protocol.MethodRequestInterceptBefore, plugintest.BeforeAuth("retry-1", "claude", plugintest.ClaudeBody("x"), nil, nil))
 	plugintest.WaitFor(t, "capture after the retry", func() bool { return len(h.Srv.Envelopes(h.SourceID)) >= 1 })
 	// Shutdown during a retry cancels it (t.Cleanup runs Shutdown; a leaked loop would race).
-	p.Handle(protocol.MethodPluginQuiesce, nil)
-	os.Chmod(data, 0o755)
-	p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML))
+	if _, err := p.Handle(protocol.MethodPluginQuiesce, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Handle(protocol.MethodPluginReconfigure, plugintest.Lifecycle(h.YAML)); err != nil {
+		t.Fatal(err)
+	}
+	stopping := p.OpenRetryDone()
+	if stopping == nil {
+		t.Fatal("no pending retry at shutdown")
+	}
 	p.Shutdown()
-	os.Chmod(data, 0o700)
-	time.Sleep(100 * time.Millisecond)
+	if err := os.Chmod(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stopping:
+	default:
+		t.Fatal("shutdown returned with a pending retry")
+	}
 	if ob, _, _ := p.Runtime(); ob != nil {
 		t.Fatal("a cancelled retry started the runtime")
 	}
@@ -231,17 +276,29 @@ func TestEndToEndCaptureMasksSecrets(t *testing.T) {
 	}
 	// Outbox side: decompressed pieces and the raw database files.
 	ob, _, _ := p.Runtime()
+	var local strings.Builder
 	for _, r := range h.Srv.Envelopes(h.SourceID) {
 		for _, ref := range r.Envelope.Refs {
-			if _, _, raw, err := ob.Piece(context.Background(), ref); err == nil {
-				all.Write(raw)
+			_, _, raw, err := ob.Piece(t.Context(), ref)
+			if err != nil {
+				t.Fatalf("read retained piece: %v", err)
 			}
+			local.Write(raw)
 		}
 	}
+	if !strings.Contains(local.String(), marker) || !strings.Contains(local.String(), "token [masked:") {
+		t.Fatal("local piece scan did not see both the marker and masked text")
+	}
+	all.WriteString(local.String())
 	for _, suffix := range []string{"", "-wal"} {
-		if b, err := os.ReadFile(ob.Path() + suffix); err == nil {
-			all.Write(b)
+		b, err := os.ReadFile(ob.Path() + suffix)
+		if suffix == "-wal" && os.IsNotExist(err) {
+			continue
 		}
+		if err != nil {
+			t.Fatalf("read local database: %v", err)
+		}
+		all.Write(b)
 	}
 	blob := all.String()
 	for _, secret := range []string{ghp, clientKey, "upstream-request-header-canary", "upstream-synthetic-secret", "auths/synthetic-user.json", "user@example.invalid"} {
@@ -278,8 +335,7 @@ func piecesContain(h *plugintest.Harness, s string) bool {
 }
 
 func TestStatusNeverTouchesSQLite(t *testing.T) {
-	plugin.SnapshotEvery = time.Hour
-	defer func() { plugin.SnapshotEvery = 5 * time.Second }()
+	setVar(t, &plugin.SnapshotEvery, time.Hour)
 	h := plugintest.New(t, nil, "")
 	ob, _, _ := h.Plugin.Runtime()
 	time.Sleep(50 * time.Millisecond)
@@ -304,8 +360,7 @@ func TestStatusNeverTouchesSQLite(t *testing.T) {
 }
 
 func TestRequeueReturns202AndRequeues(t *testing.T) {
-	plugin.SnapshotEvery = 50 * time.Millisecond
-	defer func() { plugin.SnapshotEvery = 5 * time.Second }()
+	setVar(t, &plugin.SnapshotEvery, 50*time.Millisecond)
 	h := plugintest.New(t, nil, "")
 	p := h.Plugin
 	key := wire.ExchangeAttemptKey("rq-1", 1)
@@ -314,7 +369,7 @@ func TestRequeueReturns202AndRequeues(t *testing.T) {
 	p.Hook(protocol.MethodRequestInterceptAfter, plugintest.AfterAuth("rq-1"))
 	ob, _, _ := p.Runtime()
 	plugintest.WaitFor(t, "dead letter", func() bool {
-		d, _ := ob.DeadLetters(context.Background(), "mask_violation", 0, 10)
+		d, _ := ob.DeadLetters(context.Background(), "mask_violation", 0, ob.Meta().NextSeq, 10)
 		return len(d) == 1
 	})
 	for _, q := range []string{"", "reason=nope", "reason=mask_violation&remask=2", "reason=mask_violation&full=1", "reason=mask_violation&extra=1"} {
@@ -328,8 +383,11 @@ func TestRequeueReturns202AndRequeues(t *testing.T) {
 	if r.StatusCode != 202 || !strings.Contains(string(r.Body), `"job":"rq-`) || time.Since(start) > 100*time.Millisecond {
 		t.Fatalf("requeue = %d %s in %v", r.StatusCode, r.Body, time.Since(start))
 	}
-	if r2 := mgmt(t, p, http.MethodPost, "/v0/management/plugins/chat-archive/requeue", "reason=mask_violation"); r2.StatusCode != 409 {
-		t.Logf("second requeue = %d (job may have finished already)", r2.StatusCode)
+	var accepted struct {
+		Job string `json:"job"`
+	}
+	if err := json.Unmarshal(r.Body, &accepted); err != nil || accepted.Job == "" {
+		t.Fatalf("job response %q: %v", r.Body, err)
 	}
 	plugintest.WaitFor(t, "requeued envelope accepted", func() bool {
 		for _, e := range h.Srv.Envelopes(h.SourceID) {
@@ -339,16 +397,20 @@ func TestRequeueReturns202AndRequeues(t *testing.T) {
 		}
 		return false
 	})
-	jobs := statusJSON(t, p)["requeue_jobs"].([]any)
-	if len(jobs) == 0 || jobs[len(jobs)-1].(map[string]any)["requeued"].(float64) != 1 {
-		t.Fatalf("jobs = %v", jobs)
-	}
+	plugintest.WaitFor(t, "accepted job completed", func() bool {
+		for _, raw := range statusJSON(t, p)["requeue_jobs"].([]any) {
+			j := raw.(map[string]any)
+			if j["id"] == accepted.Job {
+				return j["state"] == "done" && j["requeued"] == float64(1)
+			}
+		}
+		return false
+	})
 }
 
 func TestForcedPanicInEachGoroutine(t *testing.T) {
-	safego.MinBackoff = 5 * time.Millisecond
-	defer func() { safego.MinBackoff = time.Second }()
-	names := []string{"worker", "stream", "writer", "uploader", "heartbeat", "media_fetch", "maintenance", "labels", "push_alert"}
+	setVar(t, &safego.MinBackoff, 5*time.Millisecond)
+	names := []string{"worker", "stream", "writer", "uploader", "heartbeat", "media_fetch", "maintenance", "labels", "push_alert", "drop_save"}
 	for _, n := range names {
 		safego.Inject(n, 1)
 	}
@@ -357,6 +419,9 @@ func TestForcedPanicInEachGoroutine(t *testing.T) {
 	plugintest.WaitFor(t, "every goroutine panicked once", func() bool {
 		got := p.Engine().Stats.Panics()
 		for _, n := range names {
+			if got[n] > 1 {
+				t.Fatalf("recovered %d injections for %s, want one", got[n], n)
+			}
 			if got[n] == 0 {
 				return false
 			}
@@ -380,9 +445,8 @@ func TestForcedPanicInEachGoroutine(t *testing.T) {
 // reconfigure) or a stream-goroutine panic restart still gets its completion written, and no
 // reservation stays held while the runtime runs again.
 func TestStreamSpanningRestart(t *testing.T) {
-	safego.MinBackoff = 5 * time.Millisecond
-	t.Cleanup(func() { safego.MinBackoff = time.Second }) // after the plugin's own cleanup stopped it
-	setStopDrain(t, 50*time.Millisecond)                  // the stream stays open across each restart
+	setVar(t, &safego.MinBackoff, 5*time.Millisecond)
+	setStopDrain(t, 50*time.Millisecond) // the stream stays open across each restart
 	// No stream evidence spans a restart, so each canceled completion below is held until its
 	// segment's owner settles (capture.OwnerSettle, checked on the sequencer tick).
 	setVar(t, &capture.OwnerSettle, 50*time.Millisecond)
@@ -503,7 +567,6 @@ func TestHeartbeatReachesArchive(t *testing.T) {
 	if strings.Contains(string(b), h.Token) || strings.Contains(string(b), plugintest.HMACKey) {
 		t.Fatal("heartbeat leaks a secret")
 	}
-	_ = hooks.OK
 }
 
 // TestDropsReachArchiveAfterLostFinalHeartbeat: drops counted after the last heartbeat that reached

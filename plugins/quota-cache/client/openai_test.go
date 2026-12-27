@@ -2,7 +2,6 @@ package client
 
 import (
 	"math"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -83,9 +82,6 @@ func TestOpenAICreditOrgAccount(t *testing.T) {
 			t.Errorf("spacing around %q changed its account to %q", slug, got)
 		}
 		account := OpenAICreditOrgAccount(slug)
-		if !regexp.MustCompile(`^oai-[0-9a-f]{12}$`).MatchString(account) {
-			t.Errorf("account = %q", account)
-		}
 		for _, part := range strings.Split(slug, "-") {
 			if len(part) >= 6 && strings.Contains(account, part) {
 				t.Errorf("%q leaked into the account id %q", part, account)

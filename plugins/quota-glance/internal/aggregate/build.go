@@ -158,16 +158,12 @@ func rowOrderOf(key string) int {
 func rowTitleOf(key, model string) string {
 	base := ""
 	switch key {
-	case qc.WindowSession:
+	case qc.WindowSession, qc.WindowModelSession:
 		base = "Session"
-	case qc.WindowWeekly:
+	case qc.WindowWeekly, qc.WindowModelWeekly:
 		base = "Weekly"
 	case qc.WindowWeeklyFable:
 		base = "Weekly (Fable)"
-	case qc.WindowModelSession:
-		base = "Session"
-	case qc.WindowModelWeekly:
-		base = "Weekly"
 	case qc.WindowCredits:
 		base = "Credits"
 	case qc.WindowMonthly:
@@ -304,15 +300,12 @@ func shortName(email string) string {
 	return email
 }
 
-// bucketSecondsOf reads the ring's bucket width off the host's own label,
-// "14:50-15:00".
-//
-// Only the difference between the two halves is used. The label is in the CPA
-// process's local time and carries no date, so parsing it into an instant would
-// be wrong twice a year and wrong every night at midnight; a width is the same
-// number in every zone. A label that spans midnight subtracts to a negative and
-// is wrapped rather than discarded.
+// CPA labels equal elapsed buckets in local time. A clock change can distort
+// one label, so use the most common width, breaking ties in favor of the
+// first width to reach that count. A midnight crossing wraps to the next day.
 func bucketSecondsOf(recent []RecentRequest) int {
+	counts := make(map[int]int)
+	best, occurrences := defaultBucketSeconds, 0
 	for _, bucket := range recent {
 		from, to, ok := strings.Cut(bucket.Label, "-")
 		if !ok {
@@ -327,11 +320,12 @@ func bucketSecondsOf(recent []RecentRequest) int {
 		if width <= 0 {
 			width += 24 * 3600
 		}
-		if width > 0 && width <= 24*3600 {
-			return width
+		counts[width]++
+		if counts[width] > occurrences {
+			best, occurrences = width, counts[width]
 		}
 	}
-	return defaultBucketSeconds
+	return best
 }
 
 // intensityOf places one bucket on the ink ramp, against the busiest bucket
@@ -449,11 +443,10 @@ func Build(in Input, now time.Time) Document {
 		SchemaVersion:      SchemaVersion,
 		GeneratedAtEpoch:   now.Unix(),
 		Credentials:        []Credential{},
-		Providers:          []Provider{},
 		Balances:           balancesOf(in, now),
 		APICredits:         apiCreditsOf(in, now),
-		OpenAIAPICredits:   openAIAPICreditsOf(in, now),
-		GoogleCloudCredits: googleCloudCreditsOf(in, now),
+		OpenAIAPICredits:   optionalCredits(in.OpenAICredits, in.OpenAICreditsError, now, in.StaleAfter),
+		GoogleCloudCredits: optionalCredits(in.GoogleCredits, in.GoogleCreditsError, now, in.StaleAfter),
 		RenewalOrphans:     renewalOrphansOf(in),
 	}
 	renewals := renewalsOf(in)
@@ -595,7 +588,8 @@ func Build(in Input, now time.Time) Document {
 
 // WithCredits is doc with every part Quota Cache's published states decide
 // taken from fresh: every API credit card, the renewal orphans, and each
-// credential's renewal. doc is a document served again while its source is
+// credential's renewal. Apply current reset eligibility too, so a stale
+// count cannot keep an offer enabled. doc is served again while its source is
 // failing, and fresh is built from the same snapshot and roster with the
 // credit state as it is now, so a value entered on Quota Cache's page
 // meanwhile shows at once. doc itself is not modified.
@@ -615,6 +609,7 @@ func WithCredits(doc, fresh Document) Document {
 	for i := range doc.Credentials {
 		c := &doc.Credentials[i]
 		if f, ok := now[c.ID]; ok {
+			c.ResetCredits = f.ResetCredits
 			c.RenewalAtEpoch, c.RenewalEstimated, c.RenewalSource = f.RenewalAtEpoch, f.RenewalEstimated, f.RenewalSource
 			c.RenewalEstimateAtEpoch, c.RenewalEditable, c.RenewalSetting = f.RenewalEstimateAtEpoch, f.RenewalEditable, f.RenewalSetting
 		}
@@ -735,9 +730,7 @@ func resetCreditsOf(r record, redeemable bool, now time.Time) *ResetCredits {
 func resetExpiriesOf(source []time.Time, count int, now time.Time) (expiries []ResetExpiry, live int) {
 	sorted := slices.Clone(source)
 	slices.SortFunc(sorted, time.Time.Compare)
-	if len(sorted) > count {
-		sorted = sorted[:max(count, 0)]
-	}
+	sorted = sorted[:min(len(sorted), count)]
 	expiries, live = make([]ResetExpiry, 0, len(sorted)), -1
 	for i, at := range sorted {
 		if live < 0 && at.After(now) {
@@ -921,19 +914,19 @@ func buildProviders(records []record, in Input, now time.Time) []Provider {
 
 // member is one credential's contribution to one row.
 type member struct {
-	record record
+	// The provider roster is read-only for the lifetime of its rows. Share
+	// its record instead of copying a complete snapshot entry per window.
+	record *record
 	window qc.EntryWindow
 	// remaining is the window's own reading, which the entry prints.
 	remaining float64
 	// pooled is what the member counts as in the row's mean. It is remaining
 	// on every row but one a Claude weekly caps; see gatedBy.
 	pooled float64
-	// heldOut leaves the member out of the mean, the recovery and the shares,
-	// while its entry still prints its reading.
+	// A held-out session waits for weekly.reset to rejoin the current mean.
 	heldOut bool
-	// weekly is the credential's weekly gate on a row it caps, so the row's
-	// recovery counts the weekly's reset as well as the window's own. Unknown
-	// on every other row.
+	// Only Fable sets weekly.known and uses the weekly cap. Session
+	// records just the unlock time, which may be unknown (zero).
 	weekly weeklyGate
 }
 
@@ -993,10 +986,8 @@ func pooledOf(members []member) []member {
 func buildRows(records []record, in Input, now time.Time) []Row {
 	byRow := map[string][]member{}
 	rowIDs := []string{}
-	titles := map[string]string{}
-	windowKeys := map[string]string{}
-	models := map[string]string{}
-	for _, r := range records {
+	for i := range records {
+		r := &records[i]
 		// Whether a credential lands in a row turns on one thing only: did it
 		// report this window. A credential CPA has parked in a quota cooldown
 		// reports the same figures it did a minute earlier, and those figures
@@ -1033,7 +1024,6 @@ func buildRows(records []record, in Input, now time.Time) []Row {
 			claimed[id] = true
 			if _, seen := byRow[id]; !seen {
 				rowIDs = append(rowIDs, id)
-				titles[id], windowKeys[id], models[id] = w.Title, w.Key, w.Model
 			}
 			remaining, _ := remainingOf(w.UsedPercent)
 			m := member{record: r, window: w, remaining: remaining, pooled: remaining}
@@ -1041,7 +1031,7 @@ func buildRows(records []record, in Input, now time.Time) []Row {
 		}
 	}
 	sort.SliceStable(rowIDs, func(i, j int) bool {
-		a, b := rowOrderOf(windowKeys[rowIDs[i]]), rowOrderOf(windowKeys[rowIDs[j]])
+		a, b := rowOrderOf(byRow[rowIDs[i]][0].window.Key), rowOrderOf(byRow[rowIDs[j]][0].window.Key)
 		if a != b {
 			return a < b
 		}
@@ -1050,26 +1040,29 @@ func buildRows(records []record, in Input, now time.Time) []Row {
 
 	rows := make([]Row, 0, len(rowIDs))
 	for _, id := range rowIDs {
-		title := titles[id]
-		if title == "" {
-			title = rowTitleOf(windowKeys[id], models[id])
-		}
-		// Found once and handed to both halves of the row, so the gain the
-		// aggregate announces and the per-entry shares a client draws it from
-		// are taken over the same credentials by the same rule. A held-out
-		// member is in neither: its reset returns nothing the row can use.
 		members := byRow[id]
+		first := members[0].window
+		title := first.Title
+		if title == "" {
+			title = rowTitleOf(first.Key, first.Model)
+		}
 		pooled := pooledOf(members)
-		next := nextRecoveryOf(pooled, now)
+		// Session needs every reporting account for weekly unlocks. Leave
+		// its recovery fields empty until forecastSession computes them.
+		session := id == qc.WindowSession && members[0].record.identity.Provider == "claude"
+		var next recovery
+		if !session {
+			next = nextRecoveryOf(pooled, now)
+		}
 		row := Row{
 			RowID:     id,
 			Title:     title,
-			Order:     rowOrderOf(windowKeys[id]),
-			Matched:   !strings.HasPrefix(windowKeys[id], qc.WindowRawPrefix),
+			Order:     rowOrderOf(first.Key),
+			Matched:   !strings.HasPrefix(first.Key, qc.WindowRawPrefix),
 			Aggregate: buildAggregate(id, pooled, len(members)-len(pooled), next, len(records), in, now),
 			Entries:   buildEntries(records, members, len(pooled), next, now),
 		}
-		if id == qc.WindowSession && len(members) > 0 && members[0].record.identity.Provider == "claude" {
+		if session {
 			forecastSession(&row, members, now)
 		}
 		rows = append(rows, row)
@@ -1082,19 +1075,13 @@ func buildRows(records []record, in Input, now time.Time) []Row {
 type recovery struct {
 	// at is the soonest future reset, and zero when no member has one.
 	at time.Time
-	// with holds the auth index of each member with a reset at `at` or within
-	// the minute after it. They land together because a card claiming two
-	// separate gains seconds apart would be noise.
-	with map[string]bool
-	// gain is what each member in `with` regains then, on its own 0-1 scale:
-	// everything it has used, on an uncapped row, and on a row its weekly caps
-	// the rise in the lesser of the two. A Fable reset under a spent weekly
-	// returns nothing, which is the point of the cap.
+	// Presence marks a member resetting at the next event or within a minute.
+	// Its gain can be zero, including a full account or capped Fable refill.
 	gain map[string]float64
 }
 
 func nextRecoveryOf(members []member, now time.Time) recovery {
-	next := recovery{with: map[string]bool{}, gain: map[string]float64{}}
+	next := recovery{gain: map[string]float64{}}
 	for _, m := range members {
 		for _, reset := range m.resets() {
 			if reset.IsZero() || !reset.After(now) {
@@ -1115,7 +1102,6 @@ func nextRecoveryOf(members []member, now time.Time) recovery {
 				continue
 			}
 			id := m.record.identity.AuthIndex
-			next.with[id] = true
 			next.gain[id] = m.pooledAfter(now, through) - m.pooled
 			break
 		}
@@ -1137,9 +1123,6 @@ func nextRecoveryOf(members []member, now time.Time) recovery {
 func fullAgainOf(members []member, now time.Time) time.Time {
 	latest := now
 	for _, m := range members {
-		if m.pooled >= 1 {
-			continue
-		}
 		needed := make([]time.Time, 0, 2)
 		if m.remaining < 1 {
 			needed = append(needed, m.window.ResetAt)
@@ -1168,16 +1151,11 @@ func fullAgainOf(members []member, now time.Time) time.Time {
 // number that the whole card is read from, and one held out by its weekly is
 // excluded for the same reason.
 //
-// Every reporting credential held out leaves nothing to average, and the row
-// reads 0% critical with nothing ahead: no account in it can send.
+// An all-held-out session reads 0% now. forecastSession adds weekly unlocks.
 func buildAggregate(rowID string, pooled []member, heldOut int, next recovery, providerCredentials int, in Input, now time.Time) Aggregate {
-	excluded := providerCredentials - len(pooled)
-	if excluded < 0 {
-		excluded = 0
-	}
 	agg := Aggregate{
 		MemberCount:   len(pooled),
-		ExcludedCount: excluded,
+		ExcludedCount: providerCredentials - len(pooled),
 		HeldOutCount:  heldOut,
 		Trend:         TrendUnknown,
 	}
@@ -1194,9 +1172,7 @@ func buildAggregate(rowID string, pooled []member, heldOut int, next recovery, p
 	agg.Level = levelOf(agg.RemainingFraction)
 
 	soonest := next.at
-	// The subtext names the first member resetting at that exact instant —
-	// which, with members in catalog order, is the credential at the top of the
-	// card.
+	// Catalog order breaks ties between members resetting at the exact instant.
 	var soonestName string
 	for _, m := range pooled {
 		if !soonest.IsZero() && m.resetsAt(soonest) {
@@ -1227,9 +1203,7 @@ func buildAggregate(rowID string, pooled []member, heldOut int, next recovery, p
 	// member by member, is each entry's recoveryShare.
 	gain := 0.0
 	for _, m := range pooled {
-		if id := m.record.identity.AuthIndex; next.with[id] {
-			gain += next.gain[id]
-		}
+		gain += next.gain[m.record.identity.AuthIndex]
 	}
 	agg.ProjectedGainFraction = gain / float64(len(pooled))
 	agg.ProjectedGainPercent = percentOf(agg.ProjectedGainFraction)
@@ -1271,10 +1245,9 @@ func buildEntries(records []record, members []member, pooledCount int, next reco
 		if !m.heldOut {
 			weight := 1 / float64(pooledCount)
 			poolShare = m.pooled * weight
-			resetsNext = next.with[m.record.identity.AuthIndex]
-			if resetsNext {
-				recoveryShare = next.gain[m.record.identity.AuthIndex] * weight
-			}
+			var gain float64
+			gain, resetsNext = next.gain[m.record.identity.AuthIndex]
+			recoveryShare = gain * weight
 		}
 		entry := RowEntry{
 			CredentialID:      m.record.identity.AuthIndex,

@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,8 +24,10 @@ var ErrWriterSuperseded = errors.New("state writer was superseded")
 type SuppressionKind string
 
 const (
-	AlertSuppression    SuppressionKind = "alert"
-	RecoverySuppression SuppressionKind = "recovery"
+	AlertSuppression          SuppressionKind = "alert"
+	RecoverySuppression       SuppressionKind = "recovery"
+	QuotaWarningSuppression   SuppressionKind = "quota_warning"
+	QuotaExhaustedSuppression SuppressionKind = "quota_exhausted"
 )
 
 type SuppressionRollback struct {
@@ -32,23 +35,25 @@ type SuppressionRollback struct {
 	Identity   string
 	Kind       SuppressionKind
 	Generation uint64
+	WindowKey  string
 	AttemptAt  time.Time
 }
 
 type suppressionRollbackSet struct {
-	mu      sync.Mutex
-	entries map[SuppressionRollback]struct{}
+	mu        sync.Mutex
+	entries   map[SuppressionRollback]uint64
+	committed uint64
 }
 
 type writerLease struct {
-	mu    sync.Mutex
-	owner uint64
+	mu        sync.Mutex
+	owner     uint64
+	rollbacks suppressionRollbackSet
 }
 
 var (
-	writerLeases         sync.Map
-	writerGeneration     atomic.Uint64
-	suppressionRollbacks sync.Map
+	writerLeases     sync.Map
+	writerGeneration atomic.Uint64
 )
 
 func canonicalStatePath(path string) string {
@@ -88,45 +93,71 @@ func leaseFor(path string) *writerLease {
 	return lease.(*writerLease)
 }
 
-func rollbackSetFor(path string) *suppressionRollbackSet {
-	path = canonicalStatePath(path)
-	set, _ := suppressionRollbacks.LoadOrStore(path, &suppressionRollbackSet{entries: make(map[SuppressionRollback]struct{})})
-	return set.(*suppressionRollbackSet)
-}
-
 // RegisterSuppressionRollback records an exact, process-local rollback before a
 // monitor relinquishes its writer lease. Store.Load and Store.Save both apply
 // registered rollbacks, so a replacement cannot inherit a five-minute marker
 // for accepted work that was never attempted even if old filesystem I/O is
 // still unwinding.
-func RegisterSuppressionRollback(path string, rollback SuppressionRollback) {
-	if strings.TrimSpace(path) == "" || rollback.AttemptAt.IsZero() || rollback.Generation == 0 {
+// The claimed lease pins the canonical path before shutdown. Registration
+// never performs filesystem I/O or waits on the writer's commit mutex.
+func (s Store) RegisterSuppressionRollback(rollback SuppressionRollback) {
+	if s.lease == nil || rollback.AttemptAt.IsZero() {
 		return
 	}
-	set := rollbackSetFor(path)
+	if (rollback.Kind == AlertSuppression || rollback.Kind == RecoverySuppression) && rollback.Generation == 0 {
+		return
+	}
+	set := &s.lease.rollbacks
 	set.mu.Lock()
+	defer set.mu.Unlock()
+	if s.writerToken < set.committed {
+		return // A late copy of the hook cannot invalidate a replacement's work.
+	}
+	if set.entries == nil {
+		set.entries = make(map[SuppressionRollback]uint64)
+	}
 	cutoff := time.Now().Add(-24 * time.Hour)
 	for existing := range set.entries {
 		if existing.AttemptAt.Before(cutoff) {
 			delete(set.entries, existing)
 		}
 	}
-	set.entries[rollback] = struct{}{}
-	set.mu.Unlock()
+	set.entries[rollback] = max(set.entries[rollback], s.writerToken)
+}
+
+// A replacement replays older rollbacks when loading the previous writer's
+// snapshot. Reapplying them to its own attempts could cancel a legitimate
+// retry with the same timestamp. Retire old entries only after commit, so
+// another replacement can still recover from a failed save.
+func (set *suppressionRollbackSet) committedBy(writer uint64) {
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	if writer <= set.committed {
+		return
+	}
+	set.committed = writer
+	for key, owner := range set.entries {
+		if owner < writer {
+			delete(set.entries, key)
+		}
+	}
 }
 
 func applySuppressionRollbacks(path string, data *Data) {
 	if data == nil || strings.TrimSpace(path) == "" || len(data.Accounts) == 0 {
 		return
 	}
-	loaded, ok := suppressionRollbacks.Load(canonicalStatePath(path))
+	loaded, ok := writerLeases.Load(canonicalStatePath(path))
 	if !ok {
 		return
 	}
-	set := loaded.(*suppressionRollbackSet)
+	set := &loaded.(*writerLease).rollbacks
 	set.mu.Lock()
 	defer set.mu.Unlock()
-	for rollback := range set.entries {
+	for rollback, owner := range set.entries {
+		if owner < data.loadedBy {
+			continue
+		}
 		account := data.Accounts[rollback.AccountKey]
 		if account != nil && rollback.Identity != "" && account.Identity != rollback.Identity {
 			account = nil
@@ -145,18 +176,30 @@ func applySuppressionRollbacks(path string, data *Data) {
 			}
 			account = match
 		}
-		if account == nil || account.IncidentGeneration != rollback.Generation {
+		if account == nil {
 			continue
 		}
 		switch rollback.Kind {
 		case AlertSuppression:
-			if account.LastAlertAttemptGeneration == rollback.Generation && account.LastAlertAttemptAt.Equal(rollback.AttemptAt) {
+			if account.IncidentGeneration == rollback.Generation && account.LastAlertAttemptGeneration == rollback.Generation && account.LastAlertAttemptAt.Equal(rollback.AttemptAt) {
 				account.LastAlertAttemptAt = time.Time{}
 				account.LastAlertAttemptGeneration = 0
 			}
 		case RecoverySuppression:
-			if account.LastRecoveryAttemptAt.Equal(rollback.AttemptAt) {
+			if account.IncidentGeneration == rollback.Generation && account.LastRecoveryAttemptAt.Equal(rollback.AttemptAt) {
 				account.LastRecoveryAttemptAt = time.Time{}
+			}
+		case QuotaWarningSuppression, QuotaExhaustedSuppression:
+			// Weekly quota is independent of the health incident generation.
+			q := &account.Quota
+			if q.WindowKey != rollback.WindowKey {
+				continue
+			}
+			if rollback.Kind == QuotaWarningSuppression && q.WarningAttemptAt.Equal(rollback.AttemptAt) {
+				q.WarningAttemptAt = time.Time{}
+			}
+			if rollback.Kind == QuotaExhaustedSuppression && q.ExhaustedAttemptAt.Equal(rollback.AttemptAt) {
+				q.ExhaustedAttemptAt = time.Time{}
 			}
 		}
 	}
@@ -194,10 +237,8 @@ type Account struct {
 	Quota                           QuotaState               `json:"quota,omitempty"`
 }
 
-// QuotaState is the persisted weekly-quota observation and threshold latches
-// for one account. Latches are keyed by WindowKey (the provider's reset
-// instant) so each weekly window warns at most once and reports exhaustion at
-// most once, across restarts. A new window clears both latches.
+// QuotaState stores one account's weekly usage and alert latches. A changed
+// reset instant or downward crossing of the warning threshold rearms both.
 type QuotaState struct {
 	// Percent is the last observed used-percentage of the weekly window.
 	Percent float64 `json:"percent,omitempty"`
@@ -220,6 +261,32 @@ type QuotaState struct {
 	// delivery is in flight or shortly after a failed one.
 	WarningAttemptAt   time.Time `json:"warning_attempt_at,omitempty"`
 	ExhaustedAttemptAt time.Time `json:"exhausted_attempt_at,omitempty"`
+
+	// Runtime-only identity for outstanding deliveries. Neither reset time
+	// nor the wall clock must change when the threshold rearms.
+	rearmed *atomic.Bool
+}
+
+// Rearm clears both latches and invalidates work from the previous window.
+func (q *QuotaState) Rearm(key string) {
+	if q.rearmed != nil {
+		q.rearmed.Store(true)
+		q.rearmed = nil
+	}
+	q.WindowKey = key
+	q.WarningSentAt = time.Time{}
+	q.ExhaustedSentAt = time.Time{}
+	q.WarningAttemptAt = time.Time{}
+	q.ExhaustedAttemptAt = time.Time{}
+}
+
+// WatchWindow returns a check for a later rearm. A shutdown hook can use
+// the check without acquiring the monitor lock.
+func (q *QuotaState) WatchWindow() func() bool {
+	if q.rearmed == nil {
+		q.rearmed = new(atomic.Bool)
+	}
+	return q.rearmed.Load
 }
 
 // ClearSuspect resets confirmation metadata when an account is not carrying a
@@ -232,6 +299,9 @@ func (a *Account) ClearSuspect() {
 }
 
 type Data struct {
+	// A claimed Load has already consumed rollbacks from prior writers.
+	// Raw snapshots and unclaimed writes still need the full replay.
+	loadedBy            uint64
 	Version             int                 `json:"version"`
 	UpdatedAt           time.Time           `json:"updated_at"`
 	Accounts            map[string]*Account `json:"accounts"`
@@ -242,7 +312,8 @@ type Data struct {
 type Store struct {
 	Path         string
 	writerToken  uint64
-	beforeClaim  func()
+	lease        *writerLease
+	onContention func()
 	beforeCommit func()
 }
 
@@ -257,20 +328,15 @@ func (s *Store) ClaimContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.beforeClaim != nil {
-		s.beforeClaim()
-	}
 	lease := leaseFor(s.Path)
 	for !lease.mu.TryLock() {
+		if s.onContention != nil {
+			s.onContention()
+		}
 		timer := time.NewTimer(time.Millisecond)
 		select {
 		case <-ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
+			timer.Stop()
 			return ctx.Err()
 		case <-timer.C:
 		}
@@ -285,14 +351,15 @@ func (s *Store) ClaimContext(ctx context.Context) error {
 	}
 	lease.owner = token
 	s.writerToken = token
+	s.lease = lease
 	return nil
 }
 
 func (s *Store) Release() {
-	if s == nil || strings.TrimSpace(s.Path) == "" || s.writerToken == 0 {
+	if s == nil || s.lease == nil {
 		return
 	}
-	lease := leaseFor(s.Path)
+	lease := s.lease
 	lease.mu.Lock()
 	if lease.owner == s.writerToken {
 		lease.owner = 0
@@ -323,10 +390,23 @@ func (s Store) Load() (Data, error) {
 	if strings.TrimSpace(s.Path) == "" {
 		return data, errors.New("state file path is not configured")
 	}
-	raw, err := os.ReadFile(s.Path)
+	// ReadFile also reports "not found" for a dangling symlink. Only an
+	// absent entry is a first run. A failed read must not authorize a save.
+	info, err := os.Lstat(s.Path)
 	if errors.Is(err, os.ErrNotExist) {
+		data.loadedBy = s.writerToken
 		return data, nil
 	}
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		info, err = os.Stat(s.Path)
+	}
+	if err != nil {
+		return data, fmt.Errorf("stat state file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return data, errors.New("state file is not a regular file")
+	}
+	raw, err := os.ReadFile(s.Path)
 	if err != nil {
 		return data, fmt.Errorf("read state file: %w", err)
 	}
@@ -335,13 +415,15 @@ func (s Store) Load() (Data, error) {
 		return data, err
 	}
 	applySuppressionRollbacks(s.Path, &data)
+	data.loadedBy = s.writerToken
 	return data, nil
 }
 
 // decode parses and normalizes a persisted state payload. It never returns
 // partial data: any decode or version failure yields an empty state.
 func decode(raw []byte) (Data, error) {
-	data := NewData()
+	// A missing version or accounts object cannot establish ownership.
+	var data Data
 	if err := json.Unmarshal(raw, &data); err != nil {
 		return NewData(), fmt.Errorf("decode state file: %w", err)
 	}
@@ -349,7 +431,7 @@ func decode(raw []byte) (Data, error) {
 		return NewData(), fmt.Errorf("unsupported state version %d", data.Version)
 	}
 	if data.Accounts == nil {
-		data.Accounts = make(map[string]*Account)
+		return NewData(), errors.New("state file has no accounts object")
 	}
 	for key, account := range data.Accounts {
 		if account == nil {
@@ -377,8 +459,18 @@ func decode(raw []byte) (Data, error) {
 }
 
 func (s Store) Save(data Data) error {
+	_, err := s.write(data, false)
+	return err
+}
+
+// write returns whether the new state was published. A migration must never
+// replace a destination that appeared while we were reading the old files.
+func (s Store) write(data Data, createOnly bool) (bool, error) {
 	if strings.TrimSpace(s.Path) == "" {
-		return errors.New("state file path is not configured")
+		return false, errors.New("state file path is not configured")
+	}
+	if data.loadedBy != s.writerToken {
+		data.loadedBy = 0 // A different store may be saving an imported snapshot.
 	}
 	data.Version = CurrentVersion
 	data.UpdatedAt = time.Now().UTC()
@@ -388,16 +480,16 @@ func (s Store) Save(data Data) error {
 	applySuppressionRollbacks(s.Path, &data)
 	raw, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode state file: %w", err)
+		return false, fmt.Errorf("encode state file: %w", err)
 	}
 	raw = append(raw, '\n')
 	dir := filepath.Dir(s.Path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create state directory: %w", err)
+		return false, fmt.Errorf("create state directory: %w", err)
 	}
 	tmp, err := os.CreateTemp(dir, ".state-*.tmp")
 	if err != nil {
-		return fmt.Errorf("create temporary state file: %w", err)
+		return false, fmt.Errorf("create temporary state file: %w", err)
 	}
 	tmpName := tmp.Name()
 	cleanup := func() {
@@ -406,39 +498,57 @@ func (s Store) Save(data Data) error {
 	}
 	if err := tmp.Chmod(0o600); err != nil {
 		cleanup()
-		return fmt.Errorf("set state permissions: %w", err)
+		return false, fmt.Errorf("set state permissions: %w", err)
 	}
 	if _, err := tmp.Write(raw); err != nil {
 		cleanup()
-		return fmt.Errorf("write temporary state file: %w", err)
+		return false, fmt.Errorf("write temporary state file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		cleanup()
-		return fmt.Errorf("sync temporary state file: %w", err)
+		return false, fmt.Errorf("sync temporary state file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return fmt.Errorf("close temporary state file: %w", err)
+		return false, fmt.Errorf("close temporary state file: %w", err)
 	}
 	lease := leaseFor(s.Path)
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
-	if (s.writerToken == 0 && lease.owner != 0) || (s.writerToken != 0 && lease.owner != s.writerToken) {
+	if lease.owner != s.writerToken {
 		_ = os.Remove(tmpName)
-		return ErrWriterSuperseded
+		return false, ErrWriterSuperseded
 	}
 	if s.beforeCommit != nil {
 		s.beforeCommit()
 	}
-	if err := os.Rename(tmpName, s.Path); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("replace state file: %w", err)
+	if createOnly {
+		// Publish the synced temporary file under the new name atomically.
+		// If links are unsupported the legacy files remain available.
+		err = os.Link(tmpName, s.Path)
+	} else {
+		err = os.Rename(tmpName, s.Path)
 	}
-	if dirHandle, err := os.Open(dir); err == nil {
-		_ = dirHandle.Sync()
+	if err != nil {
+		_ = os.Remove(tmpName)
+		return false, fmt.Errorf("publish state file: %w", err)
+	}
+	lease.rollbacks.committedBy(s.writerToken)
+	if createOnly {
+		if err := os.Remove(tmpName); err != nil {
+			return true, fmt.Errorf("unlink temporary state file: %w", err)
+		}
+	}
+	dirHandle, err := os.Open(dir)
+	if err == nil {
+		err = dirHandle.Sync()
 		_ = dirHandle.Close()
 	}
-	return nil
+	if createOnly && err != nil {
+		// Never discard a legacy copy without a durable replacement.
+		return true, fmt.Errorf("sync state directory: %w", err)
+	}
+	return true, nil
 }
 
 // FileName is the default state file name. Its content is JSON, but the name
@@ -453,9 +563,8 @@ const FileName = "state.ahp"
 const LegacyFileName = "state.json"
 
 const (
-	stateDirName   = ".plugin-state"
-	pluginDirName  = "account-health-pushover"
-	legacyMaxDepth = 32
+	stateDirName  = ".plugin-state"
+	pluginDirName = "account-health-pushover"
 )
 
 // DefaultPath returns the default state path beneath authDir.
@@ -468,9 +577,6 @@ func DefaultPath(authDir string) string {
 // credential. Such entries must never seed the auth-directory detection.
 func IsPluginStatePath(path string) bool {
 	path = strings.TrimSpace(path)
-	if path == "" {
-		return false
-	}
 	normalized := strings.ReplaceAll(filepath.ToSlash(path), "\\", "/")
 	for _, segment := range strings.Split(normalized, "/") {
 		if segment == stateDirName {
@@ -527,69 +633,118 @@ func ResolvePath(configured string, roster []protocol.HostAuthFileEntry) string 
 	if authDir := AuthDirectoryFromRoster(roster); authDir != "" {
 		return DefaultPath(authDir)
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return filepath.Join(stateDirName, pluginDirName, FileName)
-	}
-	return DefaultPath(filepath.Join(home, ".cli-proxy-api"))
+	// A later roster may reveal the actual auth directory.
+	return ""
 }
 
-// MigrateLegacy adopts a pre-0.3.1 state.json for a store at the default
-// location. It considers the legacy file beside s.Path plus every nested copy
-// the old nesting bug produced beneath it, keeps the newest, writes it to
-// s.Path, and then removes the legacy file and the nested tree. Nothing is
-// touched when s.Path already exists or no legacy file is present. The caller
-// must hold the writer lease (Claim) because the adoption is a Save.
-func (s Store) MigrateLegacy() (bool, error) {
-	if strings.TrimSpace(s.Path) == "" {
-		return false, errors.New("state file path is not configured")
+// MigrateLegacy adopts state only at the default location discovered from
+// real auth entries. The caller holds the writer lease. A true result means
+// adoption committed even if cleanup subsequently failed.
+func (s Store) MigrateLegacy(authDir string) (bool, error) {
+	if authDir == "" || s.Path != DefaultPath(authDir) {
+		return false, nil
 	}
-	if _, err := os.Stat(s.Path); err == nil {
+	if _, err := os.Lstat(s.Path); err == nil {
 		return false, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("stat state file: %w", err)
 	}
-	dir := filepath.Dir(s.Path)
-	var newestPath string
-	var newestTime time.Time
-	current := dir
-	for depth := 0; depth < legacyMaxDepth; depth++ {
-		candidate := filepath.Join(current, LegacyFileName)
-		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
-			if newestPath == "" || info.ModTime().After(newestTime) {
-				newestPath, newestTime = candidate, info.ModTime()
-			}
-		}
-		current = filepath.Join(current, stateDirName, pluginDirName)
-		if info, err := os.Stat(current); err != nil || !info.IsDir() {
-			break
-		}
-	}
-	if newestPath == "" {
-		return false, nil
-	}
-	raw, err := os.ReadFile(newestPath)
-	if err != nil {
-		return false, fmt.Errorf("read legacy state file: %w", err)
-	}
-	data, err := decode(raw)
-	if err != nil {
-		return false, fmt.Errorf("legacy state file %s: %w", filepath.Base(newestPath), err)
-	}
-	if err := s.Save(data); err != nil {
+
+	data, files, err := scanLegacy(authDir)
+	if err != nil || len(files) == 0 {
 		return false, err
 	}
-	var cleanupErr error
-	if err := os.Remove(filepath.Join(dir, LegacyFileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		cleanupErr = err
+	installed, err := s.write(data, true)
+	if !installed && errors.Is(err, os.ErrExist) {
+		return false, nil // load the destination that won the race
 	}
-	if err := os.RemoveAll(filepath.Join(dir, stateDirName)); err != nil && cleanupErr == nil {
-		cleanupErr = err
+	if err != nil {
+		return installed, err
 	}
-	if cleanupErr != nil {
-		return true, fmt.Errorf("remove legacy state files: %w", cleanupErr)
+	return true, removeLegacy(filepath.Dir(s.Path), files)
+}
+
+type legacyFile struct {
+	path   string
+	info   os.FileInfo
+	digest [sha256.Size]byte
+}
+
+// Follow only the exact directory chain produced by the nesting bug. Never
+// cross a link or treat an incomplete search as evidence of missing history.
+func scanLegacy(dir string) (Data, []legacyFile, error) {
+	var newest Data
+	var newestTime time.Time
+	var files []legacyFile
+	for {
+		for _, part := range []string{stateDirName, pluginDirName} {
+			dir = filepath.Join(dir, part)
+			info, err := os.Lstat(dir)
+			if errors.Is(err, os.ErrNotExist) {
+				return newest, files, nil
+			}
+			if err != nil {
+				return Data{}, nil, fmt.Errorf("inspect legacy directory: %w", err)
+			}
+			if !info.IsDir() {
+				return Data{}, nil, errors.New("unexpected legacy directory entry")
+			}
+		}
+		path := filepath.Join(dir, LegacyFileName)
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return Data{}, nil, fmt.Errorf("inspect legacy state: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return Data{}, nil, errors.New("legacy state is not a regular file")
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return Data{}, nil, fmt.Errorf("read legacy state: %w", err)
+		}
+		data, err := decode(raw)
+		if err != nil {
+			return Data{}, nil, fmt.Errorf("legacy state: %w", err)
+		}
+		if len(files) == 0 || info.ModTime().After(newestTime) {
+			newest, newestTime = data, info.ModTime()
+		}
+		files = append(files, legacyFile{path, info, sha256.Sum256(raw)})
 	}
-	return true, nil
+}
+
+func removeLegacy(base string, files []legacyFile) error {
+	for _, file := range files {
+		info, err := os.Lstat(file.path)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(info, file.info) || info.Size() != file.info.Size() || !info.ModTime().Equal(file.info.ModTime()) {
+			return errors.New("legacy file changed during migration")
+		}
+		// An in-place update can preserve the inode, size and timestamp.
+		raw, err := os.ReadFile(file.path)
+		if err != nil || sha256.Sum256(raw) != file.digest {
+			return errors.New("legacy contents changed or unreadable during migration")
+		}
+		if err := os.Remove(file.path); err != nil {
+			return fmt.Errorf("remove legacy state: %w", err)
+		}
+	}
+	// Remove empty parents of the migrated copies, stopping at any sibling.
+	for dir := filepath.Dir(files[len(files)-1].path); dir != base; dir = filepath.Dir(dir) {
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 0 {
+			return err
+		}
+		if err := os.Remove(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func PruneRemoved(data *Data, now time.Time, retention time.Duration) int {

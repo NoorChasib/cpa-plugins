@@ -217,9 +217,6 @@ func (s *strictInt) UnmarshalYAML(node *yaml.Node) error {
 // Defaults returns the default configuration with Enabled=false.
 func Defaults() Config {
 	return Config{
-		Enabled:               false,
-		DryRun:                false,
-		ConfigPath:            "",
 		StateDir:              DefaultStateDir,
 		ManageClaude:          true,
 		ManageCodex:           true,
@@ -419,7 +416,7 @@ func (c Config) ClassifierFingerprint() string {
 // plugin writes. When it changes on reconfigure, in-flight promotion work
 // must be drained before the new config takes effect.
 func (c Config) WriteFingerprint() string {
-	return fmt.Sprintf("enabled=%t dry=%t cfg=%s bak=%s state=%s claude=%t codex=%t floors=%s/%s explicit=%t",
+	return fmt.Sprintf("enabled=%t dry=%t cfg=%q bak=%q state=%q claude=%t codex=%t floors=%s/%s explicit=%t",
 		c.Enabled, c.DryRun, c.ConfigPath, c.EffectiveBackupDir(), c.StateDir, c.ManageClaude, c.ManageCodex,
 		c.ClaudeMinVersion, c.CodexMinVersion, c.RequireExplicitBaseline)
 }

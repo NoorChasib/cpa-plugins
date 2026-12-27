@@ -78,20 +78,24 @@ agy resolves its model list in tiers. Tier 1 is an inline `models.list` in its s
 For each request the plugin:
 
 1. Reads `{cpa-url}/v1beta/models` with only the caller's `Authorization` forwarded, its own `User-Agent`, `Accept: application/json`, no query, and a 4-second timeout.
-2. Remembers the list for the page and for the fallback below: id, display name, description, token limits, and output modalities only. A 200 carrying a valid Gemini model list also records that CPA accepted the caller's key.
+2. Records the caller's key hash when CPA returns a valid Gemini list with status 200. A list the plugin can serve replaces the last good list. The snapshot includes ids, display names, descriptions, token limits and output modalities.
 3. Selects, orders, and shapes the list as below, and returns `{"defaultModelId":"<id>","list":[...]}` as `application/json; charset=utf-8` with `Cache-Control: no-store`. HTML characters in labels are not escaped.
 
-**Selection.** A model is in the list when its explicit switch is on. A model without a switch is in when it is the `default-model` or `title-model`; otherwise a non-text model is out, and any other model follows `antigravity.new-models` (default `disabled`). If nothing is selected, or every selected model is an image model agy hides, the plugin serves CPA's `gemini-*` text models instead, then any text model, so agy never receives a list it shows nothing of. If CPA answers `200` with a list that has no text model at all (for example while it is still registering models after a restart), that list is not kept: a key CPA accepted gets the last good list, as when CPA is unavailable, and any other request gets `502`.
+**Selection.** An explicit switch wins. Without one, a model named by `default-model` or `title-model` is selected. Otherwise non-text models stay off and text models follow `antigravity.new-models` (default `disabled`).
 
-**Non-text models.** CPA advertises `generateContent` for every model, so methods cannot identify one. A model is non-text when CPA lists output modalities without `text`, or when a token of its id (split on anything but letters and digits) is `tts`, `voice`, `image`, `imagine`, `imagen`, `dall`, `video`, `veo`, `embedding`, `embed`, `audio`, `whisper`, or `moderation`, or starts with one of those of four letters or more. So `gemini-3.1-flash-image`, which answers text and images, is non-text. Non-text models are listed only when switched on explicitly. agy itself drops image models (`IsGatewayImageModel`), so an image model never becomes the default.
+If nothing is selected or agy hides every selected model as an image, the plugin tries CPA's `gemini-*` text models, then all visible text models. If neither produces a list, the previous good list is kept. An accepted key can receive it if the current settings still yield a usable list. Other requests get `502`.
 
-**Order.** The list is sorted by id (byte order, as Go compares strings). The default model then comes first and is also `defaultModelId`; without one, the first model by id that agy shows is the default, and a `default-model` that is not in the list, or is an image model agy hides, gives a warning on the page. The title model, when its id contains `flash-lite`, moves ahead of every other id containing `flash-lite`; any other title model only produces a warning on the page, because agy would not title with it.
+**Non-text models.** CPA advertises `generateContent` for every model, so methods cannot identify one. A model is non-text when CPA lists output modalities without `text`, or when a token of its id (split on anything but letters and digits) is `tts`, `voice`, `image`, `imagine`, `imagen`, `dall`, `video`, `veo`, `embedding`, `embed`, `audio`, `whisper`, or `moderation`, or starts with one of those of four letters or more. So `gemini-3.1-flash-image`, which answers text and images, is non-text. A switch, default or title setting can select a visible non-text model such as `grok-tts`. Even if that is the only model CPA returns, the plugin serves it and replaces the last good list. agy drops some image models (`IsGatewayImageModel`), so those models cannot be the default.
+
+**Order.** The plugin sorts ids by byte order and moves a selected `default-model` to the front. The first model agy can show becomes `defaultModelId`. The page warns when a configured default is missing from the list or hidden by agy.
+
+agy uses the first retained id containing `flash-lite` for titles. The plugin can move a matching `title-model` ahead of other matches **after the first entry**. It never displaces the first entry, even without an explicit default. For example, with only `gemini-3.1-flash-lite` and `gemini-3.5-flash-lite` enabled, the first still supplies titles when the second is configured for that role. The page warns if the chosen title model loses that position, lacks `flash-lite`, is unavailable or falls beyond the slot limit.
 
 The plugin sorts because CPA's own order is not stable. CPA builds its Gemini-format list by iterating a Go map and caches the result (`buildAvailableModelsLocked` in `internal/registry/model_registry.go`), so its order changes whenever CPA rebuilds that cache: on every configuration reload, including each Save on the page, and on restart. In a test on v8.0.73 the order differed after each of three reloads, and with CPA's order agy's default, title model, and the models beyond the 32 slots changed with it. Sorted, they change only when the switches or CPA's set of models change, and the page's preview matches what agy receives after a Save. With nothing switched on, the `gemini-*` fallback is sorted too: for the list captured from a CPA v8.0.73 installation, its default is `gemini-3-flash` and its title model `gemini-3.1-flash-lite`. Set a default and a title model to choose them yourself.
 
 **The 32-slot limit.** agy 1.5.12 gives each id it has no built-in metadata for one of 32 placeholder enums, `MODEL_PLACEHOLDER_M334` to `M365`: slot `crc32.ChecksumIEEE(id) & 31`, with linear probing. Ids beyond 32 are dropped ("custom gateway model(s) exceeded the maximum placeholder limit (32)"). A built-in id needs no slot unless an earlier entry already took its enum; image models are not offered and take none. Whether an id is built-in depends on agy finding metadata for it, not only on its id table: `gemini-3.5-flash-lite` is in the table but still takes a slot. The plugin emits at most 32 slot-needing ids, in list order (so the last ones by id are left out), and reports the rest on the page as skipped. Its copies of agy's tables (the 36-key id-to-enum map, the 25-key alias map, and the 86-entry metadata table) were extracted from the agy 1.5.12 binary and are hard-coded in `internal/agy/builtin.go`; a later agy may change them.
 
-**Labels.** Every entry gets a `displayName` that differs from its id. agy 1.5.12's ACP treats a missing `displayName`, or one equal to the `modelId` after trimming spaces, as no label, and lists an id it has no label of its own for under an enum-style `MODEL_PLACEHOLDER_Mnnn` id; T3 stores that as the model's slug, and the number shifts whenever the list changes. (A label that differs only in case is kept as a label.) The label is CPA's display name when it has a real one. CPA gives an alias without a display name its own id as the display name, so then, and when there is none, the label is the id in words: separators become spaces and each word starts with a capital, `mp-echo` becoming `Mp Echo`. The effort of an id ending in `-low`, `-medium`, `-high`, or `-xhigh` is appended once when the name lacks it: `Gemini 4 Argon (High)`, and `Gemini 4 Neon (XHigh)` for an alias named `gemini-4-neon-xhigh`. An id that reads the same in words, such as `GPT4`, gets ` (model)` appended. A duplicate label gets the id appended.
+**Labels.** Every entry gets a `displayName` that differs from its id. agy 1.5.12's ACP treats a missing `displayName`, or one equal to the `modelId` after trimming spaces, as no label, and lists an id it has no label of its own for under an enum-style `MODEL_PLACEHOLDER_Mnnn` id; T3 stores that as the model's slug, and the number shifts whenever the list changes. (A label that differs only in case is kept as a label.) The label is CPA's display name when it has a real one. CPA gives an alias without a display name its own id as the display name, so then, and when there is none, the label is the id in words: separators become spaces and each word starts with a capital, `mp-echo` becoming `Mp Echo`. The effort of an id ending in `-low`, `-medium`, `-high`, or `-xhigh` is appended once when the name lacks it: `Gemini 4 Argon (High)`, and `Gemini 4 Neon (XHigh)` for an alias named `gemini-4-neon-xhigh`. An id that reads the same in words, such as `GPT4`, gets ` (model)` appended. A duplicate label gets the id appended. If that name is also taken, a numbered suffix starting at `(2)` makes it unique.
 
 **Token limits.** agy refuses to run a model whose output limit is too close to its context window (`failed to construct executor: config.MaxTokenLimit ... cannot exceed`). CPA advertises output equal to input for `gemini-4-*` and several Grok models. So:
 
@@ -112,7 +116,7 @@ CPA does not authenticate plugin resource routes, and CPA's port is often reacha
 - Accepted keys are kept as SHA-256 hashes with a fixed, public domain-separation prefix (`sha256("codex-catalog-filter/agy-key/v1\0" + Authorization)`), not a secret salt, at most 64, pruned after 24 hours. A raw key is never stored or logged.
 - After CPA's `plugin.shutdown` call and until CPA unloads the library, an accepted key still gets the list from memory rather than a `503`.
 
-So agy keeps its curated list through a CPA restart or outage, as long as it fetched successfully in the last 24 hours.
+Recovery after a restart requires a readable saved list and a saved, unexpired key hash. The current settings must still produce a list agy can show.
 
 ## Claude Code
 
@@ -158,21 +162,23 @@ The page is fixed HTML, CSS, and JavaScript with no model data. Its Content-Secu
 
 It has one collapsible section per client: Codex, Antigravity, and Claude Code. Each lists the models that client was last offered, with a switch per model, a text filter with **Enable shown** and **Disable shown**, the setting for models without a switch, the time of the client's last fetch, its one-time setup line, and **Discard**. A note on each row says whether the model has a switch of its own ("No switch: on" follows the setting for models without a switch). Switches for models the latest list no longer contains are listed separately and kept. The Codex section adds the setting for switched-off models (`action`). The Antigravity section lists models by id, as agy receives them, and adds the **Default** and **Title** model selectors, a live count of placeholder slots out of 32, the order agy receives, and notes on non-text models and adjusted token limits. With an empty filter, its **Enable shown** leaves models that do not answer in text as they are; filter for one to switch it on. The Claude Code section adds the filter switch. Under 640 pixels wide, each table row stacks its id, name, and notes under the switch.
 
-Before a client has fetched, its section uses the list another client last saw, as CPA lists the same models in every format; the state route says which (`models_source`).
+The Codex table uses only the last Codex fetch or its saved snapshot. On a fresh install it stays empty until Codex fetches. Before their own first fetch, Antigravity and Claude Code can borrow the Codex list, then each other's list if there is no Codex list. Their `models_source` fields identify the source.
 
-**Save** sends one `PATCH` for that client only: `models`, `new-models`, and `action` for Codex, the whole `antigravity` value, or the whole `claude-code` value. CPA's `PATCH` replaces whole top-level keys, so saving one client never touches another's. Right before saving, the page reads the state again and applies your changes to that client's current settings, so a stale tab does not undo newer switches. When the plugin rejected a client's value, that section's **Save** is available even without a change: it replaces the rejected value with the settings the page shows, which are the ones in effect.
+**Save** reads the latest state and merges this section's edits into it. The page checks the merged map for at most 4,096 switches and checks ids for surrounding whitespace and a maximum of 256 UTF-8 bytes. A validation error keeps the edits on the page and sends no write. Otherwise the page sends one `PATCH` for that client. Codex always sends `models` and includes `new-models` or `action` only when edited. Antigravity and Claude Code each send their complete subtree because CPA replaces whole top-level values. A change made after the fresh read can still race with the write.
+
+After the write the page checks the state up to ten times at 500 ms intervals for CPA's asynchronous reload. **Save** can also replace a rejected client value with the effective settings shown, even without edits. Another section's draft survives a save, including while that section is unreadable. **Forget** removes a vanished model's saved or pending switch on the next save. **Keep** restores the pending choice before then.
 
 The page uses the console's remembered session, with a reader adapted from Token Usage's sidebar. It needs **Remember password** on this exact origin and API base, and it never offers a login of its own. The session is the Management Center's `cli-proxy-auth` entry in the browser's local storage. Management Center v1.27.0 and later store it as `enc::v2::`, keyed by the page's host; older consoles stored `enc::v1::`, keyed by the host and the browser's user agent, and the page still reads that form. Both are reversible obfuscation, not encryption. An entry with another `enc::` version gives no session, and so does one written under another host. While a `cli-proxy-auth` entry exists, the page never falls back to the older separate storage entries.
 
-It makes one request per action and never retries a rejected key. Any change to the console session in another tab clears the page and stops requests until you select **Refresh**.
+A `401` or `403` stops the operation immediately, including confirmation polling. The page never retries a rejected management key automatically. A console session change in another tab clears the page and invalidates pending requests. Select **Refresh** to resume after signing in.
 
 ## The state route
 
 `GET /v0/management/plugins/codex-catalog-filter/state` returns JSON. Its first seven members are the Codex client, unchanged from 0.1.1: `catalog_path`, `seen_at`, `saved`, `new_models`, `action`, `models`, and `switches`. It adds `version` and one section per other client.
 
-Both client sections carry `config_key`, `configured`, `error`, `using` (`config`, `last-good`, or `defaults`), `new_models`, `switches`, `models_source`, and `saved`.
+Both client sections carry `config_key`, `configured`, `error`, `using` (`config`, `last-good`, or `defaults`), `new_models`, `switches`, `models_source`, and `saved`. The page accepts state responses up to 32 MiB because one saved catalog can supply all three sections, including display names and preview labels.
 
-- `antigravity` adds `path`, `default_model`, `title_model`, `fetched_at`, `served_at`, `served_from` (`cpa` or `last-good`), `last_error`, and `last_error_at`. Its `models` list gives each model's label, limits, effective state, non-text and image flags, built-in status, token handling, and its place and slot in the served list. Its `preview` describes the list the URL serves now: entries, default and title ids, slots used, skipped ids, and warnings.
+- `antigravity` adds `path`, `default_model`, `title_model`, `fetched_at`, `served_at`, `served_from` (`cpa` or `last-good`), `last_error`, and `last_error_at`. Its `models` list gives each model's label, limits, effective state, non-text and image flags, built-in status, token handling, and its place and slot in the served list. When a served label needed disambiguation, `base_label` retains its original form for the live preview. Its `preview` describes the list the URL serves now: entries, default and title ids, slots used, skipped ids, and warnings.
 - `claude_code` adds `filter`, `seen_at`, `lists`, `rewritten`, `intercept_errors`, and `models` with real and cloaked ids.
 
 ## When something goes wrong
@@ -180,24 +186,26 @@ Both client sections carry `config_key`, `configured`, `error`, `using` (`config
 | Situation | Codex URL | agy URL | Claude Code list |
 | --- | --- | --- | --- |
 | Nothing to filter | CPA's catalog, unchanged | A built list, never empty | Unchanged |
-| Filtering would leave nothing | CPA's catalog, unchanged | CPA's Gemini text models (also when only image models are switched on) | Unchanged |
+| Filtering would leave nothing | CPA's catalog, unchanged | Gemini text models, then any visible text models, also when agy hides every selection | Unchanged |
 | Missing or wrong key | CPA's `401`; Codex 0.170 empties its picker | CPA's `401`; agy falls back to Tier 3 | Not applicable |
-| CPA unreachable, a 5xx or redirect, no answer within 4 s, or over 32 MiB | `502 {"error":"cpa_unavailable"}`; Codex keeps its cache | The last good list for an accepted key; otherwise `502` | Not applicable |
-| CPA lists no text model | Not applicable | The last good list for an accepted key; otherwise `502` | Not applicable |
+| CPA unreachable, a 5xx or redirect, no answer within 4 s, or over 32 MiB | `502 {"error":"cpa_unavailable"}`; Codex keeps its cache | The last good list if usable for an accepted key, otherwise `502` | Not applicable |
+| No visible selection or text fallback is available | Not applicable | The last good list if usable for an accepted key, otherwise `502` | Not applicable |
 | An invalid `antigravity` or `claude-code` value | Unaffected | Last valid settings, or defaults | Last valid settings, or defaults |
-| An invalid top-level value, such as a Codex switch set to `maybe`, or an unknown top-level key | All routes are gone: `404` | `404`; agy falls back to Tier 3 | Unchanged |
+| An invalid top-level value, unknown key or oversized configuration on CPA v8.0.4 and v8.0.73 | `404` | `404`, so agy falls back to Tier 3 | Unchanged |
 | Plugin not configured yet | `503` | `503` | Unchanged |
-| Plugin shutting down | `503` | The last good list for an accepted key; otherwise `503` | Unchanged |
+| Plugin shutting down | `503` | The last good list if usable for an accepted key, otherwise `503` | Unchanged |
 
-An invalid client value is reported on the page and in the state route's `error`, and that client keeps the last valid settings this process applied, or its defaults after a restart. It never fails `plugin.reconfigure`, so the other clients keep working.
+Once the whole YAML document passes the shared checks, an invalid `antigravity` or `claude-code` subtree is reported on the page and in that section's `error`. That client keeps its last valid settings in this process, or its defaults after a restart. The other clients keep working.
 
-An invalid top-level value does fail it: CPA logs `plugin.reconfigure failed` and deactivates the plugin until the value is fixed, which then brings the routes back without a restart.
+A shared validation error fails registration or reconfiguration. CPA v8.0.4 and v8.0.73 deactivate a rejected registration and restore the routes when the configuration is fixed. Some newer hosts can keep the previous registration running after a rejected reload. A persisted invalid configuration can still prevent startup.
 
 Configuration changes apply on CPA's next configuration reload, about a second after a Save.
 
 ## Configuration
 
 `plugins.configs.codex-catalog-filter` accepts `models`, `new-models`, `action`, `antigravity`, `claude-code`, `cpa-url`, and `data-dir`, alongside the host-owned `enabled`, `priority`, and `store` keys. Unknown top-level keys are rejected, so a misspelled setting cannot silently change what Codex sees.
+
+**The entire plugin YAML document must fit in 256 KiB.** This includes all three clients and host metadata such as `store`. The plugin checks this limit before decoding any client subtree. Save checks the proposed keys and values together with known switch IDs saved for other clients. For example, 1,024 switches with 255-byte IDs exceed the budget once their Boolean values are included. The page cannot calculate the complete YAML size from its partial `PATCH`, so leave room for indentation, quoting and other settings.
 
 Codex:
 
@@ -209,8 +217,8 @@ Antigravity, under **`antigravity`**:
 
 - **`models`**: model id to `true` or `false`.
 - **`new-models`**: `enabled` or `disabled` (default).
-- **`default-model`**: optional; listed first and sent as `defaultModelId`. It is in the list unless switched off.
-- **`title-model`**: optional; an id containing `flash-lite`, moved ahead of other such ids. It is in the list unless switched off.
+- **`default-model`** selects the first entry if CPA offers it and its switch allows it. The first visible entry becomes `defaultModelId`.
+- **`title-model`** selects a title candidate unless switched off. agy uses the first retained `flash-lite` id. The first entry keeps its position even if another title is requested.
 
 Claude Code, under **`claude-code`**:
 
@@ -218,27 +226,29 @@ Claude Code, under **`claude-code`**:
 - **`models`**: real model id (not the `claude-fable-5-dd-…` form) to `true` or `false`.
 - **`new-models`**: `enabled` (default) or `disabled`.
 
-Both client values are validated strictly but on their own: unknown or duplicate keys (the error names the key), the limits above, and values of the wrong YAML type are rejected for that client only. `filter` and each switch must be the YAML booleans `true` or `false`: unlike the Codex `models` map, the words `yes`, `no`, `on`, and `off` are rejected, because CPA writes a JSON string such as `"no"` sent to its `PATCH` as a plain `no`. `new-models`, `default-model`, `title-model`, and the model ids must be strings, so `default-model: 5` is rejected and `default-model: "5"` is not. An absent key, or `null`, means that client's defaults, and a `null` field means that field's default; the page sends `null` to reset a client.
+After the shared checks, each client subtree is validated independently. Each accepts up to 4,096 switches with nonempty ids of at most 256 UTF-8 bytes and no surrounding whitespace. The id rules also apply to nonempty default and title choices. The plugin reports unknown keys, duplicate keys and invalid YAML types in the affected section. CPA may reject duplicate keys before forwarding the YAML.
+
+Use YAML booleans `true` and `false` for `filter` and switches. These subtrees reject `yes`, `no`, `on` and `off`. Quote numeric ids, for example `default-model: "5"`. The model ids, `new-models`, `default-model` and `title-model` must be strings. An absent or `null` field uses its default. A manual API `PATCH` can reset a client by sending `null` for the subtree. The page always sends an object.
 
 Shared:
 
-- **`cpa-url`** must be an `http` or `https` origin with no path, query, or credentials. It defaults to `http://127.0.0.1:8317`, CPA's own listener as seen from inside its process in the standard image.
+- **`cpa-url`** takes an `http` or `https` origin without a path, query or credentials. It defaults to `http://127.0.0.1:8317`, CPA's listener in the standard image. For compatibility, a port-only origin such as `http://:8317` uses IPv4 loopback and keeps the original scheme and port. Specify an IPv6 listener explicitly, for example `http://[::1]:8317`.
 - **`data-dir`** is an optional clean absolute path. It defaults to `plugins/data/codex-catalog-filter` beneath CPA's working directory, inside the standard plugins volume.
 
 CPA's `PATCH /v0/management/plugins/codex-catalog-filter/config` replaces each top-level key it receives as a whole and deletes a key sent as `null`. Send a client's complete value each time.
 
 ## Saved lists
 
-The plugin keeps two files in `data-dir`, each written atomically with mode 0600 when its content changes, or hourly otherwise. A failure to save is reported on the page and does not affect any client.
+The plugin keeps two files in `data-dir`. Each is written atomically with mode 0600 on change. An unchanged list is rewritten on a fetch after an hour. Each file is limited to 4 MiB including the final newline. An oversized list stays in memory and is marked unsaved. The previous readable lists remain on disk. The plugin still tries to remove rejected or expired key hashes from `clients.json`.
 
 - `catalog.json`: the Codex catalog as Codex last fetched it (slugs, display names, and CPA's visibility only), unchanged from 0.1.1.
 - `clients.json`: the last Gemini-format list the agy URL received (ids, names, descriptions, token limits, output modalities), the last Claude-format list Claude Code received (real ids, cloaked ids, names), and the hashes and times of accepted agy keys.
 
-Neither file holds a key, a request, or model instructions. An unreadable or invalid file is ignored. The page uses them after a restart, before any client fetches again, and the agy URL uses `clients.json` for its last good list.
+Neither file holds a key, a request, or model instructions. An unreadable or invalid file is ignored. The page uses them after a restart, before any client fetches again, and the agy URL uses `clients.json` for its last good list. Changing `data-dir` loads any newer snapshots there. Lists retained only in memory are marked unsaved until a fetch saves them in that directory. Changing the directory alone does not copy the files.
 
 ## Upgrading and downgrading
 
-**From 0.1.1:** nothing to change. The Codex switches, URL, and `catalog.json` carry over. Claude Code filtering is on by default but changes nothing until you switch a model off; the interceptor's cost starts at once, so set `claude-code.filter: false` if you do not use Claude Code through CPA.
+**From 0.1.1.** The Codex switches, URL and `catalog.json` carry over. Claude Code filtering is on by default and changes the list only when you switch a model off. The interceptor runs immediately, so set `claude-code.filter: false` if you do not use Claude Code through CPA.
 
 **Back to 0.1.1:** 0.1.1 rejects the `antigravity` and `claude-code` keys as unknown. CPA then deactivates it, so the Codex URL returns `404` until those keys are removed, for example with a `PATCH` that sets each to `null`. 0.1.1 ignores `clients.json`, and agy falls back to Tier 3 while its URL is gone.
 
@@ -259,7 +269,7 @@ Neither file holds a key, a request, or model instructions. An unreadable or inv
 | Capabilities | `management_api`; `response_interceptor` while `claude-code.filter` is true. CPA v8.0.4 to v8.0.77 accept `response_interceptor` from a schema-6 plugin (no schema check in `rpc_client.go`) |
 | Claude Code rewrite | Needs CPA **v7.2.158** or later, which runs response interceptors on model lists (commit `5b278561`, `WriteModelListResponse`). Earlier releases never show the list to the plugin |
 | Verified CPA at runtime | **v8.0.73**, commit `43806c8`, image `eceasy/cli-proxy-api@sha256:5727997d6407a7be54e58275d595ffeac0200eb388520b87bf2d2e1e042d9b5b`, with a v8-layout configuration |
-| CPA v8.0.4 | Checked from source at the tag only for 0.2.0: model-list interception, capability rebuild on reconfigure, and the same resource-route rules. 0.1.1 was verified there at runtime |
+| CPA v8.0.4 | The [0.2.0 verification record](docs/verification.md#cpa-versions) reports a pinned-image runtime pass for Codex, agy, Claude Code, disabling the filter, client fallback and the last good list during an outage. Its catalog lacked token limits for the clamping fixture. The v8.0.73 run covered clamping. |
 | Clients | Codex CLI **0.170** (source and mock capture), agy **1.5.12** (a local mock gateway, and the CLI and `agy acp` against a throwaway CPA), Claude Code **2.1.327** (a mock capture, its documentation, and a run against a throwaway CPA) |
 | Platform | **Linux amd64 only**, CGO enabled, Go 1.27; module language floor Go 1.26.0 |
 
@@ -286,7 +296,7 @@ In agy 1.5.12 (binary, file SHA-256 prefix `94104f028e6962fa`): `fetchRemoteMode
 
 ```sh
 cd plugins/codex-catalog-filter
-make ci      # gofmt, vet, unit and race tests, Linux amd64 shared library
+make ci      # gofmt, vet, Go, Node.js and Python tests, race checks, Linux amd64 shared library
 make smoke   # the library in pinned official CPA v8.0.4; requires Docker
 ```
 

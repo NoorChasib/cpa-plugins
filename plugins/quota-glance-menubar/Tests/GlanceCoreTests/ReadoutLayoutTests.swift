@@ -3,8 +3,8 @@ import XCTest
 @testable import GlanceCore
 
 final class ReadoutLayoutTests: XCTestCase {
-    private func run(letter: Double = 8, number: Double = 15, lsb: Double = 0.6, rsb: Double = 0.5, badge: Double? = 0.2) -> ReadoutRun {
-        ReadoutRun(letterAdvance: letter, letterLeftBearing: lsb, numberAdvance: number, numberRightBearing: rsb, badgeRightInset: badge)
+    private func run(letter: Double, number: Double = 15) -> ReadoutRun {
+        ReadoutRun(letterAdvance: letter, letterLeftBearing: 0.6, numberAdvance: number, numberRightBearing: 0.5, badgeRightInset: 0.2)
     }
 
     func testPairSlotHoldsTwoDigitsAndOnlyAHundredWidensIt() {
@@ -70,8 +70,8 @@ final class ReadoutLayoutTests: XCTestCase {
 
     // MARK: - Stacked pair and Stacked pill
 
-    private func stacked(number: Double = 17.6, lsb: Double = 0.9, letter: Double = 4.6, logo: Double? = 0.3) -> StackedRun {
-        StackedRun(numberAdvance: number, numberLeftBearing: lsb, letterInkWidth: letter, logoRightInset: logo)
+    private func stacked(number: Double = 17.6, letter: Double = 4.6, logo: Double? = 0.3) -> StackedRun {
+        StackedRun(numberAdvance: number, numberLeftBearing: 0.9, letterInkWidth: letter, logoRightInset: logo)
     }
 
     func testStackIsAsWideAsTheLogoOrTheLetterWhicheverIsWider() {
@@ -176,12 +176,16 @@ final class ReadoutLayoutTests: XCTestCase {
         XCTAssertEqual(ReadoutMetrics.stackedPillPadding, 5)
     }
 
-    func testStackedPillBoxHoldsTheStack() {
+    func testStackedPillBoxHoldsTheStack() throws {
         XCTAssertEqual(ReadoutMetrics.stackedPillHeight, 20)
         XCTAssertEqual(ReadoutMetrics.stackedPillRadius, 6)
         // A 15pt-tall stack centred in the 20pt box keeps 2.5pt above and below.
-        let stack = ReadoutMetrics.stackLogoSize + ReadoutMetrics.stackGap + 6
-        XCTAssertEqual((ReadoutMetrics.stackedPillHeight - stack) / 2, 2.5)
+        let centre = 11.0
+        let placement = ReadoutLayout.stackPlacement(centre: centre, letterCapHeight: 6, logo: true, scale: 2)
+        let top = try XCTUnwrap(placement.logoOriginY) + ReadoutMetrics.stackLogoSize
+        let halfHeight = ReadoutMetrics.stackedPillHeight / 2
+        XCTAssertEqual(placement.letterBaseline - (centre - halfHeight), 2.5)
+        XCTAssertEqual(centre + halfHeight - top, 2.5)
         // The existing styles' box is unchanged.
         XCTAssertEqual(ReadoutMetrics.pillHeight, 18)
         XCTAssertEqual(ReadoutMetrics.pillRadius, 5)

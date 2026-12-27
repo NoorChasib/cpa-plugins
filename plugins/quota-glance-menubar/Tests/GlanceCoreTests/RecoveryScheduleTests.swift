@@ -135,6 +135,66 @@ final class RecoveryScheduleTests: XCTestCase {
         XCTAssertEqual(steps(RecoverySchedule.stalledTicks) { schedule.ticked() }, [nil, nil, 120])
     }
 
+    func testAReadingOrAConsoleHoldCancelsAnAlreadyQueuedStall() {
+        var stalled = RecoverySchedule()
+        stalled.pageLoaded()
+        XCTAssertEqual(steps(RecoverySchedule.stalledTicks) { stalled.ticked() }, [nil, nil, 60])
+        XCTAssertEqual(stalled.pending, .page)
+
+        var recovered = stalled
+        recovered.received()
+        XCTAssertNil(recovered.take())
+        XCTAssertEqual(steps(RecoverySchedule.stalledTicks) { recovered.ticked() }, [nil, nil, nil])
+
+        stalled.consoleUnanswered()
+        XCTAssertNil(stalled.take())
+        XCTAssertEqual(steps(RecoverySchedule.stalledTicks) { stalled.ticked() }, [nil, nil, nil])
+        XCTAssertEqual(stalled.pageFailed(.network), 2)
+        stalled.consoleUnanswered()
+        XCTAssertEqual(stalled.take(), .page, "A real load failure still recovers")
+    }
+
+    func testReportsDuringNavigationSurviveTheEndOfTheLoad() {
+        for reading in [true, false] {
+            var schedule = RecoverySchedule()
+            schedule.pageStarted()
+            XCTAssertNil(schedule.ticked(), "Loading cannot count toward a stall")
+            if reading { schedule.received() } else { schedule.consoleUnanswered() }
+            schedule.pageLoaded()
+            XCTAssertEqual(steps(RecoverySchedule.stalledTicks) { schedule.ticked() }, [nil, nil, nil],
+                           reading ? "The document already reported" : "A reload would present the key again")
+            XCTAssertNil(schedule.pending)
+
+            XCTAssertEqual(schedule.pageFailed(.network), 2)
+            XCTAssertEqual(schedule.take(), .page, "A real load failure still retries")
+            schedule.pageStarted()
+            schedule.pageLoaded()
+            XCTAssertEqual(steps(RecoverySchedule.stalledTicks) { schedule.ticked() }, [nil, nil, 60],
+                           "A new document starts its own count")
+        }
+    }
+
+    func testStoppingTheReadoutCancelsItsRetriesButKeepsFailedLoadsAndConsoleHolds() {
+        var schedule = RecoverySchedule()
+        XCTAssertEqual(schedule.pollFailed(), 2)
+        schedule.cancelReadoutRetries()
+        XCTAssertNil(schedule.restart())
+        XCTAssertNil(schedule.take())
+
+        schedule.pageLoaded()
+        XCTAssertEqual(steps(RecoverySchedule.stalledTicks) { schedule.ticked() }, [nil, nil, 60])
+        schedule.cancelReadoutRetries()
+        XCTAssertNil(schedule.take())
+        XCTAssertEqual(steps(RecoverySchedule.stalledTicks) { schedule.ticked() }, [nil, nil, 60])
+
+        schedule.consoleUnanswered()
+        schedule.cancelReadoutRetries()
+        XCTAssertEqual(steps(RecoverySchedule.stalledTicks) { schedule.ticked() }, [nil, nil, nil])
+        XCTAssertEqual(schedule.pageFailed(.server), 60)
+        schedule.cancelReadoutRetries()
+        XCTAssertEqual(schedule.take(), .page)
+    }
+
     func testFailedLoadStopsCountingTicksUntilAPageLoads() {
         var schedule = RecoverySchedule()
         schedule.pageLoaded()
@@ -151,7 +211,8 @@ final class RecoveryScheduleTests: XCTestCase {
         schedule.consoleUnanswered()
         XCTAssertEqual(steps(10) { schedule.ticked() }, Array(repeating: nil, count: 10))
         XCTAssertNil(schedule.restart(), "Neither a wake nor the network coming back lifts the hold")
-        XCTAssertNil(schedule.ticked())
+        XCTAssertEqual(steps(RecoverySchedule.stalledTicks) { schedule.ticked() }, [nil, nil, nil])
+        XCTAssertNil(schedule.pending)
         schedule.pageStarted()
         schedule.pageLoaded()
         XCTAssertEqual(steps(RecoverySchedule.stalledTicks) { schedule.ticked() }.last, 60,

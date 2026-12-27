@@ -1,10 +1,8 @@
-// Package safego starts every plugin-owned goroutine behind a recover barrier.
+// Package safego guards plugin tasks and restarts long-lived loops after panics.
 //
-// This library is dlopen'd into CPA and carries its own Go runtime: a panic that escapes a
-// plugin goroutine aborts the whole proxy. Every goroutine therefore starts through Go or Loop,
-// which recover, count the panic by goroutine name and the panic value's type only (%T, never
-// the value), raise a fault, and never re-panic. Long-lived loops restart with 1 s to 60 s
-// backoff.
+// An escaping panic in this library's Go runtime aborts the host proxy.
+// Run and Loop report the goroutine name and panic type only. Loop
+// restarts long-lived work with a one-second to one-minute backoff.
 package safego
 
 import (
@@ -18,25 +16,11 @@ import (
 // Recorder receives recovered panics. name is the goroutine name; typ is fmt.Sprintf("%T", v).
 type Recorder func(name, typ string)
 
-// Go runs fn once in a new goroutine tracked by wg. A panic is recovered and recorded.
-func Go(wg *sync.WaitGroup, name string, rec Recorder, fn func()) {
-	if wg != nil {
-		wg.Add(1)
-	}
-	go func() {
-		if wg != nil {
-			defer wg.Done()
-		}
-		Run(name, rec, fn)
-	}()
-}
-
 // Run calls fn in the current goroutine behind the recover barrier and reports whether fn
 // returned normally.
 func Run(name string, rec Recorder, fn func()) (ok bool) {
 	defer func() {
 		if v := recover(); v != nil {
-			ok = false
 			if rec != nil {
 				func() {
 					defer func() { _ = recover() }()

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -33,6 +34,29 @@ def load(name, path):
 
 go_gate = load("go_gate", "scripts/browser/require-go-pass.py")
 candidate = load("candidate", "scripts/check-candidate.py")
+
+
+class StartupChecks(unittest.TestCase):
+    def test_management_refusal_ends_polling_without_a_retry(self):
+        for status in (401, 403):
+            error = HTTPError("http://fixture.invalid", status, "refused", {}, io.BytesIO(b"private"))
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory, \
+                    patch.object(smoke.production.subprocess, "Popen") as launch, \
+                    patch.object(smoke.spike.OPENER, "open", side_effect=error) as request, \
+                    patch.object(smoke.production.time, "sleep", side_effect=AssertionError("retried")):
+                launch.return_value.poll.return_value = None
+                launch.return_value.wait.return_value = 0
+                with self.assertRaisesRegex(RuntimeError, f"management request refused.*{status}"):
+                    smoke.production.start("fixture", Path(directory), {"port": 1}, 0)
+                request.assert_called_once()
+                self.assertTrue(request.call_args.args[0].has_header("Authorization"))
+
+    def test_transient_startup_and_deliberate_rejections_reach_the_caller(self):
+        for status, kwargs in [(503, {}), (401, {"key": None}), (403, {"key": "synthetic-wrong"})]:
+            error = HTTPError("http://fixture.invalid", status, "fixture", {}, io.BytesIO(b"fixture"))
+            with self.subTest(status=status), patch.object(smoke.spike.OPENER, "open", side_effect=error):
+                self.assertEqual(smoke.spike.request("http://fixture.invalid", smoke.spike.STATUS, **kwargs),
+                                 (status, b"fixture"))
 
 
 class HeaderContracts(unittest.TestCase):
@@ -137,7 +161,7 @@ class GoBrowserGate(unittest.TestCase):
 
 class CandidateVersionGuard(unittest.TestCase):
     def test_all_active_versions_match_canonical_registry(self):
-        self.assertEqual(candidate.validate(), "0.1.4")
+        self.assertEqual(candidate.validate(), "0.2.0")
 
     def test_mixed_native_build_and_future_registry_bump_fail_in_fixture_copy(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -150,13 +174,20 @@ class CandidateVersionGuard(unittest.TestCase):
             for path, patterns in candidate.PATTERNS.items():
                 target = root / path
                 original = target.read_text()
-                match = re.search(patterns[0], original, re.M)
-                target.write_text(original[:match.start(1)] + "9.9.9" + original[match.end(1):])
-                with self.subTest(path=path), self.assertRaisesRegex(AssertionError, "version mismatch"):
-                    candidate.validate(root)
+                for pattern in patterns:
+                    match = re.search(pattern, original, re.M)
+                    target.write_text(original[:match.start(1)] + "9.9.9" + original[match.end(1):])
+                    with self.subTest(path=path, pattern=pattern), self.assertRaisesRegex(AssertionError, "version mismatch"):
+                        candidate.validate(root)
                 target.write_text(original)
+            verifier = root / "scripts/verify-cpa-package.py"
+            original = verifier.read_text()
+            verifier.write_text(original.replace('plugin, "v0.2.0", "0.2.0", options)', 'plugin, "v0.2.0", "9.9.9", options)'))
+            with self.assertRaisesRegex(AssertionError, "version mismatch"):
+                candidate.validate(root)
+            verifier.write_text(original)
             registry = root / "registry.json"
-            registry.write_text(registry.read_text().replace('"0.1.4"', '"9.9.9"'))
+            registry.write_text(registry.read_text().replace('"0.2.0"', '"9.9.9"'))
             result = subprocess.run([sys.executable, str(ROOT / "scripts/check-candidate.py"), "--root", str(root)], capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("candidate version mismatch", result.stderr)

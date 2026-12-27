@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -36,7 +35,7 @@ import (
 const ID = "chat-archive"
 
 // Version is stamped by the Makefile (-X …/internal/plugin.Version=$(VERSION)).
-var Version = "0.1.7"
+var Version = "0.2.0"
 
 // Plugin states reported in status and heartbeats.
 const (
@@ -80,8 +79,6 @@ type Plugin struct {
 
 // runtimeState is one started configuration.
 type runtimeState struct {
-	cfg      config.Config
-	secrets  config.Secrets
 	ob       *outbox.Outbox
 	masker   *capture.MaskerHolder
 	capture  *capture.Runtime
@@ -93,7 +90,6 @@ type runtimeState struct {
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
 	localFPs [][32]byte
-	exactRev atomic.Uint32
 	// maintDeferSince is when routine maintenance began waiting for the write queue (unix ns; 0: it
 	// is not waiting), for status and heartbeats.
 	maintDeferSince atomic.Int64
@@ -226,12 +222,12 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 	p.lifecycle.Lock()
 	defer p.lifecycle.Unlock()
 	p.mu.RLock()
-	terminal, prior, set, running := p.terminal, p.cfg, p.cfgSet, p.rt != nil
+	terminal, prior, set, running, state := p.terminal, p.cfg, p.cfgSet, p.rt != nil, p.state
 	p.mu.RUnlock()
 	if terminal {
 		return protocol.Registration{}, errors.New("plugin is shut down")
 	}
-	if set && cfg == prior && (running || p.currentState() == StateUnconfigured || p.retry != nil) {
+	if set && cfg == prior && (running || state == StateUnconfigured || p.retry != nil) {
 		// Identical config: idempotent, also while the background outbox open retries (CPA saves
 		// its config often; each save must not restart the retry with a synchronous open).
 		return registration(), nil
@@ -249,12 +245,6 @@ func (p *Plugin) configure(raw []byte) (protocol.Registration, error) {
 	debug.SetMemoryLimit(int64(cfg.MemoryLimitMiB) << 20)
 	p.startRuntime(cfg)
 	return registration(), nil
-}
-
-func (p *Plugin) currentState() string {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.state
 }
 
 func (p *Plugin) setState(state, reason string) {
@@ -419,7 +409,7 @@ func (p *Plugin) cancelOpenRetry() {
 // startWith finishes a start with an open outbox.
 func (p *Plugin) startWith(cfg config.Config, secrets config.Secrets, ob *outbox.Outbox) {
 	e := p.engine
-	rs := &runtimeState{cfg: cfg, secrets: secrets, ob: ob, prefix: capture.NewPrefixMap(), labels: labels.New(cfg.Labels())}
+	rs := &runtimeState{ob: ob, prefix: capture.NewPrefixMap(), labels: labels.New(cfg.Labels())}
 	rs.localFPs = append(rs.localFPs, fingerprint.ExactFP(secrets.SourceToken), fingerprint.ExactFP(string(secrets.HMACKey)))
 	for _, h := range cfg.ExactFPs() {
 		if x, err := wire.ParseHash(h); err == nil {
@@ -436,12 +426,9 @@ func (p *Plugin) startWith(cfg config.Config, secrets config.Secrets, ob *outbox
 	// The open requests a previous instance (or runtime) on this outbox saved at its stop: their
 	// remaining hooks come here and continue their numbering. Admission is still closed.
 	cctx, ccancel := context.WithTimeout(context.Background(), FinalSaveTimeout)
-	if carried, err := ob.TakeOpenRequests(cctx, CarryMaxAge); err == nil {
-		e.Adopt(outboxToCarried(carried))
-	}
-	// Their lifecycle evidence too, so a RequestID CPA reuses keeps its completion keys apart.
-	if nums, err := ob.TakeNumbering(cctx, CarryMaxAge); err == nil {
-		e.AdoptNumbering(outboxToNumbering(nums))
+	if carried, nums, err := ob.TakeCarry(cctx, CarryMaxAge); err == nil {
+		e.Adopt(carried)
+		e.AdoptNumbering(nums)
 	}
 	ccancel()
 	rs.up = uploader.New(uploader.Options{
@@ -460,6 +447,8 @@ func (p *Plugin) startWith(cfg config.Config, secrets config.Secrets, ob *outbox
 		rs.alerter = a
 	}
 	rs.ctx, rs.cancel = context.WithCancel(context.Background())
+	// The uploader sends a heartbeat immediately when started.
+	p.refreshSnapshot(context.Background(), rs)
 	e.Start()
 	rs.up.Start()
 	rec := e.Stats.Panic
@@ -470,12 +459,12 @@ func (p *Plugin) startWith(cfg config.Config, secrets config.Secrets, ob *outbox
 	p.rt = rs
 	p.state, p.reason = StateRunning, ""
 	p.mu.Unlock()
-	p.refreshSnapshot(context.Background(), rs)
 }
 
 // applyExact rebuilds the masker from the server's exact set plus the local fingerprints.
 func (p *Plugin) applyExact(rs *runtimeState, set wire.ExactSet) {
-	if cur := rs.masker.Get(); cur != nil && cur.Rev == set.Rev && rs.exactRev.Load() == set.Rev && set.Rev != 0 {
+	// The local-only masker and a first server set can both have revision zero.
+	if set.Rev != 0 && rs.masker.Get().Rev == set.Rev {
 		return
 	}
 	cfg := mask.Config{ExactRev: set.Rev}
@@ -493,7 +482,6 @@ func (p *Plugin) applyExact(rs *runtimeState, set wire.ExactSet) {
 	}
 	p.engine.Stats.SetFault("masker_rebuild", false)
 	rs.masker.Set(m, set.Rev)
-	rs.exactRev.Store(set.Rev)
 }
 
 // stopRuntime is the graceful stop, bounded as a whole by StopTimeout. Hooks stay admitted for as
@@ -544,9 +532,10 @@ func (p *Plugin) stopRuntime(drain, ending bool) {
 		p.engine.CountLosses()
 	}
 	sctx, cancel := context.WithDeadline(context.Background(), minTime(time.Now().Add(FinalSaveTimeout), deadline))
+	rs.ob.DeferCheckpointUntilClose(sctx)
 	_ = rs.up.SaveDrops(sctx)
 	if drain {
-		_, _ = rs.ob.SaveCarry(sctx, carriedToOutbox(p.engine.OpenRequests()), numberingToOutbox(p.engine.Numbering()))
+		_, _ = rs.ob.SaveCarry(sctx, p.engine.OpenRequests(), p.engine.Numbering())
 	}
 	cancel()
 	sctx, cancel = context.WithDeadline(context.Background(), deadline)
@@ -595,47 +584,9 @@ func (p *Plugin) State() (string, string) {
 	return p.state, p.reason
 }
 
-func sprint(format string, a ...any) string { return fmt.Sprintf(format, a...) }
-
 func minTime(a, b time.Time) time.Time {
 	if a.Before(b) {
 		return a
 	}
 	return b
-}
-
-func carriedToOutbox(cs []hooks.Carried) []outbox.OpenRequest {
-	out := make([]outbox.OpenRequest, len(cs))
-	for i, c := range cs {
-		out[i] = outbox.OpenRequest{RequestID: c.RequestID, NextInputSeq: c.NextInputSeq, NextOrdinal: c.NextOrdinal,
-			NextResponse: c.NextResponse, Responses: c.Responses, BeforeAuth: c.BeforeAuthSeen, BeginWritten: c.BeginWritten,
-			TouchedAt: c.Touched}
-	}
-	return out
-}
-
-func outboxToCarried(rs []outbox.OpenRequest) []hooks.Carried {
-	out := make([]hooks.Carried, len(rs))
-	for i, r := range rs {
-		out[i] = hooks.Carried{RequestID: r.RequestID, NextInputSeq: r.NextInputSeq, NextOrdinal: r.NextOrdinal,
-			NextResponse: r.NextResponse, Responses: r.Responses, BeforeAuthSeen: r.BeforeAuth, BeginWritten: r.BeginWritten,
-			Touched: r.TouchedAt}
-	}
-	return out
-}
-
-func numberingToOutbox(ns []hooks.Numbering) []outbox.Numbering {
-	out := make([]outbox.Numbering, len(ns))
-	for i, n := range ns {
-		out[i] = outbox.Numbering(n)
-	}
-	return out
-}
-
-func outboxToNumbering(ns []outbox.Numbering) []hooks.Numbering {
-	out := make([]hooks.Numbering, len(ns))
-	for i, n := range ns {
-		out[i] = hooks.Numbering(n)
-	}
-	return out
 }

@@ -9,11 +9,12 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/internal/atomicfile"
 )
 
 // A refresh request asks quota-cache to poll a credential now rather than at
@@ -57,9 +58,6 @@ var ErrRefreshNotRead = errors.New("refresh request file not read")
 // errRefreshUnread is LoadRefreshRequests' error for such a file.
 var errRefreshUnread = fmt.Errorf("%w: %w", ErrUnavailable, ErrRefreshNotRead)
 
-// refreshID is a request's id and a CPA auth index: 16 lower-case hex digits.
-var refreshID = renewalKey
-
 // RefreshRequestPath is where quota-cache looks for refresh requests for the
 // snapshot at snapshotPath: the same path with a final ".json" replaced by
 // ".refresh.json", else with ".refresh.json" appended. For DefaultPath it is
@@ -86,8 +84,8 @@ type RefreshRequest struct {
 
 // valid reports whether LoadRefreshRequests keeps r.
 func (r RefreshRequest) valid() bool {
-	return refreshID.MatchString(r.ID) && (r.Provider == "codex" || r.Provider == "claude") &&
-		refreshID.MatchString(r.AuthIndex) && r.Reason == RefreshReasonReset && !r.At.IsZero()
+	return lowerHex16.MatchString(r.ID) && (r.Provider == "codex" || r.Provider == "claude") &&
+		lowerHex16.MatchString(r.AuthIndex) && r.Reason == RefreshReasonReset && !r.At.IsZero()
 }
 
 // Live reports whether r is dated within RefreshRequestMaxAge of now, either
@@ -179,9 +177,9 @@ var refreshWrites sync.Mutex
 // is always in it.
 //
 // The write is atomic: a temporary file named ".<name>-*" in the same
-// directory, at 0600, synced, renamed over path, and the directory synced. The
-// directory is never created: quota-cache creates it, and without it the
-// error says the file could not be written. The error names no path.
+// directory, at 0600, synced and renamed over path. Directory sync is best effort.
+// Only quota-cache creates the directory. If it is missing, the write
+// fails with a path-free error.
 func AppendRefreshRequest(path string, request RefreshRequest, now time.Time) error {
 	if request.ID == "" {
 		request.ID = newRefreshRequestID()
@@ -211,7 +209,7 @@ func AppendRefreshRequest(path string, request RefreshRequest, now time.Time) er
 	if err != nil || len(raw) > MaxRefreshRequestBytes {
 		return errRefreshNotWritten
 	}
-	if writeRefreshFile(path, raw) != nil {
+	if atomicfile.Replace(path, raw) != nil {
 		return errRefreshNotWritten
 	}
 	return nil
@@ -223,39 +221,4 @@ func newRefreshRequestID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
-}
-
-// writeRefreshFile writes raw over path the way quota-cache writes its own
-// files: a temporary file named ".<name>-*" beside it at 0600, written,
-// synced, renamed over it, and the directory synced. A reader never sees half
-// a file.
-func writeRefreshFile(path string, raw []byte) error {
-	dir := filepath.Dir(path)
-	file, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*")
-	if err != nil {
-		return err
-	}
-	name := file.Name()
-	defer os.Remove(name)
-	if err = file.Chmod(0o600); err == nil {
-		if _, err = file.Write(raw); err == nil {
-			err = file.Sync()
-		}
-	}
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	if err := os.Rename(name, path); err != nil {
-		return err
-	}
-	// The rename is visible from here on; a directory that cannot be synced
-	// is no reason to report the request lost.
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		d.Close()
-	}
-	return nil
 }

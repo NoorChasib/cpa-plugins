@@ -3,10 +3,7 @@ package client
 import (
 	"encoding/json"
 	"errors"
-	"io"
-	"io/fs"
 	"math"
-	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -115,21 +112,9 @@ func MeterPath(snapshotPath string) string {
 // returned empty. ErrMeterMissing when there is no file; ErrUnavailable for
 // anything else.
 func LoadMeter(path string) (*APIMeter, error) {
-	info, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, ErrMeterMissing
-	}
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, ErrUnavailable
-	}
-	file, err := os.Open(path)
+	raw, err := readRegular(path, MaxMeterBytes, ErrMeterMissing)
 	if err != nil {
-		return nil, ErrUnavailable
-	}
-	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, MaxMeterBytes+1))
-	if err != nil || len(raw) > MaxMeterBytes {
-		return nil, ErrUnavailable
+		return nil, err
 	}
 	var meter APIMeter
 	if json.Unmarshal(raw, &meter) != nil || meter.Schema != MeterSchema {
@@ -381,16 +366,13 @@ func ConfigAPIKeyAuthID(id string) bool {
 // MeterDayStart is 00:00 UTC of t's UTC day: the Start of the day bucket that
 // holds t.
 func MeterDayStart(t time.Time) time.Time {
-	year, month, day := t.UTC().Date()
-	return time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
+	return t.UTC().Truncate(24 * time.Hour)
 }
 
 // MeterHourStart is the start of t's UTC hour: the Start of the hour bucket
 // that holds t.
 func MeterHourStart(t time.Time) time.Time {
-	t = t.UTC()
-	year, month, day := t.Date()
-	return time.Date(year, month, day, t.Hour(), 0, 0, 0, time.UTC)
+	return t.UTC().Truncate(time.Hour)
 }
 
 // MeterPromptClass is MeterPromptOver100K when model contains

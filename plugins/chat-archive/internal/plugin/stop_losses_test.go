@@ -19,7 +19,7 @@ func holdLoss(p *plugin.Plugin, rid string) {
 	p.Hook(protocol.MethodRequestInterceptBefore, plugintest.BeforeAuth(rid, "claude", plugintest.ClaudeBody("synthetic"), nil, plugintest.Meta("/v1/messages")))
 	p.Engine().With(rid, true, func(en *hooks.Entry) {
 		en.StreamGen++
-		en.Overflow, en.Stream = true, true
+		en.Overflow = true
 		en.Losses = append(en.Losses, hooks.StreamLoss{Gen: en.StreamGen, Pos: en.ChunksQueued, At: time.Now().UnixNano()})
 	})
 }

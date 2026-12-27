@@ -51,14 +51,23 @@ export function resetListName(credentialId: string): string {
   return `@resets:${credentialId}`
 }
 
+// Keep the document's latest folds when the browser refuses persistence.
+// Once a write succeeds, reads follow storage (including other tabs) again.
+let unsaved: string[] | undefined
+
 function load(): string[] {
+  if (unsaved) return unsaved
   try {
     // globalThis rather than window, which is the same object in a browser
     // and lets the tests stand in a store of their own under node.
     const storage = globalThis.localStorage
     // The old list is read by nothing and would otherwise sit in storage for
     // good. Removing it is the whole migration.
-    storage.removeItem(LEGACY_KEY)
+    try {
+      storage.removeItem(LEGACY_KEY)
+    } catch {
+      // A read-only store can still supply the current preferences.
+    }
     const raw = storage.getItem(STORAGE_KEY)
     if (!raw) return []
     const parsed: unknown = JSON.parse(raw)
@@ -74,9 +83,10 @@ function load(): string[] {
 
 function save(keys: string[]): void {
   try {
-    globalThis.localStorage.setItem(STORAGE_KEY, JSON.stringify(keys.slice(-MAX_ENTRIES)))
+    globalThis.localStorage.setItem(STORAGE_KEY, JSON.stringify(keys))
+    unsaved = undefined
   } catch {
-    /* see load() — the page still works for this session */
+    unsaved = keys
   }
 }
 
@@ -88,6 +98,7 @@ export function openedKeys(): Set<string> {
 export function setOpened(key: string, opened: boolean): Set<string> {
   const keys = load().filter((item) => item !== key)
   if (opened) keys.push(key)
-  save(keys)
-  return new Set(keys)
+  const latest = keys.slice(-MAX_ENTRIES)
+  save(latest)
+  return new Set(latest)
 }

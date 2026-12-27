@@ -64,12 +64,20 @@ function serve() {
     base = `http://127.0.0.1:${(running.address() as AddressInfo).port}`
   })
   after(() => server?.close())
-  return { warnings, call: (method: string, path: string, headers: Record<string, string> = {}, body?: string) => call(base, method, path, headers, body) }
+  const call = (method: string, path: string, headers: Record<string, string> = {}, body?: string) =>
+    callServer(base, method, path, headers, body)
+  const summary = async (scenario: string, rebase = true) => {
+    const path = `${RESOURCE_SUMMARY}?scenario=${scenario}${rebase ? "" : "&rebase=0"}`
+    const reply = await call("GET", path, TOKEN)
+    assert.equal(reply.status, 200, scenario)
+    return JSON.parse(reply.body) as Summary
+  }
+  return { call, summary, warnings }
 }
 
 type Reply = { status: number; headers: IncomingMessage["headers"]; body: string; error?: string }
 
-function call(base: string, method: string, path: string, headers: Record<string, string>, body?: string): Promise<Reply> {
+function callServer(base: string, method: string, path: string, headers: Record<string, string>, body?: string): Promise<Reply> {
   return new Promise((resolve) => {
     const req = request(`${base}${path}`, { method, headers }, (res) => {
       let text = ""
@@ -103,6 +111,46 @@ const press = (credentialId = "codex-a.json", pressId = freshId(), kind?: string
     : { credentialId, confirmed: true as const, pressId, kind }
 const errorOf = (reply: Reply) => (JSON.parse(reply.body) as { error: string }).error
 
+function assertLocalReply(reply: Reply) {
+  assert.notEqual(reply.status, PASSED_THROUGH)
+  assert.ok(reply.status > 0, reply.error ?? "no HTTP response")
+}
+
+describe("summary dispatch", () => {
+  const { call } = serve()
+  const key = { Authorization: "Bearer dev" }
+
+  test("only GET serves a summary, after management admission and before the resource token check", async () => {
+    for (const [path, headers] of [[SUMMARY, key], [RESOURCE_SUMMARY, TOKEN], [RESOURCE_SUMMARY, {}]] as const) {
+      const reply = await call("POST", path, headers)
+      assert.deepEqual([reply.status, reply.body], [404, ""])
+    }
+    const refused = await call("POST", `${SUMMARY}?scenario=cpa-expired`, key)
+    assert.equal(refused.status, 401)
+    assert.equal(errorOf(refused), "invalid management key")
+  })
+
+  test("each GET serves and revalidates locally", async () => {
+    for (const [path, headers] of [[SUMMARY, key], [RESOURCE_SUMMARY, TOKEN]] as const) {
+      const first = await call("GET", path, headers)
+      assert.equal(first.status, 200)
+      assert.ok(first.headers.etag)
+      const copy = await call("GET", path, { ...headers, "If-None-Match": first.headers.etag })
+      assert.deepEqual([copy.status, copy.body], [304, ""])
+    }
+  })
+
+  test("expiring is a separate numeric parameter", async () => {
+    const bad = await call("GET", `${RESOURCE_SUMMARY}?scenario=expiring`, TOKEN)
+    assert.equal(bad.status, 404)
+    assert.match(bad.body, /\bexpiries\b/)
+    assert.doesNotMatch(bad.body.split("try one of")[1]!, /\bexpiring\b/)
+    const good = await call("GET", `${RESOURCE_SUMMARY}?expiring=27`, TOKEN)
+    assert.equal(good.status, 200)
+    assert.equal((JSON.parse(good.body) as Summary).providers[0]!.rows[0]!.aggregate.soonestResetInSeconds, 27)
+  })
+})
+
 describe("I13: every press path is answered here", () => {
   const { call } = serve()
 
@@ -110,19 +158,19 @@ describe("I13: every press path is answered here", () => {
     for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"]) {
       test(`${method} ${path}`, async () => {
         const reply = await call(method, path, { ...TOKEN })
-        assert.notEqual(reply.status, PASSED_THROUGH)
+        assertLocalReply(reply)
       })
     }
   }
 
   test("a query string does not change that", async () => {
     for (const path of PRESS_PATHS) {
-      assert.notEqual((await call("POST", `${path}?redeem=reset&scenario=golden`)).status, PASSED_THROUGH)
+      assertLocalReply(await call("POST", `${path}?redeem=reset&scenario=golden`, TOKEN))
     }
   })
 
   test("everything else is passed on", async () => {
-    assert.equal((await call("GET", "/v0/management/config")).status, PASSED_THROUGH)
+    assert.equal((await call("GET", "/v0/management/config", TOKEN)).status, PASSED_THROUGH)
   })
 })
 
@@ -132,15 +180,15 @@ describe("every retired settings path is answered here, 410 settings_moved", () 
   for (const path of SETTINGS_PATHS) {
     for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"]) {
       test(`${method} ${path}`, async () => {
-        const reply = await call(method, path, { ...TOKEN, Authorization: "Bearer dev-token" })
-        assert.notEqual(reply.status, PASSED_THROUGH)
+        const reply = await call(method, path, { ...TOKEN })
+        assertLocalReply(reply)
       })
     }
   }
 
   test("a query string does not change that", async () => {
     for (const path of SETTINGS_PATHS) {
-      assert.notEqual((await call("POST", `${path}?save=saved&scenario=degraded`)).status, PASSED_THROUGH)
+      assertLocalReply(await call("POST", `${path}?save=saved&scenario=degraded`, TOKEN))
     }
   })
 })
@@ -183,32 +231,70 @@ describe("the retired settings routes", () => {
   })
 
   test("nothing a save sent ever reaches the summary", async () => {
-    const before = (await call("GET", RESOURCE_SUMMARY, TOKEN)).body
-    await call("POST", CONSOLE, KEY, JSON.stringify({ kind: "apiCredits", items: [{ id: "org-e79acd97ac88", monthlyUsd: "1" }] }))
-    assert.equal((await call("GET", RESOURCE_SUMMARY, TOKEN)).body, before)
+    const before = await call("GET", RESOURCE_SUMMARY, TOKEN)
+    assert.equal(before.status, 200)
+    const id = "org-e79acd97ac88"
+    const target = (JSON.parse(before.body) as Summary).apiCredits?.accounts.find((a) => a.id === id)
+    assert.equal(target?.settings.monthlyUsd, "250")
+    moved(await call("POST", CONSOLE, KEY, JSON.stringify({ kind: "apiCredits", items: [{ id, monthlyUsd: "1" }] })))
+    const after = await call("GET", RESOURCE_SUMMARY, TOKEN)
+    assert.equal(after.status, 200)
+    assert.equal(after.body, before.body)
   })
 })
 
 describe("the read-only scenarios", () => {
-  const { call } = serve()
-  const summary = async (scenario: string) => {
-    const reply = await call("GET", `${RESOURCE_SUMMARY}?scenario=${scenario}&rebase=0`, TOKEN)
-    assert.equal(reply.status, 200, scenario)
-    return JSON.parse(reply.body) as Summary
+  const { summary } = serve()
+
+  const assertRowsKept = async (doc: Summary) => {
+    const golden = await summary("golden", false)
+    const ids = golden.apiCredits!.accounts.map((account) => account.id)
+    assert.equal(new Set(ids).size, 5)
+    assert.deepEqual(doc.apiCredits!.accounts.map((account) => account.id), ids)
+    const renewal = golden.credentials.find((credential) => credential.renewalSetting)
+    assert.ok(renewal)
+    assert.ok(doc.credentials.some((credential) => credential.id === renewal.id && !credential.renewalSetting))
   }
+
+  test("single-claude counts only the selected healthy credential", async () => {
+    const doc = await summary("single-claude", false)
+    assert.equal(doc.credentials.length, 1)
+    assert.equal(doc.credentials[0]!.status, "ok")
+    assert.ok(doc.credentials[0]!.renewalSetting)
+    assert.deepEqual(doc.providers, [])
+    assert.deepEqual(doc.counters, { credentials: 1, observedOK: 1, observeError: 0 })
+  })
 
   test("every one is read-only, as the plugin serves it from 0.8.0", async () => {
     for (const scenario of ["golden", "degraded", "quota-cache-unreadable", "fallback"]) {
-      const doc = await summary(scenario)
+      const doc = await summary(scenario, false)
       assert.equal(doc.apiCredits!.editing.available, false, scenario)
       for (const account of doc.apiCredits!.accounts) assert.equal(account.settings.editable, false, `${scenario}: ${account.id}`)
       for (const credential of doc.credentials) assert.equal(credential.renewalEditable, false, `${scenario}: ${credential.id}`)
     }
   })
 
+  test("a missing meter clears estimates but preserves configured credit and renewal dates", async () => {
+    const golden = (await summary("golden", false)).apiCredits!
+    const pending = (await summary("no-meter", false)).apiCredits!
+    assert.equal(pending.meter, null)
+    assert.equal(pending.pool.countedCount, 0)
+    assert.equal(pending.accounts.length, 5)
+    const configured = (credits: APICredits) => credits.accounts.map((account) => [
+      account.id, account.monthlyCredit, account.monthlyCreditSource, account.renewsAtEpoch, account.renewsSource,
+    ])
+    assert.deepEqual(configured(pending), configured(golden))
+    for (const account of pending.accounts) {
+      assert.equal(account.state, "pending", account.id)
+      assert.equal(account.hasEstimate, false, account.id)
+      assert.deepEqual(account.dataIssues, ["meterMissing"], account.id)
+    }
+  })
+
   test("Quota Cache unable to read its saved settings: its reason, and nothing entered there applies", async () => {
     const reason = "settingsUnreadable"
-    const doc = await summary("quota-cache-unreadable")
+    const doc = await summary("quota-cache-unreadable", false)
+    await assertRowsKept(doc)
     assert.deepEqual(doc.apiCredits!.editing, { available: false, reason })
     for (const account of doc.apiCredits!.accounts) {
       assert.notEqual(account.monthlyCreditSource, "dashboard", account.label)
@@ -220,7 +306,9 @@ describe("the read-only scenarios", () => {
   })
 
   test("without a credit state: every organization listed with the plugin's sentence for the cause", async () => {
-    const credits = (await summary("fallback")).apiCredits!
+    const doc = await summary("fallback", false)
+    await assertRowsKept(doc)
+    const credits = doc.apiCredits!
     assert.deepEqual(credits.editing, { available: false, reason: "quotaCache" })
     assert.equal(credits.meter, null)
     assert.deepEqual([credits.pool.hasEstimate, credits.pool.countedCount, credits.pool.missingCount], [false, 0, 5])
@@ -369,12 +457,21 @@ describe("the token door's spend route", () => {
     }
   })
 
+  test("limits the encoded header even for valid confirmed JSON", async () => {
+    for (const [bytes, length, status] of [[3071, 4095, 200], [3072, 4096, 200], [3073, 4098, 400]] as const) {
+      const encoded = Buffer.from(JSON.stringify(press()).padEnd(bytes)).toString("base64url")
+      assert.equal(encoded.length, length)
+      const reply = await call("GET", SPEND, { ...TOKEN, "X-Quota-Glance-Spend": encoded })
+      assert.equal(reply.status, status, String(length))
+      if (status === 400) assert.equal(errorOf(reply), "invalid_request")
+    }
+  })
+
   test("refuses a malformed press, before anything is spent", async () => {
     const cases: [Record<string, string>, string][] = [
       [{ ...TOKEN }, "invalid_request"],
       [{ ...TOKEN, "X-Quota-Glance-Spend": "not base64url!" }, "invalid_request"],
       [{ ...TOKEN, "X-Quota-Glance-Spend": Buffer.from("[1]").toString("base64url") }, "invalid_request"],
-      [{ ...TOKEN, "X-Quota-Glance-Spend": "x".repeat(4097) }, "invalid_request"],
       [spendHeaders({ credentialId: "a", confirmed: false, pressId: freshId() }), "confirmation_required"],
       [spendHeaders({ credentialId: "a", confirmed: true }), "invalid_request"],
       [spendHeaders({ credentialId: "a", confirmed: true, pressId: "short" }), "invalid_request"],
@@ -490,6 +587,19 @@ describe("the console door, behind CPA's sign-in", () => {
     assert.equal((await call("GET", SUMMARY, key)).status, 200)
   })
 
+  test("the console press boundary counts UTF-8 bytes", async () => {
+    const headers = { Authorization: "Bearer dev", "Content-Type": "application/json" }
+    for (const character of ["a", "é"]) {
+      for (const size of [4096, 4097]) {
+        const body = JSON.stringify({ ...press(), note: character.repeat(1800) })
+        const padded = body + " ".repeat(size - Buffer.byteLength(body))
+        const reply = await call("POST", REDEEM, headers, padded)
+        assert.equal(reply.status, size === 4096 ? 200 : 400, `${size} bytes with ${character}`)
+        if (size === 4097) assert.equal(errorOf(reply), "invalid_request")
+      }
+    }
+  })
+
   test("a press with a key spends, and a press id is optional on this door", async () => {
     const headers = { Authorization: "Bearer dev", "Content-Type": "application/json" }
     const withId = await call("POST", REDEEM, headers, JSON.stringify(press("claude-x.json", freshId(), "full")))
@@ -535,12 +645,11 @@ describe("CPA's ban, as the fixture keeps it", () => {
 })
 
 describe("the weekly-spent scenario", () => {
-  const { call } = serve()
+  const { summary } = serve()
 
   test("holds every Claude account out of the session, and adds up as a real document does", async () => {
-    const reply = await call("GET", `${RESOURCE_SUMMARY}?scenario=weekly-spent`, TOKEN)
-    assert.equal(reply.status, 200)
-    const claude = (JSON.parse(reply.body) as Summary).providers.find((provider) => provider.id === "claude")
+    const { providers, generatedAtEpoch: built } = await summary("weekly-spent")
+    const claude = providers.find((provider) => provider.id === "claude")
     assert.ok(claude)
     const row = (rowId: string) => {
       const found = claude.rows.find((candidate) => candidate.rowId === rowId)
@@ -560,6 +669,19 @@ describe("the weekly-spent scenario", () => {
     }
 
     const session = row("session")
+    assert.equal(session.aggregate.soonestResetAtEpoch, built + 93600)
+    assert.equal(session.aggregate.soonestResetInSeconds, 93600)
+    assert.equal(session.aggregate.fullAtEpoch, built + 442800)
+    assert.equal(session.aggregate.fullInSeconds, 442800)
+    assert.equal(session.aggregate.projectedGainFraction, 1)
+    assert.equal(session.aggregate.projectedGainPercent, 100)
+    assert.equal(session.aggregate.returningAccountCount, 1)
+    assert.equal(session.aggregate.subtext, "+100% when sierra becomes available in 1d 2h")
+    assert.deepEqual(session.entries.filter((entry) => entry.resetsNext).map((entry) => entry.credentialId), ["claude-sierra@example.com.json"])
+    for (const entry of session.entries) {
+      assert.equal(entry.recoveryKind, entry.resetsNext ? "weekly" : undefined)
+      assert.equal(entry.recoveryShare, entry.resetsNext ? 1 : 0)
+    }
     assert.equal(session.aggregate.memberCount, 0)
     assert.equal(session.aggregate.heldOutCount, 5)
     assert.equal(session.aggregate.remainingPercent, 0)
@@ -570,7 +692,7 @@ describe("the weekly-spent scenario", () => {
 })
 
 describe("rebasing", () => {
-  const { call } = serve()
+  const { summary } = serve()
   const golden = (name: string): unknown =>
     JSON.parse(readFileSync(new URL(`../../testdata/golden/${name}.json`, import.meta.url), "utf8"))
 
@@ -594,8 +716,19 @@ describe("rebasing", () => {
     }
   })
 
-  test("and every one each scenario carries", async () => {
+  test("moves each positive epoch by the document offset and preserves everything else", async () => {
+    function shifted(value: unknown, delta: number): unknown {
+      if (Array.isArray(value)) return value.map((v) => shifted(v, delta))
+      if (!value || typeof value !== "object") return value
+      return Object.fromEntries(Object.entries(value).map(([key, v]) => [
+        key,
+        key.endsWith("Epoch") && typeof v === "number" && v > 0 ? v + delta : shifted(v, delta),
+      ]))
+    }
     for (const scenario of [
+      "golden",
+      "degraded",
+      "weekly-spent",
       "api-states",
       "meter-stopped",
       "first-day",
@@ -609,17 +742,18 @@ describe("rebasing", () => {
       "expiries",
       "cost-report",
     ]) {
-      const reply = await call("GET", `${RESOURCE_SUMMARY}?scenario=${scenario}`, TOKEN)
-      assert.equal(reply.status, 200, scenario)
-      for (const key of epochKeys(JSON.parse(reply.body))) assert.ok(EPOCH_FIELDS.has(key), `${scenario}: ${key} is not rebased`)
+      const moved = await summary(scenario)
+      for (const key of epochKeys(moved)) assert.ok(EPOCH_FIELDS.has(key), `${scenario}: ${key} is not rebased`)
+      const frozen = await summary(scenario, false)
+      const offset = moved.generatedAtEpoch - frozen.generatedAtEpoch
+      assert.notEqual(offset, 0)
+      assert.deepEqual(moved, shifted(frozen, offset), scenario)
     }
   })
 
   test("keeps every API credit countdown in step with its instant", async () => {
     for (const scenario of ["golden", "degraded"]) {
-      const reply = await call("GET", `${RESOURCE_SUMMARY}?scenario=${scenario}`, TOKEN)
-      assert.equal(reply.status, 200)
-      const doc = JSON.parse(reply.body) as Summary
+      const doc = await summary(scenario)
       const credits = doc.apiCredits as APICredits
       assert.ok(credits, scenario)
       const now = doc.generatedAtEpoch
@@ -638,13 +772,8 @@ describe("rebasing", () => {
   // tell an entry left behind from one moved: this compares them.
   test("moves each Codex reset's own deadline with the row's", async () => {
     for (const scenario of ["golden", "degraded", "expiries"]) {
-      const read = async (rebase: string) => {
-        const reply = await call("GET", `${RESOURCE_SUMMARY}?scenario=${scenario}${rebase}`, TOKEN)
-        assert.equal(reply.status, 200, scenario)
-        return JSON.parse(reply.body) as Summary
-      }
-      const frozen = await read("&rebase=0")
-      const moved = await read("")
+      const frozen = await summary(scenario, false)
+      const moved = await summary(scenario)
       const offset = moved.generatedAtEpoch - frozen.generatedAtEpoch
       assert.ok(offset > 0, scenario)
       let listed = 0
@@ -664,12 +793,7 @@ describe("rebasing", () => {
 })
 
 describe("banked resets by kind, in the scenarios", () => {
-  const { call } = serve()
-  const summary = async (scenario: string) => {
-    const reply = await call("GET", `${RESOURCE_SUMMARY}?scenario=${scenario}`, TOKEN)
-    assert.equal(reply.status, 200, scenario)
-    return JSON.parse(reply.body) as Summary
-  }
+  const { call, summary } = serve()
   const claudeHolding = (doc: Summary): Credential[] =>
     doc.credentials.filter((one) => one.provider === "claude" && one.resetCredits !== null)
 
@@ -690,7 +814,7 @@ describe("banked resets by kind, in the scenarios", () => {
         const credits = one.resetCredits!
         assert.equal(credits.redeemable, false, `${scenario}: ${one.id}`)
         assert.ok(Array.isArray(credits.kinds), `${scenario}: ${one.id}`)
-        const kinds = credits.kinds ?? []
+        const kinds = credits.kinds
         if (kinds.length === 0) continue
         assert.equal(
           kinds.reduce((sum, entry) => sum + entry.availableCount, 0),
@@ -706,6 +830,36 @@ describe("banked resets by kind, in the scenarios", () => {
           if (entry.kind === "unknown") assert.equal(entry.redeemable, false, `${scenario}: ${one.id}`)
         }
       }
+    }
+  })
+
+  test("holds shows all four reasons and accepts the unheld opaque Claude ID on both paths", async () => {
+    const doc = await summary("holds")
+    const all = claudeHolding(doc)
+    assert.deepEqual(all.map((one) => one.id), [
+      "claude-sierra@example.com.json", "claude-agency@example.com.json", "claude-charlie@example.com.json",
+      "claude-noor@example.com.json", "5f2b8c41d09e7a36",
+    ])
+    const expected = ["notLimited", "cooldown", "paused", "ineligible", ""]
+    for (const [i, one] of all.entries()) {
+      const resets = one.resetCredits!
+      assert.equal(resets.kinds?.length, 1)
+      const kind = resets.kinds![0]!
+      assert.equal(kind.kind, i % 2 === 0 ? "full" : "fable")
+      assert.equal(kind.redeemable, true)
+      for (const part of [resets, kind]) {
+        assert.equal(part.hold, expected[i])
+        assert.equal(part.holdUntilEpoch, i === 1 ? doc.generatedAtEpoch + 12000 : null)
+      }
+    }
+    const action = () => press(all[4]!.id, freshId(), "full")
+    for (const reply of [
+      await call("GET", SPEND, spendHeaders(action())),
+      await call("POST", REDEEM, { Authorization: "Bearer dev", "Content-Type": "application/json" }, JSON.stringify(action())),
+    ]) {
+      assert.equal(reply.status, 200)
+      const { provider, kind, outcome } = JSON.parse(reply.body)
+      assert.deepEqual([provider, kind, outcome], ["claude", "full", "reset"])
     }
   })
 
@@ -728,11 +882,21 @@ describe("banked resets by kind, in the scenarios", () => {
 
   test("the kinds scenario holds every kind, and a dialog's plural", async () => {
     const doc = await summary("kinds")
-    const held = new Set(claudeHolding(doc).flatMap((one) => (one.resetCredits!.kinds ?? []).map((entry) => entry.kind)))
-    for (const kind of [...SPENDABLE_KINDS, "unknown"]) assert.ok(held.has(kind), kind)
-    assert.ok(
-      claudeHolding(doc).some((one) => (one.resetCredits!.kinds ?? []).some((entry) => entry.kind === "fable" && entry.availableCount > 1)),
-    )
+    const accounts = claudeHolding(doc)
+    const complete = accounts.find((one) => [...SPENDABLE_KINDS, "unknown"].every(
+      (kind) => one.resetCredits!.kinds?.some((entry) => entry.kind === kind),
+    ))
+    assert.ok(complete)
+    const plural = accounts.find((one) => one.id !== complete.id &&
+      one.resetCredits!.kinds?.some((entry) => entry.kind === "full") &&
+      one.resetCredits!.kinds.some((entry) => entry.kind === "fable" && entry.availableCount > 1))
+    assert.ok(plural)
+    for (const one of [complete, plural]) {
+      const resets = one.resetCredits!
+      const first = Math.min(...resets.kinds!.map((kind) => kind.expiresInSeconds ?? Infinity))
+      assert.equal(resets.expiresInSeconds, first)
+      assert.equal(resets.expiresAtEpoch, doc.generatedAtEpoch + first)
+    }
   })
 
   test("the kinds-unreported scenario is a Quota Cache older than the kinds: counts and nothing to spend", async () => {
@@ -747,12 +911,7 @@ describe("banked resets by kind, in the scenarios", () => {
 })
 
 describe("each Codex reset's own deadline, in the scenarios", () => {
-  const { call } = serve()
-  const summary = async (scenario: string) => {
-    const reply = await call("GET", `${RESOURCE_SUMMARY}?scenario=${scenario}`, TOKEN)
-    assert.equal(reply.status, 200, scenario)
-    return JSON.parse(reply.body) as Summary
-  }
+  const { summary } = serve()
   const codexHolding = (doc: Summary): Credential[] =>
     doc.credentials.filter((one) => one.provider === "codex" && one.resetCredits !== null)
 

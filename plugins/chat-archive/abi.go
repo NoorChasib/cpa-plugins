@@ -101,8 +101,7 @@ func (g *hostCallGate) begin() (func(), bool) {
 		return nil, false
 	}
 	g.calls.Add(1)
-	var once sync.Once
-	return func() { once.Do(g.calls.Done) }, true
+	return g.calls.Done, true
 }
 
 func (g *hostCallGate) stopAccepting() {
@@ -161,8 +160,9 @@ func cliproxyPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t,
 	return C.int(rc)
 }
 
-// handleCall dispatches one RPC. Hooks always answer the pre-encoded OK with rc 0, even when the
-// handler panics; only lifecycle (config errors), management and unknown methods can fail.
+// handleCall dispatches one RPC. Hooks return rc 0, with ClearHeaders when before-auth strips
+// archive headers and the pre-encoded OK otherwise (also on panic). Lifecycle, management and
+// unknown methods can fail.
 func handleCall(method string, raw []byte) ([]byte, int) {
 	globalMu.RLock()
 	defer globalMu.RUnlock()
@@ -202,14 +202,16 @@ func handleCall(method string, raw []byte) ([]byte, int) {
 	return encoded, 0
 }
 
+func reportPanic(p nativePlugin, method string, v any) {
+	defer func() { _ = recover() }()
+	p.HookPanicked(method, fmt.Sprintf("%T", v))
+}
+
 func hookGuarded(p nativePlugin, method string, raw []byte) (out []byte) {
 	defer func() {
 		if v := recover(); v != nil {
 			out = hooks.OK
-			func() {
-				defer func() { _ = recover() }()
-				p.HookPanicked(method, fmt.Sprintf("%T", v))
-			}()
+			reportPanic(p, method, v)
 		}
 	}()
 	return p.Hook(method, raw)
@@ -221,10 +223,7 @@ func handleGuarded(p nativePlugin, method string, raw []byte) (result any, err e
 	defer func() {
 		if v := recover(); v != nil {
 			result, err = nil, errPluginPanic
-			func() {
-				defer func() { _ = recover() }()
-				p.HookPanicked(method, fmt.Sprintf("%T", v))
-			}()
+			reportPanic(p, method, v)
 		}
 	}()
 	return p.Handle(method, raw)
@@ -276,11 +275,11 @@ func shutdownNative() {
 }
 
 func okEnvelope(result any) ([]byte, error) {
-	raw, err := json.Marshal(result)
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(protocol.Envelope{OK: true, Result: raw})
+	// Encode the response once. Even a nil success has an explicit result.
+	return json.Marshal(struct {
+		OK     bool `json:"ok"`
+		Result any  `json:"result"`
+	}{OK: true, Result: result})
 }
 
 func errorEnvelope(code, message string) []byte {
@@ -292,11 +291,7 @@ func writeResponse(response *C.cliproxy_buffer, raw []byte) bool {
 	if response == nil || len(raw) == 0 {
 		return false
 	}
-	ptr := C.CBytes(raw)
-	if ptr == nil {
-		return false
-	}
-	response.ptr, response.len = ptr, C.size_t(len(raw))
+	response.ptr, response.len = C.CBytes(raw), C.size_t(len(raw))
 	return true
 }
 
@@ -343,16 +338,10 @@ func callHost(ctx context.Context, method string, payload any) (json.RawMessage,
 	cMethod := C.CString(method)
 	defer C.free(unsafe.Pointer(cMethod))
 	var resp C.cliproxy_buffer
-	var reqPtr *C.uint8_t
-	if len(body) > 0 {
-		mem := C.CBytes(body)
-		if mem == nil {
-			return nil, errors.New("allocate host callback request")
-		}
-		defer C.free(mem)
-		reqPtr = (*C.uint8_t)(mem)
-	}
-	code := C.call_host_api(cMethod, reqPtr, C.size_t(len(body)), &resp)
+	// A successful JSON encoding is nonempty, even for the list request ({}).
+	mem := C.CBytes(body)
+	defer C.free(mem)
+	code := C.call_host_api(cMethod, (*C.uint8_t)(mem), C.size_t(len(body)), &resp)
 	if resp.len > protocol.MaxHostResponse {
 		C.free_host_buffer(resp.ptr, resp.len)
 		return nil, errors.New("host response too large")

@@ -35,15 +35,11 @@ func Message(s string) string {
 	s = keyPattern.ReplaceAllString(s, "[redacted]")
 	s = queryPattern.ReplaceAllString(s, "?[redacted]")
 	s = longTokenPattern.ReplaceAllString(s, "[redacted]")
-	s = strings.TrimSpace(s)
-	if len(s) > maxMessageLength {
-		s = truncateToRuneBoundary(s, maxMessageLength) + "..."
-	}
-	return s
+	return truncateToRuneBoundary(strings.TrimSpace(s), maxMessageLength)
 }
 
-// truncateToRuneBoundary caps s at maxBytes bytes without splitting a
-// multi-byte rune. maxMessageLength is a byte budget, so a plain slice can cut
+// truncateToRuneBoundary appends "..." only when trimming the prefix to
+// maxBytes. maxMessageLength is a byte budget, so a plain slice can cut
 // a UTF-8 sequence in half and emit invalid bytes into status pages,
 // management JSON responses, and host logs; backing up to the start of the
 // straddling rune drops at most three bytes instead.
@@ -57,7 +53,7 @@ func truncateToRuneBoundary(s string, maxBytes int) string {
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut]
+	return s[:cut] + "..."
 }
 
 // Error scrubs an error for safe display and logging.

@@ -19,7 +19,9 @@
   ];
   const $ = (id) => document.getElementById(id);
   const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
-  const text = (value, max = 4096) => typeof value === 'string' && value.length <= max;
+  const text = (value, max) => typeof value === 'string' && value.length <= max;
+  const utf8 = new TextEncoder();
+  const metadata = (value) => text(value, 512) && utf8.encode(value).length <= 512;
   const whole = (value) => Number.isSafeInteger(value) && value >= 0;
   const decimal = (value, signed = false) => text(value, 128) && (signed ? /^-?(0|[1-9]\d*)$/ : /^(0|[1-9]\d*)$/).test(value);
   const count = (value) => BigInt(value).toLocaleString('en-US');
@@ -39,7 +41,7 @@
   let currentCoverage = null;
   let offset = 0;
   let hasMore = false;
-  let selectionNote = '';
+  let suggestedStart = null;
   let applied = { period: '24h', provider: '', model: '', from: '', to: '' };
 
   function apiRoot() {
@@ -135,7 +137,7 @@
     currentRange = null;
     currentCoverage = null;
     offset = 0;
-    selectionNote = '';
+    suggestedStart = null;
     applied = { period: '24h', provider: '', model: '', from: '', to: '' };
   }
   function announce(message) { $('announcement').textContent = message; }
@@ -189,8 +191,7 @@
     return value;
   }
   function totals(value) {
-    if (!object(value) || !object(value.reported_tokens) || EVENT_FIELDS.some(([key]) => !decimal(value[key])) || TOKEN_FIELDS.some(([key]) => !decimal(value.reported_tokens[key], true)) || !Array.isArray(value.executor_types) || value.executor_types.length > 32 || value.executor_types.some((s) => !text(s, 256)) || typeof value.executor_types_truncated !== 'boolean') throw incompatible();
-    return value;
+    if (!object(value) || !object(value.reported_tokens) || EVENT_FIELDS.some(([key]) => !decimal(value[key])) || TOKEN_FIELDS.some(([key]) => !decimal(value.reported_tokens[key], true)) || !Array.isArray(value.executor_types) || value.executor_types.length > 32 || value.executor_types.some((s) => !metadata(s)) || typeof value.executor_types_truncated !== 'boolean') throw incompatible();
   }
   function validateStats(value, range, models) {
     envelope(value);
@@ -200,7 +201,7 @@
     if (models) {
       if (!Array.isArray(value.models) || value.models.length > PAGE_SIZE || value.limit !== PAGE_SIZE || value.offset !== offset || typeof value.has_more !== 'boolean') throw incompatible();
       for (const row of value.models) {
-        if (!text(row.provider, 256) || !text(row.model, 256)) throw incompatible();
+        if (!metadata(row.provider) || !metadata(row.model)) throw incompatible();
         totals(row);
       }
     } else totals(value.totals);
@@ -268,8 +269,8 @@
       pending.delete(controller);
     }
   }
-  function pairs(container, entries, className = 'detail-grid') {
-    const dl = node('dl', undefined, className);
+  function pairs(container, entries) {
+    const dl = node('dl', undefined, 'detail-grid');
     for (const [label, value] of entries) {
       const item = node('div');
       item.append(node('dt', label), node('dd', value));
@@ -278,7 +279,6 @@
     container.append(dl);
   }
   function detailBody(container, value) {
-    container.replaceChildren();
     container.append(node('p', 'Raw CPA counters are shown independently. Cache, reasoning, and reported total are not additional tokens to add to input or output.'));
     pairs(container, TOKEN_FIELDS.map(([key, label]) => [label, count(value.reported_tokens[key])]));
     pairs(container, EVENT_FIELDS.map(([key, label]) => [label, count(value[key])]));
@@ -331,8 +331,8 @@
     if (applied.period === 'custom') {
       try { from = instant(applied.from); to = instant(applied.to); }
       catch { throw new PageError('range', 'Enter valid UTC timestamps, including seconds and a final Z. Up to 9 fractional-second digits are supported.'); }
-      if (from < 0n || from >= to || from < floor || to > ceiling) throw new PageError('range', 'The custom UTC range must start before its end and fit entirely inside the available coverage below. Your entered dates have not been changed.');
-      return { from: applied.from, to: applied.to, note: selectionNote };
+      if (from < floor || from >= to || to > ceiling) throw new PageError('range', 'The custom UTC range must start before its end and fit entirely inside the available coverage below. Your entered dates have not been changed.');
+      return { from: applied.from, to: applied.to, note: suggestionNote(applied.from) };
     }
     const duration = { '24h': 86400n, '7d': 604800n, '30d': 2592000n }[applied.period] * NS;
     return retainedRange(cov, ceiling - duration);
@@ -344,14 +344,19 @@
     if (models) { params.set('limit', String(PAGE_SIZE)); params.set('offset', String(offset)); }
     return params;
   }
+  function suggestionNote(from) {
+    return suggestedStart?.from === from ? suggestedStart.note : '';
+  }
+  function showRangeNote(note) {
+    $('range-note').textContent = note;
+    $('range-note').hidden = !note;
+  }
   function showRange(range) {
     const filter = [applied.provider && 'Provider: ' + applied.provider, applied.model && 'Model: ' + applied.model].filter(Boolean).join('; ');
     $('interval').textContent = 'Selected interval: [' + when(range.from) + ', ' + when(range.to) + ')' + (filter ? ' — ' + filter : ' — all providers and models');
-    $('range-note').textContent = range.note;
-    $('range-note').hidden = !range.note;
+    showRangeNote(range.note);
   }
   function renderRows(value) {
-    $('model-rows').replaceChildren();
     value.models.forEach((row, index) => {
       const tr = node('tr');
       tr.append(node('td', row.provider || '(empty provider)', 'name'), node('td', row.model || '(empty model)', 'name'), node('td', count(row.reported_tokens.input_tokens), 'num'), node('td', count(row.reported_tokens.output_tokens), 'num'), node('td', count(row.observed_events), 'num'));
@@ -379,7 +384,6 @@
     $('empty').textContent = offset ? 'No rows remain on this page. Go to the previous page or refresh.' : 'No observed usage events match this retained interval and these filters. This does not prove zero consumption.';
   }
   function showFailure(error) {
-    if (error.kind === 'cancelled') return;
     if (error.kind === 'session' || error.kind === 'auth') { sessionHelp(error.message); return; }
     clearStatistics();
     notice(error.message, error.kind === 'range' || error.kind === 'coverage' ? 'warn' : '');
@@ -403,7 +407,7 @@
           $('custom-range').hidden = false;
           $('from').value = from;
           $('to').value = to;
-          selectionNote = omitted;
+          suggestedStart = { from, note: omitted };
           applyFilters();
         });
         $('notice').append(node('br'), recover);
@@ -419,6 +423,7 @@
     clearStatistics();
     notice(pageOnly ? 'Loading model page…' : 'Loading retained usage…');
     try {
+      if (!metadata(applied.provider) || !metadata(applied.model)) throw new PageError('range', 'Provider and model filters must each fit within 512 UTF-8 bytes.');
       const status = envelope(await request('status', null, run));
       const health = collection(status.collection);
       if (status.state !== health.state) throw incompatible();
@@ -461,7 +466,6 @@
     clearStatistics();
     offset = 0;
     currentRange = null;
-    selectionNote = '';
   }
   $('filters').addEventListener('submit', applyFilters);
   $('period').addEventListener('change', () => {
@@ -479,12 +483,11 @@
           if (prefill) {
             // Never replace a date the user explicitly entered. Newly suggested
             // dates reuse the selection or leave disclosed retention headroom.
-            if (!$('from').value) { $('from').value = prefill.from; selectionNote = prefill.note; }
+            if (!$('from').value) { $('from').value = prefill.from; suggestedStart = prefill; }
             if (!$('to').value) $('to').value = prefill.to;
-            $('range-note').textContent = selectionNote;
-            $('range-note').hidden = !selectionNote;
           }
         }
+        showRangeNote(suggestionNote($('from').value.trim()));
         notice('Enter a custom UTC range, then apply filters.');
         $('from').focus();
       } catch (error) { showFailure(error instanceof PageError ? error : incompatible()); }
@@ -492,6 +495,10 @@
   });
   for (const id of ['provider', 'model', 'from', 'to']) $(id).addEventListener('input', () => {
     invalidateSelection();
+    if (id === 'from') {
+      suggestedStart = null;
+      showRangeNote('');
+    }
     notice('Filters changed. Apply filters to load this selection.');
   });
   $('refresh').addEventListener('click', applyFilters);

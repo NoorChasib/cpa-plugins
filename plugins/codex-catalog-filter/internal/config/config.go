@@ -156,10 +156,7 @@ func Parse(raw []byte) (*Settings, error) {
 	default:
 		return nil, errors.New("action must be remove or hide")
 	}
-	if err := checkSwitches(c.Models); err != nil {
-		return nil, err
-	}
-	rules, err := catalog.NewRules(c.Models, enableNew, action)
+	rules, err := checkedRules(c.Models, enableNew, action)
 	if err != nil {
 		return nil, err
 	}
@@ -190,6 +187,13 @@ func parseNewModels(value string, fallback bool) (bool, error) {
 	default:
 		return false, errors.New("new-models must be enabled or disabled")
 	}
+}
+
+func checkedRules(models map[string]bool, enableNew bool, action catalog.Action) (*catalog.Rules, error) {
+	if err := checkSwitches(models); err != nil {
+		return nil, err
+	}
+	return catalog.NewRules(models, enableNew, action)
 }
 
 func checkSwitches(models map[string]bool) error {
@@ -259,7 +263,8 @@ func parseAntigravity(node *yaml.Node) Antigravity {
 		out.Err, out.Source = AntigravityKey+": "+err.Error(), FromDefaults
 		return out
 	}
-	if err := checkSwitches(c.Models); err != nil {
+	rules, err := checkedRules(c.Models, enableNew, catalog.Remove)
+	if err != nil {
 		out.Err, out.Source = AntigravityKey+": "+err.Error(), FromDefaults
 		return out
 	}
@@ -268,11 +273,6 @@ func parseAntigravity(node *yaml.Node) Antigravity {
 			out.Err, out.Source = fmt.Sprintf("%s: %s must be a model id without surrounding spaces, of at most %d bytes", AntigravityKey, name, maxSlugBytes), FromDefaults
 			return out
 		}
-	}
-	rules, err := catalog.NewRules(c.Models, enableNew, catalog.Remove)
-	if err != nil {
-		out.Err, out.Source = AntigravityKey+": invalid switches", FromDefaults
-		return out
 	}
 	out.Rules, out.DefaultModel, out.TitleModel = rules, c.DefaultModel, c.TitleModel
 	return out
@@ -299,13 +299,9 @@ func parseClaudeCode(node *yaml.Node) ClaudeCode {
 		out.Err, out.Source = ClaudeCodeKey+": "+err.Error(), FromDefaults
 		return out
 	}
-	if err := checkSwitches(c.Models); err != nil {
-		out.Err, out.Source = ClaudeCodeKey+": "+err.Error(), FromDefaults
-		return out
-	}
-	rules, err := catalog.NewRules(c.Models, enableNew, catalog.Remove)
+	rules, err := checkedRules(c.Models, enableNew, catalog.Remove)
 	if err != nil {
-		out.Err, out.Source = ClaudeCodeKey+": invalid switches", FromDefaults
+		out.Err, out.Source = ClaudeCodeKey+": "+err.Error(), FromDefaults
 		return out
 	}
 	out.Rules = rules
@@ -321,9 +317,7 @@ func parseClaudeCode(node *yaml.Node) ClaudeCode {
 // null to delete the key, and so does a null field.
 func checkSubtree(node *yaml.Node, name string, fields map[string]fieldKind) (bool, error) {
 	switch {
-	case node == nil || node.Kind == 0:
-		return false, nil
-	case node.Kind == yaml.ScalarNode && node.ShortTag() == "!!null":
+	case node.Kind == 0, node.Kind == yaml.ScalarNode && node.ShortTag() == "!!null":
 		return false, nil
 	case node.Kind != yaml.MappingNode:
 		return true, fmt.Errorf("%s must be a mapping", name)
@@ -366,11 +360,16 @@ func checkField(name, key string, kind fieldKind, value *yaml.Node) error {
 		if value.Kind != yaml.MappingNode {
 			return fmt.Errorf("%s: %s must map model ids to true or false", name, key)
 		}
+		seen := make(map[string]bool, len(value.Content)/2)
 		for i := 0; i+1 < len(value.Content); i += 2 {
 			id, on := value.Content[i], value.Content[i+1]
 			if id.Kind != yaml.ScalarNode || id.ShortTag() != "!!str" {
 				return fmt.Errorf("%s: %s keys must be model ids written as strings", name, key)
 			}
+			if seen[id.Value] {
+				return fmt.Errorf("%s: %s: duplicate key %s", name, key, quoted(id.Value))
+			}
+			seen[id.Value] = true
 			if !isBool(on) {
 				return fmt.Errorf("%s: %s: the switch for %s must be true or false", name, key, quoted(id.Value))
 			}
@@ -400,7 +399,14 @@ func parseOrigin(raw string) (string, error) {
 		return DefaultCPAURL, nil
 	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil ||
+	// Legacy configurations could omit the host and let Go dial locally.
+	// Resolve only the bare :port spelling to an explicit loopback origin.
+	if err == nil && strings.HasPrefix(u.Host, ":") {
+		if port, e := strconv.ParseUint(u.Host[1:], 10, 16); e == nil && port != 0 {
+			u.Host = "127.0.0.1" + u.Host
+		}
+	}
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil ||
 		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
 		return "", errors.New("cpa-url must be an http or https origin such as http://127.0.0.1:8317")
 	}

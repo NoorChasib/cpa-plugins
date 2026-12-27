@@ -10,6 +10,9 @@ import { accountsCardNeeded } from "../lib/accounts"
 import { quotaCacheURL } from "../lib/session"
 import type { APICredits, Credential, Provider } from "../lib/types"
 
+/** The provider whose subscriptions take a renewal date entered on Quota Cache's page. */
+const CLAUDE = "claude"
+
 /**
  * A section's heading: the provider's name and a hairline to the edge,
  * nothing else. What it counts and what it holds are the cards' business, and
@@ -18,9 +21,6 @@ import type { APICredits, Credential, Provider } from "../lib/types"
  * Shared with the prepaid balances below the providers, so an OpenRouter
  * section reads as the same kind of thing as a Codex one.
  */
-/** The provider whose subscriptions take a renewal date entered on Quota Cache's page. */
-const CLAUDE = "claude"
-
 export function SectionHead({ id, title }: { id: string; title: string }) {
   return (
     <div className="qg-phead">
@@ -41,14 +41,14 @@ export function ProviderSection({
   provider,
   credentials,
   stale,
-  apiCredits = null,
+  apiCredits,
   onRedeemed,
 }: {
   provider: Provider
   credentials: Map<string, Credential>
   stale: boolean
   /** The monthly API credit, which belongs in the Claude section; null anywhere else. */
-  apiCredits?: APICredits | null
+  apiCredits: APICredits | null
   /** Re-reads the document after a reset is spent. */
   onRedeemed: () => void
 }) {

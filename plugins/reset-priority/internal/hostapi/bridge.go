@@ -43,6 +43,9 @@ func NewBridge(caller Caller) *Bridge {
 // newBridgeWithLimiter builds a Bridge over an explicit limiter so tests can
 // exercise saturation without consuming process-wide capacity.
 func newBridgeWithLimiter(caller Caller, limiter *callbackLimiter) *Bridge {
+	if limiter == nil {
+		limiter = globalCallbackLimiter
+	}
 	b := &Bridge{caller: caller, accepting: true, limiter: limiter}
 	b.drained = sync.NewCond(&b.mu)
 	return b
@@ -107,7 +110,7 @@ func (b *Bridge) acquireCaller() (Caller, error) {
 	if b.caller == nil {
 		return nil, fmt.Errorf("host bridge is unavailable")
 	}
-	if !b.callbackLimiter().acquire() {
+	if !b.limiter.acquire() {
 		return nil, ErrHostCallbackLimit
 	}
 	b.inFlight++
@@ -120,21 +123,11 @@ func (b *Bridge) acquireCaller() (Caller, error) {
 func (b *Bridge) releaseCaller() {
 	b.mu.Lock()
 	b.inFlight--
-	b.callbackLimiter().release()
+	b.limiter.release()
 	if b.inFlight == 0 {
 		b.drained.Broadcast()
 	}
 	b.mu.Unlock()
-}
-
-// callbackLimiter returns the bridge's limiter, defaulting to the process-wide
-// one. Falling back rather than skipping the bound keeps a Bridge that somehow
-// bypassed the constructors limited instead of silently unbounded.
-func (b *Bridge) callbackLimiter() *callbackLimiter {
-	if b.limiter == nil {
-		return globalCallbackLimiter
-	}
-	return b.limiter
 }
 
 func marshalRequest(method string, payload any) ([]byte, error) {
@@ -185,7 +178,7 @@ func (b *Bridge) call(method string, payload any, out any) error {
 
 // AuthList lists all credentials exposed by the host.
 func (b *Bridge) AuthList(ctx context.Context) ([]AuthEntry, error) {
-	_ = ctx // the native host callback carries no context
+	// The synchronous native auth callbacks carry no context.
 	var resp AuthListResponse
 	if err := b.call(MethodHostAuthList, struct{}{}, &resp); err != nil {
 		return nil, err
@@ -195,7 +188,6 @@ func (b *Bridge) AuthList(ctx context.Context) ([]AuthEntry, error) {
 
 // AuthGet fetches the complete physical credential JSON by auth index.
 func (b *Bridge) AuthGet(ctx context.Context, authIndex string) (AuthGetResponse, error) {
-	_ = ctx
 	var resp AuthGetResponse
 	if err := b.call(MethodHostAuthGet, AuthGetRequest{AuthIndex: authIndex}, &resp); err != nil {
 		return AuthGetResponse{}, err
@@ -218,7 +210,6 @@ func (b *Bridge) AuthGet(ctx context.Context, authIndex string) (AuthGetResponse
 // whose physical file has disappeared, so callers must treat an error as
 // "no usable runtime observation", never as a health transition.
 func (b *Bridge) AuthGetRuntime(ctx context.Context, authIndex string) (AuthEntry, error) {
-	_ = ctx
 	var resp AuthGetRuntimeResponse
 	if err := b.call(MethodHostAuthGetRuntime, AuthGetRequest{AuthIndex: authIndex}, &resp); err != nil {
 		return AuthEntry{}, err
@@ -230,7 +221,6 @@ func (b *Bridge) AuthGetRuntime(ctx context.Context, authIndex string) (AuthEntr
 // file. Callers must have re-read the document immediately before mutating
 // it, because host.auth.save is whole-document replacement.
 func (b *Bridge) AuthSave(ctx context.Context, name string, doc json.RawMessage) error {
-	_ = ctx
 	var resp AuthSaveResponse
 	return b.call(MethodHostAuthSave, AuthSaveRequest{Name: name, JSON: doc}, &resp)
 }

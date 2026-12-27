@@ -32,7 +32,7 @@ func fakePNG() []byte {
 }
 
 // writeCorpus writes one synthetic file of every kind the importer reads, with every record type Claude
-// Code and Codex write. It returns the Codex session id whose second call CPA covers.
+// Code and Codex write. It marks the second Codex call as covered on the fake archive.
 func (x *h) writeCorpus() {
 	g := x.g
 	sdir := filepath.Join(x.projects(), gProject, gSession)

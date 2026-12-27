@@ -144,15 +144,14 @@ var unhandledEnvelope = []byte(`{"ok":true,"result":{"handled":false}}`)
 // schedulerPickEnvelope answers one scheduler.pick. It never returns an error
 // envelope, because CPA fails the client's request on any scheduler error
 // (CPA internal/pluginhost/scheduler.go:75-77): every doubt, including a
-// panic, is unhandledEnvelope. shuttingDown and invalid are the native gate's
-// verdicts, passed in so tests need not touch the package's shutdown state.
-func schedulerPickEnvelope(rt *plugin.Runtime, shuttingDown, invalid bool, raw []byte) (out []byte) {
+// panic, is unhandledEnvelope. schedulerPickCall handles denied admission.
+func schedulerPickEnvelope(rt *plugin.Runtime, invalid bool, raw []byte) (out []byte) {
 	defer func() {
 		if recover() != nil {
 			out = unhandledEnvelope
 		}
 	}()
-	if shuttingDown || invalid || rt == nil {
+	if invalid || rt == nil {
 		return unhandledEnvelope
 	}
 	d := rt.SchedulerPick(raw)
@@ -189,10 +188,6 @@ func consumeHostResponse(ptr unsafe.Pointer, length C.size_t, release func()) ([
 	if ptr != nil {
 		defer release()
 	}
-	return copyNativeBytes(ptr, length)
-}
-
-func readPluginRequest(ptr unsafe.Pointer, length C.size_t) ([]byte, error) {
 	return copyNativeBytes(ptr, length)
 }
 
@@ -257,26 +252,21 @@ func cliproxy_plugin_init(host *C.cliproxy_host_api, pluginAPI *C.cliproxy_plugi
 
 //export resetPriorityPluginCall
 func resetPriorityPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t, response *C.cliproxy_buffer) C.int {
+	if response != nil {
+		response.ptr, response.len = nil, 0
+	}
 	if method != nil && C.GoString(method) == hostapi.MethodSchedulerPick {
 		return schedulerPickCall(request, requestLen, response)
 	}
 	if !beginNativeCall() {
-		if response != nil {
-			response.ptr = nil
-			response.len = 0
-		}
 		return 1
 	}
 	defer nativeCallWG.Done()
 
-	if response != nil {
-		response.ptr = nil
-		response.len = 0
-	}
 	if method == nil {
 		return 1
 	}
-	requestBytes, err := readPluginRequest(unsafe.Pointer(request), requestLen)
+	requestBytes, err := copyNativeBytes(unsafe.Pointer(request), requestLen)
 	if err != nil {
 		return 1
 	}
@@ -297,22 +287,18 @@ func resetPriorityPluginCall(method *C.char, request *C.uint8_t, requestLen C.si
 // before Dispatch, whose envelopes can be errors: both would fail the client's
 // request. It always writes an envelope and returns 0.
 func schedulerPickCall(request *C.uint8_t, requestLen C.size_t, response *C.cliproxy_buffer) C.int {
-	if response != nil {
-		response.ptr = nil
-		response.len = 0
-	}
 	invalid := requestLen > maxSchedulerPickBytes || (request == nil && requestLen != 0)
 	var raw []byte
 	if !invalid {
 		var err error
-		if raw, err = readPluginRequest(unsafe.Pointer(request), requestLen); err != nil {
+		if raw, err = copyNativeBytes(unsafe.Pointer(request), requestLen); err != nil {
 			invalid = true
 		}
 	}
 	envelope := unhandledEnvelope
 	if beginNativeCall() {
 		defer nativeCallWG.Done()
-		envelope = schedulerPickEnvelope(pluginRuntime(), false, invalid, raw)
+		envelope = schedulerPickEnvelope(pluginRuntime(), invalid, raw)
 	}
 	writePluginResponse(response, envelope)
 	return 0
@@ -325,13 +311,13 @@ func resetPriorityPluginFree(ptr unsafe.Pointer, length C.size_t) {
 	// begun, and refusing the free would leak the C allocation. This path
 	// touches only the C heap, never Go plugin runtime state, so it needs no
 	// lifecycle bookkeeping.
-	_ = length
 	freeNativeBuffer(ptr)
 }
 
 // freeNativeBuffer releases a C-heap allocation produced by cBytes. A nil
-// pointer is a no-op.
-func freeNativeBuffer(ptr unsafe.Pointer) {
+// pointer is a no-op. Only the isolated lifecycle test wraps it to observe
+// releases through the exported free_buffer callback.
+var freeNativeBuffer = func(ptr unsafe.Pointer) {
 	if ptr != nil {
 		C.free(ptr)
 	}
@@ -359,10 +345,6 @@ func writePluginResponse(response *C.cliproxy_buffer, payload []byte) {
 	if response == nil || len(payload) == 0 {
 		return
 	}
-	ptr := cBytes(payload)
-	if ptr == nil {
-		return
-	}
-	response.ptr = ptr
+	response.ptr = cBytes(payload)
 	response.len = C.size_t(len(payload))
 }

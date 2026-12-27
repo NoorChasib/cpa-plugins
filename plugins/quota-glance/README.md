@@ -185,14 +185,12 @@ Cache owns the schedule. The document reports
 
 ## What it reports
 
-Percentages in the document are **remaining** capacity, converted once from the
-used percentage Quota Cache records. `level` is computed server-side —
-`low` at 40% remaining or less, `critical` at 10% or less — so every client
-agrees without recomputing a threshold in CSS.
+Quota bars show **remaining capacity**. The server marks a reading `low` at
+40% remaining or less and `critical` at 10% or less. Fable reset previews
+also show usage and the estimated gain in weekly percentage points.
 
-Credentials are emitted sorted by their weekly reset, soonest first, and every
-row repeats that order, so the top row of each card is always the credential
-that recovers next. Clients do not re-sort.
+Cards keep credentials in weekly reset order. The next recovery can belong
+to a different account. Look for its name and countdown beside the quota.
 
 A credential that did not report a window is **excluded** from that row's mean
 rather than counted as full. On Claude, the session row leaves out an account
@@ -265,15 +263,12 @@ list until a later poll can. Each list stays open or shut as you left it,
 in that browser. [`expiries`](docs/summary-contract.md#expiries--each-codex-credits-own-deadline)
 has the details.
 
-Both halves cost what they should. The count rides along on the usage response
-Quota Cache already fetches, so knowing it costs no request. A Claude grant's
-expiry rides along too: each grant carries its own end date in that same
-response. Codex's expiry needs a second endpoint, so Quota Cache asks for it
-**only when the count is non-zero** — an account with nothing banked is still
-exactly one request per poll. That matters because the deadline is the part
-people lose: a Codex reset expires thirty days after it is granted, a Claude
-grant on its own end date, and a count with no date beside it is the shape in
-which they quietly lapse.
+The usage response includes the count and, on Claude, each grant's expiry.
+Quota Cache requests Codex's separate inventory for expiry dates only when
+the count is positive. A successful Codex poll with an account ID can also
+check subscription details on the first poll and every six hours when due.
+Codex resets expire thirty days after grant. Claude grants have individual
+end dates.
 
 **Every account holding one gets its own button**, on its row, so you choose
 which account to spend on, including an account CPA has put in a cooldown,
@@ -317,31 +312,22 @@ is spent and the dashboard says why.
 
 A few things the design refuses to guess about:
 
-- **The count on the card does not drop straight away.** It comes from Quota
-  Cache's snapshot, which owns the schedule, so it corrects at the next poll —
-  and the message after a redemption says so rather than letting the page
-  disagree with itself. After a reset is spent, Quota Glance asks Quota Cache
-  to poll that account at once, then every other one. With Quota Cache 0.2.0
-  or newer running, that poll usually comes within a minute, and the account
-  shows **Checking the new limits…** until it does. When Quota Cache cannot
-  poll that soon, held back by a `request-spacing` over a minute or by a 429
-  pause on the provider, the message says the card updates at the next poll
-  instead.
-- **A request that never completed is not a request that did nothing.** When
-  no answer anyone can trust came back — from the provider to the plugin, or
-  from the plugin to the page — the reset may already be spent, so the
-  dashboard says the outcome is unknown and asks you to check the account's
-  usage before pressing again. For ten minutes, pressing again repeats the
-  same claim, or asks what the first press came to, rather than spending a
-  second reset; restarting or updating CPA or Quota Glance, or reloading the
-  page, ends that early. On Claude, a press for another kind of reset on that
-  account sends nothing until then, and says which kind to press to settle it.
-  [One press, one spend](docs/summary-contract.md#one-press-one-spend) has the
-  details.
-- **Two presses cannot become two credits.** A second attempt against the same
-  credential while the first is in flight is refused outright, and a second
-  copy of the same press — a browser or proxy resending it on its own — is
-  answered with the first copy's answer rather than spent again.
+- **The card updates at the next quota poll.** After a spend, Glance asks
+  Quota Cache to prioritize that account. With Quota Cache 0.2.0 or newer
+  this usually takes about a minute. Request spacing, a provider pause or a
+  failed poll can delay the update. Other accounts keep their failure
+  backoff.
+- **Check usage before trying again after a lost answer.** A reset may have
+  been spent. If the plugin reports an unresolved provider claim, the same
+  button retries that claim until the displayed deadline. During that time
+  the same running plugin blocks other Claude reset kinds on that account.
+  If only the browser lost the answer, the provider claim may already be
+  settled. Another kind is a new press and can spend another reset.
+- **Replay protection is local to one running plugin.** The page remembers a
+  lost press for up to ten minutes per account and kind, until a page reload.
+  The same plugin can replay its answer. Another backend, a restart or a
+  plugin replacement can turn a retry into a new spend. See
+  [One press, one spend](docs/summary-contract.md#one-press-one-spend).
 - **A reset puts the account straight back into CPA's rotation.** Once the
   provider confirms the reset, the plugin clears CPA's own cooldown on that one
   credential, as **Clear cooldown** in the CPA console does; otherwise CPA can
@@ -352,17 +338,21 @@ A few things the design refuses to guess about:
   [CPA's cooldown after a reset](docs/summary-contract.md#cpas-cooldown-after-a-reset)
   has the details.
 
-The button is absent — not greyed out — whenever it cannot work: with
-`allow-redeem: false`, on a credential you have disabled in CPA, and in a
-browser whose every way in was refused, where the card says to sign in again
-instead. The count still shows in each case. A press takes at most 55 seconds.
+The button is hidden when redemption is off, the credential is disabled in
+CPA or the browser has no usable sign-in. The count stays visible while the
+snapshot still reports it. A successful scan can remove a disabled account's
+count. A routing cooldown alone leaves redemption available.
+
+The plugin budgets 55 seconds for a press. A synchronous host call can
+take longer.
 
 **The buttons work wherever the page loads** — the CPA sidebar, a browser tab, a
 phone, the menu bar app — with the dashboard password or a console session.
 On the password's door the press is a GET to `/spend`, because CPA dispatches
 nothing else to a resource route, and nothing that can spend is in its URL.
 Behind a reverse proxy, pass `Authorization` and `X-Quota-Glance-Spend`
-through and allow at least 60 seconds.
+through, allow at least 60 seconds and disable automatic retries for spend
+and redeem requests.
 [Why a GET spends](docs/access.md#why-a-get-spends) covers how it is fenced
 off, and what retires it.
 
@@ -628,7 +618,7 @@ localStorage.setItem('cli-proxy-auth', JSON.stringify({version: 0, state: {manag
 With both, the page uses the password; sign out from the key at the top right to
 look at the console's door.
 
-`?scenario=` then selects a state to look at, such as `degraded`, `holds`,
+`?expiring=30` sets a 30-second countdown. `?scenario=` selects a state such as `degraded`, `holds`,
 `expiries` or `cpa-banned`, and `?redeem=` how a press ends, such as `reset`,
 `cooldown-failed`, `outcome-unknown` or `gateway`. An unknown name lists the ones there are: a
 scenario in the response, an ending in the dev server's log. The stand-in

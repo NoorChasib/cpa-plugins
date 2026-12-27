@@ -65,8 +65,10 @@ Omitting the key keeps the original behavior of warming all eligible accounts.
 An explicit empty string (`""`) allows none. Invalid entries, including
 wildcards, cause configuration rejection and stop warm-ups. Editing the list
 preserves existing attempt guards. CPA cannot recall a request already sent.
-Before downgrading to 0.10.0 or earlier, disable warm-ups and remove this key
-because those versions reject unknown settings.
+Before downgrading to 0.10.0 or earlier, disable warm-ups **before**
+removing `warmup-allowlist` to avoid enabling every account. For a target
+older than 0.3.0, remove every `warmup-*` field, including
+`warmup-enabled: false`. See the [rollback steps](credit-settings.md#rollback).
 
 ### Model and schedule
 
@@ -132,22 +134,59 @@ must also be observed as available again first.
 At session or weekly turnover, a targeted poll is brought forward rather than
 waiting for the regular poll interval. It keeps the same spacing and backoff.
 
-If CPA answered a warm-up but no observation in the five hours since showed
-an active session, the account shows `unconfirmed` and is not warmed again
-automatically. Anthropic may have counted the request against extra usage
-instead, and every retry would do the same. **Warm all now** tries it once
-more. Quota polls that fail for the whole five hours also end there.
+If CPA answered a warm-up but no observation in the next five hours showed
+an active session, the account shows `unconfirmed`. A lost response remains
+`outcome_unknown`. Either request may already have been billed. Automatic
+retries pause until a fresh reading confirms a session or you select
+**Warm all now** after the five-hour guard. A manual retry has its own guard.
+If that retry fails before sending a request, the account keeps its earlier
+`unconfirmed` or `outcome_unknown` status and stays manual-only.
 
 Before a request, the attempt and a five-hour duplicate guard are saved to
 `snapshot.warmup.json` beside the snapshot. Timeouts, uncertain results and
-request failures keep that guard across restarts and repeated button presses;
-the provider's confirmed session reset replaces it when available. Failures
+request failures keep that guard across restarts and repeated button presses.
+The provider's confirmed session reset replaces it when available. Failures
 that prove no request was sent retry after 15 minutes. Multiple CPA
-credentials for the same email share the attempt guard. No token, credential
-ID, email, model response or upstream error is saved there. Keep this journal
-alongside the other cache data. If it is malformed or unwritable, warm-up
-stops instead of discarding the duplicate protection. Restore it or, after
-verifying no attempt remains unresolved, move it aside to start a new journal.
+credentials for the same email share the attempt guard, including when the
+remaining login is temporarily excluded. If existing credential files switch
+accounts, warm-ups for the changed logins wait until CPA has assigned all
+indexes and the previous guards on those files have expired. A changed
+login must also receive fresh weekly and session readings before it can
+start or confirm a warm-up. Restarting while waiting can defer eligibility
+until the next poll. When an index reappears after a gap, a reading from
+before or at the last roster check cannot authorize a prompt. A login that
+inherits an unresolved attempt or an unexpired guard, or returns to the
+allowlist, must receive fresh quota after it returns. A login that loses its
+email during a guard is treated as unlisted until the guard ends. An
+attempt made before a login had an email is attributed to that email only
+once the login takes it, and not over a session the subscription confirmed
+later. An active session on another login for the
+same email blocks an idle login, even if the active credential is disabled.
+A setup retry for one subscription cannot clear
+another's unconfirmed attempt. If the roster and runtime provide conflicting
+emails, no model request is sent.
+
+The journal retains one unresolved guard per known subscription even when
+all of its logins disappear. The existing email hash lets the guard follow
+a returning subscription to a different index. Without an email hash, only
+the same index can be protected. If a replacement would overwrite the last
+copy of another subscription's guard, that reassignment and any moves that
+depend on it wait for a matching login. Unrelated logins can still run.
+Expired, resolved entries are still retired.
+
+If the roster and retained guards would exceed 256 rows, the page reports
+that the journal is full. No prompts are sent. Warm-up resumes once they
+fit, for example after a returning subscription takes over its retained
+row. Reducing the roster can also free space. Keep the journal intact.
+
+No token, credential ID, email, model response or upstream error is saved in
+the journal. Keep it alongside the other cache data. If it is malformed or
+unwritable, warm-up stops instead of discarding the duplicate protection.
+Stop CPA, keep a backup of the journal and restore a known-good copy that
+includes every unresolved attempt. Only move the journal aside to start over
+if you have verified that no attempt is unresolved. Start CPA again to
+reopen the cache and verify that the warning clears. Editing warm-up settings
+alone leaves the error latched in the existing manager.
 
 | Account error | Meaning | Next attempt |
 | --- | --- | --- |
@@ -157,7 +196,7 @@ verifying no attempt remains unresolved, move it aside to start a new journal.
 | `identity_unknown` | CPA reported a different credential for the auth index | 15 minutes |
 | `runner_busy` | An earlier request is still running in CPA | 15 minutes |
 | `runner_unavailable` | The warm-up was stopped, or waited out its minute behind a quota poll, before sending | 15 minutes |
-| `outcome_unknown` | Quota Cache stopped waiting; the request may have succeeded | five-hour guard |
+| `outcome_unknown` | Quota Cache stopped waiting and the request may have succeeded | Warm all now after five hours, unless a session is confirmed |
 | `request_failed` | CPA or Anthropic refused the request, or it did not answer with a message | five-hour guard |
 | `unconfirmed` | CPA answered, but no session appeared within five hours | Warm all now only |
 

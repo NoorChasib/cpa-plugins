@@ -1,10 +1,12 @@
 # Development, native acceptance and candidate packaging
 
-**Active runtime/build target: 0.1.1.** Published v0.1.0 is unchanged. Runtime, Makefile, local registry/archive contracts and guarded workflows agree on 0.1.1. **All final post-review local gates passed**: 39 Python contracts, Go tests/vet/race/builds, 71 actual browser scenarios, both native ABI probes, 30 nativefixture and 38 production HTTP executions, official-image/store/native-browser/restart acceptance and exact tested-library/package/both SDK validation. The local prepublication snapshot saved files under `dist/0.1.1/`; its results do not establish hosted release status. Never relabel a candidate as 0.1.0 or overwrite the published release.
+Use the version in this module’s Makefile, currently **0.1.4**. [Sidebar verification](verification-sidebar.md) records the historical 0.1.1 builds, checks and hashes separately from the later console compatibility update.
 
 ## Commands and boundaries
 
-Run from the repository root on Linux amd64. Core tools: Go 1.26.0+, GCC/CGO, Make, Python 3.11+, curl, tar, unzip, sha256sum and Docker. Local validation used Go 1.27.1 / GCC 15.2.0. Modules are pinned by `go.sum`; SQLite is bundled. Required browser acceptance pins **Node 26.8.1, npm 11.19.0, agent-browser 0.37.1 and Chrome for Testing 153.0.8010.36**. The npm package/lock under `scripts/browser/` is test-only; no frontend framework, bundler or npm runtime dependency is added to the embedded page.
+From the combined repository root, run `cd plugins/token-usage` first. Run every command below from that module directory on Linux amd64. Run `python3 scripts/check-candidate.py` to check the local registry, native fixtures, browser manifests and packaging bindings before acceptance.
+
+The required tools include Go 1.26.0+, GCC/CGO, Make, Python 3.11+, curl, tar, unzip, sha256sum and Docker. Local validation used Go 1.27.1 / GCC 15.2.0. Modules are pinned by `go.sum`; SQLite is bundled. Required browser acceptance pins **Node 26.8.1, npm 11.19.0, agent-browser 0.37.1 and Chrome for Testing 153.0.8010.36**. The npm package/lock under `scripts/browser/` is test-only; no frontend framework, bundler or npm runtime dependency is added to the embedded page.
 
 | Command | Purpose |
 |---|---|
@@ -12,20 +14,28 @@ Run from the repository root on Linux amd64. Core tools: Go 1.26.0+, GCC/CGO, Ma
 | `make vet` | Vet production and `nativefixture` builds. |
 | `make test` | Go tests and Python release-contract tests. The browser test is opt-in; an ordinary Go pass is not a browser pass. |
 | `make test-race` | Uncached production and `nativefixture` race suites. |
-| `make build VERSION=0.1.1` | Ordinary Go build; not the native loadable artifact. |
-| `make c-shared VERSION=0.1.1` | Candidate production shared library in `dist/token-usage.so`. The generated header is not packaged. |
-| `make ci VERSION=0.1.1` | Formatting, vet, unit/Python/race tests and builds. It does not replace native acceptance or the opt-in browser suite. |
+| `make build` | Ordinary Go build; not the native loadable artifact. |
+| `make c-shared` | Candidate production shared library in `dist/token-usage.so`. The generated header is not packaged. |
+| `make ci` | Formatting, vet, unit/Python/race tests and builds. It does not replace native acceptance or the opt-in browser suite. |
 | `make browser-tools` | Require exact Node/npm; install the locked test CLI without lifecycle scripts and hash-verified pinned Chrome; verify binary hashes/versions. |
 | `make browser` | Required real-browser fixture suite via pinned tools; missing tools/assertions fail. |
 | `make smoke` | Native acceptance: both direct ABI libraries, retained Phase A and production CPA/SQLite/auth/restart checks. |
 | `make store-smoke CPA_SMOKE_WORK=/tmp/token-usage-smoke.REPLACE` | Real official-image store handler, generated-config/default-volume/native-browser/restart acceptance using that smoke run's exact production library, without rebuilding. |
 | `make native-spike` / `bash scripts/native/run-spike.sh` | Retained original nativefixture entry point; not sufficient for production persistence or store-to-startup installation. |
-| `make package-current checksums verify-release VERSION=0.1.1 DIST=dist/0.1.1` | Fresh candidate build/package validation, not publication or proof those new bytes passed native acceptance. |
-| `make package-tested checksums verify-release VERSION=0.1.1 DIST=dist/0.1.1` | Package the already accepted production `DIST/token-usage.so` without rebuilding; first stage the exact accepted native-smoke library there. |
+| `make package-current checksums verify-release DIST=dist/candidate` | Fresh candidate build/package validation, not publication or proof those new bytes passed native acceptance. |
+| `make package-tested checksums verify-release DIST=dist/candidate` | Package the already accepted production `DIST/token-usage.so` without rebuilding; first stage the exact accepted native-smoke library there. |
 
-The candidate gate status and retained evidence are in [verification-sidebar.md](verification-sidebar.md). Version defaults are 0.1.1; explicit versions above make local intent clear. Replace `.REPLACE` with the directory printed by the matching fresh native run. A listed command is not a final post-review pass: changes to source or notices require the affected gates and package/checksum validation again.
+For a local packaging check, start with an empty `dist/candidate` directory and run `make package-current checksums verify-release DIST=dist/candidate`. This builds a fresh library. To verify the exact production library accepted by a successful `make smoke`, use the following sequence instead. Set `CPA_SMOKE_WORK` to the fresh directory printed by that run.
 
-For this candidate, use **`DIST=dist/0.1.1`** (or another dedicated staging directory) for packaging so historical dist-root v0.1.0 ZIP/registry/checksum assets are not overwritten; do not mix stale version/platform archives. Intended candidate bundle: `token-usage_0.1.1_linux_amd64.zip`, containing exactly root `token-usage.so`, `LICENSE` and `THIRD-PARTY-NOTICES.txt`. The latter is sourced from `docs/third-party-notices.txt`, including the sidebar/console MIT credits. `checksums.txt` covers the ZIP and generated direct `registry.json`. Repackage/regenerate/verify together after any binary or notice change.
+```sh
+mkdir -p dist/candidate
+cp "${CPA_SMOKE_WORK:?}/token-usage-production.so" dist/candidate/token-usage.so
+make package-tested checksums verify-release DIST=dist/candidate
+cmp "$CPA_SMOKE_WORK/token-usage-production.so" dist/candidate/token-usage.so
+(cd dist/candidate && sha256sum -c checksums.txt)
+```
+
+Keep each version and platform in a separate staging directory. The current local archive, `token-usage_0.1.4_linux_amd64.zip`, contains exactly `token-usage.so`, `LICENSE` and `THIRD-PARTY-NOTICES.txt` at its root. The notices come from `docs/third-party-notices.txt` and include the sidebar and console MIT credits. Local `checksums.txt` covers the ZIP and generated direct `registry.json`. The [published bundle](operations.md#manual-verification) has a different manifest. Repeat the affected checks and regenerate the package and checksums after any binary or notice change.
 
 `nativefixture` is regression-only: it exposes up to 64 sanitized observations in authenticated status and is rejected by production packaging. Test-only Go/browser servers and copied console TypeScript fixtures are not production endpoints or a credential setter. ELF/build metadata checks do not replace native loading or authenticate an untrusted artifact.
 
@@ -60,7 +70,7 @@ Source files:
 - Node strips TypeScript for execution, so sessions are generated by the real console codecs/storage writers, not a separately invented encoding. [Audit](sidebar-audit.md) gives exact upstream filenames and provenance.
 - `internal/plugin/status_page_test.go`: runs under ordinary `make test`. It evaluates the exact served script in a Node `vm` with literal `enc::v2::`/`enc::v1::` values produced by those upstream codecs, plus a recording `fetch` stub (no network). It skips only when `node` is absent outside CI.
 
-The final post-review run passed **71 scenarios**, retained at `/tmp/token-usage-final-validation.DMNvJwhB/browser`, with the mandatory exact test run/pass independently checked; final Go tests and both race variants also passed. That run used only the v1.22.15 codec. The suite has since added current `enc::v2::` (v1.27.2) and legacy `enc::v1::` (v1.22.15) remembered-session cases, plus `enc::v2::` remember-off, foreign-host, malformed and unknown-prefix refusals. Coverage includes modern plaintext/obfuscated sessions, missing/blocked/remember-off states, authoritative modern logout/malformed state versus stale legacy keys, narrow legacy-only recovery, wrong origin/scheme/port/prefix, proxy subpaths, 401/403, redirect/HTML/MIME/schema/counter rejection, timeout/cancellation/stale responses and rejected-stream cleanup, unavailable/stopped/empty/degraded states, exact large counters, hostile strings, filters/pagination, keyboard focus and light/dark/narrow layout. Requests stay same-origin/allowlisted with explicit security flags and no rendered management key.
+The historical 0.1.1 post-review run passed **71 scenarios**, retained at `/tmp/token-usage-final-validation.DMNvJwhB/browser`, with the mandatory exact test run/pass independently checked; final Go tests and both race variants also passed. That run used only the v1.22.15 codec. The suite has since added current `enc::v2::` (v1.27.2) and legacy `enc::v1::` (v1.22.15) remembered-session cases, plus `enc::v2::` remember-off, foreign-host, malformed and unknown-prefix refusals. Coverage includes modern plaintext/obfuscated sessions, missing/blocked/remember-off states, authoritative modern logout/malformed state versus stale legacy keys, narrow legacy-only recovery, wrong origin/scheme/port/prefix, proxy subpaths, 401/403, redirect/HTML/MIME/schema/counter rejection, timeout/cancellation/stale responses and rejected-stream cleanup, unavailable/stopped/empty/degraded states, exact large counters, hostile strings, filters/pagination, keyboard focus and light/dark/narrow layout. Requests stay same-origin/allowlisted with explicit security flags and no rendered management key.
 
 Retention regressions use **the real `store.MakeCoverage` constructor**, with its clock advancing **2 ms per request** rather than a frozen hand-written boundary. Mature 720h/30d, 168h/7d and 24h/default selections load once with **three requests per selection**, without an initial 416/retry. When a requested preset starts at/before the rolling `coverage.from == retention_floor`, it proactively selects exactly **reported floor + 60 seconds**, preserving nanoseconds and visibly disclosing the excluded interval, moving-boundary reason and **not the full retained window**. Interior presets and young/stable coverage lose no arbitrary minute. Empty custom fields reuse the selected range or suggest an appropriately disclosed range inside coverage; typed custom timestamps never shift automatically. Separate 416 tests retain explicit button recovery as a fallback, not the only source of the minute margin.
 
@@ -84,23 +94,28 @@ The historical runner uses a read-only root, read-only scripts/binaries, a fresh
 
 Historical logs: `/tmp/token-usage-postreview-build.log`, `/tmp/token-usage-postreview-smoke.log`, `/tmp/token-usage-postreview-validator.log`; old runtime evidence: `/tmp/token-usage-smoke.Q95Dylvc/runtime`. These are not release assets or candidate proof.
 
-The **final candidate native acceptance passed** at `/tmp/token-usage-smoke.ubZRD0hP`: **2 ABI probes, 30 nativefixture and 38 production HTTP executions**, with updated private-auth/fixed-public-shell expectations and persistence/restart checks. Final `make ci` passed **39 Python contracts**, production Go tests, production/nativefixture race suites and vet, plus ordinary/production c-shared builds; logs are `/tmp/token-usage-final-validation.DMNvJwhB/make-ci.log` and `native-smoke.log`. The recorded 38 frozen runtime/frontend/package inputs remained unchanged through final acceptance and packaging; subsequent changes would require fresh affected-gate validation.
+The **historical 0.1.1 native acceptance passed** at `/tmp/token-usage-smoke.ubZRD0hP`: **2 ABI probes, 30 nativefixture and 38 production HTTP executions**, with updated private-auth/fixed-public-shell expectations and persistence/restart checks. Final `make ci` passed **39 Python contracts**, production Go tests, production/nativefixture race suites and vet, plus ordinary/production c-shared builds; logs are `/tmp/token-usage-final-validation.DMNvJwhB/make-ci.log` and `native-smoke.log`. The recorded 38 frozen runtime/frontend/package inputs remained unchanged through final acceptance and packaging; subsequent changes would require fresh affected-gate validation.
 
 Direct ABI probes deliberately bypass HTTP auth and test lifecycle, exact counters, stopped diagnostics, closed queries and same-config reopen. They do not establish authentication. Real CPA HTTP tests must separately exercise missing/wrong credentials on every private route, keep each private `Menu` empty, verify the one public shell's fixed/no-private-data bytes across states and prevent resource spellings from reaching private APIs. Valid synthetic management probes reset CPA's failed-auth counter between groups so an IP ban does not obscure individual route results.
 
 ## Candidate installation-to-startup gate
 
+The active [Token Usage CI workflow](../../../.github/workflows/token-usage-ci.yml) uses the official CPA v8.0.4 image for the store test. Its source-built smoke test separately pins CPA v7.2.155. Install the browser tools above and use both pinned Linux amd64 images.
+
+```sh
+docker pull --platform linux/amd64 python@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285
+docker pull --platform linux/amd64 eceasy/cli-proxy-api@sha256:72205ea2dff7e3e3ef23b03de4e17b169ff7449c02b12f2924a3d4d3eee68b7d
+make smoke
+# Replace .REPLACE with the directory suffix printed by that successful run.
+export CPA_SMOKE_WORK=/tmp/token-usage-smoke.REPLACE
+AGENT_BROWSER_ARGS=--no-sandbox make store-smoke CPA_SMOKE_WORK="$CPA_SMOKE_WORK"
+```
+
+### Historical 0.1.1 store verification
+
 **Passed final post-review local acceptance**, retained under `/tmp/token-usage-store-o7yk257l`. The actual CPA **management store-install handler → generated enabled/store-only configuration without database-path → native registration/config-field/menu discovery → executor → default SQLite → same-volume restart → native browser** path was exercised, not merely SDK archive extraction.
 
 Exact official application image: **`eceasy/cli-proxy-api@sha256:3990e4de484ac5caac80164ee3a60d0ba521320dcda193a2ef71a5ad2e2c768b`**, Linux amd64, Debian bookworm/glibc **2.36**, working directory `/CLIProxyAPI`. CPA source contract: v7.2.155 / `7fac6b15bcfe5ea55c18c9eaec8e5b7e6457d974`. This does not establish the image or version of any operator deployment, or promise arbitrary older-glibc/Alpine compatibility.
-
-```sh
-# Reuse an already checksum-verified archive, or omit the variable to download it.
-CPA_SOURCE_ARCHIVE=/absolute/path/to/verified/cpa.tar.gz make smoke
-# Replace .REPLACE below with the fresh directory printed by that successful run.
-docker pull --platform linux/amd64 eceasy/cli-proxy-api@sha256:3990e4de484ac5caac80164ee3a60d0ba521320dcda193a2ef71a5ad2e2c768b
-AGENT_BROWSER_ARGS=--no-sandbox make store-smoke CPA_SMOKE_WORK=/tmp/token-usage-smoke.REPLACE
-```
 
 The runner requires the exact production `.so` from `make smoke`, pinned browser tools and pinned images; it never silently rebuilds. The completed regression also used an optional checksum-locked local **published v0.1.0 negative control**: the real handler installed those immutable old bytes, but native registration remained false and authenticated status returned 404. `store_smoke.py --old-library` supports that explicitly supplied retained-artifact control. It was executed **manually/optionally locally**, is not silently downloaded by `make store-smoke`, and is **not an automated CI/release gate**.
 
@@ -124,15 +139,17 @@ After packaging, use the actual verified CPA source tree printed by a successful
 
 ```sh
 python3 scripts/verify-cpa-package.py \
-  --cpa-source /tmp/token-usage-smoke.REPLACE/source \
-  --dist /absolute/path/to/cpa-plugins/plugins/token-usage/dist/0.1.1
+  --cpa-source "${CPA_SMOKE_WORK:?}/source" \
+  --dist dist/candidate
 ```
 
 The verifier builds a temporary Go harness against CPA's real SDK and maps intended registry/archive/checksum URLs to local files with synthetic release metadata. It exercises registry/platform/checksum/ZIP installers without network transport, installed-byte equality, idempotent reinstall, corrupt checksums and unsupported platforms. It is **not** the management-handler-to-startup test above and does not prove public hosting. Dependency compilation may populate Go caches. Do not substitute an unverified source tree and call it pinned validation.
 
+### Historical 0.1.1 package verification
+
 **Final candidate packaging and both actual CPA SDK installers passed**, with the exact accepted production library from `/tmp/token-usage-smoke.ubZRD0hP/token-usage-production.so`, pinned CPA source `/tmp/token-usage-smoke.ubZRD0hP/source` and saved output `/home/noor/Code/cpa-plugins/plugins/token-usage/dist/0.1.1/`. `package-tested` did **not rebuild** the library; the archive library matches both native-smoke and actual store-installed bytes. The ZIP contains the exact frozen notices, SHA-256 `d389b376b66a71072ff75fb36a7b4a4ce9e2a6bdbc32bca12577ea945132a9b0`. Checksum validation, both SDK modes, installed-byte equality, idempotence and negative checksum/platform cases passed.
 
-Use `DIST=/absolute/staging/path` with Make and the same `--dist /absolute/staging/path` with `scripts/verify-cpa-package.py`. The final candidate was deliberately saved in **`dist/0.1.1/`**, not over the historical v0.1.0 ZIP/registry/checksum assets at the dist root. Its ZIP is **3,215,797 bytes**, SHA-256 `bc27bf8934b01c01452284294eed5c730da8359ebb0cbd14bc10453dafdb0a7f`; `.so` is **7,541,528 bytes**, SHA-256 `081a28f45e20efe320aa80e06e5a8757f4162e96a1990f3505a8783c32e7e6dc`. Matching `registry.json` and `checksums.txt` are in the same folder. [Candidate verification](verification-sidebar.md) records all four file digests and final logs. These are accepted **local** bytes, not published release assets.
+The 0.1.1 candidate was deliberately saved in **`dist/0.1.1/`**, not over the historical v0.1.0 ZIP/registry/checksum assets at the dist root. Its ZIP is **3,215,797 bytes**, SHA-256 `bc27bf8934b01c01452284294eed5c730da8359ebb0cbd14bc10453dafdb0a7f`; `.so` is **7,541,528 bytes**, SHA-256 `081a28f45e20efe320aa80e06e5a8757f4162e96a1990f3505a8783c32e7e6dc`. Matching `registry.json` and `checksums.txt` are in the same folder. [Candidate verification](verification-sidebar.md) records all four file digests and final logs. These are accepted **local** bytes, not published release assets.
 
 Pinned authoritative files: [registry schema](https://github.com/router-for-me/CLIProxyAPI/blob/7fac6b15bcfe5ea55c18c9eaec8e5b7e6457d974/internal/pluginstore/registry.go), [ZIP/checksum installer](https://github.com/router-for-me/CLIProxyAPI/blob/7fac6b15bcfe5ea55c18c9eaec8e5b7e6457d974/internal/pluginstore/install.go), [GitHub-release installer](https://github.com/router-for-me/CLIProxyAPI/blob/7fac6b15bcfe5ea55c18c9eaec8e5b7e6457d974/internal/pluginstore/github.go), [SDK](https://github.com/router-for-me/CLIProxyAPI/blob/7fac6b15bcfe5ea55c18c9eaec8e5b7e6457d974/sdk/pluginstore/pluginstore.go).
 
@@ -140,8 +157,10 @@ Pinned authoritative files: [registry schema](https://github.com/router-for-me/C
 
 The active root `token-usage-ci.yml` and `release-plugin.yml` require locked browser-tool installation, Go/race checks, browser checks, native CPA smoke, official-image store smoke, and exact-byte packaging/SDK validation. Plugin-local workflows are nonexecuting contract fixtures. See the [shared release guide](../../../docs/releases.md).
 
-The release workflow additionally checks repository/event/version/tag/main ancestry, refuses any existing release or draft, rechecks the remote tag, downloads/revalidates exact draft assets, and verifies draft state before publication. Only its publish job has write permissions; checkout does not persist credentials and only explicit GitHub steps receive their token. **Local validation does not establish that a hosted release workflow succeeded.**
+The active publisher uses a scoped tag such as `token-usage/v0.1.4`. A tag push can publish after verification. A manual run verifies only. Rerun the failed **publish** job to reuse the verified artifact. The publisher resumes a partial draft by uploading missing assets, then downloads and compares every asset byte for byte. If publication succeeded but the catalog update failed, the same job verifies the published files and retries the catalog update. An identical entry is a successful no-op. A conflicting or incomplete published release, a newer catalog entry or a conflicting same-version entry stops publication. Use a new version for changed bytes.
 
-Final local prepublication acceptance and artifact checks are recorded in [verification-sidebar.md](verification-sidebar.md). Hosted release acceptance must be established by the guarded workflow against its exact commit and artifacts, not inferred from local results. Existing published v0.1.0 and its assets must never be overwritten, deleted or retagged. Publishing a release does not deploy it.
+Only the publish job has write permissions. The historical plugin-local workflow refused any existing release or draft. Its standalone recovery rules do not govern the combined catalog.
+
+The [historical local acceptance record](verification-sidebar.md) describes the earlier candidate. Verify hosted acceptance against the exact commit and published files. Never overwrite, delete or retag an existing release. Deployment is a separate operation.
 
 Historical v0.1.0 publication used Ubuntu 24.04 / Go 1.27.1 glibc builds accepted by the source-built Python-image smoke. Earlier local bytes referenced GLIBC through 2.34; that is not a universal maximum or Alpine/musl support. Check the actual candidate artifact and intended image rather than projecting this old result onto a different runtime. No workflow or local test configures an operator deployment, reads production auth/env files or makes billable provider calls.

@@ -35,12 +35,10 @@ import (
 //     a human-readable form; the exact RFC3339 UTC instant is preserved on
 //     each <time> element (datetime attribute and hover title).
 
-// displayTimeLayout is the human-readable timestamp format, e.g.
-// "Tue Sep 1 2026 - 9:25:36 PM PDT". Table cells may wrap at the separator.
+// Format date and time separately so table cells can wrap at the separator.
 const (
 	displayDateLayout  = "Mon Jan 2 2006"
 	displayClockLayout = "3:04:05 PM MST"
-	displayTimeLayout  = displayDateLayout + " - " + displayClockLayout
 )
 
 // statusPageData is the view model for the management status template.
@@ -54,7 +52,6 @@ type statusPageData struct {
 	RosterError     string
 	NextReconcileAt statusPageTime
 	NextDeadlineAt  statusPageTime
-	AccountCount    int
 	Providers       []statusPageProvider
 	Router          statusPageRouter
 }
@@ -103,9 +100,8 @@ type statusPageCount struct {
 // A zero value (Set=false) renders as a placeholder.
 type statusPageTime struct {
 	Set      bool
-	Display  string // human-readable "Tue Sep 1 2026 - 6:25:36 PM PDT"
-	Date     string // date half of Display, e.g. "Tue Sep 1 2026"
-	Clock    string // time half of Display, e.g. "6:25:36 PM PDT"
+	Date     string // "Tue Sep 1 2026" or the original unparseable value
+	Clock    string // "6:25:36 PM PDT" when the date parsed
 	Exact    string // RFC3339Nano UTC, for datetime/title attributes
 	Relative string // "in 2d 4h" / "12m ago", relative to GeneratedAt
 }
@@ -141,7 +137,7 @@ var managementStatusTemplate = template.Must(template.New("management-status").P
 <title>Reset Priority — Management Status</title>
 <style>
 :root{
-  --bg:#f8fafc;--surface:#ffffff;--border:#e2e8f0;--border-strong:#cbd5e1;
+  --bg:#f8fafc;--surface:#ffffff;--border:#e2e8f0;
   --text:#0f172a;--muted:#64748b;--faint:#94a3b8;
   --ok-bg:#ecfdf5;--ok-fg:#047857;--ok-bd:#a7f3d0;
   --warn-bg:#fffbeb;--warn-fg:#b45309;--warn-bd:#fde68a;
@@ -153,7 +149,7 @@ var managementStatusTemplate = template.Must(template.New("management-status").P
 }
 @media (prefers-color-scheme:dark){
   :root{
-    --bg:#0b1220;--surface:#111a2b;--border:#1f2a3d;--border-strong:#2c3a52;
+    --bg:#0b1220;--surface:#111a2b;--border:#1f2a3d;
     --text:#e5eaf3;--muted:#98a4b8;--faint:#6b778c;
     --ok-bg:#062f26;--ok-fg:#6ee7b7;--ok-bd:#0f5c47;
     --warn-bg:#3a2a06;--warn-fg:#fcd34d;--warn-bd:#6b4d0b;
@@ -522,7 +518,6 @@ func renderManagementStatusPage(snap engine.Snapshot, router route.Status, at ti
 				WriteError:       row.WriteError,
 			})
 		}
-		data.AccountCount += len(provider.Accounts)
 		data.Providers = append(data.Providers, provider)
 	}
 	data.Router = newStatusPageRouter(router, at, loc)
@@ -584,7 +579,6 @@ func newStatusPageTime(t, now time.Time, loc *time.Location) statusPageTime {
 	local := t.In(loc)
 	return statusPageTime{
 		Set:      true,
-		Display:  local.Format(displayTimeLayout),
 		Date:     local.Format(displayDateLayout),
 		Clock:    local.Format(displayClockLayout),
 		Exact:    t.UTC().Format(time.RFC3339Nano),
@@ -600,7 +594,7 @@ func parseStatusPageTime(s string, now time.Time, loc *time.Location) statusPage
 	}
 	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil {
-		return statusPageTime{Set: true, Display: s, Date: s, Exact: s}
+		return statusPageTime{Set: true, Date: s, Exact: s}
 	}
 	return newStatusPageTime(t, now, loc)
 }
@@ -644,9 +638,6 @@ func relativeTime(t, now time.Time) string {
 func displayZoneName(configured string, loc *time.Location) string {
 	if strings.EqualFold(strings.TrimSpace(configured), "local") {
 		return "host local time (" + loc.String() + ")"
-	}
-	if loc == nil || loc.String() == "" {
-		return "UTC"
 	}
 	return loc.String()
 }

@@ -99,12 +99,9 @@ func TestFablePreviewClaimAndRebuild(t *testing.T) {
 	if preview == nil || preview.EstimatedWeeklyGainPoints != 9 || preview.WeeklyRemainingPercent != 42 || len(host.providerRequests()) != 0 {
 		t.Fatalf("preview %+v, requests %d", preview, len(host.providerRequests()))
 	}
-	raw, _ := json.Marshal(protocol.ManagementRequest{Method: "POST", Path: "/v0/management/plugins/quota-glance/redeem",
-		Headers: http.Header{"Content-Type": {"application/json"}},
-		Body:    []byte(`{"credentialId":"` + refreshAuth + `","confirmed":true,"kind":"fable"}`)})
-	res, err := p.Handle(protocol.MethodManagementHandle, raw)
-	if err != nil || res.(protocol.ManagementResponse).StatusCode != 200 {
-		t.Fatalf("claim %v: %v", res, err)
+	res := postJSON(t, p, "/v0/management/plugins/quota-glance/redeem", []byte(`{"credentialId":"`+refreshAuth+`","confirmed":true,"kind":"fable"}`))
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("claim %d: %s", res.StatusCode, res.Body)
 	}
 	if requests := refreshRequests(t, path); len(requests) != 1 || requests[0].AuthIndex != refreshAuth || requests[0].Provider != "claude" {
 		t.Fatalf("expected one targeted refresh, got %+v", requests)

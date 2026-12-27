@@ -2,8 +2,8 @@ package fingerprint
 
 import (
 	"fmt"
-	"net/textproto"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -13,8 +13,7 @@ import (
 // (internal/runtime/executor/helps/claude_device_profile.go:23-27,
 // internal/runtime/executor/codex_executor_request.go:27). They are the
 // plugin's assumption about the "effective" baseline for an unconfigured
-// file; a newer CPA release may raise them, which only makes the plugin's
-// floor conservative, never harmful.
+// file. A newer CPA build may use higher implicit defaults.
 const (
 	compiledClaudeVersion = "2.1.280"
 	compiledCodexVersion  = "0.154.0"
@@ -61,6 +60,7 @@ const (
 
 	maxUserAgentLength = 512
 	maxSessionIDLength = 128
+	maxAgentSDKLength  = 64
 )
 
 var (
@@ -98,14 +98,10 @@ type Candidate struct {
 // Key identifies the tuple that would be written to config.yaml. Two
 // observations with the same Key are counted together toward quorum.
 func (c Candidate) Key() string {
-	switch c.Provider {
-	case ProviderClaude:
+	if c.Provider == ProviderClaude {
 		return "claude|" + c.Version.String() + "|" + c.PackageVersion + "|" + c.RuntimeVersion
-	case ProviderCodex:
-		return "codex|" + c.UserAgent
-	default:
-		return string(c.Provider) + "|" + c.UserAgent
 	}
+	return string(c.Provider) + "|" + c.UserAgent
 }
 
 // CanonicalClaudeUserAgent renders the CLI-form UA CPA expects as a baseline.
@@ -123,12 +119,7 @@ type Rules struct {
 }
 
 func (r Rules) entrypointAllowed(entrypoint string) bool {
-	for _, allowed := range r.ClaudeEntrypoints {
-		if allowed == entrypoint {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(r.ClaudeEntrypoints, entrypoint)
 }
 
 // Rejection reason buckets surfaced in status counters.
@@ -189,6 +180,9 @@ func classifyClaude(headers map[string][]string, m []string, rules Rules) Result
 	version, err := newVersion(m[1], m[2], m[3])
 	if err != nil {
 		return reject(ReasonNotClient)
+	}
+	if len(m[5]) > maxAgentSDKLength {
+		return reject(ReasonUnsafeFieldContents)
 	}
 	entrypoint := strings.ToLower(m[4])
 	if !rules.entrypointAllowed(entrypoint) {
@@ -271,8 +265,7 @@ func classifyCodex(headers map[string][]string, ua string, m []string) Result {
 	}
 }
 
-// safeUserAgent rejects control characters and YAML-hostile line breaks so
-// the value can be written into config.yaml as a plain scalar.
+// safeUserAgent rejects ASCII control characters and DEL.
 func safeUserAgent(ua string) bool {
 	for _, r := range ua {
 		if r < 0x20 || r == 0x7f {
@@ -290,10 +283,7 @@ func safeUserAgent(ua string) bool {
 func sessionID(headers map[string][]string, names ...string) string {
 	for _, name := range names {
 		value := strings.TrimSpace(headerValue(headers, name))
-		if value == "" {
-			continue
-		}
-		if len(value) <= maxSessionIDLength && sessionIDPattern.MatchString(value) {
+		if value != "" && ValidSessionID(value) {
 			return value
 		}
 	}
@@ -307,14 +297,11 @@ func headerValue(headers map[string][]string, name string) string {
 	if len(headers) == 0 {
 		return ""
 	}
-	if values, ok := headers[textproto.CanonicalMIMEHeaderKey(name)]; ok {
+	if values, ok := headers[name]; ok {
 		if len(values) > 0 {
 			return values[0]
 		}
 		return ""
-	}
-	if values, ok := headers[name]; ok && len(values) > 0 {
-		return values[0]
 	}
 	for key, values := range headers {
 		if strings.EqualFold(key, name) && len(values) > 0 {
@@ -330,9 +317,8 @@ func headerListContains(headers map[string][]string, name, token string) bool {
 	if len(headers) == 0 {
 		return false
 	}
-	canonical := textproto.CanonicalMIMEHeaderKey(name)
 	for key, values := range headers {
-		if key != canonical && !strings.EqualFold(key, name) {
+		if key != name && !strings.EqualFold(key, name) {
 			continue
 		}
 		for _, value := range values {
@@ -415,7 +401,7 @@ func ValidateCandidate(c Candidate, rules Rules) error {
 		if !rules.entrypointAllowed(c.Entrypoint) {
 			return fmt.Errorf("claude entrypoint %q is not in the current allowlist", c.Entrypoint)
 		}
-		if c.AgentSDK != "" && (len(c.AgentSDK) > 64 || !agentSDKPattern.MatchString(c.AgentSDK)) {
+		if c.AgentSDK != "" && (len(c.AgentSDK) > maxAgentSDKLength || !agentSDKPattern.MatchString(c.AgentSDK)) {
 			return fmt.Errorf("claude agent-sdk %q is malformed", c.AgentSDK)
 		}
 	case ProviderCodex:

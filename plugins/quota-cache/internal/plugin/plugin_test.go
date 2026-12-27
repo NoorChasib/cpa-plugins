@@ -218,15 +218,50 @@ func fiveOrgs(t *testing.T) []byte {
 
 func (p *meterPlugin) statusOf() map[string]any {
 	p.t.Helper()
-	code, raw := p.status()
-	if code != 200 {
-		p.t.Fatalf("status %d: %s", code, raw)
+	return statusOf(p.t, p.Plugin)
+}
+
+func TestStatusSamplesTimeAfterAllCreditReads(t *testing.T) {
+	p := newRoutePlugin(t).Plugin
+	// Hold off the real tickers while the clock publishes the next second.
+	// A lane read after the clock would pick up a future, stale card.
+	for _, lane := range p.lanes() {
+		lane.publisher.publishMu.Lock()
+		defer lane.publisher.publishMu.Unlock()
 	}
-	status := map[string]any{}
-	if err := json.Unmarshal([]byte(raw), &status); err != nil {
-		p.t.Fatal(err)
+	providers := []string{client.ProviderAnthropicAPI, client.ProviderOpenAIAPI, client.ProviderGoogleCloud}
+	publish := func(at time.Time) {
+		for i, lane := range p.lanes() {
+			lane.publisher.lastState.Store(&client.CreditState{
+				Schema: client.CreditsSchema, ComputedAt: at,
+				APICredits: &client.CreditDocument{Provider: providers[i], Meter: &client.CreditMeter{UpdatedAtEpoch: at.Unix()}},
+			})
+		}
 	}
-	return status
+	at := time.Unix(1800000000, 0).UTC()
+	publish(at)
+	response := p.status(func() time.Time {
+		publish(at.Add(time.Second))
+		return at
+	})
+	var got struct {
+		Generated time.Time           `json:"generated_at"`
+		Claude    *client.CreditState `json:"credit_state"`
+		OpenAI    *client.CreditState `json:"openai_credits"`
+		Google    *client.CreditState `json:"google_credits"`
+	}
+	if err := json.Unmarshal(response.Body, &got); err != nil || response.StatusCode != http.StatusOK || !got.Generated.Equal(at) {
+		t.Fatalf("status=%d generated=%v, want %v: %v", response.StatusCode, got.Generated, at, err)
+	}
+	for i, state := range []*client.CreditState{got.Claude, got.OpenAI, got.Google} {
+		name := providers[i]
+		if state == nil || state.APICredits == nil || state.APICredits.Provider != name || state.APICredits.Meter == nil {
+			t.Fatalf("missing %s publication", name)
+		}
+		if !state.ComputedAt.Equal(at) || state.APICredits.Meter.Stale {
+			t.Errorf("%s computed=%v stale=%t, want current at %v", name, state.ComputedAt, state.APICredits.Meter.Stale, at)
+		}
+	}
 }
 
 // The status route keeps every key it had, and adds the credit state as a
@@ -252,6 +287,13 @@ func TestStatusCarriesCreditStateAndEditor(t *testing.T) {
 	if state == nil || state["schema"] != 1.0 || state["api_credits"] == nil ||
 		!reflect.DeepEqual(state["settings"], map[string]any{"state": "ok", "editable": true, "revision": "12"}) {
 		t.Fatalf("credit_state %v", status["credit_state"])
+	}
+	generated, err := time.Parse(time.RFC3339Nano, status["generated_at"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if computed, err := time.Parse(time.RFC3339Nano, state["computed_at"].(string)); err != nil || generated.Before(computed) {
+		t.Errorf("status generated at %s precedes its published credits at %s: %v", generated, computed, err)
 	}
 	editor := status["editor"].(map[string]any)
 	keys := slices.Sorted(maps.Keys(editor))
@@ -375,19 +417,7 @@ func TestEnabledFalseClosesStoreAndPublisher(t *testing.T) {
 	store, organizations := p.storesOf()
 	steps := p.traceStops()
 	p.configure(protocol.MethodPluginReconfigure, "enabled: false\n")
-	got := steps()
-	order := []string{}
-	for _, step := range got {
-		if step != "write" {
-			order = append(order, step)
-		}
-	}
-	if !reflect.DeepEqual(order, []string{"meter", "settings", "stores closed", "poller", "publisher", "cache"}) || !reflect.DeepEqual(got[len(got)-3:], []string{"publisher", "write", "cache"}) {
-		t.Fatalf("steps %v", got)
-	}
-	if m := p.creditsFile().APICredits.Meter; m == nil || m.StoppedAtEpoch == nil || m.StopReason != client.MeterStopDisabled {
-		t.Fatalf("meter %+v", m)
-	}
+	p.checkStop(steps(), client.MeterStopDisabled)
 	storesClosed(t, "disabled", store, organizations)
 	p.wantError("disabled", 503, "cache_stopped", batchOf(settings.KindAPICredits, creditRow(alphaAccount, "", "300", nil, nil)))
 	if code, _ := p.status(); code != 503 {
@@ -434,7 +464,7 @@ func TestTheConfiguredOrganizationsAreIgnored(t *testing.T) {
 	if _, err := os.Lstat(client.OrganizationsPath(p.path)); !os.IsNotExist(err) {
 		t.Fatal("the configuration wrote an organizations file")
 	}
-	if items := *p.claude.apiCredits.Load(); len(items) != 0 || p.claude.meter.Load() != nil {
+	if items := p.claude.apiCredits.Load().items; len(items) != 0 || p.claude.meter.Load() != nil {
 		t.Fatalf("items %+v, meter %v", items, p.claude.meter.Load())
 	}
 	state := p.published()
@@ -525,8 +555,8 @@ func TestAnUnreadableOrganizationsFileListsNothing(t *testing.T) {
 	p.configure(protocol.MethodPluginReconfigure, alphaCredit)
 	p.breakOrganizations()
 	p.claude.publisher.tick(time.Now().UTC())
-	if p.claude.meter.Load() != nil || len(*p.claude.apiCredits.Load()) != 0 {
-		t.Fatalf("meter %v, items %+v", p.claude.meter.Load(), *p.claude.apiCredits.Load())
+	if p.claude.meter.Load() != nil || len(p.claude.apiCredits.Load().items) != 0 {
+		t.Fatalf("meter %v, items %+v", p.claude.meter.Load(), p.claude.apiCredits.Load().items)
 	}
 	if file := p.meterFile(); file.StopReason != client.MeterStopNoItems {
 		t.Fatalf("meter file %+v", file)

@@ -1,6 +1,7 @@
 package outbox
 
 import (
+	"bytes"
 	"crypto/rand"
 	"database/sql"
 	"errors"
@@ -31,7 +32,12 @@ func openGC(t *testing.T, retention time.Duration, capBytes int64) (*Outbox, *cl
 // gcPieces returns a blob piece (stored in a blob file) and an inline piece, both synthetic.
 func gcPieces(t *testing.T) (blob, inline canon.Piece) {
 	t.Helper()
-	big := make([]byte, BlobThreshold+4096)
+	return gcPiecesWithMargin(t, 4096)
+}
+
+func gcPiecesWithMargin(t *testing.T, extra int) (blob, inline canon.Piece) {
+	t.Helper()
+	big := make([]byte, BlobThreshold+extra)
 	if _, err := rand.Read(big); err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +135,9 @@ func TestCoarselyRefreshedPieceSurvivesGC(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	o.db.QueryRow("SELECT count(*) FROM envelopes WHERE seq=?", res.Inserted[0].Seq).Scan(&n)
+	if err := o.db.QueryRow("SELECT count(*) FROM envelopes WHERE seq=?", res.Inserted[0].Seq).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
 	if n != 0 {
 		t.Fatal("Maintain kept the acked envelope past the window; the test needs it gone")
 	}
@@ -256,5 +264,132 @@ func TestWriteCacheSize(t *testing.T) {
 	}
 	if w != -WriteCacheKiB || r == w {
 		t.Fatalf("cache_size: write %d (want %d), read %d", w, -WriteCacheKiB, r)
+	}
+}
+
+// Mix new, fresh, exactly-at-cutoff and stale pieces across both SQL batch
+// boundaries, and carry the same piece in multiple envelopes.
+func TestBatchedPieceRefresh(t *testing.T) {
+	o, c := openTest(t)
+	all := history(600)
+	t0 := c.t
+	seed := func(key string, ps []canon.Piece) {
+		e := attemptEnv(t, key, 1, ps...)
+		mustWrite(t, o, e)
+	}
+	seed("stale", all.Pieces[:257])
+	c.t = c.t.Add(time.Minute)
+	seed("cutoff", all.Pieces[257:400])
+	c.t = c.t.Add(time.Minute)
+	seed("fresh", all.Pieces[400:550])
+	c.t = t0.Add(refRefresh + time.Minute)
+	all.Pieces = append(all.Pieces, all.Pieces[599], all.Pieces[0])
+	all.Refs = benchRefs(all.Pieces)
+	mustWrite(t, o, all, attemptEnv(t, "again", 1, all.Pieces[599]))
+	if n := countPieces(t, o); n != 600 {
+		t.Fatalf("stored %d pieces", n)
+	}
+	for _, tc := range []struct {
+		i    int
+		want time.Time
+	}{{0, c.t}, {256, c.t}, {257, t0.Add(time.Minute)}, {400, t0.Add(2 * time.Minute)}, {599, c.t}} {
+		if got, ok := lastRefAt(t, o, all.Refs[tc.i]); !ok || !got.Equal(tc.want) {
+			t.Fatalf("piece %d refreshed at %v, want %v", tc.i, got, tc.want)
+		}
+	}
+	items, err := o.Pending(ctx, c.t, 5, 1<<30)
+	if err != nil || len(items) != 5 || len(items[3].Refs) != 600 || len(items[4].Refs) != 1 {
+		t.Fatalf("pending items or refs lost: %d %v", len(items), err)
+	}
+}
+
+func TestPieceWritesRollbackAfterBlob(t *testing.T) {
+	o, _ := openTest(t)
+	blob, _ := gcPieces(t)
+	large := canon.NewPiece(wire.PieceText, "", []byte(strings.Repeat("compressible ", 340000)))
+	good := history(70)
+	mixed := append(good.Pieces[:35:35], large, blob)
+	mixed = append(mixed, good.Pieces[35:]...)
+	bad := canon.NewPiece(wire.PieceText, "", []byte("invalid kind"))
+	bad.Kind = wire.PieceKind(99)
+	if _, err := o.Write(ctx, []NewEnvelope{attemptEnv(t, "bad-batch", 1, append(mixed, bad)...)}); err == nil {
+		t.Fatal("invalid last piece was accepted")
+	}
+	if n := countPieces(t, o); n != 0 || o.blobBytes.Load() != 0 || o.Meta().NextSeq != 1 {
+		t.Fatalf("partial write: %d pieces, %d bytes", n, o.blobBytes.Load())
+	}
+	if _, err := os.Stat(o.blobPath(blob.Hash)); !os.IsNotExist(err) {
+		t.Fatalf("blob retained after rollback: %v", err)
+	}
+	mustWrite(t, o, attemptEnv(t, "good-batch", 1, mixed...))
+	for _, p := range mixed {
+		kind, content, data, err := o.Piece(ctx, p.Hash)
+		if err != nil || kind != p.Kind || content != p.ContentType || !bytes.Equal(data, p.Bytes) {
+			t.Fatalf("piece %x not stored exactly: %v", p.Hash[:4], err)
+		}
+	}
+}
+
+func TestStaleRefreshRollsBackWithEnvelope(t *testing.T) {
+	o, c := openTest(t)
+	e := history(300)
+	mustWrite(t, o, e)
+	before := c.t
+	c.t = c.t.Add(refRefresh + time.Minute)
+	e.Key = "after-refresh"
+	bad := canon.NewPiece(wire.PieceText, "", []byte("invalid kind"))
+	bad.Kind = wire.PieceKind(99)
+	e.Pieces = append(e.Pieces, bad)
+	if _, err := o.Write(ctx, []NewEnvelope{e}); err == nil {
+		t.Fatal("expected a failure after refreshing stored pieces")
+	}
+	if o.Meta().NextSeq != 2 {
+		t.Fatal("failed refresh advanced the sequence")
+	}
+	for _, idx := range []int{0, 255, 256, 299} {
+		if got, ok := lastRefAt(t, o, e.Refs[idx]); !ok || !got.Equal(before) {
+			t.Fatalf("refresh leaked at %d: %v", idx, got)
+		}
+	}
+	e.Pieces = e.Pieces[:300]
+	mustWrite(t, o, e)
+	if got, ok := lastRefAt(t, o, e.Refs[299]); !ok || !got.Equal(c.t) {
+		t.Fatalf("retry did not refresh: %v", got)
+	}
+}
+
+func TestPressureCanShortenRetentionWindows(t *testing.T) {
+	o, c := openGC(t, 168*time.Hour, 1)
+	mustWrite(t, o, attemptEnv(t, "older", 1), attemptEnv(t, "boundary", 1), attemptEnv(t, "pending", 1), attemptEnv(t, "recent", 1))
+	reject := func(seq uint64) {
+		t.Helper()
+		if err := o.Apply(ctx, 1, 0, []Outcome{{Seq: seq, Kind: OutDead, Reason: string(wire.ReasonSchema)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reject(1)
+	c.t = c.t.Add(24 * time.Hour)
+	reject(2)
+	c.t = c.t.Add(30 * 24 * time.Hour)
+	if err := o.Apply(ctx, 1, 0, []Outcome{{Seq: 4, Kind: OutAck}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before, err := o.Stats(ctx)
+	if err != nil || before.Pending != 1 || before.AckedRetained != 1 || before.Dead != 2 {
+		t.Fatalf("routine retention: %+v %v", before, err)
+	}
+	if err := o.Evict(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after, err := o.Stats(ctx)
+	if err != nil || after.Pending != 1 || after.AckedRetained != 0 || after.Dead != 1 {
+		t.Fatalf("pressure retention: %+v %v", after, err)
+	}
+	dead, err := o.DeadLetters(ctx, "", 0, o.Meta().NextSeq, 5)
+	if err != nil || len(dead) != 1 || dead[0].Seq != 2 {
+		t.Fatalf("30-day boundary lost: %+v, %v", dead, err)
 	}
 }

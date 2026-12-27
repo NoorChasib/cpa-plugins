@@ -40,10 +40,8 @@ jobs:
           make -C plugins/reset-priority fmt-check vet test race build
           make -C plugins/auto-baseline build
           make -C plugins/token-usage c-shared
-          # build, not ci: the coexistence smoke below loads every plugin's
-          # library, and quota-glance's ci rebuilds its dashboard bundle, which
-          # would drag Node into a workflow that otherwise needs only Go. The
-          # bundle is committed, so build embeds the current one either way.
+          # Embed the committed dashboard here. Quota Glance CI rebuilds
+          # the bundle and checks that the committed copy is current.
           make -C plugins/quota-glance build
           make -C plugins/codex-catalog-filter c-shared
       - name: Pinned CPA coexistence, private routes, persistence, and restart

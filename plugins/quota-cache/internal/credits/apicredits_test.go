@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -155,7 +156,7 @@ func jsonOf(t *testing.T, value any) string {
 // it, and the settings, with stale-after as Quota Glance applies it.
 func workedInput(t *testing.T, name string) Input {
 	t.Helper()
-	in := inputOf(t, fixtureNamed(t, name))
+	in := snapshotInput(t, fixtureNamed(t, name))
 	in.StaleAfter = 45 * time.Minute
 	return in
 }
@@ -299,7 +300,7 @@ func TestAPICreditsMeterGaps(t *testing.T) {
 		}
 		switch before.Label {
 		case "alpha", "team", "charlie", "echo":
-			if !after.LowerBound || !strings.Contains(strings.Join(after.DataIssues, ","), client.CreditIssueMeterGap) {
+			if !after.LowerBound || !slices.Contains(after.DataIssues, client.CreditIssueMeterGap) {
 				t.Errorf("%s: lowerBound %v issues %v; want meterGap", before.Label, after.LowerBound, after.DataIssues)
 			}
 		}
@@ -319,7 +320,6 @@ type creditCase struct {
 	org     client.MeterOrganization
 	meter   func(*client.APIMeter)
 	stored  *settings.APICredit
-	now     string
 	stale   time.Duration
 	noMeter bool
 	noOrg   bool
@@ -328,9 +328,6 @@ type creditCase struct {
 func (c creditCase) build(t *testing.T) client.CreditAccount {
 	t.Helper()
 	now := instant(t, workedNow)
-	if c.now != "" {
-		now = instant(t, c.now)
-	}
 	in := Input{Items: itemsOf(c.entry), StaleAfter: c.stale,
 		Settings: settings.Values{APICredits: map[string]settings.APICredit{}, Renewals: map[string]settings.Renewal{}}}
 	if c.stored != nil {
@@ -380,8 +377,7 @@ func TestAPICreditStates(t *testing.T) {
 			return e
 		}()}, client.CreditStateMisconfigured, "This item's configuration has a problem."},
 		{"written by quota-cache 0.1.13", creditCase{entry: client.Entry{
-			Provider: client.ProviderAnthropicAPI, AuthIndex: client.APICreditAccount("alpha"),
-			APICredit: &client.APICredit{Label: "alpha", MonthlyUSD: "200", Renews: "2026-10-29", KeyFingerprint: "key-000000000001"},
+			AuthIndex: client.APICreditAccount("alpha"), APICredit: &client.APICredit{Label: "alpha"},
 		}}, client.CreditStateCacheTooOld, "Quota Cache 0.1.13 reads Anthropic's cost report, which Quota Glance no longer uses. Update Quota Cache to 0.1.14 and add this organization's organization-id."},
 		{"no meter file", creditCase{entry: healthy(), noMeter: true}, client.CreditStatePending,
 			"Quota Cache has not saved its API meter yet; counting starts when it next saves."},
@@ -503,7 +499,7 @@ func TestReadingRules(t *testing.T) {
 	} {
 		got := usedOn(tc.stored, tc.renews)
 		if got.Reading != nil || got.Settings.ReadingUnusedReason != tc.reason || got.Settings.Reading == nil ||
-			!strings.Contains(strings.Join(got.DataIssues, ","), client.CreditIssueReadingUnused) {
+			!slices.Contains(got.DataIssues, client.CreditIssueReadingUnused) {
 			t.Errorf("%s: %s", tc.name, jsonOf(t, got))
 		}
 		if sentence := readingUnusedSentenceOf(got.Settings.ReadingUnusedReason, got.Settings.Reading); sentence != tc.sentence {
@@ -695,8 +691,11 @@ func TestEachLowerBoundReason(t *testing.T) {
 				tc.set(m, &org, at)
 				m.Organizations[fakeOrg("a")] = org
 			}}.build(t)
-			flagged := got.LowerBound && len(got.DataIssues) > 0 && got.DataIssues[0] == tc.issue
-			if want := at == after; flagged != want {
+			wantIssues := []string{}
+			if at == after {
+				wantIssues = append(wantIssues, tc.issue)
+			}
+			if got.LowerBound != (at == after) || !reflect.DeepEqual(got.DataIssues, wantIssues) {
 				t.Errorf("%s at %s: lowerBound %v issues %v", tc.issue, at.Format(time.DateOnly), got.LowerBound, got.DataIssues)
 			}
 			if at == after && got.Issue != tc.sentence {
@@ -872,8 +871,7 @@ func TestNotEditableReasons(t *testing.T) {
 		e.AuthIndex, e.APICredit.Problem = "item-1", problem
 		return e
 	}
-	tooOld := client.Entry{Provider: client.ProviderAnthropicAPI, AuthIndex: client.APICreditAccount("alpha"),
-		APICredit: &client.APICredit{Label: "alpha", MonthlyUSD: "200", Renews: "2026-10-29", KeyFingerprint: "key-000000000001"}}
+	tooOld := client.Entry{AuthIndex: client.APICreditAccount("alpha"), APICredit: &client.APICredit{Label: "alpha"}}
 	misconfigured := creditEntry("alpha", 0, org, "200", "2026-10-29")
 	misconfigured.APICredit.Problem = client.CreditProblemLabelInvalid
 	for name, tc := range map[string]struct {
@@ -1123,8 +1121,8 @@ func TestDegradedContractCoversEveryAPICreditState(t *testing.T) {
 			issues[issue] = true
 		}
 		reasons[account.Settings.NotEditableReason] = true
-		sawLowerBoundStartedLate = sawLowerBoundStartedLate || (account.LowerBound && account.Counted && issueIn(account, client.CreditIssueMeterStartedLate))
-		sawRefillOnly = sawRefillOnly || (account.State == client.CreditStateNeedsSettings && issueIn(account, client.CreditIssueNeedsRefillDate) && !issueIn(account, client.CreditIssueNeedsCredit))
+		sawLowerBoundStartedLate = sawLowerBoundStartedLate || (account.LowerBound && account.Counted && slices.Contains(account.DataIssues, client.CreditIssueMeterStartedLate))
+		sawRefillOnly = sawRefillOnly || (account.State == client.CreditStateNeedsSettings && slices.Contains(account.DataIssues, client.CreditIssueNeedsRefillDate) && !slices.Contains(account.DataIssues, client.CreditIssueNeedsCredit))
 	}
 	// No account is ok here: the degraded meter is stale, which every counted
 	// account but an out one shares. The happy path carries ok.
@@ -1160,15 +1158,6 @@ func TestDegradedContractCoversEveryAPICreditState(t *testing.T) {
 	}
 }
 
-func issueIn(account client.CreditAccount, issue string) bool {
-	for _, have := range account.DataIssues {
-		if have == issue {
-			return true
-		}
-	}
-	return false
-}
-
 // A stored reading that has aged past its use does not stop the rest of the
 // account's values applying: its credit and refill date apply, and the reading
 // is reported unused. Time rules apply when saving, never when loading; that
@@ -1201,5 +1190,40 @@ func TestAnOldReadingIsUnusedAndTheRestStillApplies(t *testing.T) {
 	got = buildCredits(t, in, instant(t, workedNow)).Accounts[0]
 	if got.MonthlyCreditText != "$300.00" || got.Settings.ReadingUnusedReason != client.CreditReadingTooOld || got.State != client.CreditStateNeedsSettings {
 		t.Errorf("too old: %s", jsonOf(t, got))
+	}
+}
+
+func TestRefusalEstimateOnlyWhenOut(t *testing.T) {
+	o := healthyOrg(t)
+	o.Refusals, o.LastRefusalAt = 1, ptrAt(t, "2026-10-09T10:00:00Z")
+	for _, monthly := range []string{"", "100"} {
+		c := creditCase{entry: creditEntry("alpha", 0, fakeOrg("a"), monthly, ""), org: o, stored: storedReading(t, fakeOrg("a"), "25.00", "2026-10-09T09:00:00Z")}
+		got := c.build(t)
+		wantState, wantEstimate := client.CreditStateNeedsSettings, ""
+		if monthly != "" {
+			wantState, wantEstimate = client.CreditStateOut, "$25.00"
+		}
+		if got.State != wantState || got.EstimateLeftText != wantEstimate || got.Refusals.Total != 1 {
+			t.Errorf("monthly %q: state %s estimate %q", monthly, got.State, got.EstimateLeftText)
+		}
+	}
+}
+
+func TestPercentRoundsExactSharesBeforeSettingLevel(t *testing.T) {
+	for _, tc := range []struct {
+		left          string
+		percent, gain int
+		level         string
+	}{
+		{"29", 15, 86, client.LevelLow}, {"57", 29, 72, client.LevelLow}, {"171", 86, 15, client.LevelOK}, {"143", 72, 29, client.LevelOK},
+		{"21", 11, 90, client.LevelLow}, {"81", 41, 60, client.LevelOK}, {"20.99", 10, 90, client.LevelCritical}, {"80.99", 40, 60, client.LevelLow},
+	} {
+		stored := storedReading(t, openAISlug, tc.left, "2026-10-09T10:00:00Z")
+		stored.MonthlyUSD, stored.Renews = "200", "2026-10-03"
+		d := costCase{org: healthyOpenAIOrg(t), stored: stored}.document(t)
+		a, p := d.Accounts[0], d.Pool
+		if a.RemainingPercent != tc.percent || p.RemainingPercent != tc.percent || p.NextRefill == nil || p.NextRefill.GainPercent != tc.gain || a.Level != tc.level || p.Level != tc.level || a.RemainingFraction != p.RemainingFraction {
+			t.Errorf("%s/200: account %d (%s), pool %d (%s), refill %+v", tc.left, a.RemainingPercent, a.Level, p.RemainingPercent, p.Level, p.NextRefill)
+		}
 	}
 }

@@ -146,9 +146,19 @@ func TestAlreadyUsedOnARepeatSettlesTheClaim(t *testing.T) {
 	codex := hostWith(map[string]string{codexCreditsURL: oneAvailable, codexConsumeURL: `{"code":"reset"}`})
 	codex.queue(codexConsumeURL, reply{status: 500}, reply{body: `{"code":"already_redeemed"}`})
 	redeemer = redeemerOn(codex, newClock())
-	_, _ = redeemer.Redeem(context.Background(), "codex", "c", "")
-	if result, err := redeemer.Redeem(context.Background(), "codex", "c", ""); err != nil || result.Outcome != OutcomeAlreadyUsed {
+	if _, err := redeemer.Redeem(t.Context(), "codex", "c", ""); !errors.Is(err, ErrOutcomeUnknown) {
+		t.Fatalf("codex first claim = %v", err)
+	}
+	if result, err := redeemer.Redeem(t.Context(), "codex", "c", ""); err != nil || result.Outcome != OutcomeAlreadyUsed {
 		t.Fatalf("codex repeat = %+v, %v", result, err)
+	}
+	if result, err := redeemer.Redeem(t.Context(), "codex", "c", ""); err != nil || result.Outcome != OutcomeReset {
+		t.Fatalf("codex next claim=%+v, %v", result, err)
+	}
+	bodies := codex.postBodies(t)
+	if codex.calls(codexCreditsURL) != 2 || len(bodies) != 3 || bodies[0]["redeem_request_id"] != bodies[1]["redeem_request_id"] ||
+		bodies[2]["redeem_request_id"] == "" || bodies[2]["redeem_request_id"] == bodies[0]["redeem_request_id"] {
+		t.Fatalf("expected a fresh claim after settlement, got %v", bodies)
 	}
 }
 

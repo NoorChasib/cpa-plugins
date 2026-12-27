@@ -12,12 +12,12 @@ const (
 	RenewalEstimated = "estimated"
 )
 
-// renewalKey is a CPA auth index as CPA forms one today.
-var renewalKey = regexp.MustCompile(`^[0-9a-f]{16}$`)
+// CPA auth indexes and refresh request IDs share this exact syntax.
+var lowerHex16 = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
 // ValidRenewalID reports whether id can key a renewal date: a CPA auth index,
 // which is 16 lower-case hex digits.
-func ValidRenewalID(id string) bool { return renewalKey.MatchString(id) }
+func ValidRenewalID(id string) bool { return lowerHex16.MatchString(id) }
 
 // ParseRenewalDate reads a renewal date as the operator saves one: YYYY-MM-DD
 // only, a real date in 2000 to 2099, at 00:00 UTC. It is stricter than
@@ -69,10 +69,8 @@ func dashboardRenewalOf(provider string, entry *Entry, date string, now time.Tim
 	if !ok {
 		return nil
 	}
-	if !day.After(now) {
-		if day, ok = NextAnniversary(day, billingMonthsOf(entry), now); !ok {
-			return nil
-		}
+	if next, ok := NextAnniversary(day, billingMonthsOf(entry), now); ok {
+		return &next
 	}
 	return &day
 }

@@ -238,37 +238,8 @@ func TestReferenceNamesEveryHealthValue(t *testing.T) {
 	for reason := ReasonDisabled; reason < reasonCount; reason++ {
 		values = append(values, reason.String())
 	}
-	file, err := parser.ParseFile(token.NewFileSet(), "table.go", nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	orgReasons := 0
-	for _, decl := range file.Decls {
-		gen, ok := decl.(*ast.GenDecl)
-		if !ok || gen.Tok != token.CONST {
-			continue
-		}
-		for _, spec := range gen.Specs {
-			spec := spec.(*ast.ValueSpec)
-			for i, name := range spec.Names {
-				if !strings.HasPrefix(name.Name, "org") || i >= len(spec.Values) {
-					continue
-				}
-				literal, ok := spec.Values[i].(*ast.BasicLit)
-				if !ok || literal.Kind != token.STRING {
-					continue
-				}
-				value, err := strconv.Unquote(literal.Value)
-				if err != nil {
-					t.Fatal(err)
-				}
-				values = append(values, value)
-				orgReasons++
-			}
-		}
-	}
-	if orgReasons == 0 {
-		t.Fatal("table.go declares no organization reasons")
+	for value := range stringConstants(t, "org", "table.go") {
+		values = append(values, value)
 	}
 	for _, value := range values {
 		if !bytes.Contains(reference, []byte("`"+value+"`")) {
@@ -300,16 +271,7 @@ func TestDocsNameEverySettingsCause(t *testing.T) {
 		}
 	}
 	for _, doc := range []string{"REFERENCE.md", filepath.Join("docs", "troubleshooting.md")} {
-		raw, err := os.ReadFile(filepath.Join("..", "..", doc))
-		if err != nil {
-			t.Fatal(err)
-		}
-		row := ""
-		for _, line := range strings.Split(string(raw), "\n") {
-			if strings.HasPrefix(line, "| `settings_unavailable` |") {
-				row = line
-			}
-		}
+		row := docRow(t, doc, "settings_unavailable")
 		if row == "" {
 			t.Errorf("%s has no `settings_unavailable` row", doc)
 			continue
@@ -347,16 +309,7 @@ func TestDocsNameEverySettingsCause(t *testing.T) {
 func TestDocsSayALingeringStopMeansNoOrganization(t *testing.T) {
 	stops := quotaCacheConstants(t, "MeterStop")
 	for _, doc := range []string{"REFERENCE.md", filepath.Join("docs", "troubleshooting.md")} {
-		raw, err := os.ReadFile(filepath.Join("..", "..", doc))
-		if err != nil {
-			t.Fatal(err)
-		}
-		row := ""
-		for _, line := range strings.Split(string(raw), "\n") {
-			if strings.HasPrefix(line, "| `meter_stopped` |") {
-				row = line
-			}
-		}
+		row := docRow(t, doc, "meter_stopped")
 		if row == "" {
 			t.Errorf("%s has no `meter_stopped` row", doc)
 			continue
@@ -391,6 +344,21 @@ func TestDocsSayALingeringStopMeansNoOrganization(t *testing.T) {
 	}
 }
 
+func docRow(t *testing.T, doc, reason string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "| `"+reason+"` |") {
+			row = line
+		}
+	}
+	return row
+}
+
 // quotaCacheConstants is every string constant Quota Cache's client declares
 // whose name starts with prefix: each value, with its name.
 func quotaCacheConstants(t *testing.T, prefix string) map[string]string {
@@ -399,6 +367,12 @@ func quotaCacheConstants(t *testing.T, prefix string) map[string]string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return stringConstants(t, prefix, sources...)
+}
+
+// stringConstants maps string literal values to their declaring constant names.
+func stringConstants(t *testing.T, prefix string, sources ...string) map[string]string {
+	t.Helper()
 	values := map[string]string{}
 	for _, source := range sources {
 		if strings.HasSuffix(source, "_test.go") {
@@ -433,7 +407,7 @@ func quotaCacheConstants(t *testing.T, prefix string) map[string]string {
 		}
 	}
 	if len(values) == 0 {
-		t.Fatalf("Quota Cache's client declares no %s constants", prefix)
+		t.Fatalf("no %s string constants found in %v", prefix, sources)
 	}
 	return values
 }

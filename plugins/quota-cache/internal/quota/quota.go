@@ -4,9 +4,9 @@
 // Only the credential fields required to authenticate one usage request are
 // decoded from the physical auth JSON. Responses are projected into a regular
 // weekly/pool compatibility observation and bounded extended quota fields.
-// Tokens, raw response bodies,
-// and provider error text are never logged, persisted, rendered, or copied
-// into notifications: every error returned here is a static string.
+// Local errors omit tokens, bodies and provider text. Transport errors pass
+// through unchanged. The plugin reduces failures to safe status and schedule
+// information before recording or logging them.
 //
 // Verified against live accounts on 2026-09-04:
 //
@@ -116,9 +116,11 @@ type Doer interface {
 	HTTPDo(context.Context, protocol.HostHTTPRequest) (protocol.HostHTTPResponse, error)
 }
 
-// Observation is one account's regular weekly window as reported by its
-// provider. Percent is used capacity from 0 to 100 (values above 100 are
-// clamped). ResetAt is zero when the provider omitted a usable reset instant.
+// Observation reports an account's quota. The compatibility fields describe
+// the regular weekly allowance for Claude and Codex or Grok's shared pool.
+// Percent is used capacity clamped to 0–100. An absent reset leaves ResetAt
+// zero. OpenRouter, OpenAI costs and details-only responses have no primary
+// observation and leave ObservedAt zero.
 type Observation struct {
 	Quota      *client.Quota
 	Provider   string
@@ -127,7 +129,7 @@ type Observation struct {
 	ObservedAt time.Time
 
 	// Windows is the same response projected into the canonical vocabulary.
-	// Percent/ResetAt above remain the regular weekly window regardless.
+	// It may include windows even without a primary observation.
 	Windows   []client.EntryWindow
 	Plan      string
 	TierName  string
@@ -149,6 +151,31 @@ func Supported(provider string) bool {
 		return true
 	}
 	return false
+}
+
+// readPrimary preserves the full response for callers that need headers.
+// Optional account and inventory requests have their own failure policy.
+func readPrimary(ctx context.Context, doer Doer, request protocol.HostHTTPRequest) (protocol.HostHTTPResponse, error) {
+	response, err := doer.HTTPDo(ctx, request)
+	if err != nil {
+		return protocol.HostHTTPResponse{}, err
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return protocol.HostHTTPResponse{}, HTTPStatusError{StatusCode: response.StatusCode}
+	}
+	if len(response.Body) > maxResponseBytes {
+		return protocol.HostHTTPResponse{}, ErrInvalidResponse
+	}
+	return response, nil
+}
+
+func codexHeaders(creds credentials) map[string][]string {
+	return map[string][]string{
+		"Authorization":      {"Bearer " + creds.accessToken},
+		"Accept":             {"application/json"},
+		"User-Agent":         {codexUserAgent},
+		"Chatgpt-Account-Id": {creds.accountID},
+	}
 }
 
 // Fetch reads quota fields for one credential. rawAuth is the physical
@@ -180,14 +207,9 @@ func Fetch(ctx context.Context, doer Doer, provider string, rawAuth []byte, now 
 			return Observation{}, ErrNoAccountID
 		}
 		request = protocol.HostHTTPRequest{
-			Method: "GET",
-			URL:    codexUsageURL,
-			Headers: map[string][]string{
-				"Authorization":      {"Bearer " + creds.accessToken},
-				"Accept":             {"application/json"},
-				"User-Agent":         {codexUserAgent},
-				"Chatgpt-Account-Id": {creds.accountID},
-			},
+			Method:  "GET",
+			URL:     codexUsageURL,
+			Headers: codexHeaders(creds),
 		}
 	case "xai":
 		headers := map[string][]string{
@@ -200,15 +222,9 @@ func Fetch(ctx context.Context, doer Doer, provider string, rawAuth []byte, now 
 		}
 		request = protocol.HostHTTPRequest{Method: "GET", URL: xaiBillingURL, Headers: headers}
 	}
-	response, err := doer.HTTPDo(ctx, request)
+	response, err := readPrimary(ctx, doer, request)
 	if err != nil {
 		return Observation{}, err
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return Observation{}, HTTPStatusError{StatusCode: response.StatusCode}
-	}
-	if len(response.Body) > maxResponseBytes {
-		return Observation{}, ErrInvalidResponse
 	}
 	root, err := decodeObject(response.Body)
 	if err != nil {
@@ -216,9 +232,6 @@ func Fetch(ctx context.Context, doer Doer, provider string, rawAuth []byte, now 
 	}
 	observation, primaryErr := parsePrimary(provider, root, now)
 	details := parseDetails(provider, root, now)
-	if primaryErr != nil && !errors.Is(primaryErr, ErrNoWeeklyWindow) {
-		return Observation{}, primaryErr
-	}
 	if primaryErr != nil && len(details.Windows) == 0 && len(details.Limits) == 0 && len(details.Balances) == 0 {
 		return Observation{}, primaryErr
 	}
@@ -243,7 +256,7 @@ func Fetch(ctx context.Context, doer Doer, provider string, rawAuth []byte, now 
 	// and which of them is out of date when they disagree is not something
 	// this side can tell. ResetCredits.Expiries says how a reader reconciles
 	// them.
-	if provider == "codex" && details != nil && details.ResetCredits != nil {
+	if provider == "codex" && details.ResetCredits != nil {
 		if expiries := codexResetCreditExpiries(ctx, doer, creds, now); len(expiries) > 0 {
 			soonest := expiries[0]
 			details.ResetCredits.Expiries = expiries
@@ -286,11 +299,6 @@ type credentials struct {
 	subscriptionEnd time.Time
 }
 
-// extractCredentials decodes the minimum fields for one usage request.
-// Supported shapes: top-level access_token/account_id/chatgpt_account_id/sub,
-// a nested Codex CLI-style "tokens" object, and (Codex only) the ChatGPT
-// account ID claim inside the unverified id_token payload, which is used
-// solely as a routing header.
 // planName validates a credential-derived tier the same way every other label
 // is validated, so a malformed stored value is dropped rather than displayed.
 func planName(value string) string {
@@ -301,6 +309,11 @@ func planName(value string) string {
 	return value
 }
 
+// extractCredentials decodes the minimum fields for one usage request.
+// Supported shapes: top-level access_token/account_id/chatgpt_account_id/sub,
+// a nested Codex CLI-style "tokens" object, and (Codex only) the ChatGPT
+// account ID claim inside the unverified id_token payload, which is used
+// for routing headers and the subscription request's account_id query.
 func extractCredentials(provider string, rawAuth []byte) (credentials, error) {
 	var root map[string]any
 	if err := json.Unmarshal(rawAuth, &root); err != nil || root == nil {
@@ -411,21 +424,12 @@ func subscriptionEndFromClaims(claims map[string]any) time.Time {
 // perfectly good observation in hand and this is an ornament on it; a provider
 // that renames a field here must cost the expiry lines, never the poll.
 func codexResetCreditExpiries(ctx context.Context, doer Doer, creds credentials, now time.Time) []time.Time {
-	response, err := doer.HTTPDo(ctx, protocol.HostHTTPRequest{
-		Method: "GET",
-		URL:    codexResetCreditsURL,
-		Headers: map[string][]string{
-			"Authorization":      {"Bearer " + creds.accessToken},
-			"Accept":             {"application/json"},
-			"User-Agent":         {codexUserAgent},
-			"Chatgpt-Account-Id": {creds.accountID},
-		},
+	root, ok := readAccount(ctx, doer, protocol.HostHTTPRequest{
+		Method:  "GET",
+		URL:     codexResetCreditsURL,
+		Headers: codexHeaders(creds),
 	})
-	if err != nil || response.StatusCode < 200 || response.StatusCode >= 300 || len(response.Body) > maxResponseBytes {
-		return nil
-	}
-	root, err := decodeObject(response.Body)
-	if err != nil {
+	if !ok {
 		return nil
 	}
 	list, _ := root["credits"].([]any)
@@ -504,10 +508,7 @@ func parseClaude(root map[string]any) (Observation, error) {
 		if kind, _ := entry["kind"].(string); kind != "weekly_all" {
 			continue
 		}
-		percent, ok := numberField(entry, "percent")
-		if !ok {
-			percent, ok = numberField(entry, "utilization")
-		}
+		percent, ok := numberField(entry, "percent", "utilization")
 		if !ok {
 			continue
 		}
@@ -602,28 +603,16 @@ func plausibleReset(reset, now time.Time) bool {
 // shared pool percentage; currentPeriod.end (or the deprecated
 // billingPeriodEnd) is the reset instant.
 func parseXAI(root map[string]any) (Observation, error) {
-	cfg, ok := root["config"].(map[string]any)
-	if !ok {
-		return Observation{}, ErrNoWeeklyWindow
-	}
+	cfg := object(root, "config")
 	percent, ok := numberField(cfg, "creditUsagePercent", "credit_usage_percent")
 	if !ok {
 		return Observation{}, ErrNoWeeklyWindow
 	}
 	observation := Observation{Percent: clampPercent(percent)}
-	if period, ok := cfg["currentPeriod"].(map[string]any); ok {
-		if reset, ok := rfc3339Field(period, "end"); ok {
-			observation.ResetAt = reset
-		}
-	} else if period, ok := cfg["current_period"].(map[string]any); ok {
-		if reset, ok := rfc3339Field(period, "end"); ok {
-			observation.ResetAt = reset
-		}
-	}
+	period := object(cfg, "currentPeriod", "current_period")
+	observation.ResetAt, _ = rfc3339Field(period, "end")
 	if observation.ResetAt.IsZero() {
-		if reset, ok := rfc3339Field(cfg, "billingPeriodEnd", "billing_period_end"); ok {
-			observation.ResetAt = reset
-		}
+		observation.ResetAt, _ = rfc3339Field(cfg, "billingPeriodEnd", "billing_period_end")
 	}
 	return observation, nil
 }
@@ -656,14 +645,9 @@ func firstStringField(obj map[string]any, keys ...string) string {
 
 func numberField(obj map[string]any, keys ...string) (float64, bool) {
 	for _, key := range keys {
-		switch value := obj[key].(type) {
-		case json.Number:
+		if value, ok := obj[key].(json.Number); ok {
 			if f, err := value.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 				return f, true
-			}
-		case float64:
-			if !math.IsNaN(value) && !math.IsInf(value, 0) {
-				return value, true
 			}
 		}
 	}

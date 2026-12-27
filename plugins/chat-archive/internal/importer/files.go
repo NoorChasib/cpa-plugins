@@ -122,8 +122,8 @@ func (b *builder) textOrAttachment(f fileRef, data []byte) (canon.Piece, error) 
 	return sp.Pieces[0], nil
 }
 
-// embeddedScripts returns the sha256 of every inline `script` of the workflow runs in f's session
-// (a script file is imported only when no run embeds the same bytes). Cached per run.
+// embeddedScripts indexes scripts in workflow runs small enough to read.
+// An oversized run becomes a dead letter, so keep its separate script.
 func (r *runner) embeddedScripts(f fileRef) map[[32]byte]bool {
 	parts := strings.SplitN(f.Rel, "/", 3)
 	if len(parts) < 3 {
@@ -139,8 +139,18 @@ func (r *runner) embeddedScripts(f fileRef) map[[32]byte]bool {
 		if e.IsDir() || !strings.HasPrefix(e.Name(), "wf_") || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Size() > max(r.limits.TextPiece, r.limits.Attachment) {
+			continue
+		}
+		fh, err := os.Open(filepath.Join(dir, e.Name()))
 		if err != nil {
+			continue
+		}
+		// Bound growth after the stat. A changing file cannot prove a duplicate.
+		data, err := io.ReadAll(io.LimitReader(fh, info.Size()+1))
+		fh.Close()
+		if err != nil || int64(len(data)) != info.Size() {
 			continue
 		}
 		var run struct {

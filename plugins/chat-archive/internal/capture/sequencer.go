@@ -44,10 +44,10 @@ type segment struct {
 	gen     uint32
 	feedPos uint64
 
-	t          time.Time        // start: the first item's hook time (header-init, else first chunk)
-	ev         hooks.StreamItem // boundary evidence of the first item (BAAt, BAPrevAt, Since)
-	lastHookAt time.Time        // latest hook time of its items
-	kept       bool             // a completion classified it as another lifecycle's
+	t               time.Time // start: the first item's hook time (header-init, else first chunk)
+	baPrevAt, since int64     // ownership evidence from the first item
+	lastHookAt      time.Time // latest hook time of its items
+	kept            bool      // a completion classified it as another lifecycle's
 }
 
 func (s *segment) empty() bool {
@@ -68,7 +68,7 @@ type acc struct {
 // decides a canceled completion (flushDone).
 func (a *acc) segments() []*segment {
 	out := append([]*segment(nil), a.parked...)
-	if a.cur != nil && a.cur.re != nil {
+	if a.cur != nil {
 		out = append(out, a.cur)
 	}
 	return out
@@ -212,27 +212,18 @@ queued:
 		rt.retireAcc(rid, a)
 		delete(sq.accs, rid)
 	}
-	rt.activeStreams.Store(int64(len(sq.accs)))
 }
 
 // writeOpen writes a segment whose completion has not come as a partial response: incomplete
 // (IncompleteStopped) and truncated.
 func (rt *Runtime) writeOpen(rid string, a *acc, s *segment) {
-	if s.re != nil {
-		at := rt.opts.Engine.Now()
-		for _, ev := range s.asm.Finish() {
-			for _, r := range s.re.Feed(ev, at) {
-				rt.handOff(rid, a, s, r)
-			}
+	for _, r := range rt.flushSeg(rid, s, stream.StatusIncomplete, rt.opts.Engine.Now()) {
+		if r.TerminalStatus == stream.StatusIncomplete && r.IncompleteReason == "" {
+			r.IncompleteReason = IncompleteStopped
 		}
-		for _, r := range s.re.Flush(stream.StatusIncomplete, at) {
-			if r.TerminalStatus == stream.StatusIncomplete && r.IncompleteReason == "" {
-				r.IncompleteReason = IncompleteStopped
-			}
-			// Chat and Gemini report completed once a finish reason arrived: the body is whole.
-			s.cut = s.cut || r.TerminalStatus != stream.StatusCompleted
-			rt.handOff(rid, a, s, r)
-		}
+		// Responses still open at the stop are cut unless the reassembler completed them.
+		s.cut = s.cut || r.TerminalStatus != stream.StatusCompleted
+		rt.handOff(rid, s, r)
 	}
 	rt.retireSeg(rid, s)
 	a.remove(s)
@@ -261,8 +252,7 @@ func (rt *Runtime) retireSeg(rid string, s *segment) {
 	s.hdr, s.headers = nil, nil
 }
 
-// retireAcc retires every segment of an accumulator that is being dropped, the open one included
-// even when it has no reassembler (segments omits it then).
+// retireAcc releases each parked segment and the current segment, if any.
 func (rt *Runtime) retireAcc(rid string, a *acc) {
 	for _, s := range a.parked {
 		rt.retireSeg(rid, s)
@@ -323,13 +313,11 @@ func (rt *Runtime) releasePend(sq *seqState, rid string) {
 }
 
 func (rt *Runtime) newSegment(a *acc, it hooks.StreamItem) *segment {
-	s := &segment{format: it.SourceFormat, model: it.Model, meta: it.Meta, asm: &stream.Assembler{}, re: stream.New(it.SourceFormat),
-		resets: a.resets, t: it.At, ev: it, gen: it.Gen,
+	return &segment{format: it.SourceFormat, model: it.Model, meta: it.Meta, asm: &stream.Assembler{}, re: stream.New(it.SourceFormat),
+		resets: a.resets, t: it.At, baPrevAt: it.BAPrevAt, since: it.Since, gen: it.Gen,
 		// CPA sends the header-init first and numbers payload chunks from 0: a later chunk here
 		// means the stream started before this runtime (a restart or a plugin update).
 		cut: it.ChunkIndex > 0}
-	s.ev.Body, s.ev.Headers = nil, nil
-	return s
 }
 
 // sameLifecycle reports whether segment s provably belongs to the lifecycle of header-init h: no
@@ -366,16 +354,10 @@ func (rt *Runtime) onStream(sq *seqState, it hooks.StreamItem) {
 				a.parked = append(a.parked, s)
 				e.Stats.Count("segments_parked", 1)
 			}
-			a.cur = nil
 		}
-		if a.cur.empty() {
-			a.cur = rt.newSegment(a, it)
-		}
-		s := a.cur
-		s.headers, s.headerInitAt, s.gen = it.Headers, it.At, it.Gen
-		if it.SourceFormat != "" {
-			s.format = it.SourceFormat
-		}
+		s := rt.newSegment(a, it)
+		s.headers, s.headerInitAt = it.Headers, it.At
+		a.cur = s
 	} else {
 		if a.cur == nil {
 			a.cur = rt.newSegment(a, it)
@@ -391,7 +373,7 @@ func (rt *Runtime) onStream(sq *seqState, it hooks.StreamItem) {
 		s.feedPos = pos
 		for _, ev := range s.asm.Add(it.Body) {
 			for _, r := range s.re.Feed(ev, it.At) {
-				rt.handOff(it.RequestID, a, s, r)
+				rt.handOff(it.RequestID, s, r)
 			}
 		}
 		s.feedPos = 0
@@ -552,7 +534,7 @@ func (rt *Runtime) classify(sq *seqState, rid string, d *hooks.Done) claim {
 		cl.cands = append(cl.cands, s)
 		if !s.empty() {
 			// An empty segment holds nothing to misattribute: it never makes ownership uncertain.
-			provable = provable && s.ev.BAPrevAt < sn && s.ev.Since < sn
+			provable = provable && s.baPrevAt < sn && s.since < sn
 			content = true
 		}
 	}
@@ -591,17 +573,17 @@ func (rt *Runtime) flushDone(sq *seqState, rid string, d *hooks.Done, cl claim) 
 		}
 		// Candidates are written newest first; with cl.release the older ones are dropped.
 		newest := cl.cands[n-1]
-		open := rt.flushSeg(rid, a, newest, status, d.ObservedAt)
+		open := rt.flushSeg(rid, newest, status, d.ObservedAt)
 		delivered = d.Req.Outcome == "canceled" && len(open) == 0 && newest.ended
 		for _, r := range open {
-			rt.handOff(rid, a, newest, r)
+			rt.handOff(rid, newest, r)
 		}
 		rt.retireSeg(rid, newest)
 		a.remove(newest)
 		for _, s := range cl.cands[:n-1] {
 			if !cl.release {
-				for _, r := range rt.flushSeg(rid, a, s, status, d.ObservedAt) {
-					rt.handOff(rid, a, s, r)
+				for _, r := range rt.flushSeg(rid, s, status, d.ObservedAt) {
+					rt.handOff(rid, s, r)
 				}
 			}
 			rt.retireSeg(rid, s)
@@ -632,13 +614,10 @@ func (rt *Runtime) flushDone(sq *seqState, rid string, d *hooks.Done, cl claim) 
 }
 
 // flushSeg finishes a segment's assembly with status and returns the responses still open.
-func (rt *Runtime) flushSeg(rid string, a *acc, s *segment, status string, at time.Time) []stream.Response {
-	if s.re == nil {
-		return nil
-	}
+func (rt *Runtime) flushSeg(rid string, s *segment, status string, at time.Time) []stream.Response {
 	for _, ev := range s.asm.Finish() {
 		for _, r := range s.re.Feed(ev, at) {
-			rt.handOff(rid, a, s, r)
+			rt.handOff(rid, s, r)
 		}
 	}
 	return s.re.Flush(status, at)
@@ -650,7 +629,7 @@ func (rt *Runtime) flushSeg(rid string, a *acc, s *segment, status string, at ti
 // once, at its first handoff, and the charge is shared (HeaderCharge): the segment keeps its
 // reference until it is retired and the response holds its own, so a worker's trim cannot return
 // the bytes of a header map the segment still holds, and a later response is not charged again.
-func (rt *Runtime) handOff(rid string, a *acc, s *segment, sr stream.Response) {
+func (rt *Runtime) handOff(rid string, s *segment, sr stream.Response) {
 	e := rt.opts.Engine
 	rt.releaseSeg(rid, s)
 	switch sr.TerminalStatus {

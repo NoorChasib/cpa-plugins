@@ -17,7 +17,7 @@ final class QuotaReadoutController: NSObject {
     private var location: DashboardLocation?
     private var session = UUID().uuidString
     private var timer: Timer?
-    private var deadline: Timer?
+    private(set) var deadline: Timer?
     private var retry: Timer?
     private let pathMonitor = NWPathMonitor()
     /// Outlives `recovery`, which a new dashboard replaces: the network's
@@ -26,7 +26,7 @@ final class QuotaReadoutController: NSObject {
     private var activity: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var poll = 0
-    private var polling = false
+    private var receivedDuringPoll = false
     /// Settings asked for the window list while the clock is off (Icon only):
     /// one refresh, now or when the page next finishes loading.
     private var windowsRequested = false
@@ -38,15 +38,7 @@ final class QuotaReadoutController: NSObject {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.restartRecovery()
-                guard self.timer != nil else { return }
-                self.poll += 1
-                self.polling = false
-                self.onChange?()
-                self.refresh()
-            }
+            Task { @MainActor [weak self] in self?.didWake() }
         }
         // The network coming back is only a reason to retry sooner; a VPN
         // joining a working connection is not that (networkPathChanged). Polls
@@ -56,6 +48,13 @@ final class QuotaReadoutController: NSObject {
             Task { @MainActor [weak self] in self?.networkPathChanged(usable: usable) }
         }
         pathMonitor.start(queue: .main)
+    }
+
+    func didWake() {
+        restartRecovery()
+        guard timer != nil else { return }
+        cancelPoll()
+        refresh()
     }
 
     /// Starts the steps over only when the network comes back, not on every
@@ -68,8 +67,7 @@ final class QuotaReadoutController: NSObject {
     func configure(_ location: DashboardLocation, scriptSource: String? = nil) {
         self.location = location
         session = UUID().uuidString
-        poll += 1
-        polling = false
+        cancelPoll()
         state = QuotaReadoutState()
         recovery = RecoverySchedule()
         settleRetry()
@@ -93,6 +91,7 @@ final class QuotaReadoutController: NSObject {
     static func script(_ source: String, for location: DashboardLocation, session: String) -> String? {
         let url = location.url
         var components = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+        let path = components.percentEncodedPath
         components.scheme = components.scheme?.lowercased()
         components.host = components.host?.lowercased()
         if components.port == (components.scheme == "https" ? 443 : 80) { components.port = nil }
@@ -100,9 +99,10 @@ final class QuotaReadoutController: NSObject {
         components.query = nil
         components.fragment = nil
         let origin = components.url!.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let path = URLComponents(url: url, resolvingAgainstBaseURL: false)!.percentEncodedPath
         let dashboardPath = path.isEmpty ? "/" : path
-        let marker = path.range(of: "/v0/")
+        // Match the hosted dashboard's pagePrefix, including a proxy whose
+        // own mount point contains /v0/. DashboardLocation rejects management.
+        let marker = path.range(of: "/v0/resource/plugins/quota-glance")
         let prefix = marker.map { String(path[..<$0.lowerBound]) } ?? ""
         let paths = ["management", "resource"].map { "\(prefix)/v0/\($0)/plugins/quota-glance/summary" }
         let config: [String: Any] = ["origin": origin, "path": dashboardPath, "summaryPaths": paths, "session": session]
@@ -115,6 +115,8 @@ final class QuotaReadoutController: NSObject {
         if !enabled {
             timer?.invalidate()
             timer = nil
+            recovery.cancelReadoutRetries()
+            settleRetry()
             if let activity { ProcessInfo.processInfo.endActivity(activity) }
             activity = nil
             return
@@ -125,7 +127,7 @@ final class QuotaReadoutController: NSObject {
         activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
                                                         reason: "Update the selected menu bar quota")
         let clock = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.refresh() }
+            Task { @MainActor [weak self] in self?.refreshIfEnabled() }
         }
         clock.tolerance = 6
         RunLoop.main.add(clock, forMode: .common)
@@ -140,8 +142,7 @@ final class QuotaReadoutController: NSObject {
         pathMonitor.cancel()
         retry?.invalidate()
         retry = nil
-        deadline?.invalidate()
-        deadline = nil
+        cancelPoll()
     }
 
     func refreshIfEnabled() {
@@ -151,7 +152,7 @@ final class QuotaReadoutController: NSObject {
     /// Loads the summary's window list once without starting the clock, so
     /// Settings can offer windows to someone on Icon only.
     func requestWindows() {
-        guard !state.hasSummary else { return }
+        guard state.windows.isEmpty else { return }
         windowsRequested = true
         refresh()
     }
@@ -165,6 +166,7 @@ final class QuotaReadoutController: NSObject {
     // share one schedule (RecoverySchedule).
 
     func pageLoadStarted() {
+        cancelPoll()
         recovery.pageStarted()
         settleRetry()
     }
@@ -207,52 +209,58 @@ final class QuotaReadoutController: NSObject {
         retry = nil
         switch recovery.take() {
         case .page?: onRecover?()
-        case .poll?: refresh()
+        case .poll?: if timer != nil { refresh() }
         case nil: break
         }
+    }
+
+    private func cancelPoll() {
+        deadline?.invalidate()
+        deadline = nil
+    }
+
+    private func finishPoll(_ number: Int, failed: Bool) {
+        guard number == poll, deadline != nil else { return }
+        cancelPoll()
+        // WebKit can deliver a newer dashboard snapshot before an older
+        // native call fails or times out. Only the bridge orders its readings.
+        if failed && !receivedDuringPoll { markUnavailable() }
     }
 
     func refresh() {
         // Re-evaluate expiry even if WebKit cannot finish an earlier request.
         onChange?()
-        guard !polling, let webView, !webView.isLoading,
+        guard deadline == nil, let webView, !webView.isLoading,
               let url = webView.url, location?.isDashboard(url) == true else { return }
-        polling = true
+        windowsRequested = false
+        receivedDuringPoll = false
         poll += 1
         let currentPoll = poll
         recovery.pollStarted()
         settleRetry()
         // A page whose first read failed while hidden, where its own retries
         // pause, would otherwise show nothing until opened.
-        arm(recovery.ticked())
-        webView.callAsyncJavaScript("""
-            if (!window.__quotaGlanceReadout) throw new Error('Readout unavailable');
-            await window.__quotaGlanceReadout.refresh();
-            return true;
-            """, arguments: [:], in: nil, in: .page) { [weak self] result in
-            guard let self, currentPoll == self.poll else { return }
-            self.polling = false
-            self.deadline?.invalidate()
-            self.deadline = nil
-            if case .failure = result { self.markUnavailable() }
-        }
+        if timer != nil { arm(recovery.ticked()) }
         // A native deadline remains effective even when WebKit's JS timers or
         // process have stalled. Future native ticks may retry without reloading.
         // A timer, unlike a dispatched block, is gone once cancelled: a poll
         // that finishes costs no second wake.
         let limit = Timer(timeInterval: 25, repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.polling, self.poll == currentPoll else { return }
-                self.poll += 1
-                self.polling = false
-                self.deadline = nil
-                self.markUnavailable()
-            }
+            Task { @MainActor [weak self] in self?.finishPoll(currentPoll, failed: true) }
         }
         limit.tolerance = 2.5
         RunLoop.main.add(limit, forMode: .common)
-        deadline?.invalidate()
         deadline = limit
+        webView.callAsyncJavaScript("""
+            if (!window.__quotaGlanceReadout) throw new Error('Readout unavailable');
+            await window.__quotaGlanceReadout.refresh();
+            return true;
+            """, arguments: [:], in: nil, in: .page) { [weak self] result in
+            switch result {
+            case .success: self?.finishPoll(currentPoll, failed: false)
+            case .failure: self?.finishPoll(currentPoll, failed: true)
+            }
+        }
     }
 
     fileprivate func receive(_ message: WKScriptMessage) {
@@ -269,6 +277,7 @@ final class QuotaReadoutController: NSObject {
         let originPort = message.frameInfo.securityOrigin.port
         guard (originPort == 0 ? (location.url.scheme?.lowercased() == "https" ? 443 : 80) : originPort) == expectedPort else { return }
         if envelope.kind == "snapshot", let snapshot = envelope.snapshot {
+            receivedDuringPoll = true
             state.receive(snapshot)
             if state.hasSummary { windowsRequested = false }
             recovery.received()
@@ -278,10 +287,12 @@ final class QuotaReadoutController: NSObject {
             switch envelope.reason {
             // The poll got no answer, or the server did not answer before a
             // console request was sent: try again in seconds, not at the next tick.
-            case "network": arm(recovery.pollFailed())
+            case "network" where timer != nil: arm(recovery.pollFailed())
             // A console request got no answer, and CPA may have counted it.
             // Reloading the page would present that key again.
-            case "unanswered": recovery.consoleUnanswered()
+            case "unanswered":
+                recovery.consoleUnanswered()
+                settleRetry()
             default: break
             }
             markUnavailable()

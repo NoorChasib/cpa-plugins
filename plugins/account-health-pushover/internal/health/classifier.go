@@ -30,7 +30,7 @@ func (classifier) Classify(snapshot RuntimeSnapshot) Observation {
 		now = time.Now()
 	}
 	result := func(state State, reason ReasonCode, detail string) Observation {
-		return Observation{State: state, ReasonCode: reason, Detail: detail, ObservedAt: now}
+		return Observation{State: state, ReasonCode: reason, Detail: detail}
 	}
 	if snapshot.Disabled {
 		return result(Disabled, ReasonOperatorDisabled, "credential is disabled by the operator")
@@ -63,7 +63,7 @@ func (classifier) Classify(snapshot RuntimeSnapshot) Observation {
 		}
 	}
 
-	if observation, ok := failureStatusObservation(now, snapshot.Evidence.HTTPStatus); ok {
+	if observation, ok := failureStatus(snapshot.Evidence.HTTPStatus); ok {
 		return observation
 	}
 
@@ -96,11 +96,11 @@ func (classifier) Classify(snapshot RuntimeSnapshot) Observation {
 		observation.ConfirmAs = CredentialDown
 		return observation
 	case RuntimeMessageTransientError:
-		return transientObservation(now, ReasonTransientUpstreamError)
+		return transientFailureStatus(ReasonTransientUpstreamError)
 	case RuntimeMessageCloudflareChallenge:
-		return transientObservation(now, ReasonCloudflareChallenge)
+		return transientFailureStatus(ReasonCloudflareChallenge)
 	case RuntimeMessageRequestFailed:
-		return transientObservation(now, ReasonRequestFailed)
+		return transientFailureStatus(ReasonRequestFailed)
 	}
 
 	if snapshot.NextRetryAfter.After(now) {
@@ -121,37 +121,29 @@ func (classifier) Classify(snapshot RuntimeSnapshot) Observation {
 	return observation
 }
 
-type failureStatusRule struct {
-	state        State
-	reason       ReasonCode
-	detail       string
-	confirmation ConfirmationClass
-	confirmAs    State
-}
-
-func failureStatus(statusCode int) (failureStatusRule, bool) {
+func failureStatus(statusCode int) (Observation, bool) {
 	switch statusCode {
 	case 429:
-		return failureStatusRule{
-			state:  QuotaLimited,
-			reason: ReasonHTTP429Quota,
-			detail: "credential is authenticated but temporarily quota limited",
+		return Observation{
+			State:      QuotaLimited,
+			ReasonCode: ReasonHTTP429Quota,
+			Detail:     "credential is authenticated but temporarily quota limited",
 		}, true
 	case 401:
-		return failureStatusRule{
-			state:        Suspect,
-			reason:       ReasonUnauthorizedRequest,
-			detail:       "request-level authorization failure requires confirmation after CPA refresh",
-			confirmation: ConfirmationUnauthorized,
-			confirmAs:    ReauthRequired,
+		return Observation{
+			State:        Suspect,
+			ReasonCode:   ReasonUnauthorizedRequest,
+			Detail:       "request-level authorization failure requires confirmation after CPA refresh",
+			Confirmation: ConfirmationUnauthorized,
+			ConfirmAs:    ReauthRequired,
 		}, true
 	case 403:
-		return failureStatusRule{
-			state:        Suspect,
-			reason:       ReasonHTTP403,
-			detail:       "provider returned a non-definitive forbidden or entitlement error",
-			confirmation: ConfirmationTransient,
-			confirmAs:    CredentialDown,
+		return Observation{
+			State:        Suspect,
+			ReasonCode:   ReasonHTTP403,
+			Detail:       "provider returned a non-definitive forbidden or entitlement error",
+			Confirmation: ConfirmationTransient,
+			ConfirmAs:    CredentialDown,
 		}, true
 	case 408:
 		return transientFailureStatus(ReasonHTTP408), true
@@ -164,44 +156,21 @@ func failureStatus(statusCode int) (failureStatusRule, bool) {
 	case 504:
 		return transientFailureStatus(ReasonHTTP504), true
 	default:
-		return failureStatusRule{}, false
+		return Observation{}, false
 	}
 }
 
-func transientFailureStatus(reason ReasonCode) failureStatusRule {
-	return failureStatusRule{
-		state:        Suspect,
-		reason:       reason,
-		detail:       "temporary provider or network failure requires confirmation",
-		confirmation: ConfirmationTransient,
-		confirmAs:    CredentialDown,
+func transientFailureStatus(reason ReasonCode) Observation {
+	return Observation{
+		State:        Suspect,
+		ReasonCode:   reason,
+		Detail:       "temporary provider or network failure requires confirmation",
+		Confirmation: ConfirmationTransient,
+		ConfirmAs:    CredentialDown,
 	}
 }
 
 func IsClassifiableFailureStatus(statusCode int) bool {
 	_, ok := failureStatus(statusCode)
 	return ok
-}
-
-func failureStatusObservation(now time.Time, statusCode int) (Observation, bool) {
-	rule, ok := failureStatus(statusCode)
-	if !ok {
-		return Observation{}, false
-	}
-	return rule.observation(now), true
-}
-
-func (rule failureStatusRule) observation(now time.Time) Observation {
-	return Observation{
-		State:        rule.state,
-		ReasonCode:   rule.reason,
-		Detail:       rule.detail,
-		ObservedAt:   now,
-		Confirmation: rule.confirmation,
-		ConfirmAs:    rule.confirmAs,
-	}
-}
-
-func transientObservation(now time.Time, reason ReasonCode) Observation {
-	return transientFailureStatus(reason).observation(now)
 }

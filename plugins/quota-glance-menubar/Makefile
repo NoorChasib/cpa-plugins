@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
-VERSION ?= 0.6.0
+VERSION ?= 0.7.0
 SWIFT ?= swift
 # The app is Apple silicon (arm64) only. Fail instead of ignoring an old
 # ARCHS=x86_64 or universal request, also one exported in the environment.
@@ -12,13 +12,16 @@ $(error Quota Glance builds for Apple silicon (arm64) only; Intel and universal 
 endif
 endif
 
+# The bundle, archive and updater probe share dist. Keep prerequisite order
+# under -j, without rebuilding when verifying or probing a signed app.
+.NOTPARALLEL:
 .PHONY: test build install run package dmg sign-release appcast check-updater check-scripts verify-bundle ci
 test:
 	python3 -m unittest discover -s scripts/tests -p 'test_*.py'
 	node --test scripts/tests/*.test.mjs
 	$(SWIFT) test
 check-scripts:
-	bash -n scripts/*.sh
+	for script in scripts/*.sh; do bash -n "$$script" || exit $$?; done
 	python3 scripts/check-plist.py
 build: check-scripts
 	VERSION='$(VERSION)' bash scripts/build-app.sh
@@ -30,7 +33,8 @@ run: build
 	open 'dist/Quota Glance.app'
 package: build verify-bundle
 	ditto -c -k --sequesterRsrc --keepParent 'dist/Quota Glance.app' 'dist/Quota-Glance-$(VERSION)-macOS.zip'
-dmg: build verify-bundle
+# build-dmg.sh verifies both the input and the mounted copy.
+dmg: build
 	bash scripts/build-dmg.sh
 # Uses the exact app that already passed ci; never rebuild after notarization.
 sign-release:

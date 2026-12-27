@@ -1,8 +1,7 @@
 // Package source reads the quota-cache snapshot, the credit states quota-cache
 // publishes beside it, and the host's credential roster. It makes no network
-// request of any kind: quota-cache is the only component in this system that
-// ever contacts a provider, and a second poller would compete for the exact
-// rate limits quota-cache exists to protect.
+// requests. Quota Cache owns provider polling so two pollers never compete
+// for the same rate limit. A confirmed reset runs separately in redeem.
 package source
 
 import (
@@ -118,9 +117,9 @@ func Read(ctx context.Context, host Host, path string) Result {
 	if state, err := qc.LoadWarmup(path); err == nil {
 		result.Warmup = state
 	}
-	result.Credits, result.CreditsError = creditsAt(path)
-	result.OpenAICredits, result.OpenAICreditsError = openAICreditsAt(path)
-	result.GoogleCredits, result.GoogleCreditsError = googleCreditsAt(path)
+	result.Credits, result.CreditsError = stateAt(qc.CreditsPath(path))
+	result.OpenAICredits, result.OpenAICreditsError = stateAt(qc.OpenAICreditsPath(path))
+	result.GoogleCredits, result.GoogleCreditsError = stateAt(qc.GoogleCreditsPath(path))
 	snapshot, err := qc.Load(path)
 	if err != nil {
 		// Only a positive, different version is a version bump. A file with no
@@ -154,27 +153,6 @@ func Read(ctx context.Context, host Host, path string) Result {
 		result.Reason = aggregate.ReasonRosterUnavailable
 	}
 	return result
-}
-
-// creditsAt reads the credit state quota-cache publishes beside the snapshot
-// at path.
-func creditsAt(path string) (*qc.CreditState, string) {
-	return stateAt(qc.CreditsPath(path))
-}
-
-// openAICreditsAt reads the OpenAI API credit state quota-cache 0.6.0 and
-// newer publishes beside the snapshot at path. It is a credit state of its
-// own, with its own computed_at and valid_until, so every rule creditsAt's
-// state is read and judged by applies to it on its own.
-func openAICreditsAt(path string) (*qc.CreditState, string) {
-	return stateAt(qc.OpenAICreditsPath(path))
-}
-
-// googleCreditsAt reads the Google Cloud credit state quota-cache 0.10.0 and
-// newer publishes beside the snapshot at path, a credit state of its own read
-// and judged on its own, as openAICreditsAt's is.
-func googleCreditsAt(path string) (*qc.CreditState, string) {
-	return stateAt(qc.GoogleCreditsPath(path))
 }
 
 // stateAt reads one published credit state file. qc.LoadCredits refuses
@@ -227,7 +205,6 @@ func identities(ctx context.Context, host Host) ([]aggregate.Identity, error) {
 		out = append(out, aggregate.Identity{
 			AuthIndex:   entry.AuthIndex,
 			Provider:    provider,
-			Label:       entry.Label,
 			Email:       entry.Email,
 			Disabled:    entry.Disabled,
 			Unavailable: entry.Unavailable,

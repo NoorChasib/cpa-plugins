@@ -80,7 +80,6 @@ type clientStore struct {
 	agyErrorAt    time.Time
 	claudeLists   uint64
 	claudeRewrite uint64
-	claudeLastAt  time.Time
 }
 
 // load reads the saved lists from dir the first time dir is configured. A
@@ -91,7 +90,7 @@ func (s *clientStore) load(dir string) {
 	if dir == s.dir {
 		return
 	}
-	s.dir, s.writtenAt, s.saveFails = dir, time.Time{}, false
+	s.dir, s.writtenAt, s.saveFails = dir, time.Time{}, s.gemini != nil || s.claude != nil
 	if dir == "" {
 		return
 	}
@@ -114,6 +113,9 @@ func (s *clientStore) load(dir string) {
 		}
 	}
 	s.writtenAt = latest(saved)
+	// A newer in-memory list may not be in this directory's snapshot.
+	s.saveFails = (s.gemini != nil && (saved.Gemini == nil || !slices.EqualFunc(s.gemini.Models, saved.Gemini.Models, sameModel))) ||
+		(s.claude != nil && (saved.Claude == nil || !slices.Equal(s.claude.Models, saved.Claude.Models)))
 }
 
 func latest(saved *clientsData) time.Time {
@@ -217,7 +219,6 @@ func (s *clientStore) rememberClaude(dir string, models []claudelist.Entry, rewr
 	if rewritten {
 		s.claudeRewrite++
 	}
-	s.claudeLastAt = at.UTC()
 	changed := s.claude == nil || !slices.Equal(s.claude.Models, models)
 	s.claude = &claudeSnapshot{SeenAt: at.UTC(), Models: models}
 	s.saveLocked(dir, at, changed)
@@ -233,7 +234,6 @@ type clientsView struct {
 	agyErrorAt    time.Time
 	claudeLists   uint64
 	claudeRewrite uint64
-	claudeLastAt  time.Time
 }
 
 func (s *clientStore) view() clientsView {
@@ -242,7 +242,7 @@ func (s *clientStore) view() clientsView {
 	return clientsView{
 		gemini: s.gemini, claude: s.claude, saved: !s.saveFails,
 		agyServedAt: s.agyServedAt, agyServedFrom: s.agyServedFrom, agyError: s.agyError, agyErrorAt: s.agyErrorAt,
-		claudeLists: s.claudeLists, claudeRewrite: s.claudeRewrite, claudeLastAt: s.claudeLastAt,
+		claudeLists: s.claudeLists, claudeRewrite: s.claudeRewrite,
 	}
 }
 
@@ -250,6 +250,7 @@ func (s *clientStore) view() clientsView {
 // or when the last write is older than clientsRewriteInterval.
 func (s *clientStore) saveLocked(dir string, at time.Time, changed bool) {
 	if dir == "" || dir != s.dir {
+		s.saveFails = true
 		return
 	}
 	if !changed && !s.saveFails && at.Sub(s.writtenAt) < clientsRewriteInterval {
@@ -270,15 +271,33 @@ func (s *clientStore) saveLocked(dir string, at time.Time, changed bool) {
 		}
 		data.AgyKeys = data.AgyKeys[:maxAgyKeys]
 	}
-	raw, err := json.MarshalIndent(data, "", "  ")
-	if err == nil {
-		err = writeFileAtomic(dir, clientsFile, raw)
-	}
-	if err != nil {
+	if err := writeSnapshot(dir, clientsFile, data, maxClientsFileBytes); err != nil {
 		s.saveFails = true
+		if errors.Is(err, errSnapshotTooLarge) {
+			s.pruneSavedKeysLocked(dir)
+		}
 		return
 	}
 	s.writtenAt, s.saveFails = at, false
+}
+
+// Oversized lists stay in memory. Still remove rejected and expired keys
+// from the last readable snapshot so a restart cannot restore their access.
+// Do not add keys or extend their lifetime against the older lists.
+func (s *clientStore) pruneSavedKeysLocked(dir string) {
+	saved, err := readClients(filepath.Join(dir, clientsFile))
+	if err != nil {
+		return
+	}
+	count := len(saved.AgyKeys)
+	saved.AgyKeys = slices.DeleteFunc(saved.AgyKeys, func(key acceptedKey) bool {
+		_, keep := s.keys[key.Hash]
+		return !keep
+	})
+	if len(saved.AgyKeys) < count {
+		// The caller already reports these lists as unsaved on any failure.
+		_ = writeSnapshot(dir, clientsFile, saved, maxClientsFileBytes)
+	}
 }
 
 func readClients(path string) (*clientsData, error) {

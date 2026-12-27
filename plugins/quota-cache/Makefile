@@ -1,8 +1,9 @@
 SHELL := /bin/bash
-VERSION ?= 0.11.0
+VERSION ?= 0.12.0
 .PHONY: ci build fmt-check test race vet
 fmt-check:
-	@test -z "$$(gofmt -l .)"
+	@files="$$(gofmt -l .)" || exit $$?; \
+	test -z "$$files" || { printf 'Run gofmt on:\n%s\n' "$$files" >&2; exit 1; }
 vet:
 	go vet ./...
 test:

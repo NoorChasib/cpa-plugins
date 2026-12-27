@@ -220,8 +220,13 @@ func TestLimits(t *testing.T) {
 		t.Errorf("accept kept %d values, want 32", n)
 	}
 	ua := got["user-agent"].Values[0]
-	if len(ua) > 1024 || len(ua) < 1022 || !utf8.ValidString(ua) {
+	if ua != strings.Repeat("é", 512) || !utf8.ValidString(ua) {
 		t.Errorf("user-agent is %d bytes (valid UTF-8 %v), want at most 1 KiB", len(ua), utf8.ValidString(ua))
+	}
+	h.Set("User-Agent", "x"+strings.Repeat("é", 700))
+	kept, _, _ = headers.FilterRequest(h, m, "k1", hmacKey)
+	if got := byName(kept)["user-agent"].Values; len(got) != 1 || got[0] != "x"+strings.Repeat("é", 511) || !utf8.ValidString(got[0]) {
+		t.Error("truncation failed to retreat to the 1023-byte rune boundary")
 	}
 }
 
@@ -239,7 +244,7 @@ func TestHintSanitizing(t *testing.T) {
 	if len(hints.Origin) != 256 || !strings.HasPrefix(hints.Origin, "ci--a") {
 		t.Errorf("origin must be printable ASCII, at most 256 bytes; got %d bytes", len(hints.Origin))
 	}
-	want := wire.ArchiveHints{Machine: "mbp", Origin: hints.Origin, CIRun: "123", CIJob: "build", CIWorkflow: "release.yml", Runner: "gh-runner-1", Canary: "canary-0001"}
+	want := wire.ArchiveHints{Machine: "mbp", Origin: "ci--" + strings.Repeat("a", 252), CIRun: "123", CIJob: "build", CIWorkflow: "release.yml", Runner: "gh-runner-1", Canary: "canary-0001"}
 	if hints != want {
 		t.Errorf("hints = %+v", hints)
 	}
@@ -356,6 +361,14 @@ func TestStripURL(t *testing.T) {
 		t.Errorf("path must be masked, got %d bytes", len(got))
 	}
 	noSecret(t, "StripURL", got, tok)
+}
+
+func TestUnknownHintsCountNamesAndClearOriginalSpellings(t *testing.T) {
+	h := http.Header{"X-Archive-One": {"a", "b"}, "x-archive-one": {"c"}, "X-Archive-Two": {"d"}, "X-Archive-Empty": nil}
+	kept, hints, clear := headers.FilterRequest(h, newMasker(t), "k1", hmacKey)
+	if len(kept) != 0 || hints.Unknown != 2 || strings.Join(clear, ",") != "X-Archive-Empty,X-Archive-One,X-Archive-Two,x-archive-one" {
+		t.Fatalf("kept %d unknown %d cleared %v", len(kept), hints.Unknown, clear)
+	}
 }
 
 func TestArchiveHeaderNames(t *testing.T) {

@@ -166,13 +166,21 @@ describe("the summary's interval", () => {
 
 describe("starting a check", () => {
   test("tells every listener, and lists it with both instants", () => {
-    let heard = 0
-    const stop = subscribe(() => heard++)
+    let first = 0
+    let second = 0
+    const stopFirst = subscribe(() => first++)
+    const stopSecond = subscribe(() => second++)
     const at = STARTED + 10_000
-    startCheck("listened", ASKED + 9_970, at)
-    stop()
-    startCheck("unheard", ASKED + 9_971, at + 1)
-    assert.equal(heard, 1)
+    try {
+      startCheck("listened", ASKED + 9_970, at)
+      assert.deepEqual([first, second], [1, 1])
+      stopFirst()
+      startCheck("unheard", ASKED + 9_971, at + 1)
+      assert.deepEqual([first, second], [1, 2])
+    } finally {
+      stopFirst()
+      stopSecond()
+    }
     assert.ok(getChecks().some((check) => check.id === "listened" && check.since === ASKED + 9_970 && check.startedAt === at))
   })
 

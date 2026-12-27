@@ -40,11 +40,11 @@ func TestPluginRequestRejectsOversizedLengthWithoutReadingBuffer(t *testing.T) {
 		}
 	}()
 
-	raw, err := readPluginRequest(ptr, maxCGoBytesLength+1)
+	raw, err := copyNativeBytes(ptr, maxCGoBytesLength+1)
 	if !errors.Is(err, errNativeBufferTooLarge) {
-		t.Fatalf("readPluginRequest error = %v, want %v", err, errNativeBufferTooLarge)
+		t.Fatalf("copyNativeBytes error = %v, want %v", err, errNativeBufferTooLarge)
 	}
 	if raw != nil {
-		t.Fatalf("readPluginRequest returned %d bytes for an oversized request", len(raw))
+		t.Fatalf("copyNativeBytes returned %d bytes for an oversized request", len(raw))
 	}
 }

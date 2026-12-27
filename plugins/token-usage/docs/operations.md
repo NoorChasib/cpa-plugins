@@ -1,17 +1,27 @@
 # Operating Token Usage
 
-This guide describes the **Token Usage 0.1.1**, not the unchanged published v0.1.0 behavior. It is operator guidance, not authorization to publish or change a running CPA deployment. For exact keys, bounds and API fields, use the [runtime contract](runtime-contract.md); for native compatibility and measured upstream omissions, use [upstream compatibility](upstream-compatibility.md).
+This guide covers the Token Usage plugin in the combined catalog. See the [runtime contract](runtime-contract.md) for configuration and API fields and [upstream compatibility](upstream-compatibility.md) for the source audit and measured gaps in CPA reporting.
 
 ## Import source and native compatibility
 
-The candidate targets **Linux amd64**, native ABI 1 / RPC schema 6 and **CPA v7.2.155, commit `7fac6b15bcfe5ea55c18c9eaec8e5b7e6457d974`**. Actual installation/default-storage/restart and native-page browser integration passed in official image **`eceasy/cli-proxy-api@sha256:3990e4de484ac5caac80164ee3a60d0ba521320dcda193a2ef71a5ad2e2c768b`**, Linux amd64, Debian bookworm/glibc **2.36**, cwd `/CLIProxyAPI`. The audited console codecs are official Management Center v1.27.2, commit `f154fa9380825c4fe94bc577a9abaa7e505f8875`, for current `enc::v2::` sessions (v1.27.0 and later), and v1.22.15, commit `ed5f1c48e11ba7335f1e8f676f228c280196af85`, for legacy `enc::v1::` sessions. The recorded official-image browser integration used the v1.22.15 codec with a synthetic remembered session and real CPA JSON, **not full console login/sidebar-navigation testing**. `enc::v2::` reading is covered by the fixture browser suite and Go tests, not by that recorded official-image run. Your deployed CPA, console and reverse-proxy policy are unknown. Native-library compatibility is artifact-specific; this glibc result does not imply Alpine/musl support. Final post-review local acceptance and exact artifact/notice checks passed; [candidate verification](verification-sidebar.md) records the local `dist/0.1.1/` deliverable and remaining compatibility limits. These are local prepublication results; no operator installation or deployment is claimed.
+Token Usage targets **Linux amd64**, native ABI 1 and RPC schema 6. The source-built acceptance runner pins CPA v7.2.155 at `7fac6b15bcfe5ea55c18c9eaec8e5b7e6457d974`. The current [store acceptance gate](development.md#candidate-installation-to-startup-gate) uses the official CPA v8.0.4 image. Verify native-library compatibility with the actual host and C library before installing.
 
-Choose the stable/latest source or the version-specific v0.1.1 source:
+Management Center v1.27.0 introduced host-bound `enc::v2::` remembered sessions. **Token Usage 0.1.4 is the first version that reads them.** It also reads the older host-and-user-agent-bound `enc::v1::` format. The browser fixtures use the audited v1.27.2 and v1.22.15 console codecs. The [historical 0.1.1 verification](verification-sidebar.md) used the older codec in its official-image test and records the later codec update separately. Neither fixture establishes a full sign-in on your deployed console.
 
 Use `https://raw.githubusercontent.com/NoorChasib/cpa-plugins/main/registry.json` as the store source. Keep the identical preview alias if already installed from it. Install or update Token Usage through CPA, preserving its database path and other configured options. See the [quick start](../README.md) and [release guide](../../../docs/releases.md).
 
+### Manual verification
 
-For manual installation, download the ZIP, `checksums.txt`, and `registry.json` together from the trusted release, verify `sha256sum -c checksums.txt`, stage/extract, and stop CPA before changing a native library. The ZIP includes the library and project/dependency license notices; retain them. CPA store installation creates a versioned library under the platform directory, unlike the manual unversioned example below. Do not let stale versioned libraries shadow a manually copied binary. Publishing assets does not deploy them or change any operator configuration.
+Download all four files from the same trusted, plugin-specific release into a new directory. For example, the `token-usage/v0.1.4` bundle contains these files.
+
+- `token-usage_0.1.4_linux_amd64.zip`
+- `catalog-entry.json`
+- `verification.json`
+- `checksums.txt`
+
+Run `sha256sum -c checksums.txt` from that directory. Require a successful check for the ZIP and both JSON files before extracting anything. The historical standalone 0.1.1 release and plugin-local packaging rehearsal instead use a ZIP, `registry.json` and `checksums.txt`. Keep each manifest with its own files.
+
+Retain the library and license notices from the ZIP. Stop CPA before changing a native library and check for older versioned libraries that could shadow a manual copy. CPA's store creates a versioned library under the platform directory.
 
 ## Storage layout and persistent volumes
 
@@ -28,6 +38,8 @@ With CPA's working directory `/CLIProxyAPI` and the existing **`cliproxy-plugins
 The general default is `<captured CPA cwd>/plugins/data/token-usage/usage.sqlite`, captured once at native `New()`. Later cwd changes, CPA `plugins.dir`, store URLs and auth directories do not influence it. For a nonstandard cwd/plugin directory, explicitly configure a clean absolute path inside the intended existing persistent storage. Check the actual layout rather than assuming every deployment uses the audited image's working directory.
 
 The final directory must be owned by the CPA UID and mode `0700`. The database, `-wal`, `-shm`, `-journal` and `.lock` companions must be owned by that UID, mode `0600`, and remain together. A missing directory can be created if its parent is writable. Existing unsafe modes/ownership, symlinks/hardlinks and incompatible databases are rejected, not recursively chmodded or recreated. The shared plugins-volume root remains unchanged. Never recursively change ownership over shared plugins/auth/config or a production root; verify the actual runtime UID before any separately chosen repair.
+
+After an interruption, keep the database and all companion files together. Token Usage checks ownership before recovering committed WAL records. A first start can resume automatically if the database is still readable and empty. If a rollback journal requires writes before SQLite can identify the database, collection stays unavailable. Stop CPA and preserve a complete copy for inspection or restore a known backup. Do not remove individual journal files to force a start.
 
 **Preserve any existing explicit `database-path`.** The candidate neither moves old history into its default nor searches for prior databases. Removing an override selects a different location on the next native instance; it does not migrate/merge the old history. An existing v0.1.0 path such as `/CLIProxyAPI/plugin-data/token-usage/usage.sqlite` remains authoritative when explicitly configured. Do not remove its existing mount or path just to adopt this default. A deliberate migration would need an independently planned stopped backup/restore, not an automatic upgrade step.
 
@@ -52,7 +64,7 @@ Raw retention defaults to **720h (30 days)**. Each cleanup step removes at most 
 
 ## Sidebar session and range troubleshooting
 
-Once the candidate is installed/enabled, click **Token Usage** in the console sidebar. A compatible existing remembered login automatically supplies the three private GETs; manual API calls and a second credential form are not required. Use **Refresh** for an explicit reread—there is no periodic polling. Editing any filter clears old totals; Apply filters or Refresh loads the current selection. Model pages contain 25 rows, with combined-executor totals and raw/provenance details.
+Once Token Usage is installed and enabled, click **Token Usage** in the console sidebar. A compatible existing remembered login automatically supplies the three private GETs; manual API calls and a second credential form are not required. Use **Refresh** for an explicit reread—there is no periodic polling. Editing any filter clears old totals; Apply filters or Refresh loads the current selection. Model pages contain 25 rows, with combined-executor totals and raw/provenance details.
 
 | Page state | What to do |
 |---|---|

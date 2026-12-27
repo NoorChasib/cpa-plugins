@@ -199,38 +199,14 @@ type Resets = {
 /** One kind of a Claude account's resets. */
 type KindResets = { kind: string } & Omit<Resets, "kinds" | "expiries">
 
-/** What one fixture credential is given when the golden documents do not say. */
-type Extras = { renewalIn?: number; credits?: Doc; resets?: Resets }
+type Extras = { renewalIn?: number; resets?: Resets }
 
 /**
- * The account facts the page renders that the golden documents may not carry:
- * Claude banked resets with the provider's hold beside them, and a Codex or
- * Grok account's renewal date and credit balance.
- *
- * Chosen to put every shape on screen at once. In the ordinary fixture: a Codex
- * account with both a renewal and a balance, a Grok account with prepaid
- * credit, and three Claude accounts holding resets — one at a limit and
- * spendable, one not at a limit, one cooling down — of which one holds both a
- * full and a Fable reset, so the two groups and the dialog's "stays banked"
- * line can be reviewed together, and another holds a kind this bundle does
- * not recognise. In the degraded fixture: a Claude account CPA has parked in
- * cooldown that still gets its button (the case this dashboard used to hide),
- * a disabled one that shows its count and no button, an unlimited Codex
- * balance and a renewal date already passed.
- *
- * Keyed by fixture id, and each matters only where the fixture itself has
- * nothing to say: an absent field, or a null on a credential picked here. Once
- * the golden documents carry real values those win and this steps aside.
+ * Add two Claude reset inventories to the healthy fixture and a past Codex
+ * renewal to the degraded one. Values in the golden documents always win.
  */
 const EXTRAS: Record<string, Extras> = {
   // summary.json
-  "codex-noor@example.com.json": {
-    renewalIn: 24 * DAY + 3 * HOUR,
-    credits: { display: "57,706.15", unlimited: false, amount: "57706.1465605", unit: "credits" },
-  },
-  "xai-noor@example.com.json": {
-    credits: { display: "$12.40", unlimited: false, amount: "12.40", unit: "usd" },
-  },
   "claude-charlie@example.com.json": {
     resets: {
       count: 2,
@@ -258,26 +234,8 @@ const EXTRAS: Record<string, Extras> = {
       ],
     },
   },
-  "claude-sierra@example.com.json": {
-    resets: { count: 1, expiresIn: 12 * DAY + 5 * HOUR, redeemable: true, hold: "notLimited", holdIn: null },
-  },
-  "claude-agency@example.com.json": {
-    resets: { count: 2, expiresIn: 26 * DAY, redeemable: true, hold: "cooldown", holdIn: 2 * HOUR + 14 * 60 },
-  },
   // summary-degraded.json
-  "claude-unavailable@example.com.json": {
-    resets: { count: 1, expiresIn: 9 * DAY, redeemable: true, hold: "cooldown", holdIn: 47 * 60 },
-  },
-  "claude-disabled@example.com.json": {
-    resets: { count: 1, expiresIn: null, redeemable: false, hold: "", holdIn: null },
-  },
-  "codex-model@example.com.json": {
-    renewalIn: -2 * HOUR,
-    credits: { display: "Unlimited", unlimited: true, amount: "", unit: "credits" },
-  },
-  "xai-raw@example.com.json": {
-    credits: { display: "$0.85", unlimited: false, amount: "0.85", unit: "usd" },
-  },
+  "codex-model@example.com.json": { renewalIn: -2 * HOUR },
 }
 
 function resetsAt(built: number, resets: Resets): Doc {
@@ -294,34 +252,11 @@ function resetsAt(built: number, resets: Resets): Doc {
     ...one(top),
     expiries: expiries.map((inSeconds) => ({ expiresAtEpoch: built + inSeconds, expiresInSeconds: inSeconds })),
   }
-  if (kinds === undefined) return listed
+  if (kinds === undefined) return { ...listed, kinds: [] }
   return {
     ...listed,
     redeemable: false,
     kinds: kinds.map(({ kind, ...part }) => ({ kind, ...one(part) })),
-  }
-}
-
-/**
- * A credential's resets as the plugin publishes them now, for a golden
- * document or an extra built before there were kinds or dated lists. Every
- * inventory carries `expiries`, empty unless it was given one, as the plugin
- * always sends it. Codex gets the empty `kinds` it always carries. Claude
- * gets one full entry carrying the whole inventory — what Quota Cache makes
- * of grants that predate kinds — and a top level never redeemable. Its kinds
- * are left alone when the document already says something about them, even
- * an empty list, which on Claude is a Quota Cache older than them and a state
- * worth seeing.
- */
-function withFullKind(credential: Doc, credits: Doc): Doc {
-  const listed = { ...credits, expiries: credits.expiries ?? [] }
-  if (credits.kinds !== undefined) return listed
-  if (credential.provider !== "claude") return { ...listed, kinds: [] }
-  const { availableCount, expiresAtEpoch, expiresInSeconds, redeemable, hold, holdUntilEpoch } = credits
-  return {
-    ...listed,
-    redeemable: false,
-    kinds: [{ kind: "full", availableCount, expiresAtEpoch, expiresInSeconds, redeemable, hold, holdUntilEpoch }],
   }
 }
 
@@ -332,9 +267,8 @@ function withAccountExtras(doc: Doc): Doc {
     const extra = EXTRAS[credential.id as string] ?? {}
     const next: Doc = { ...credential }
     if (next.renewalAtEpoch == null) next.renewalAtEpoch = extra.renewalIn === undefined ? null : built + extra.renewalIn
-    if (next.credits == null) next.credits = extra.credits ?? null
-    if (next.resetCredits == null) next.resetCredits = extra.resets ? withFullKind(next, resetsAt(built, extra.resets)) : null
-    else next.resetCredits = withFullKind(next, { hold: "", holdUntilEpoch: null, ...(next.resetCredits as Doc) })
+    if (next.resetCredits == null) next.resetCredits = extra.resets ? resetsAt(built, extra.resets) : null
+    else next.resetCredits = { hold: "", holdUntilEpoch: null, ...(next.resetCredits as Doc) }
     return next
   })
   return { ...doc, credentials }
@@ -378,9 +312,11 @@ function withEveryKind(doc: Doc): Doc {
     const kinds = inventories[next++]
     if (!kinds) return credential
     const count = kinds.reduce((sum, one) => sum + one.count, 0)
+    const dates = kinds.flatMap((one) => one.expiresIn === null ? [] : [one.expiresIn])
+    const expiresIn = dates.length ? Math.min(...dates) : null
     return {
       ...credential,
-      resetCredits: resetsAt(built, { count, expiresIn: 3 * DAY, redeemable: false, hold: "", holdIn: null, kinds }),
+      resetCredits: resetsAt(built, { count, expiresIn, redeemable: false, hold: "", holdIn: null, kinds }),
     }
   })
   return { ...doc, credentials }
@@ -437,9 +373,7 @@ function withEveryExpiry(doc: Doc): Doc {
     expiries,
   }
   const credentials = (doc.credentials as Doc[]).map((credential) =>
-    credential.provider === "codex"
-      ? { ...credential, resetCredits: withFullKind(credential, resetsAt(built, resets)) }
-      : credential,
+    credential.provider === "codex" ? { ...credential, resetCredits: resetsAt(built, resets) } : credential,
   )
   return { ...doc, credentials }
 }
@@ -488,9 +422,21 @@ function withEveryWeeklySpent(doc: Doc): Doc {
       }
 
       if (row.rowId === "session") {
-        // Every reporting account is held out at its own reading, and a mean
-        // over nobody has nothing ahead to announce.
-        const next = patch(() => ({ heldOut: true, poolShare: 0, recoveryShare: 0, resetsNext: false }))
+        // In this fixture all sessions refill before their weekly unlock.
+        // The first account back is full and makes up the entire usable pool.
+        const weekly = (provider.rows as Doc[]).find((item) => item.rowId === "weekly")!
+        const timing = weekly.aggregate as Doc
+        const returning = new Set((weekly.entries as Doc[]).filter((item) => item.resetsNext).map((item) => item.credentialId))
+        const next = patch((entry) => {
+          const resetsNext = returning.has(entry.credentialId)
+          return {
+            heldOut: true,
+            poolShare: 0,
+            recoveryShare: resetsNext ? 1 / returning.size : 0,
+            resetsNext,
+            recoveryKind: resetsNext ? "weekly" : undefined,
+          }
+        })
         return {
           ...row,
           entries: next,
@@ -501,13 +447,14 @@ function withEveryWeeklySpent(doc: Doc): Doc {
             excludedCount: provider.credentialCount,
             heldOutCount: next.filter((entry) => entry.heldOut === true).length,
             trend: "unknown",
-            soonestResetAtEpoch: null,
-            soonestResetInSeconds: null,
-            fullAtEpoch: null,
-            fullInSeconds: null,
-            projectedGainFraction: 0,
-            projectedGainPercent: 0,
-            subtext: "",
+            soonestResetAtEpoch: timing.soonestResetAtEpoch,
+            soonestResetInSeconds: timing.soonestResetInSeconds,
+            fullAtEpoch: timing.fullAtEpoch,
+            fullInSeconds: timing.fullInSeconds,
+            returningAccountCount: returning.size,
+            projectedGainFraction: 1,
+            projectedGainPercent: 100,
+            subtext: (timing.subtext as string).replace(/^\+\d+%/, "+100%").replace(" resets in ", " becomes available in "),
           },
         }
       }
@@ -618,7 +565,7 @@ const fakeOrg = (n: number) => `00000000-0000-4000-8000-${n.toString(16).padStar
  */
 function withAPIStates(doc: Doc): Doc {
   const built = doc.generatedAtEpoch as number
-  let next = patchAccounts(doc, {
+  const next = patchAccounts(doc, {
     alpha: (account) => ({
       ...account,
       spent: 240.1,
@@ -703,7 +650,6 @@ function withAPIStates(doc: Doc): Doc {
     order: 4 + n,
     organizationId: fakeOrg(10 + n),
     lowerBound: false,
-    meterSinceEpoch: echo.meterSinceEpoch,
     lastSeenEpoch: built - 20 * 60,
     settings: { ...(echo.settings as Doc), monthlyUsd: "100", renews: "2026-09-10" },
     ...patch,
@@ -790,8 +736,7 @@ function withAPIStates(doc: Doc): Doc {
     { organizationId: fakeOrg(0x21), firstSeenEpoch: built - 6 * DAY, lastSeenEpoch: built - 5 * HOUR, requests: 12, reason: "overLimit" },
     { organizationId: fakeOrg(0x22), firstSeenEpoch: built - 9 * DAY, lastSeenEpoch: built - 2 * DAY, requests: 4, reason: "notConfigured" },
   ]
-  next = { ...next, apiCredits: recountPool({ ...credits, accounts, unlinked }, built) }
-  return next
+  return { ...next, apiCredits: recountPool({ ...credits, accounts, unlinked }, built) }
 }
 
 /**
@@ -904,18 +849,19 @@ function withFirstDay(doc: Doc): Doc {
 }
 
 /**
- * No meter file at all: Quota Cache older than 0.1.14, or not loaded since.
- * Every organization waits for one, and nothing is counted.
+ * Keep the golden field order so a scenario's ETag stays stable. A missing
+ * meter leaves configured credit and dates intact. The other two states
+ * also lose their settings and pricing details.
  */
-function withoutMeter(doc: Doc): Doc {
-  const built = doc.generatedAtEpoch as number
-  const credits = doc.apiCredits as Doc
-  const blank = {
-    state: "pending",
+function emptyCreditFigures(state: "pending" | "needsSettings" | "cacheTooOld"): Doc {
+  const noSettings = state !== "pending"
+  return {
+    state,
     counted: false,
     hasEstimate: false,
     basis: "",
     lowerBound: false,
+    ...(noSettings && { monthlyCredit: 0, monthlyCreditText: "", monthlyCreditSource: "none" }),
     spent: 0,
     spentText: "",
     spentSinceEpoch: null,
@@ -923,21 +869,47 @@ function withoutMeter(doc: Doc): Doc {
     usedText: "",
     left: 0,
     leftText: "",
+    ...(noSettings && { estimateLeftText: "" }),
     overage: 0,
     overageText: "",
     remainingFraction: 0,
     remainingPercent: 0,
     level: "",
+    ...(noSettings && { cycleStartEpoch: null, renewsAtEpoch: null, renewsInSeconds: null, renewsSource: "none" }),
     reading: null,
     cacheWriteExtra: 0,
     cacheWriteExtraText: "",
+    ...(noSettings && { unpriced: [] }),
+  }
+}
+
+/**
+ * No meter file at all: Quota Cache older than 0.1.14, or not loaded since.
+ * Every organization waits for one, and nothing is counted.
+ */
+function withoutMeter(doc: Doc): Doc {
+  const built = doc.generatedAtEpoch as number
+  const credits = doc.apiCredits as Doc
+  const accounts = (credits.accounts as Doc[]).map((account) => ({
+    ...account,
+    ...emptyCreditFigures("pending"),
     meterSinceEpoch: null,
     lastSeenEpoch: null,
     dataIssues: ["meterMissing"],
     issue: "Quota Cache has not saved an API meter yet. Update it to 0.1.14 or newer; counting starts when it next loads.",
-  }
-  const accounts = (credits.accounts as Doc[]).map((account) => ({ ...account, ...blank }))
+  }))
   return { ...doc, apiCredits: recountPool({ ...credits, meter: null, accounts, unlinked: [] }, built) }
+}
+
+function estimatedRenewal(credential: Doc): Doc {
+  const estimate = typeof credential.renewalEstimateAtEpoch === "number" ? credential.renewalEstimateAtEpoch : null
+  return {
+    ...credential,
+    renewalSetting: null,
+    renewalSource: estimate === null ? null : "estimated",
+    renewalEstimated: estimate !== null,
+    renewalAtEpoch: estimate,
+  }
 }
 
 /**
@@ -949,52 +921,15 @@ function withoutMeter(doc: Doc): Doc {
 function withSavedSettingsUnreadable(doc: Doc): Doc {
   const reason = "settingsUnreadable"
   const built = doc.generatedAtEpoch as number
-  let next: Doc = {
-    ...doc,
-    apiCredits: {
-      ...(doc.apiCredits as Doc),
-      accounts: ((doc.apiCredits as Doc).accounts as Doc[]).map((account) => ({
-        ...account,
-        state: "needsSettings",
-        counted: false,
-        hasEstimate: false,
-        basis: "",
-        lowerBound: false,
-        monthlyCredit: 0,
-        monthlyCreditText: "",
-        monthlyCreditSource: "none",
-        spent: 0,
-        spentText: "",
-        spentSinceEpoch: null,
-        used: 0,
-        usedText: "",
-        left: 0,
-        leftText: "",
-        estimateLeftText: "",
-        overage: 0,
-        overageText: "",
-        remainingFraction: 0,
-        remainingPercent: 0,
-        level: "",
-        cycleStartEpoch: null,
-        renewsAtEpoch: null,
-        renewsInSeconds: null,
-        renewsSource: "none",
-        reading: null,
-        cacheWriteExtra: 0,
-        cacheWriteExtraText: "",
-        unpriced: [],
-        dataIssues: ["needsCredit", "needsRefillDate"],
-        issue: "Set this organization's monthly credit and refill date.",
-      })),
-    },
-  }
-  const credits = next.apiCredits as Doc
+  const credits = doc.apiCredits as Doc
   const structural = ["noOrganization", "duplicateOrganization", "overLimit", "cacheTooOld"]
   const accounts = (credits.accounts as Doc[]).map((account) => {
     const settings = account.settings as Doc
     return {
       ...account,
+      ...emptyCreditFigures("needsSettings"),
+      dataIssues: ["needsCredit", "needsRefillDate"],
+      issue: "Set this organization's monthly credit and refill date.",
       settings: {
         ...settings,
         notEditableReason: structural.includes(settings.notEditableReason as string) ? settings.notEditableReason : reason,
@@ -1008,42 +943,22 @@ function withSavedSettingsUnreadable(doc: Doc): Doc {
     }
   })
   // A renewal date entered there does not apply either: the estimate does.
-  const credentials = (next.credentials as Doc[]).map((credential) => {
+  const credentials = (doc.credentials as Doc[]).map((credential) => {
     if (credential.renewalSource !== "dashboard") return credential
-    const estimate = typeof credential.renewalEstimateAtEpoch === "number" ? credential.renewalEstimateAtEpoch : null
-    return {
-      ...credential,
-      renewalSetting: null,
-      renewalSource: estimate === null ? null : "estimated",
-      renewalEstimated: estimate !== null,
-      renewalAtEpoch: estimate,
-    }
+    return estimatedRenewal(credential)
   })
-  next = {
-    ...next,
+  return {
+    ...doc,
     credentials,
     apiCredits: recountPool({ ...credits, accounts, orphans: [], editing: { available: false, reason } }, built),
   }
-  return next
 }
 
-/** The fallback's sentence for each reason there is no usable credit state: the plugin's own. */
-const FALLBACK_ISSUES = {
-  missing:
-    "Quota Cache has not published this organization's credit. Update Quota Cache to 0.2.0 or newer and check that it is enabled.",
-  unreadable: "Quota Glance cannot read Quota Cache's published credit state; check Quota Cache's page.",
-  abandoned:
-    "Quota Cache is running but no longer publishes API credit figures. Update it to 0.2.0 or newer, or check its page.",
-}
+const FALLBACK_ISSUE =
+  "Quota Cache is running but no longer publishes API credit figures. Update it to 0.2.0 or newer, or check its page."
 
-/**
- * The card when Quota Cache publishes no credit state: older than 0.2.0, an
- * unreadable file, or one it no longer writes. Built as the plugin builds it,
- * from the snapshot alone: every organization listed with what its config
- * says, none counted, each with the sentence for the cause, and no figure
- * only Quota Cache could work out. No renewal date entered there is known.
- */
-function withoutCreditState(doc: Doc, cause: keyof typeof FALLBACK_ISSUES): Doc {
+/** Quota Cache has stopped writing its credit state. Show the snapshot's organizations without estimates or saved settings. */
+function withoutCreditState(doc: Doc): Doc {
   const credits = doc.apiCredits as Doc
   const accounts = (credits.accounts as Doc[]).map((account) => {
     const settings = account.settings as Doc
@@ -1052,40 +967,12 @@ function withoutCreditState(doc: Doc, cause: keyof typeof FALLBACK_ISSUES): Doc 
       label: account.label,
       order: account.order,
       organizationId: account.organizationId,
-      state: "cacheTooOld",
-      counted: false,
-      hasEstimate: false,
-      basis: "",
-      lowerBound: false,
-      monthlyCredit: 0,
-      monthlyCreditText: "",
-      monthlyCreditSource: "none",
-      spent: 0,
-      spentText: "",
-      spentSinceEpoch: null,
-      used: 0,
-      usedText: "",
-      left: 0,
-      leftText: "",
-      estimateLeftText: "",
-      overage: 0,
-      overageText: "",
-      remainingFraction: 0,
-      remainingPercent: 0,
-      level: "",
-      cycleStartEpoch: null,
-      renewsAtEpoch: null,
-      renewsInSeconds: null,
-      renewsSource: "none",
-      reading: null,
-      cacheWriteExtra: 0,
-      cacheWriteExtraText: "",
-      unpriced: [],
+      ...emptyCreditFigures("cacheTooOld"),
       refusals: { total: 0, lastAtEpoch: null, claudeCodeTotal: 0, claudeCodeLastAtEpoch: null },
       meterSinceEpoch: null,
       lastSeenEpoch: null,
       dataIssues: ["cacheTooOld"],
-      issue: FALLBACK_ISSUES[cause],
+      issue: FALLBACK_ISSUE,
       settings: {
         editable: false,
         notEditableReason: "quotaCache",
@@ -1104,14 +991,7 @@ function withoutCreditState(doc: Doc, cause: keyof typeof FALLBACK_ISSUES): Doc 
   })
   const credentials = (doc.credentials as Doc[]).map((credential) => {
     if (credential.renewalSource !== "dashboard") return { ...credential, renewalSetting: null }
-    const estimate = typeof credential.renewalEstimateAtEpoch === "number" ? credential.renewalEstimateAtEpoch : null
-    return {
-      ...credential,
-      renewalSetting: null,
-      renewalSource: estimate === null ? null : "estimated",
-      renewalEstimated: estimate !== null,
-      renewalAtEpoch: estimate,
-    }
+    return estimatedRenewal(credential)
   })
   return {
     ...doc,
@@ -1123,27 +1003,7 @@ function withoutCreditState(doc: Doc, cause: keyof typeof FALLBACK_ISSUES): Doc 
       pricing: { asOf: "", source: "", cacheWrites: "" },
       meter: null,
       editing: { available: false, reason: "quotaCache" },
-      pool: {
-        hasEstimate: false,
-        lowerBound: false,
-        monthlyCredit: 0,
-        monthlyCreditText: "",
-        used: 0,
-        usedText: "",
-        left: 0,
-        leftText: "",
-        overage: 0,
-        overageText: "",
-        remainingFraction: 0,
-        remainingPercent: 0,
-        level: "",
-        nextRefill: null,
-        fullAtEpoch: null,
-        fullInSeconds: null,
-        accountCount: accounts.length,
-        countedCount: 0,
-        missingCount: accounts.length,
-      },
+      pool: recountPool({ accounts }, doc.generatedAtEpoch as number).pool,
       accounts,
       unlinked: [],
       orphans: [],
@@ -1151,7 +1011,7 @@ function withoutCreditState(doc: Doc, cause: keyof typeof FALLBACK_ISSUES): Doc 
   }
 }
 
-type Outcome = Doc | "unauthorized" | "down"
+type Outcome = Doc | "down"
 
 /** The states the app must render legibly, each served by its ?scenario= name. */
 function scenarios(): Record<string, () => Outcome> {
@@ -1184,19 +1044,19 @@ function scenarios(): Record<string, () => Outcome> {
     "stale-roster": () => stale(golden(), "rosterUnavailable"),
     "stale-schema": () => stale(golden(), "snapshotSchemaUnsupported"),
 
-    // Nothing has ever been polled: stale, and genuinely empty underneath.
-    "never-observed": () => ({
-      ...stale(golden(), "neverObserved"),
-      observedAtEpoch: null,
-      nextAttemptEpoch: null,
-      counters: { credentials: 3, observedOK: 0, observeError: 0 },
-      credentials: (golden().credentials as Doc[]).slice(0, 3).map((c) => ({
-        ...c,
-        status: "pending",
-        lastObservedEpoch: 0,
-      })),
-      providers: [],
-    }),
+    // Three credentials await their first observation.
+    "never-observed": () => {
+      const doc = golden()
+      const pending = (doc.credentials as Doc[]).slice(0, 3)
+      return {
+        ...stale(doc, "neverObserved"),
+        observedAtEpoch: null,
+        nextAttemptEpoch: null,
+        counters: { credentials: pending.length, observedOK: 0, observeError: 0 },
+        credentials: pending.map((credential) => ({ ...credential, status: "pending", lastObservedEpoch: 0 })),
+        providers: [],
+      }
+    },
 
     // Not an error: a fresh install with no quota provider among its credentials.
     empty: () => ({
@@ -1236,7 +1096,10 @@ function scenarios(): Record<string, () => Outcome> {
     "single-claude": () => {
       const doc = golden()
       const credential = (doc.credentials as Doc[]).find((one) => one.provider === "claude" && one.renewalSetting)!
-      return { ...doc, credentials: [credential], providers: [], apiCredits: null }
+      return {
+        ...doc, credentials: [credential], providers: [], apiCredits: null,
+        counters: { credentials: 1, observedOK: 1, observeError: 0 },
+      }
     },
 
     // The Monthly API Credit card's states the golden documents do not hold.
@@ -1251,12 +1114,12 @@ function scenarios(): Record<string, () => Outcome> {
     "quota-cache-unreadable": () => withSavedSettingsUnreadable(golden()),
     // No usable credit state: Quota Cache rolled back below 0.2.0 over a
     // newer file, which the plugin finds abandoned.
-    fallback: () => withoutCreditState(golden(), "abandoned"),
+    fallback: () => withoutCreditState(golden()),
 
     // The plugin has been updated past what this bundle knows how to read.
     "future-schema": () => ({ ...golden(), schemaVersion: 2 }),
 
-    unauthorized: () => "unauthorized",
+    unauthorized: golden,
     // Serve the document, but only through the dashboard password: CPA
     // refuses the console session first, each in its own words (see
     // CPA_REFUSALS). Exercise the console latch, the fall from a refused
@@ -1441,8 +1304,8 @@ function parsePress(raw: string, pressRequired: boolean): Press | string {
  * base64url. Node's decoder skips what it does not understand, and the
  * plugin's refuses it.
  */
-function headerJSON(value: string | string[] | undefined, maxBytes: number): string | null {
-  if (typeof value !== "string" || value.length > Math.ceil((maxBytes * 4) / 3)) return null
+function headerJSON(value: string | string[] | undefined): string | null {
+  if (typeof value !== "string" || value.length > MAX_PRESS_BYTES) return null
   if (!/^[A-Za-z0-9_-]*$/.test(value) || value.length % 4 === 1) return null
   let raw: string
   try {
@@ -1455,8 +1318,7 @@ function headerJSON(value: string | string[] | undefined, maxBytes: number): str
 
 /** The spend header, decoded as the plugin decodes it, or the error code to answer with. */
 function pressFromHeader(value: string | string[] | undefined): Press | string {
-  if (typeof value === "string" && value.length > MAX_PRESS_BYTES) return "invalid_request"
-  const raw = headerJSON(value, MAX_PRESS_BYTES)
+  const raw = headerJSON(value)
   return raw === null ? "invalid_request" : parsePress(raw, true)
 }
 
@@ -1541,9 +1403,7 @@ function pressReply(ending: string, provider: string, kind: string): Reply {
       return failure(409, "already_in_flight")
     case "not-redeemable":
       return failure(409, "not_redeemable")
-    // The plugin's answers about kinds, each before anything was sent. The
-    // first two also come of a press that names no kind on Claude, or one on
-    // Codex (see kindCheck); these endings put them on any press.
+    // Force the plugin's kind errors on a press that already passed kindCheck.
     case "kind-required":
       return failure(400, "kind_required")
     case "invalid-kind":
@@ -1606,6 +1466,7 @@ const LEDGER_TTL_MS = 10 * 60 * 1000
  * it from the document.
  */
 function kindCheck(provider: string, kind: string): Reply | null {
+  if (provider !== "claude" && provider !== "codex") return pluginJSON(409, { error: "not_redeemable", refreshRequested: false })
   if (provider === "claude" && kind === "") return pluginJSON(400, { error: "kind_required", refreshRequested: false })
   if (provider !== "claude" && kind !== "") return pluginJSON(409, { error: "not_redeemable", refreshRequested: false })
   return null
@@ -1658,10 +1519,7 @@ export function goldenFixtureRoute(options: FixtureOptions = {}): Plugin {
         if (bannedUntil > now) {
           return refuse(403, `IP banned due to too many failed attempts. Try again in ${goDuration(bannedUntil - now)}`)
         }
-        if (bannedUntil !== 0) {
-          bannedUntil = 0
-          failures = 0
-        }
+        if (bannedUntil !== 0) bannedUntil = 0
         const key = presentedKey(req)
         const refusal: CPARefusal | null =
           forced === "banned" || forced === "remote" ? forced : key === "" ? "missing" : forced
@@ -1682,6 +1540,14 @@ export function goldenFixtureRoute(options: FixtureOptions = {}): Plugin {
         return refuse(status, error)
       }
 
+      // IDs can be opaque. The fixture roster decides which provider owns a
+      // known account. Synthetic presses also use prefixed IDs outside it.
+      const providers = new Map<string, string>()
+      for (const name of ["summary", "summary-degraded"]) {
+        const { credentials } = JSON.parse(readFileSync(fixture(name), "utf8")) as { credentials: { id: string; provider: string }[] }
+        for (const credential of credentials) providers.set(credential.id, credential.provider)
+      }
+
       // The press ledger: each press id's answer, so a second copy of a press
       // is answered with the first copy's bytes and X-Quota-Glance-Replayed,
       // and spends nothing — as internal/api/ledger.go does.
@@ -1699,7 +1565,7 @@ export function goldenFixtureRoute(options: FixtureOptions = {}): Plugin {
       const press = (res: ServerResponse, { credentialId, pressId, kind }: Press, ending: string): void => {
         // The plugin names the provider it spoke to, and the outcome line is
         // worded from it, so the answer has to match the credential pressed.
-        const provider = credentialId.startsWith("claude-") ? "claude" : "codex"
+        const provider = providers.get(credentialId) ?? (credentialId.startsWith("claude-") ? "claude" : "codex")
         const now = Date.now()
         for (const [id, entry] of ledger) {
           if (entry.finishedAt !== null && now - entry.finishedAt >= LEDGER_TTL_MS) ledger.delete(id)
@@ -1794,12 +1660,15 @@ export function goldenFixtureRoute(options: FixtureOptions = {}): Plugin {
         const media = (req.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase() ?? ""
         if (media !== "" && media !== "application/json") return json(res, 415, { error: "unsupported_media_type" })
 
-        let raw = ""
-        req.setEncoding("utf8")
-        req.on("data", (chunk: string) => (raw += chunk))
+        let size = 0
+        const chunks: Buffer[] = []
+        req.on("data", (chunk: Buffer) => {
+          size += chunk.length
+          if (size <= MAX_PRESS_BYTES) chunks.push(chunk)
+        })
         req.on("end", () => {
-          if (raw.length > MAX_PRESS_BYTES) return json(res, 400, { error: "invalid_request" })
-          const parsed = parsePress(raw, false)
+          if (size > MAX_PRESS_BYTES) return json(res, 400, { error: "invalid_request" })
+          const parsed = parsePress(Buffer.concat(chunks).toString("utf8"), false)
           if (typeof parsed === "string") return json(res, 400, { error: parsed })
           press(res, parsed, doorEnding)
         })
@@ -1828,10 +1697,10 @@ export function goldenFixtureRoute(options: FixtureOptions = {}): Plugin {
 
         const all = scenarios()
         const name = url.searchParams.get("scenario") ?? "golden"
-        const pick = all[name]
+        const pick = Object.hasOwn(all, name) ? all[name] : undefined
         if (!pick) {
           res.statusCode = 404
-          res.end(`unknown scenario ${name}; try one of: ${Object.keys(all).join(", ")}, expiring`)
+          res.end(`unknown scenario ${name}; try one of: ${Object.keys(all).join(", ")}`)
           return
         }
 
@@ -1839,14 +1708,15 @@ export function goldenFixtureRoute(options: FixtureOptions = {}): Plugin {
           // CPA's middleware answers a missing, wrong or banned key in JSON,
           // in its own words, before the plugin runs.
           if (!admit(req, res, CPA_SCENARIOS[name] ?? null)) return
-        } else if (name === "unauthorized" || name === "token-refused" || presentedToken(req) !== DEV_TOKEN) {
+        }
+        if (req.method !== "GET") return bare(res, 404, false)
+        if (!viaCPA && (name === "unauthorized" || name === "token-refused" || presentedToken(req) !== DEV_TOKEN)) {
           // The plugin's own refusal of the dashboard password: a bare 401,
           // as tokenRefusal in internal/api/api.go answers it.
           return bare(res, 401, true)
         }
 
         const result = pick()
-        if (result === "unauthorized") return bare(res, 401, true)
         if (result === "down") return bare(res, 503, true)
 
         let doc = serve(result, url.searchParams.get("rebase") !== "0")

@@ -50,24 +50,17 @@ func (r *Redeemer) redeemCodex(ctx context.Context, authIndex string, retry pend
 		// send. It is reused only by the journal, for a repeat of this same
 		// claim; reusing one across two genuine presses would silently drop
 		// the second.
-		id, err := requestID()
-		if err != nil {
-			return Result{}, ErrUnavailable
-		}
 		claim = pendingClaim{
-			provider: providerCodex, creditID: available[0], requestID: id, account: creds.accountID,
-			createdAt: r.clock(), others: len(available) - 1, grantLeft: 1,
+			provider: providerCodex, creditID: available[0], requestID: requestID(), account: creds.accountID,
+			createdAt: r.now(), others: len(available) - 1, grantLeft: 1,
 		}
 	}
-	// The request shape is the provider's: a credit id and a redeem request id.
 	body, err := json.Marshal(map[string]string{"credit_id": claim.creditID, "redeem_request_id": claim.requestID})
 	if err != nil {
 		return Result{}, ErrUnavailable
 	}
-	send := func(ctx context.Context) (protocol.HostHTTPResponse, error) {
-		return r.host.HTTPDo(ctx, codexRequest("POST", codexConsumeURL, creds, body))
-	}
-	return r.spend(ctx, authIndex, claim, isRetry, send, func(response protocol.HostHTTPResponse) answer {
+	request := codexRequest("POST", codexConsumeURL, creds, body)
+	return r.spend(ctx, authIndex, claim, isRetry, request, func(response protocol.HostHTTPResponse) answer {
 		return codexAnswer(response, claim, isRetry)
 	})
 }
@@ -147,8 +140,8 @@ func (r *Redeemer) codexAvailable(ctx context.Context, creds codexCredentials) (
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, ErrRefused
+	if err := readError(response.StatusCode); err != nil {
+		return nil, err
 	}
 	root, err := decode(response.Body)
 	if err != nil {
@@ -205,39 +198,19 @@ func (r *Redeemer) codexCredentialsOf(ctx context.Context, authIndex string) (co
 	if err != nil {
 		return codexCredentials{}, err
 	}
-	var doc struct {
-		AccessToken string `json:"access_token"`
-		AccountID   string `json:"account_id"`
-		IDToken     string `json:"id_token"`
-		// Codex CLI nests the same fields one level down.
-		Tokens *struct {
-			AccessToken string `json:"access_token"`
-			AccountID   string `json:"account_id"`
-			IDToken     string `json:"id_token"`
-		} `json:"tokens"`
-	}
-	if json.Unmarshal(raw, &doc) != nil {
+	var root map[string]any
+	if json.Unmarshal(raw, &root) != nil {
 		return codexCredentials{}, ErrNoAccessToken
 	}
-	out := codexCredentials{accessToken: doc.AccessToken, accountID: doc.AccountID}
-	idToken := doc.IDToken
-	if doc.Tokens != nil {
-		if out.accessToken == "" {
-			out.accessToken = doc.Tokens.AccessToken
-		}
-		if out.accountID == "" {
-			out.accountID = doc.Tokens.AccountID
-		}
-		if idToken == "" {
-			idToken = doc.Tokens.IDToken
-		}
+	if err := checkRoutingFields(raw, credentialFields); err != nil {
+		return codexCredentials{}, err
 	}
+	nested, _ := root["tokens"].(map[string]any)
+	out := codexCredentials{accessToken: firstTokenField(root, nested, "access_token")}
 	if out.accessToken == "" {
 		return codexCredentials{}, ErrNoAccessToken
 	}
-	if out.accountID == "" {
-		out.accountID = accountIDFromIDToken(idToken)
-	}
+	out.accountID = codexAccountID(root, nested)
 	if out.accountID == "" {
 		return codexCredentials{}, ErrNoAccountID
 	}

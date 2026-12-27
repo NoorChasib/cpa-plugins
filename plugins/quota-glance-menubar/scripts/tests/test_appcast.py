@@ -45,6 +45,11 @@ class AppcastTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             appcast.should_publish(feed(), feed().replace(b"fixture", b"changed"))
 
+    def test_an_equivalent_version_spelling_cannot_replace_signed_bytes(self):
+        for old, new in [("0.6.0", "0.06.0"), ("0.06.0", "0.6.0")]:
+            with self.subTest(old=old, new=new), self.assertRaisesRegex(ValueError, "different signed bytes"):
+                appcast.should_publish(feed(old), feed(new))
+
     def test_updates_require_apple_silicon(self):
         # Sparkle hides an arm64-only item from Intel Macs running a universal build.
         self.assertEqual(appcast.validate_feed(feed()), "0.3.0")

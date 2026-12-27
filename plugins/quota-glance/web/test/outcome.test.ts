@@ -110,7 +110,7 @@ describe("CPA's cooldown after a reset", () => {
 })
 
 describe("after Quota Cache was asked to refresh", () => {
-  const REFRESHING = "Quota Cache is checking this account now, then every other one. The card updates within a minute."
+  const REFRESHING = "Quota Cache was asked to check this account first. The card usually updates within a minute."
 
   test("a spent reset says the card updates within a minute, in place of the next poll", () => {
     const text = describeOutcome(result({ refreshRequested: true }), "claude")
@@ -145,7 +145,7 @@ describe("after Quota Cache was asked to refresh", () => {
     const text = describeOutcome(result({ replayed: true, refreshRequested: true }), "claude")
     assert.equal(
       text,
-      "From your earlier press: Reset applied. 1 banked reset left. Quota Cache was asked then to check this account, then every other one.",
+      "From your earlier press: Reset applied. 1 banked reset left. Quota Cache was asked to check this account first.",
     )
     assert.ok(!text.includes(REFRESHING), text)
   })

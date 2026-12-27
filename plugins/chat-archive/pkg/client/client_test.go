@@ -10,14 +10,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
 
+	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/canon"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/client"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/client/clienttest"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
@@ -116,8 +119,9 @@ func TestEnrollAndSourcesSelf(t *testing.T) {
 	if self.SourceID != got.SourceID || self.Kind != "importer" || self.Label != "laptop-test" || self.Epoch != 3 || self.ArchiveID != got.ArchiveID {
 		t.Errorf("self %+v", self)
 	}
+	accepted, ok := self.Accepted.Mask[wire.MaskV1]
 	if self.Limits != wire.DefaultLimits || len(self.Accepted.Protocol) != 1 || self.Accepted.Protocol[0] != 1 ||
-		self.Accepted.Canon[0] != wire.CanonV1 || self.Accepted.Mask[wire.MaskV1].CreatedBefore != nil {
+		len(self.Accepted.Canon) != 1 || self.Accepted.Canon[0] != wire.CanonV1 || !ok || accepted.CreatedBefore != nil {
 		t.Errorf("self limits/accepted %+v %+v", self.Limits, self.Accepted)
 	}
 	if st := log.last(); st.Epoch != 3 || st.ArchiveID != got.ArchiveID || st.ServerTime.IsZero() {
@@ -157,7 +161,7 @@ func TestNeedPutCommitReceipts(t *testing.T) {
 	}
 
 	e1 := env(t, 1, "ex/req-1/completion", `{"request_id":"req-1"}`, big.Hash, small.Hash)
-	resp, err := c.Commit(ctx, 1, clienttest.Options{}.ArchiveID+log.last().ArchiveID, []wire.BatchPiece{small}, [][]byte{e1}, nil)
+	resp, err := c.Commit(ctx, 1, log.last().ArchiveID, []wire.BatchPiece{small}, [][]byte{e1}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +181,7 @@ func TestNeedPutCommitReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []wire.CommitResult{{Seq: 2, Status: wire.StatusDuplicate}, {Seq: 3, Status: wire.StatusConflict}}
-	if len(resp.Results) != 2 || !reflect.DeepEqual(resp.Results, want) || resp.HW[outbox] != 3 {
+	if !reflect.DeepEqual(resp.Results, want) || resp.HW[outbox] != 3 {
 		t.Fatalf("results %+v hw %v", resp.Results, resp.HW)
 	}
 	if srv.HW(id, outbox) != 3 {
@@ -313,11 +317,30 @@ func TestCommitTombstones(t *testing.T) {
 	if got := srv.Tombstones(id); len(got) != 1 || got[0] != tomb {
 		t.Errorf("tombstones %+v", got)
 	}
+	bodies := srv.RequestBodies()
+	if len(bodies) == 0 {
+		t.Fatal("no recorded tombstone commit")
+	}
+	batch, err := wire.ReadCAB1(bytes.NewReader(bodies[len(bodies)-1]), wire.DefaultLimits.CommitRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := canon.Marshal(tomb)
+	if err != nil || len(batch.Tombstones) != 1 || !bytes.Equal(batch.Tombstones[0], want) {
+		t.Fatalf("commit did not send canonical tombstone: %v", err)
+	}
 	// A tombstone and envelopes in one batch, results in seq order.
 	tomb5 := wire.Tombstone{V: 1, OutboxID: outbox, Seq: 5, Key: "ex/e/completion", Reason: wire.TombMissingRef}
 	resp, err = c.Commit(ctx, 1, arch, nil, [][]byte{env(t, 6, "ex/f/completion", `{}`), env(t, 4, "ex/d/completion", `{}`)}, []wire.Tombstone{tomb5})
 	if err != nil || len(resp.Results) != 3 || resp.Results[0].Seq != 4 || resp.Results[1].Seq != 5 || resp.Results[2].Seq != 6 || resp.HW[outbox] != 6 {
 		t.Fatalf("mixed %+v %v", resp, err)
+	}
+	// A malformed tombstone still returns a rejection at its original position.
+	bad := wire.Tombstone{V: 1, OutboxID: outbox, Seq: 7, Key: "ex/g/completion", Reason: "invalid"}
+	resp, err = c.Commit(ctx, 1, arch, nil, [][]byte{env(t, 8, "ex/h/completion", `{}`)}, []wire.Tombstone{bad})
+	wantResults := []wire.CommitResult{{Seq: 7, Status: wire.StatusRejected, Reason: wire.ReasonSchema}, {Seq: 8, Status: wire.StatusOK}}
+	if err != nil || !reflect.DeepEqual(resp.Results, wantResults) || resp.HW[outbox] != 8 || len(srv.Tombstones(id)) != 2 {
+		t.Fatalf("rejected tombstone: %+v err=%v", resp, err)
 	}
 }
 
@@ -376,6 +399,22 @@ func TestPriorKeyReconciliation(t *testing.T) {
 		}
 		if got := srv.Keys(); !reflect.DeepEqual(got, []string{newKey, "ex/req-third/completion"}) {
 			t.Fatalf("keys %q", got)
+		}
+	})
+	t.Run("self digest before and after a receipt", func(t *testing.T) {
+		srv, _, c, _ := newPair(t, clienttest.Options{})
+		srv.SetPriorKeys(true)
+		self, err := c.SourcesSelf(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := c.Commit(ctx, self.Epoch, self.ArchiveID, nil, [][]byte{
+			priorEnv(t, 1, newKey, `{}`, newKey, newKey),
+			priorEnv(t, 2, newKey, `{}`, newKey),
+		}, nil)
+		want := []wire.CommitResult{{Seq: 1, Status: wire.StatusOK}, {Seq: 2, Status: wire.StatusDuplicate}}
+		if err != nil || !reflect.DeepEqual(resp.Results, want) || !reflect.DeepEqual(srv.Keys(), []string{newKey}) {
+			t.Fatalf("self digest: %+v err=%v", resp, err)
 		}
 	})
 	t.Run("not advertised", func(t *testing.T) {
@@ -607,20 +646,25 @@ func TestHeartbeatMediaCoverageCallers(t *testing.T) {
 	}
 }
 
-// The commit and piece requests carry the protocol's headers, a zstd stream whose window the server
-// options accept, and CAB1 with pieces first.
-func TestWireFormatOfRequests(t *testing.T) {
-	type captured struct {
-		method, path string
-		header       http.Header
-		body         []byte
-	}
+type capturedRequest struct {
+	method, path string
+	header       http.Header
+	body         []byte
+}
+
+func recordingClient(t *testing.T) (*client.Client, func() []capturedRequest) {
+	t.Helper()
 	var mu sync.Mutex
-	var got []captured
+	var got []capturedRequest
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		mu.Lock()
-		got = append(got, captured{r.Method, r.URL.Path, r.Header.Clone(), b})
+		got = append(got, capturedRequest{r.Method, r.URL.Path, r.Header.Clone(), b})
 		mu.Unlock()
 		if r.URL.Path == wire.PathCommit {
 			_, _ = w.Write([]byte(`{"epoch":1,"archive_id":"a","hw":{},"staged":[],"results":[]}`))
@@ -628,8 +672,19 @@ func TestWireFormatOfRequests(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusCreated)
 	}))
-	defer hs.Close()
+	t.Cleanup(hs.Close)
 	c := client.New(hs.URL, "cha_src_synthetic", client.Options{UserAgent: "chat-archive-test/0"})
+	return c, func() []capturedRequest {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(got)
+	}
+}
+
+// The commit and piece requests carry the protocol's headers, a zstd stream whose window the server
+// options accept, and CAB1 with pieces first.
+func TestWireFormatOfRequests(t *testing.T) {
+	c, snapshot := recordingClient(t)
 
 	// A batch above the 8 MiB window, so the encoder must emit a multi-block frame with an 8 MiB window.
 	raw := make([]byte, 12<<20)
@@ -650,6 +705,7 @@ func TestWireFormatOfRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	got := snapshot()
 	if len(got) != 3 {
 		t.Fatalf("%d requests", len(got))
 	}
@@ -787,7 +843,19 @@ func TestFakeRejectsBadBody(t *testing.T) {
 // TestFakeHold: a held route stalls until released, the client gives up, or the server closes.
 func TestFakeHold(t *testing.T) {
 	srv, _, c, _ := newPair(t, clienttest.Options{})
-	release := srv.Hold("POST " + wire.PathHeartbeat)
+	route := "POST " + wire.PathHeartbeat
+	release := srv.Hold(route)
+	if srv.Holding(route) {
+		t.Fatal("hold reported a request before arrival")
+	}
+	waitHeld := func(s *clienttest.Server, route string) {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); !s.Holding(route); time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatalf("no handler reached hold on %s", route)
+			}
+		}
+	}
 	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancel()
 	if _, err := c.Heartbeat(short, wire.Heartbeat{V: 1, OutboxID: outbox, BootID: outbox}); !errors.Is(err, context.DeadlineExceeded) {
@@ -796,14 +864,24 @@ func TestFakeHold(t *testing.T) {
 	if _, err := c.SourcesSelf(ctx); err != nil {
 		t.Errorf("other routes are not held: %v", err)
 	}
+	release()
+	stale := release
+	release = srv.Hold(route)
 	done := make(chan error, 1)
 	go func() {
 		_, err := c.Heartbeat(ctx, wire.Heartbeat{V: 1, OutboxID: outbox, BootID: outbox})
 		done <- err
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitHeld(srv, route)
+	stale()
+	if !srv.Holding(route) {
+		t.Fatal("stale release canceled a newer hold")
+	}
 	release()
 	release() // idempotent
+	if srv.Holding(route) {
+		t.Fatal("released hold still active")
+	}
 	select {
 	case err := <-done:
 		if err != nil {
@@ -816,7 +894,7 @@ func TestFakeHold(t *testing.T) {
 	srv2, _, c2, _ := newPair(t, clienttest.Options{})
 	srv2.Hold("GET " + wire.PathSourcesSelf)
 	go func() { _, _ = c2.SourcesSelf(ctx) }()
-	time.Sleep(50 * time.Millisecond)
+	waitHeld(srv2, "GET "+wire.PathSourcesSelf)
 	closed := make(chan struct{})
 	go func() { srv2.Close(); close(closed) }()
 	select {
@@ -839,22 +917,7 @@ func TestPutPieceZstd(t *testing.T) {
 		return enc.EncodeAll(raw, nil)
 	}
 
-	type captured struct {
-		method, path string
-		header       http.Header
-		body         []byte
-	}
-	var mu sync.Mutex
-	var got []captured
-	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		got = append(got, captured{r.Method, r.URL.Path, r.Header.Clone(), b})
-		mu.Unlock()
-		w.WriteHeader(http.StatusCreated)
-	}))
-	defer hs.Close()
-	c := client.New(hs.URL, "cha_src_synthetic", client.Options{UserAgent: "chat-archive-test/0"})
+	c, snapshot := recordingClient(t)
 	att := piece(wire.PieceAttachment, "image/png", strings.Repeat("synthetic png ", 200))
 	text := piece(wire.PieceText, "", "synthetic text piece")
 	attZ := encode(att.Raw)
@@ -867,6 +930,7 @@ func TestPutPieceZstd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	got := snapshot()
 	if len(got) != 3 {
 		t.Fatalf("%d requests", len(got))
 	}
@@ -912,4 +976,126 @@ func TestPutPieceZstd(t *testing.T) {
 	if err := fc.PutPieceZstd(ctx, text.Hash, text.Kind, "", encode(text.Raw)); !errors.As(err, &ra) || ra.After != 3*time.Second {
 		t.Errorf("503: %v", err)
 	}
+}
+
+type authResponse struct {
+	status int
+	calls  int
+	io.Reader
+	closed bool
+}
+
+func (r *authResponse) RoundTrip(*http.Request) (*http.Response, error) {
+	r.calls++
+	h := make(http.Header)
+	h.Set(wire.HeaderEpoch, "7")
+	h.Set(wire.HeaderArchiveID, "00000000-0000-4000-8000-00000000a001")
+	return &http.Response{StatusCode: r.status, Header: h, Body: r}, nil
+}
+
+func (r *authResponse) Close() error { r.closed = true; return nil }
+
+func TestAuthStatusSurvivesUnreadableBody(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		for _, body := range []io.Reader{iotest.ErrReader(io.ErrUnexpectedEOF), io.LimitReader(zeroReader{}, 17<<20)} {
+			rt := &authResponse{status: status, Reader: body}
+			var states stateLog
+			c := client.New("https://archive.invalid", "synthetic", client.Options{HTTPClient: &http.Client{Transport: rt}, OnServerState: states.add})
+			_, err := c.SourcesSelf(ctx)
+			if !errors.Is(err, client.ErrUnauthorized) || rt.calls != 1 || !rt.closed || states.last().Epoch != 7 {
+				t.Errorf("HTTP %d, body %T: err=%v calls=%d closed=%v state=%v", status, body, err, rt.calls, rt.closed, states.last())
+			}
+		}
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+func TestPriorKeyReplayOrder(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		t.Run(map[bool]string{false: "chain", true: "new-key-first"}[first], func(t *testing.T) {
+			srv, _, c, _ := newPair(t, clienttest.Options{})
+			srv.SetPriorKeys(true)
+			self, err := c.SourcesSelf(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seq := uint64(0)
+			commit := func(key string, want wire.Status, prior ...string) {
+				t.Helper()
+				seq++
+				e := wire.Envelope{V: 1, Kind: wire.KindImportRecord, OutboxID: outbox, Seq: seq, EpochSeen: 1, Key: key,
+					MaskVersion: wire.MaskV1, CanonVersion: wire.CanonV1, CreatedAt: time.Unix(1, 0).UTC(),
+					Loc:  &wire.Locator{MachineID: "synthetic", FileKey: "claude-projects/p/test.jsonl", LineOrdinal: 1},
+					Body: json.RawMessage(`{"client":"claude-code","file_role":"main","mode":"full","record_type":"user"}`)}
+				for _, p := range prior {
+					e.PriorKeySHA256 = append(e.PriorKeySHA256, wire.KeySHA256(p))
+				}
+				resp, err := c.Commit(ctx, 1, self.ArchiveID, nil, [][]byte{mustJSON(t, e)}, nil)
+				if err != nil || len(resp.Results) != 1 || resp.Results[0].Status != want || resp.HW[outbox] != seq {
+					t.Errorf("seq=%d got=%+v err=%v want=%s", seq, resp.Results, err, want)
+				}
+			}
+			sha := strings.Repeat("a", 64)
+			a, b, cKey := wire.ClaudeUUIDKey("s", "old", sha), wire.ClaudeUUIDKey("s", "next", sha), wire.ClaudeUUIDKey("s", "latest", sha)
+			if first {
+				commit(cKey, wire.StatusOK, a, b)
+			} else {
+				commit(a, wire.StatusOK)
+				commit(b, wire.StatusDuplicate, a)
+				commit(cKey, wire.StatusDuplicate, b)
+			}
+			commit(a, wire.StatusDuplicate)
+			commit(b, wire.StatusDuplicate)
+			commit(cKey, wire.StatusDuplicate, cKey, cKey)
+			if got := srv.Keys(); !reflect.DeepEqual(got, []string{cKey}) {
+				t.Errorf("replayed aliases created %d stored receipts", len(got))
+			}
+		})
+	}
+}
+
+func TestQuotedVersionRejectsOnlyOneSequence(t *testing.T) {
+	_, _, c, _ := newPair(t, clienttest.Options{})
+	self, err := c.SourcesSelf(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quoted := bytes.Replace(env(t, 1, "ex/old/completion", `{}`), []byte(`"v":1`), []byte(`"v":"2"`), 1)
+	r, err := c.Commit(ctx, self.Epoch, self.ArchiveID, nil, [][]byte{quoted, env(t, 2, "ex/next/completion", `{}`)}, nil)
+	if err != nil || len(r.Results) != 2 || r.Results[0].Status != wire.StatusRejected || r.Results[0].Reason != wire.ReasonSchema || r.Results[1].Status != wire.StatusOK || r.HW[outbox] != 2 {
+		t.Fatalf("mixed version commit: %+v %v", r, err)
+	}
+}
+
+func TestSourcesSelfIncludesSparseReceiptsPerSource(t *testing.T) {
+	srv, _, first, _ := newPair(t, clienttest.Options{ArchiveID: "archive-test"})
+	_, token := srv.AddSource("cpa-plugin", "second")
+	second := client.New(srv.URL, token, client.Options{})
+	send := func(c *client.Client, seq uint64, key string) {
+		t.Helper()
+		res, err := c.Commit(ctx, 1, "archive-test", nil, [][]byte{env(t, seq, key, `{}`)}, nil)
+		if err != nil || len(res.Results) != 1 || res.Results[0].Status != wire.StatusOK {
+			t.Fatalf("receipt %d: %v %+v", seq, err, res.Results)
+		}
+	}
+	check := func(c *client.Client, want uint64) {
+		t.Helper()
+		self, err := c.SourcesSelf(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := self.Outboxes[outbox]; !ok || got != want || len(self.Outboxes) != 1 {
+			t.Fatalf("outboxes %v, want one with hw %d", self.Outboxes, want)
+		}
+	}
+	send(first, 2, "ex/two/completion")
+	send(second, 1, "ex/other/completion")
+	check(first, 0)
+	check(second, 1)
+	send(first, 1, "ex/one/completion")
+	check(first, 2)
+	check(second, 1)
 }

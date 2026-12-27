@@ -40,7 +40,7 @@ func configuredItems(t *testing.T, config string) (int64, []creditItem, error) {
 	if _, err := p.Handle(protocol.MethodPluginRegister, raw); err != nil {
 		return 0, nil, err
 	}
-	return p.configItems.Load(), *p.claude.apiCredits.Load(), nil
+	return p.configItems.Load(), p.claude.apiCredits.Load().items, nil
 }
 
 // item renders one claude-api-credits item from the four fields, each a raw
@@ -78,20 +78,25 @@ func TestCreditListShapeAndOtherSettings(t *testing.T) {
 	}
 }
 
-// Organizations are edited on the page, and the panel could not describe a
-// list of objects or check one item anyway, so no credit is a panel field.
-// The OpenAI cost report's admin key and project filter, from 0.10.0, are
-// fields: they are configuration, not credits.
-func TestCreditsAreNotAPanelField(t *testing.T) {
+func disabledFields(t *testing.T) []protocol.ConfigField {
+	t.Helper()
 	p := New(&testHost{})
-	defer p.Shutdown()
+	t.Cleanup(p.Shutdown)
 	raw, _ := json.Marshal(protocol.LifecycleRequest{SchemaVersion: 6, ConfigYAML: []byte("enabled: false\n")})
 	result, err := p.Handle(protocol.MethodPluginRegister, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return result.(protocol.Registration).Metadata.ConfigFields
+}
+
+// Organizations are edited on the page, and the panel could not describe a
+// list of objects or check one item anyway, so no credit is a panel field.
+// The OpenAI cost report's admin key and project filter, from 0.10.0, are
+// fields: they are configuration, not credits.
+func TestCreditsAreNotAPanelField(t *testing.T) {
 	names := []string{}
-	for _, field := range result.(protocol.Registration).Metadata.ConfigFields {
+	for _, field := range disabledFields(t) {
 		names = append(names, field.Name)
 	}
 	if want := []string{"cache-path", "poll-interval", "request-spacing", "openrouter-management-key", "openai-admin-key", "openai-admin-projects",
@@ -107,10 +112,10 @@ func fetcherWithOrganizations(host Host, organizations ...[2]string) hostFetcher
 	for _, o := range organizations {
 		listed.Items = append(listed.Items, settings.Organization{Label: o[0], OrganizationID: o[1]})
 	}
-	items, _ := itemsOf(listed, 0, settings.Claude)
+	items, state := itemsOf(listed, 0, settings.Claude)
 	f := fetcherWith(host, "")
-	f.apiCredits = &atomic.Pointer[[]creditItem]{}
-	f.apiCredits.Store(&items)
+	f.apiCredits = &atomic.Pointer[creditList]{}
+	f.apiCredits.Store(&creditList{items: items, state: state})
 	return f
 }
 
@@ -239,11 +244,7 @@ func (p *meterPlugin) usage(raw []byte) {
 
 func goldenRecord(t *testing.T) []byte {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "meter", "testdata", "usage-record-v8.0.22.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
+	return meterFixture(t, "usage-record-v8.0.22.json")
 }
 
 // oneCredit is claude-api-credits as quota-cache 0.1.x read it, listing
@@ -343,15 +344,24 @@ func TestUsageRecordsAreMeteredAndSecretsNeverEscape(t *testing.T) {
 	golden := goldenRecord(t)
 	p.usage(golden)
 	oauth := strings.Replace(string(golden), `"AuthType":"apikey"`, `"AuthType":"oauth"`, 1)
-	oauth = strings.Replace(oauth, fakeOrgA, fakeOrgC, 1)
-	p.usage([]byte(oauth))
+	for _, organization := range []string{fakeOrgA, fakeOrgC} {
+		record := []byte(strings.Replace(oauth, strings.ToUpper(fakeOrgA), organization, 1))
+		var decoded struct {
+			AuthType        string
+			ResponseHeaders map[string][]string
+		}
+		if err := json.Unmarshal(record, &decoded); err != nil || decoded.AuthType != "oauth" || !reflect.DeepEqual(decoded.ResponseHeaders["Anthropic-Organization-Id"], []string{organization}) {
+			t.Fatalf("bad OAuth fixture for %s: %v", organization, err)
+		}
+		p.usage(record)
+	}
 	p.usage([]byte(`not a record`))
 	p.usage(nil)
 	// Stopping the meter writes it; the snapshot is not touched by that.
 	// The organizations are unchanged, so no scan rewrites it either.
 	p.claude.meter.Load().Stop(client.MeterStopQuiesce, time.Now().UTC())
 	file := p.meterFile()
-	if file.Received != 4 || file.Counted != 1 || file.Rejected != 2 || len(file.Unlinked) != 0 || file.Organizations[fakeOrgA].ClaudeCodeRefusals != 1 {
+	if file.Received != 5 || file.Counted != 1 || file.Rejected != 2 || len(file.Unlinked) != 0 || file.Organizations[fakeOrgA].ClaudeCodeRefusals != 1 {
 		t.Fatalf("meter file: %+v", file)
 	}
 	if _, listed := file.Organizations[fakeOrgC]; listed {
@@ -372,7 +382,7 @@ func TestUsageRecordsAreMeteredAndSecretsNeverEscape(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := p.host.logged()
-	items := *p.claude.apiCredits.Load()
+	items := p.claude.apiCredits.Load().items
 	for name, text := range map[string]string{
 		"snapshot": string(before), "meter": string(rawMeter), "credits": string(rawCredits), "status": status,
 		"logs": fmt.Sprintf("%v %+v %#v", lines, lines, lines), "items": fmt.Sprintf("%v %+v %#v", items, items, items),

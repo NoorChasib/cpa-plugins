@@ -154,14 +154,18 @@ func TestTheGoldenContractsCarryEstimatedRenewals(t *testing.T) {
 		}
 	}
 	for id, want := range map[string]*time.Time{
-		"claude-sierra@example.com.json":  ptrTime(utc(2026, time.September, 30, 9, 15, 0)),
-		"claude-agency@example.com.json":  ptrTime(utc(2027, time.March, 12, 17, 40, 0)),
-		"claude-charlie@example.com.json": ptrTime(utc(2026, time.September, 22, 14, 5, 0)),
-		"claude-stale@example.com.json":   ptrTime(utc(2027, time.February, 28, 8, 0, 0)),
+		"claude-sierra@example.com.json":  new(utc(2026, time.September, 30, 9, 15, 0)),
+		"claude-agency@example.com.json":  new(utc(2027, time.March, 12, 17, 40, 0)),
+		"claude-charlie@example.com.json": new(utc(2026, time.September, 22, 14, 5, 0)),
+		"claude-stale@example.com.json":   new(utc(2027, time.February, 28, 8, 0, 0)),
 		"claude-fresh@example.com.json":   nil,
 		"claude-noor@example.com.json":    nil,
 	} {
-		c := byID[id]
+		c, ok := byID[id]
+		if !ok {
+			t.Errorf("missing renewal fixture %s", id)
+			continue
+		}
 		switch {
 		case want == nil && (c.RenewalAtEpoch != nil || c.RenewalEstimated):
 			t.Errorf("%s: renewal = %v estimated = %v, want none", id, c.RenewalAtEpoch, c.RenewalEstimated)
@@ -180,13 +184,15 @@ func TestTheGoldenContractsCarryEstimatedRenewals(t *testing.T) {
 	}
 }
 
-func ptrTime(t time.Time) *time.Time { return &t }
-
 // withRenewal builds one credential's document with a renewal date Quota
 // Cache publishes for it.
 func withRenewal(t *testing.T, identity Identity, entry qc.Entry, date string) Credential {
 	t.Helper()
-	now := at(t, 0)
+	return withRenewalAt(t, identity, entry, date, at(t, 0))
+}
+
+func withRenewalAt(t *testing.T, identity Identity, entry qc.Entry, date string, now time.Time) Credential {
+	t.Helper()
 	entry.Provider, entry.AuthIndex = identity.Provider, identity.AuthIndex
 	entry.ObservedAt = now.Add(-2 * time.Minute)
 	renewals := map[string]RenewalSetting{}
@@ -273,20 +279,25 @@ func TestWithCreditsTakesOnlyWhatTheCreditStateDecides(t *testing.T) {
 	claude := Identity{AuthIndex: "0123456789abcdef", Provider: "claude"}
 	started := claudeStarted(utc(2025, time.January, 31, 9, 15, 0), qc.BillingMonthly)
 	before := withRenewal(t, claude, started, "")
-	after := withRenewal(t, claude, started, "2026-10-01")
+	after := withRenewalAt(t, claude, started, "2026-10-01", utc(2026, time.September, 30, 10, 0, 0))
+	oldEstimate := utc(2026, time.September, 30, 9, 15, 0)
+	newEstimate := utc(2026, time.October, 31, 9, 15, 0)
+	if !epochIs(before.RenewalEstimateAtEpoch, oldEstimate) || !epochIs(after.RenewalEstimateAtEpoch, newEstimate) {
+		t.Fatal("fixture did not cross an anniversary")
+	}
 	old := Document{Credentials: []Credential{before}, RenewalOrphans: []RenewalOrphan{}, Providers: []Provider{{ID: "claude"}}}
 	fresh := Document{Credentials: []Credential{after}, RenewalOrphans: []RenewalOrphan{{ID: "fedcba9876543210"}},
 		APICredits: &APICredits{Title: "Monthly API Credit"}, Providers: []Provider{}}
 	got := WithCredits(old, fresh)
 	c := got.Credentials[0]
 	if c.RenewalSource == nil || *c.RenewalSource != "dashboard" || c.RenewalSetting == nil || c.RenewalSetting.Date != "2026-10-01" ||
-		*c.RenewalAtEpoch != *after.RenewalAtEpoch || c.RenewalEstimated || *c.RenewalEstimateAtEpoch != *after.RenewalEstimateAtEpoch {
+		c.RenewalAtEpoch == nil || *c.RenewalAtEpoch != *after.RenewalAtEpoch || c.RenewalEstimated || !epochIs(c.RenewalEstimateAtEpoch, newEstimate) {
 		t.Errorf("credential: %+v", c)
 	}
 	if got.APICredits != fresh.APICredits || len(got.RenewalOrphans) != 1 || len(got.Providers) != 1 {
 		t.Errorf("document: %+v", got)
 	}
-	if old.Credentials[0].RenewalSetting != nil {
+	if old.Credentials[0].RenewalSetting != nil || !epochIs(old.Credentials[0].RenewalEstimateAtEpoch, oldEstimate) {
 		t.Error("the document served before was modified")
 	}
 }

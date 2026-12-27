@@ -99,12 +99,14 @@ func (g *routingRig) config(extra string) string {
 	return fmt.Sprintf("enabled: true\ndry-run: true\nuse-quota-cache: false\nquota-cache-path: %q\n", g.path) + extra
 }
 
-func (g *routingRig) configure(t *testing.T, extra string) hostapi.Registration {
+func (g *routingRig) configure(t *testing.T, extra string) map[string]any {
 	t.Helper()
 	return configureRuntime(t, g.rt, g.config(extra))
 }
 
-func configureRuntime(t *testing.T, rt *Runtime, yaml string) hostapi.Registration {
+// configureRuntime checks the typed registration but returns the original
+// capability fields, including unknown keys and explicit false values.
+func configureRuntime(t *testing.T, rt *Runtime, yaml string) map[string]any {
 	t.Helper()
 	env := decodeEnvelope(t, rt.Dispatch(hostapi.MethodPluginReconfigure, lifecycleRequest(t, yaml, hostapi.SchemaVersion)))
 	if !env.OK {
@@ -114,7 +116,13 @@ func configureRuntime(t *testing.T, rt *Runtime, yaml string) hostapi.Registrati
 	if err := json.Unmarshal(env.Result, &reg); err != nil {
 		t.Fatal(err)
 	}
-	return reg
+	var raw struct {
+		Capabilities map[string]any `json:"capabilities"`
+	}
+	if err := json.Unmarshal(env.Result, &raw); err != nil {
+		t.Fatal(err)
+	}
+	return raw.Capabilities
 }
 
 // publish writes the credit state and the meter the way Quota Cache does, each
@@ -288,22 +296,6 @@ func routerLines(c *fakeHostCaller) []string {
 	return lines
 }
 
-// capabilitiesOf is the capabilities object as CPA receives it.
-func capabilitiesOf(t *testing.T, reg hostapi.Registration) map[string]any {
-	t.Helper()
-	raw, err := json.Marshal(reg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var body struct {
-		Capabilities map[string]any `json:"capabilities"`
-	}
-	if err := json.Unmarshal(raw, &body); err != nil {
-		t.Fatal(err)
-	}
-	return body.Capabilities
-}
-
 // Declaring the scheduler moves every CPA request onto its legacy selection
 // path, so it is declared only while routing is on and the plugin enabled.
 // Off, the capabilities carry no scheduler key at all, and never the
@@ -314,7 +306,7 @@ func TestRegistrationDeclaresTheSchedulerOnlyWhenRouting(t *testing.T) {
 	g := newRoutingRig(t, "")
 	declared := func(extra string, want bool) {
 		t.Helper()
-		capabilities := capabilitiesOf(t, g.configure(t, extra))
+		capabilities := g.configure(t, extra)
 		if _, across := capabilities["scheduler_across_priorities"]; across || capabilities["management_api"] != true {
 			t.Fatalf("%q declared %v", extra, capabilities)
 		}
@@ -328,13 +320,18 @@ func TestRegistrationDeclaresTheSchedulerOnlyWhenRouting(t *testing.T) {
 	}
 	declared("", false)
 	declared("route-api-credits: true\n", true)
+	declared("route-api-credits: \"on\"\n", true)
 	declared("route-api-credits: true\nreconcile-interval: 2h\n", true)
 	declared("route-api-credits: false\n", false)
+	declared("route-api-credits: \"no\"\n", false)
 	declared("route-api-credits: true\n", true)
 	// A disabled plugin declares nothing, whatever the setting says.
-	reg := configureRuntime(t, g.rt, "enabled: false\nroute-api-credits: true\n")
-	if _, present := capabilitiesOf(t, reg)["scheduler"]; present {
-		t.Fatalf("a disabled plugin declared the scheduler: %v", capabilitiesOf(t, reg))
+	capabilities := configureRuntime(t, g.rt, "enabled: false\nroute-api-credits: true\n")
+	if _, present := capabilities["scheduler"]; present {
+		t.Fatalf("a disabled plugin declared the scheduler: %v", capabilities)
+	}
+	if _, across := capabilities["scheduler_across_priorities"]; across || capabilities["management_api"] != true {
+		t.Fatalf("disabled plugin capabilities = %v", capabilities)
 	}
 	if s := g.status(t); s.Declared || s.Enabled {
 		t.Fatalf("a disabled plugin is routing: %+v", s)
@@ -361,6 +358,26 @@ func TestRegistrationDeclaresTheSchedulerOnlyWhenRouting(t *testing.T) {
 	}
 	if got := routerLines(g.caller); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("routing lines = %q; want %q", got, want)
+	}
+}
+
+func TestRouterChecksFreshnessAfterLoadingBothFiles(t *testing.T) {
+	// The build starts just before a publication. By the time both files
+	// have been read the published instant has arrived.
+	for _, offset := range []time.Duration{0, time.Second} {
+		g := newRoutingRig(t, "route-api-credits: true\n")
+		readAt := routingAt.Add(time.Second)
+		g.publish(t, readAt.Add(offset), nil, nil)
+		hook := func() { g.clk.Set(readAt) }
+		g.rt.loop.beforeBuild.Store(&hook)
+		g.clk.Advance(0)
+		s := g.status(t)
+		if s.BuiltAt == nil || !s.BuiltAt.Equal(readAt) || s.Active != (offset == 0) {
+			t.Errorf("credit time relative to end of load %s: built=%v active=%v reason=%s", offset, s.BuiltAt, s.Active, s.TableReason)
+		}
+		if offset > 0 && s.TableReason != route.ReasonCreditsStale.String() {
+			t.Errorf("a future publication was not marked stale: %q", s.TableReason)
+		}
 	}
 }
 
@@ -483,6 +500,20 @@ func TestRouterFollowsTheLoop(t *testing.T) {
 	}
 }
 
+func compareClaudeRouter(t *testing.T, baseline, extra *routingRig, label string) route.Status {
+	t.Helper()
+	baseline.clk.Advance(routerEvery)
+	extra.clk.Advance(routerEvery)
+	want, got := baseline.status(t), extra.status(t)
+	if !want.Active || len(want.Orgs) != 4 {
+		t.Fatalf("expected an active four-organization Claude baseline: %+v", want)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("with %s the router is %+v, want %+v", label, got, want)
+	}
+	return got
+}
+
 // Quota Cache 0.6.0 keeps the OpenAI API credit in files of its own beside the
 // snapshot, and the router routes only Claude API keys, so it reads none of
 // them. A router that finds an OpenAI credit state published at the same
@@ -496,16 +527,7 @@ func TestOpenAICreditFilesLeaveTheTableIdentical(t *testing.T) {
 	state["computed_at"] = routingAt.Format(time.RFC3339)
 	both.write(t, qc.OpenAICreditsPath(both.path), state)
 	both.write(t, qc.OpenAIMeterPath(both.path), quotaCacheFixture(t, "openai-meter"))
-	claude.clk.Advance(routerEvery)
-	both.clk.Advance(routerEvery)
-
-	want, got := claude.status(t), both.status(t)
-	if !want.Active || len(want.Orgs) != 4 {
-		t.Fatalf("the Claude files alone do not route, so there is nothing to compare: %+v", want)
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("beside Quota Cache's OpenAI files the router is %+v; want %+v", got, want)
-	}
+	got := compareClaudeRouter(t, claude, both, "OpenAI credit files")
 	for _, o := range got.Orgs {
 		if strings.HasPrefix(o.ID, qc.OpenAICreditAccountPrefix) {
 			t.Errorf("the table lists OpenAI account %s (%s)", o.ID, o.Label)
@@ -527,20 +549,45 @@ func TestGoogleCreditFilesLeaveTheTableIdentical(t *testing.T) {
 	both.write(t, qc.GoogleCreditsPath(both.path), state)
 	both.write(t, qc.GoogleMeterPath(both.path), quotaCacheFixture(t, "google-meter"))
 	both.write(t, qc.GoogleSettingsPath(both.path), quotaCacheFixture(t, "google-settings"))
-	claude.clk.Advance(routerEvery)
-	both.clk.Advance(routerEvery)
-
-	want, got := claude.status(t), both.status(t)
-	if !want.Active || len(want.Orgs) != 4 {
-		t.Fatalf("the Claude files alone do not route, so there is nothing to compare: %+v", want)
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("beside Quota Cache's Google files the router is %+v; want %+v", got, want)
-	}
+	got := compareClaudeRouter(t, claude, both, "Google credit files")
 	for _, o := range got.Orgs {
 		if strings.HasPrefix(o.ID, qc.GoogleCreditAccountPrefix) {
 			t.Errorf("the table lists Google account %s (%s)", o.ID, o.Label)
 		}
+	}
+}
+
+func TestRouterPathChangeWithdrawsOldTableBeforeEnabling(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("initially_enabled_%t", enabled), func(t *testing.T) {
+			g := newRoutingRig(t, fmt.Sprintf("route-api-credits: %t\n", enabled))
+			g.clk.Advance(0)
+			if s := g.status(t); s.TableReason != "" || s.BuiltAt == nil {
+				t.Fatalf("old cache table was not ready: %q", s.TableReason)
+			}
+			if enabled {
+				if got := pick(t, g.rt, pickRequest(t, "", "0a", "0b")); got != routedTo("0a") {
+					t.Fatalf("expected an exploration claim, got %+v", got)
+				}
+			}
+			g.path = filepath.Join(t.TempDir(), "snapshot.json")
+			g.configure(t, "route-api-credits: true\n")
+			req := pickRequest(t, "", "0b", "0d")
+			if d := g.rt.SchedulerPick(req); d.AuthID != "" || d.Reason != route.ReasonNoTable {
+				t.Fatalf("pick before the new path's first build = %+v, want no_table", d)
+			}
+			if enabled && len(g.status(t).Exploring) != 1 {
+				t.Fatal("switching paths erased the exploration history")
+			}
+			g.clk.Advance(0)
+			if d := g.rt.SchedulerPick(req); d.AuthID != "" || d.Reason != route.ReasonCreditsMissing {
+				t.Fatalf("pick on empty new path = %+v, want credits_missing", d)
+			}
+			g.tick(t, nil, nil)
+			if got := pick(t, g.rt, req); got != routedTo("0b") {
+				t.Fatalf("pick after new path became ready = %+v", got)
+			}
+		})
 	}
 }
 
@@ -935,6 +982,52 @@ func TestStopWaitsForABuildInFlight(t *testing.T) {
 	if got := pick(t, g.rt, pickRequest(t, "", "0b")); got != unhandled {
 		t.Fatalf("a pick routed after quiesce: %+v", got)
 	}
+}
+
+func TestBuildFailureInterruptsLastingWarning(t *testing.T) {
+	g := newRoutingRig(t, "route-api-credits: true\n")
+	g.clk.Advance(0)
+	missing := func() {
+		t.Helper()
+		if err := os.Remove(qc.CreditsPath(g.path)); err != nil {
+			t.Fatal(err)
+		}
+		g.clk.Advance(routerEvery)
+		if s := g.status(t); s.TableReason != "credits_missing" {
+			t.Fatalf("unexpected table reason %q", s.TableReason)
+		}
+	}
+	missing()
+	g.publish(t, g.clk.Now(), nil, nil)
+	hook := func() { panic("build interrupted") }
+	g.rt.loop.beforeBuild.Store(&hook)
+	g.clk.Advance(route.InactiveWarnAfter - routerEvery)
+	if s := g.status(t); s.TableReason != "build_failed" {
+		t.Fatalf("unexpected table reason during failure %q", s.TableReason)
+	}
+	g.rt.loop.beforeBuild.Store(nil)
+	missing()
+	check := func(want int) {
+		t.Helper()
+		var builds, lasting int
+		for _, line := range g.caller.logged() {
+			switch line.Message {
+			case logRouterNotBuilt:
+				builds++
+			case fmt.Sprintf(logRoutingCannotGo, "credits_missing"):
+				lasting++
+			}
+		}
+		if builds != 1 || lasting != want {
+			t.Fatalf("warnings at %v: builds=%d lasting=%d, want 1 and %d", g.clk.Now(), builds, lasting, want)
+		}
+	}
+	g.clk.Advance(route.InactiveWarnAfter - routerEvery)
+	check(0)
+	g.clk.Advance(routerEvery)
+	check(1)
+	g.clk.Advance(route.InactiveWarnAfter)
+	check(1)
 }
 
 // Declared, and unable to route for a reason that needs the operator, the

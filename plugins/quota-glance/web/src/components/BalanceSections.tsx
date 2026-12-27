@@ -1,22 +1,10 @@
 import { useId } from "react"
 
 import { SectionHead } from "./ProviderSection"
+import { LEVEL_CLASS, LEVEL_WORD } from "../lib/levels"
 import { useNowSeconds } from "../lib/now"
 import { formatDuration } from "../lib/time"
 import type { Balance } from "../lib/types"
-
-/** The amount's ink, from the level the server computed. */
-const LEVEL_CLASS: Record<string, string> = {
-  ok: "is-ok",
-  low: "is-low",
-  critical: "is-crit",
-}
-
-/** The level in words, so colour is not the only thing saying it. */
-const LEVEL_WORD: Record<string, string> = {
-  low: "low",
-  critical: "critical",
-}
 
 /** Why the amount is not the whole story, in the words the contract uses. */
 const STATE_LABELS: Record<string, string> = {

@@ -11,6 +11,17 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/token-usage/internal/usage"
 )
 
+func storedCounts(t *testing.T, s *Store) (events, models int) {
+	t.Helper()
+	if err := s.db.QueryRow("SELECT count(*) FROM usage_events").Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow("SELECT count(*) FROM model_keys").Scan(&models); err != nil {
+		t.Fatal(err)
+	}
+	return events, models
+}
+
 func TestMaintenanceContinuationPreservesFreshHistoryAndDurableFloor(t *testing.T) {
 	s, cfg := openTest(t)
 	const expired = 1800
@@ -28,13 +39,7 @@ func TestMaintenanceContinuationPreservesFreshHistoryAndDurableFloor(t *testing.
 		if err != nil || more != (step < 4) {
 			t.Fatalf("step %d: more=%v err=%v", step, more, err)
 		}
-		var rows, models int
-		if err := s.db.QueryRow("SELECT count(*) FROM usage_events").Scan(&rows); err != nil {
-			t.Fatal(err)
-		}
-		if err := s.db.QueryRow("SELECT count(*) FROM model_keys").Scan(&models); err != nil {
-			t.Fatal(err)
-		}
+		rows, models := storedCounts(t, s)
 		want := max(0, expired-512*step) + 1
 		if rows != want || models != want {
 			t.Fatalf("step %d exceeded chunk cap or lost fresh history: rows=%d models=%d want=%d", step, rows, models, want)
@@ -64,6 +69,58 @@ func TestMaintenanceContinuationPreservesFreshHistoryAndDurableFloor(t *testing.
 	defer reopened.Close()
 	if initial.RetentionFloor != floor || initial.Committed != "1801" {
 		t.Fatalf("cleanup changed lifetime commits or resurrected coverage: %+v", initial)
+	}
+}
+
+func TestRetentionExtensionAccountsForOfflineTime(t *testing.T) {
+	s, cfg := openTest(t)
+	write(t, s, event("expired-offline", "p", "m", now))
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The old one-hour policy expired the event while the collector was down.
+	at := now.Add(2 * time.Hour)
+	want := at.Add(-cfg.RawRetention)
+	cfg.RawRetention = 24 * time.Hour
+	reopened, initial, err := Open(cfg, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if initial.RetentionFloor != want.UnixNano() || initial.Committed != "1" {
+		t.Fatalf("offline retention floor or lifetime count lost: %+v", initial)
+	}
+	if _, err := reopened.Query(t.Context(), filter(now, at), at); !errors.Is(err, ErrCoverage) {
+		t.Fatalf("restored expired coverage: %v", err)
+	}
+}
+
+func TestMaintenanceDrainsBoundedIncrementalVacuum(t *testing.T) {
+	s, _ := openTest(t)
+	// Free many pages without leaving any expired rows for Maintain to delete.
+	if _, err := s.db.Exec(`CREATE TABLE scratch(data);
+		INSERT INTO scratch VALUES(zeroblob(2*1024*1024)); DROP TABLE scratch`); err != nil {
+		t.Fatal(err)
+	}
+	freePages := func() int {
+		t.Helper()
+		var n int
+		if err := s.db.QueryRow("PRAGMA freelist_count").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := freePages()
+	if before <= 128 {
+		t.Fatalf("need more than 128 free pages, got %d", before)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+	if more, err := s.Maintain(ctx, now); err != nil || more {
+		t.Fatalf("vacuum: more=%v err=%v", more, err)
+	}
+	if after := freePages(); before-after != 128 {
+		t.Fatalf("free pages %d -> %d, want exactly 128 reclaimed", before, after)
 	}
 }
 
@@ -101,13 +158,7 @@ func TestWriteProbeExercisesEventInsertWithoutRetainingObservations(t *testing.T
 	if err != nil || !reflect.DeepEqual(before, after) {
 		t.Fatalf("probe changed persistent metadata: before=%+v after=%+v err=%v", before, after, err)
 	}
-	var rows, models int
-	if err := s.db.QueryRow("SELECT count(*) FROM usage_events").Scan(&rows); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.db.QueryRow("SELECT count(*) FROM model_keys").Scan(&models); err != nil {
-		t.Fatal(err)
-	}
+	rows, models := storedCounts(t, s)
 	if rows != 1 || models != 1 {
 		t.Fatal("probe retained a synthetic row or model key")
 	}

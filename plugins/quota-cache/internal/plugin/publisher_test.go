@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
+	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/internal/atomicfile"
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/internal/protocol"
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/internal/settings"
 )
@@ -41,10 +42,8 @@ func newTestPublisher(t *testing.T) *testPublisher {
 		t.Fatal(err)
 	}
 	tp := &testPublisher{t: t}
-	raw, _ := json.Marshal(client.Snapshot{Schema: 1, WrittenAt: publishAt.Add(-time.Minute), Entries: map[string]client.Entry{}, ProviderCooldown: map[string]time.Time{}})
-	writeFile(t, path, raw)
 	// Alpha's credit and refill date, as entered on the page.
-	raw, _ = json.Marshal(map[string]any{"schema": 1, "revision": 1, "apiCredits": map[string]any{
+	raw, _ := json.Marshal(map[string]any{"schema": 1, "revision": 1, "apiCredits": map[string]any{
 		alphaAccount: map[string]any{"monthlyUsd": "200", "renews": "2026-10-10", "rev": 1, "updatedAt": "2026-10-01T00:00:00Z"},
 	}})
 	writeFile(t, settings.FilePath(path), raw)
@@ -56,12 +55,13 @@ func newTestPublisher(t *testing.T) *testPublisher {
 		defer tp.mu.Unlock()
 		tp.lines = append(tp.lines, logLine{level, message, fields})
 	})
+	tp.writeSnapshot(publishAt.Add(-time.Minute))
 	tp.prepare = func(time.Time) bool { return store.Sync() }
 	tp.write = func(path string, raw []byte) error {
 		tp.mu.Lock()
 		tp.writes++
 		tp.mu.Unlock()
-		return writeCreditsFile(path, raw)
+		return atomicfile.Replace(path, raw)
 	}
 	return tp
 }
@@ -359,6 +359,19 @@ func TestComparableLeavesTheStateAlone(t *testing.T) {
 	}
 }
 
+type stopCase struct {
+	reason      string
+	do, restart func()
+}
+
+func (p *meterPlugin) stopSequence() []stopCase {
+	return []stopCase{
+		{client.MeterStopDisabled, func() { p.configure(protocol.MethodPluginReconfigure, "enabled: false\n") }, func() { p.configure(protocol.MethodPluginReconfigure, "") }},
+		{client.MeterStopQuiesce, p.quiesce, func() { p.configure(protocol.MethodPluginRegister, "") }},
+		{client.MeterStopShutdown, p.Shutdown, nil},
+	}
+}
+
 // On quiesce and shutdown the last file written says the meter stopped, and
 // is written after the meter stopped and before the cache let go of its
 // writer lock.
@@ -376,26 +389,31 @@ func TestTheLastStateWrittenSaysTheMeterStopped(t *testing.T) {
 		stop.do()
 		got := steps()
 		storesClosed(t, stop.reason, store, organizations)
-		order := []string{}
-		for _, step := range got {
-			if step != "write" {
-				order = append(order, step)
-			}
-		}
-		// A heartbeat may write before the stop; the stop's own write comes
-		// after the publisher's loop ends and before the cache closes. Both
-		// stores are closed by then, before the poller stops.
-		if !reflect.DeepEqual(order, []string{"meter", "settings", "stores closed", "poller", "publisher", "cache"}) || !reflect.DeepEqual(got[len(got)-3:], []string{"publisher", "write", "cache"}) {
-			t.Fatalf("%s: steps %v", stop.reason, got)
-		}
-		state := p.creditsFile()
-		if m := state.APICredits.Meter; m == nil || m.StoppedAtEpoch == nil || m.StopReason != stop.reason {
-			t.Fatalf("%s: meter %+v", stop.reason, m)
-		}
+		p.checkStop(got, stop.reason)
 		if stop.reason == client.MeterStopQuiesce {
 			p.configure(protocol.MethodPluginRegister, alphaCredit)
 			p.published()
 		}
+	}
+}
+
+func (p *meterPlugin) checkStop(got []string, reason string) {
+	p.t.Helper()
+	order := []string{}
+	for _, step := range got {
+		if step != "write" {
+			order = append(order, step)
+		}
+	}
+	// A heartbeat may write before the stop; the stop's own write comes
+	// after the publisher's loop ends and before the cache closes. Both
+	// stores are closed by then, before the poller stops.
+	if !reflect.DeepEqual(order, []string{"meter", "settings", "stores closed", "poller", "publisher", "cache"}) || !reflect.DeepEqual(got[len(got)-3:], []string{"publisher", "write", "cache"}) {
+		p.t.Fatalf("%s: steps %v", reason, got)
+	}
+	state := p.creditsFile()
+	if m := state.APICredits.Meter; m == nil || m.StoppedAtEpoch == nil || m.StopReason != reason {
+		p.t.Fatalf("%s: meter %+v", reason, m)
 	}
 }
 
@@ -430,12 +448,27 @@ func (p *meterPlugin) traceStops() func() []string {
 	publisher.publishMu.Lock()
 	publisher.write = func(path string, raw []byte) error {
 		note("write")
-		return writeCreditsFile(path, raw)
+		return atomicfile.Replace(path, raw)
 	}
 	publisher.publishMu.Unlock()
 	return func() []string {
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]string(nil), steps...)
+	}
+}
+
+func TestPublisherRecomputesAfterClockRollback(t *testing.T) {
+	tp := newTestPublisher(t)
+	if tp.wrote(publishAt) != 1 {
+		t.Fatal("missing initial publish")
+	}
+	earlier := publishAt.Add(-6 * time.Minute)
+	if n := tp.wrote(earlier); n != 1 {
+		t.Fatalf("clock rollback wrote %d files", n)
+	}
+	state, err := client.LoadCredits(client.CreditsPath(tp.path))
+	if err != nil || !state.ComputedAt.Equal(earlier) || !state.Current(earlier, 3*time.Minute) {
+		t.Fatalf("rolled back state: %v %v", state, err)
 	}
 }

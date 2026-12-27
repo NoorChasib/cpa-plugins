@@ -6,13 +6,13 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/client"
+	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/internal/atomicfile"
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/internal/credits"
 	"github.com/NoorChasib/cpa-plugins/plugins/quota-cache/internal/settings"
 )
@@ -114,7 +114,7 @@ func newPublisher(snapshotPath, version string, spec *laneSpec, store *settings.
 	watched := []string{snapshotPath, spec.meterPath(snapshotPath), store.Path(), spec.settings.OrganizationsPath(snapshotPath)}
 	return &publisher{
 		path: snapshotPath, version: version, spec: spec, store: store, items: items, log: log, watched: watched,
-		limit: client.MaxCreditsBytes, write: writeCreditsFile,
+		limit: client.MaxCreditsBytes, write: atomicfile.Replace,
 		done: make(chan struct{}), exited: make(chan struct{}),
 	}
 }
@@ -244,8 +244,9 @@ func (p *publisher) publishLocked(now time.Time, mode publishMode) {
 		return
 	}
 	last := p.lastState.Load()
-	heartbeat := p.writtenAt.IsZero() || now.Sub(p.writtenAt) >= heartbeatEvery
-	expired := last != nil && last.ValidUntil != nil && !now.Before(*last.ValidUntil)
+	// Replace a future-dated publication immediately after a clock rollback.
+	heartbeat := p.writtenAt.IsZero() || now.Before(p.writtenAt) || now.Sub(p.writtenAt) >= heartbeatEvery
+	expired := last != nil && (now.Before(last.ComputedAt) || (last.ValidUntil != nil && !now.Before(*last.ValidUntil)))
 	if mode == publishIfDue && !heartbeat && !expired && slices.EqualFunc(stamps, p.seen, fileStamp.same) {
 		return
 	}
@@ -405,8 +406,13 @@ func stampOf(path string) fileStamp {
 	return fileStamp{exists: true, info: info}
 }
 
-// same reports whether a and b describe the same file, unchanged.
+// The publisher checks mode as well. The refresh watcher retries failed
+// reads on every tick and ignores permission changes on a settled file.
 func (a fileStamp) same(b fileStamp) bool {
+	return a.sameFile(b) && (a.info == nil || a.info.Mode() == b.info.Mode())
+}
+
+func (a fileStamp) sameFile(b fileStamp) bool {
 	if a.exists != b.exists || (a.info == nil) != (b.info == nil) {
 		return false
 	}
@@ -414,40 +420,5 @@ func (a fileStamp) same(b fileStamp) bool {
 		return true
 	}
 	return os.SameFile(a.info, b.info) && a.info.Size() == b.info.Size() &&
-		a.info.ModTime().Equal(b.info.ModTime()) && a.info.Mode() == b.info.Mode()
-}
-
-// writeCreditsFile writes raw over path the way the snapshot and the meter are
-// written: a temporary file named ".<name>-*" beside it at 0600, written,
-// synced, renamed over it, and the directory synced. A reader never sees half
-// a file.
-func writeCreditsFile(path string, raw []byte) error {
-	dir := filepath.Dir(path)
-	file, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*")
-	if err != nil {
-		return err
-	}
-	name := file.Name()
-	defer os.Remove(name)
-	if err = file.Chmod(0o600); err == nil {
-		if _, err = file.Write(raw); err == nil {
-			err = file.Sync()
-		}
-	}
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	if err := os.Rename(name, path); err != nil {
-		return err
-	}
-	// The rename is visible from here on; a directory that cannot be synced
-	// is no reason to report the write lost.
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		d.Close()
-	}
-	return nil
+		a.info.ModTime().Equal(b.info.ModTime())
 }

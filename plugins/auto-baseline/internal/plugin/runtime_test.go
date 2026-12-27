@@ -3,18 +3,24 @@ package plugin
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/clock"
+	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/config"
+	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/configfile"
 	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/engine"
 	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/fingerprint"
 	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/hostapi"
 	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/learner"
+	"github.com/NoorChasib/cpa-plugins/plugins/auto-baseline/internal/statefile"
 )
 
 var t0 = time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
@@ -120,7 +126,17 @@ func (f *fixture) intercept(headers map[string][]string) hostapi.Envelope {
 
 func (f *fixture) manage(method, path string, headers map[string][]string, body []byte) hostapi.ManagementResponse {
 	f.t.Helper()
-	raw := mustMarshal(f.t, hostapi.ManagementRequest{Method: method, Path: path, Headers: headers, Body: body})
+	return f.manageRequest(hostapi.ManagementRequest{Method: method, Path: path, Headers: headers, Body: body})
+}
+
+func (f *fixture) manageRequest(req hostapi.ManagementRequest) hostapi.ManagementResponse {
+	f.t.Helper()
+	if strings.HasPrefix(req.Path, mgmtPrefix+"/") {
+		headers := map[string][]string{"Authorization": {"Bearer fixture"}}
+		maps.Copy(headers, req.Headers)
+		req.Headers = headers
+	}
+	raw := mustMarshal(f.t, req)
 	env := decode(f.t, f.rt.Dispatch(hostapi.MethodManagementHandle, raw))
 	if !env.OK {
 		f.t.Fatalf("management envelope error: %+v", env.Error)
@@ -236,7 +252,7 @@ func TestRegisterReturnsMetadataAndCapabilities(t *testing.T) {
 	for _, fld := range reg.Metadata.ConfigFields {
 		names[fld.Name] = true
 	}
-	for _, want := range []string{"enabled", "priority", "dry-run", "config-path", "state-dir", "backup-dir", "manage-claude", "manage-codex", "claude-entrypoints", "require-claude-code-beta", "min-observations", "min-distinct-sessions", "observation-window", "promotion-cooldown", "claude-min-version", "codex-min-version", "display-timezone"} {
+	for _, want := range []string{"enabled", "priority", "dry-run", "config-path", "state-dir", "backup-dir", "manage-claude", "manage-codex", "claude-entrypoints", "require-claude-code-beta", "min-observations", "min-distinct-sessions", "observation-window", "promotion-cooldown", "claude-min-version", "codex-min-version", "display-timezone", "require-explicit-baseline"} {
 		if !names[want] {
 			t.Errorf("config field %q missing", want)
 		}
@@ -321,16 +337,28 @@ func TestInterceptObservesAndReturnsNoop(t *testing.T) {
 
 func TestInterceptNeverErrorsOnBadInput(t *testing.T) {
 	f := newFixture(t)
-	for _, raw := range [][]byte{nil, []byte("{bad"), []byte(`{"Headers":"not a map"}`), []byte(`{"Headers":null}`)} {
+	assertNoChange := func(raw []byte) {
+		t.Helper()
 		env := decode(t, f.rt.Dispatch(hostapi.MethodRequestInterceptBefore, raw))
-		if !env.OK {
-			t.Errorf("input %q produced an error envelope: %+v", raw, env.Error)
+		if !env.OK || string(env.Result) != "{}" {
+			t.Errorf("input %q returned %+v", raw, env)
 		}
 	}
-	f.register("")
-	env := decode(t, f.rt.Dispatch(hostapi.MethodRequestInterceptBefore, []byte(`{"Headers":{"User-Agent":["curl"]}}`)))
-	if !env.OK {
-		t.Errorf("curl request produced error: %+v", env.Error)
+	assertNoChange([]byte("{bad"))
+	if env := f.register(""); !env.OK {
+		t.Fatal(env.Error)
+	}
+	for _, raw := range [][]byte{nil, []byte("{bad"), []byte(`{"Headers":"not a map"}`)} {
+		assertNoChange(raw)
+		if got := f.statusJSON().Counters.Requests; got != 0 {
+			t.Fatalf("invalid request reached observer: %q", raw)
+		}
+	}
+	for i, raw := range []string{`{"Headers":null}`, `{"Headers":{"User-Agent":["curl"]}}`} {
+		assertNoChange([]byte(raw))
+		if c := f.statusJSON().Counters; c.Requests != uint64(i+1) || c.Ignored != c.Requests {
+			t.Errorf("decoded headers did not reach observer: %+v", c)
+		}
 	}
 }
 
@@ -351,9 +379,7 @@ func TestDispatchUnknownMethodAndNilRuntime(t *testing.T) {
 func TestDispatchRecoversFromHandlerPanic(t *testing.T) {
 	f := newFixture(t)
 	f.register("")
-	// Swap in an engine-less runtime state that makes the management path
-	// panic: a nil engine pointer stored behind a non-nil runtime would be
-	// caught earlier, so inject a panicking status renderer instead.
+	// Inject a rendering panic to exercise the RPC recovery boundary.
 	prev := renderResourcePageForTest
 	renderResourcePageForTest = func(engine.Snapshot) []byte { panic("boom in resource page") }
 	defer func() { renderResourcePageForTest = prev }()
@@ -419,27 +445,33 @@ func TestManagementRegistrationRouteCasing(t *testing.T) {
 	if !env.OK {
 		t.Fatal("management.register failed")
 	}
-	// Raw map only for the casing check.
-	var raw struct {
-		Routes    []map[string]any `json:"routes"`
-		Resources []map[string]any `json:"resources"`
-	}
+	// Struct decoders would also accept capitalized wrapper keys.
+	var raw map[string][]map[string]any
 	mustUnmarshal(t, env.Result, &raw)
-	if len(raw.Routes) != 5 {
-		t.Fatalf("routes = %v", raw.Routes)
+	want := map[string]string{
+		"/plugins/auto-baseline/status":      "GET",
+		"/plugins/auto-baseline/status/html": "GET",
+		"/plugins/auto-baseline/observe":     "POST",
+		"/plugins/auto-baseline/reset":       "POST",
+		"/plugins/auto-baseline/dry-run":     "POST",
 	}
-	for _, m := range raw.Routes {
-		if _, ok := m["Method"]; !ok {
-			t.Errorf("route missing capitalized Method: %v", m)
+	if len(raw) != 2 || len(raw["routes"]) != len(want) || len(raw["resources"]) != 1 {
+		t.Fatalf("registration wrapper or route count: %v", raw)
+	}
+	for _, route := range raw["routes"] {
+		path, ok := route["Path"].(string)
+		if !ok || want[path] == "" || route["Method"] != want[path] {
+			t.Errorf("unexpected route: %v", route)
 		}
-		if m["Method"] == "GET" && m["Menu"] != nil {
-			t.Errorf("authenticated GET route must not declare Menu: %v", m)
+		delete(want, path)
+		if route["Method"] == "GET" && route["Menu"] != nil {
+			t.Errorf("authenticated GET route must not declare Menu: %v", route)
 		}
 	}
-	if len(raw.Resources) != 1 {
-		t.Fatalf("resources = %v", raw.Resources)
+	if len(want) != 0 {
+		t.Errorf("missing routes: %v", want)
 	}
-	if res := raw.Resources[0]; res["Path"] != resourceStatusPath || res["Menu"] != "Auto Baseline" {
+	if res := raw["resources"][0]; res["Path"] != "/status" || res["Menu"] != "Auto Baseline" {
 		t.Errorf("resource = %v", res)
 	}
 }
@@ -450,7 +482,7 @@ func TestManagementBeforeRegistrationReturns503(t *testing.T) {
 		t.Errorf("status = %d %s", resp.StatusCode, resp.Body)
 	}
 	resp := f.manage("GET", "/v0/resource/plugins/auto-baseline/status", nil, nil)
-	if resp.StatusCode != 200 || !strings.Contains(string(resp.Body), "<title>Auto Baseline</title>") {
+	if resp.StatusCode != 200 || !strings.Contains(string(resp.Body), "<title>Auto Baseline</title>") || !strings.Contains(string(resp.Body), `<span class="pill">redacted view</span>`) {
 		t.Errorf("resource = %d %s", resp.StatusCode, resp.Body)
 	}
 }
@@ -567,19 +599,31 @@ func TestResourcePageIsRedacted(t *testing.T) {
 	f := newFixture(t)
 	f.register("")
 	f.intercept(claudeHeaders("11111111-2222-3333-4444-555555555555"))
-	// Force an error and a warning into the snapshot.
-	f.manage("POST", mgmtPrefix+managementDryRunPath, csrfHeaders(nil), []byte(`{"enabled":true}`))
-	resp := f.manage("GET", "/v0/resource/plugins/auto-baseline/status", csrfHeaders(nil), nil)
+	// Make the real toggle fail on a missing instance, then prove the error
+	// is visible in authenticated status before checking resource redaction.
+	if err := os.WriteFile(f.config, []byte("port: 8317\nplugins:\n  enabled: true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	toggle := f.manage("POST", mgmtPrefix+managementDryRunPath, csrfHeaders(nil), []byte(`{"enabled":true}`))
+	full := f.statusJSON()
+	if toggle.StatusCode != 422 || !strings.Contains(full.LastError, "plugin_subtree_missing") || len(full.Baselines[0].Pending) != 1 {
+		t.Fatalf("redaction fixture: status=%d last=%q", toggle.StatusCode, full.LastError)
+	}
+	before := full.Baselines[0].Pending
+	resp := f.manageRequest(hostapi.ManagementRequest{Method: "GET", Path: "/v0/resource/plugins/auto-baseline/status", Headers: csrfHeaders(nil), Query: map[string][]string{"reset": {"1"}, "force": {"true"}}})
+	if !slices.Equal(f.statusJSON().Baselines[0].Pending, before) {
+		t.Error("resource query changed pending evidence")
+	}
 	body := string(resp.Body)
 	if resp.StatusCode != 200 || !strings.Contains(body, `<span class="pill">redacted view</span>`) || strings.Contains(body, `<span class="pill info">authenticated view</span>`) {
 		t.Fatalf("resource = %d, pills wrong", resp.StatusCode)
 	}
-	for _, leak := range []string{f.config, f.state, "11111111-2222", "smoke-key", "Bearer ", "config-path", "Last error", "mode</span>", "mode:"} {
+	for _, leak := range []string{full.LastError, "plugin_subtree_missing", f.config, f.state, "11111111-2222", "smoke-key", "Bearer ", "config-path", "Last error", "mode</span>", "mode:"} {
 		if strings.Contains(body, leak) {
 			t.Errorf("resource page leaks %q", leak)
 		}
 	}
-	for _, want := range []string{"2.1.318", "claude-cli/2.1.280 (external, cli)", "Assumed CPA build", "Requests seen", "autoBaselineAuth", `"enc::v2::"`, `"enc::v1::"`, `managementPath("/status/html")`, "session-note"} {
+	for _, want := range []string{"2.1.318", "claude-cli/2.1.280 (external, cli)", "Assumed CPA build", "Requests seen", "autoBaselineAuth", `"enc::v2::"`, `"enc::v1::"`, `managementPath("/status/html")`, "session-note", `id="proxy-session" hidden>Use authenticated proxy</button>`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("resource page missing %q", want)
 		}
@@ -587,11 +631,13 @@ func TestResourcePageIsRedacted(t *testing.T) {
 	if strings.Contains(body, "data-action=") {
 		t.Error("resource page carries action buttons")
 	}
-	// Query parameters and POSTs never mutate through the resource path.
-	before := f.claudePending()
+	// A defensive direct resource POST must be rejected without mutation.
 	resp = f.manage("POST", "/v0/resource/plugins/auto-baseline/reset", csrfHeaders(nil), nil)
-	if resp.StatusCode == 200 && f.claudePending() != before {
-		t.Error("resource path performed a mutation")
+	if resp.StatusCode != 404 {
+		t.Errorf("resource POST status = %d", resp.StatusCode)
+	}
+	if !slices.Equal(f.statusJSON().Baselines[0].Pending, before) {
+		t.Error("resource POST changed pending evidence")
 	}
 	// The authenticated view of the same snapshot shows paths and actions.
 	auth := string(f.manage("GET", mgmtPrefix+managementStatusPagePath, nil, nil).Body)
@@ -788,6 +834,13 @@ func TestInvalidReconfigureQuiescesRunningEngine(t *testing.T) {
 }
 
 func TestEnableAfterDisabledAppliesNewConfigBeforeStart(t *testing.T) {
+	t.Chdir(t.TempDir())
+	assertDefaultUntouched := func() {
+		t.Helper()
+		if _, err := os.Stat(filepath.Join("plugins", "auto-baseline")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected default state directory: %v", err)
+		}
+	}
 	f := newFixture(t)
 	// Register disabled with the default (cwd-relative) state dir.
 	env := f.lifecycle(hostapi.MethodPluginRegister, "enabled: false\n", hostapi.SchemaVersion)
@@ -797,6 +850,7 @@ func TestEnableAfterDisabledAppliesNewConfigBeforeStart(t *testing.T) {
 	if s := f.statusJSON(); !s.Stopped {
 		t.Fatal("disabled registration started the engine")
 	}
+	assertDefaultUntouched()
 	// Enable with an explicit state dir: Start must use the NEW dir, never
 	// touch the default one.
 	env = f.lifecycle(hostapi.MethodPluginReconfigure, f.pluginYAML(""), hostapi.SchemaVersion)
@@ -807,9 +861,7 @@ func TestEnableAfterDisabledAppliesNewConfigBeforeStart(t *testing.T) {
 	if s.Stopped || s.State.Dir != f.state || s.Config.Path != f.config {
 		t.Errorf("status after enable = stopped=%t state=%s config=%s", s.Stopped, s.State.Dir, s.Config.Path)
 	}
-	if _, err := os.Stat(filepath.Join("plugins", "auto-baseline")); err == nil {
-		t.Error("default state dir was created in cwd")
-	}
+	assertDefaultUntouched()
 	for _, sess := range []string{"a", "b", "a"} {
 		f.intercept(claudeHeaders(sess))
 	}
@@ -852,4 +904,174 @@ func TestLifecycleCallsAreSerialized(t *testing.T) {
 		t.Errorf("runtime unhealthy after concurrent lifecycle: stopped=%t faulted=%t", s.Stopped, s.Faulted)
 	}
 	f.rt.Shutdown()
+}
+
+func TestSuccessEnvelopeMatchesProtocol(t *testing.T) {
+	for _, value := range []any{nil, struct{}{}, "<tag>&", hostapi.Registration{}, hostapi.ManagementResponse{StatusCode: 200, Body: []byte{0, 1, 255}}} {
+		raw, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := json.Marshal(hostapi.Envelope{OK: true, Result: raw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := okEnvelope(value); string(got) != string(want) {
+			t.Fatalf("result %T: got %s, want %s", value, got, want)
+		}
+	}
+	if got := okEnvelope(json.RawMessage("{")); string(got) != string(errorEnvelope("encode_failed", "encode result failed")) {
+		t.Fatalf("malformed result: %s", got)
+	}
+}
+
+func TestDispatchDuringInitialRestoreWaitsForAdmission(t *testing.T) {
+	f := newFixture(t)
+	if env := f.lifecycle(hostapi.MethodPluginRegister, "enabled: false\n", hostapi.SchemaVersion); !env.OK {
+		t.Fatal(env.Error)
+	}
+	seed := statefile.New()
+	seed.Counters.Requests = 7
+	if err := statefile.Save(f.state, seed, t0); err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.rt.engine = engine.New(config.Defaults(), engine.Deps{
+		Clock: clock.NewFake(t0),
+		LoadState: func(dir string) (*statefile.State, error) {
+			close(entered)
+			<-release
+			return statefile.Load(dir)
+		},
+	})
+	done := make(chan hostapi.Envelope, 1)
+	go func() { done <- f.lifecycle(hostapi.MethodPluginReconfigure, f.pluginYAML(""), hostapi.SchemaVersion) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("restore did not reach state load")
+	}
+	// An early intercept is a no-op until both state and config are ready.
+	f.intercept(claudeHeaders("early"))
+	early := f.statusJSON()
+	close(release)
+	select {
+	case env := <-done:
+		if !env.OK {
+			t.Fatal(env.Error)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first start hung")
+	}
+	f.intercept(claudeHeaders("admitted"))
+	s := f.statusJSON()
+	if !early.Stopped || s.Counters.Requests != 8 || s.Counters.Accepted != 1 || len(s.Baselines[0].Pending) != 1 || s.Baselines[0].Pending[0].Observations != 1 {
+		t.Fatalf("early stopped=%t final counters=%+v pending=%+v", early.Stopped, s.Counters, s.Baselines[0].Pending)
+	}
+	f.rt.Shutdown()
+}
+
+func TestDryRunPanicReturnsManagementError(t *testing.T) {
+	f := newFixture(t)
+	cfg, err := config.Parse([]byte(f.pluginYAML("")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.rt.engine = engine.New(cfg, engine.Deps{
+		Clock: clock.NewFake(t0),
+		ApplyDryRun: func(string, string, bool, func(configfile.Snapshot) error) (configfile.Snapshot, bool, error) {
+			panic("toggle failed Bearer synthetic.value")
+		},
+	})
+	f.rt.engine.Start()
+	defer f.rt.Shutdown()
+	resp := f.manage("POST", mgmtPrefix+managementDryRunPath, csrfHeaders(map[string][]string{"Authorization": {"Bearer fixture"}}), []byte(`{"enabled":true}`))
+	var body engine.DryRunOutcome
+	mustUnmarshal(t, resp.Body, &body)
+	if resp.StatusCode != 500 || body.Result != "error" || !strings.Contains(body.Detail, "toggle failed") || strings.Contains(string(resp.Body), "synthetic") {
+		t.Errorf("management response=%d %s", resp.StatusCode, resp.Body)
+	}
+}
+
+func TestStatusRoutePublishesUTCTimes(t *testing.T) {
+	f := newFixture(t)
+	local := t0.In(time.FixedZone("fixture", 5*3600+1800))
+	clk := clock.NewFake(local)
+	f.rt = NewRuntime(f.host, WithClock(clk), WithRunAsync(func(f func()) { f() }))
+	defer f.rt.Shutdown()
+	st := statefile.New()
+	c := fingerprint.Classify(claudeHeaders("old"), config.Defaults().Rules()).Candidate
+	st.RecordPromotion(statefile.Promotion{At: local, Provider: c.Provider, Candidate: c, NotEffectiveAt: local})
+	st.Paused[c.Provider] = &statefile.Pause{At: local, Candidate: c, Reason: engine.DecisionPromotionNotEffective}
+	st.LastError = "prior error"
+	st.LastErrorAt = local
+	if err := statefile.Save(f.state, st, local); err != nil {
+		t.Fatal(err)
+	}
+	yaml := strings.Replace(f.pluginYAML("display-timezone: Local\n"), "promotion-cooldown: 0s", "promotion-cooldown: 1h", 1)
+	if env := f.lifecycle(hostapi.MethodPluginRegister, yaml, hostapi.SchemaVersion); !env.OK {
+		t.Fatal(env.Error)
+	}
+	f.intercept(claudeHeaders("new"))
+	clk.Advance(5 * time.Minute)
+	s := f.statusJSON()
+	p := s.Baselines[0]
+	if p.Provider != fingerprint.ProviderClaude || p.Paused == nil || p.LastPromotion == nil || len(p.Pending) != 1 || len(s.History) != 1 || s.DisplayTimezone != "Local" {
+		t.Fatalf("unexpected fixture: %+v %q", p, s.DisplayTimezone)
+	}
+	check := func(name string, got, want time.Time) {
+		t.Helper()
+		if !got.Equal(want) || got.Location() != time.UTC {
+			t.Errorf("%s = %s, want %s", name, got, want.UTC())
+		}
+	}
+	check("generated", s.GeneratedAt, clk.Now())
+	check("read", s.Config.ReadAt, local)
+	check("saved", s.State.SavedAt, clk.Now())
+	check("error", s.LastErrorAt, local)
+	check("next write", p.NextWriteAfter, local.Add(time.Hour))
+	check("pause", p.Paused.At, local)
+	check("first seen", p.Pending[0].FirstSeen, local)
+	check("last seen", p.Pending[0].LastSeen, local)
+	check("promotion", p.LastPromotion.At, local)
+	check("lost promotion", p.LastPromotion.NotEffectiveAt, local)
+	check("history", s.History[0].At, local)
+	check("lost history", s.History[0].NotEffectiveAt, local)
+	f.rt.Quiesce()
+	st, err := statefile.Load(f.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, offset := st.LastPromotion[c.Provider].At.Zone(); offset != 5*3600+1800 {
+		t.Fatal("status mutated persisted promotion time")
+	}
+}
+
+func TestQuorumLabelsMatchAnonymousEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		setting, rule, sessions, status string
+		minimum                         int
+	}{
+		{"", "3 observations · no session minimum", "0 (optional)", "quorum met", 1},
+		{"min-distinct-sessions: 2\n", "3 observations · 2 named sessions", "0 / 2", "collecting", 2},
+	} {
+		f := newFixture(t)
+		if env := f.register("dry-run: true\n" + tc.setting); !env.OK {
+			t.Fatal(env.Error)
+		}
+		for range 3 {
+			f.intercept(claudeHeaders(""))
+		}
+		s := f.statusJSON()
+		if s.Rules.MinDistinctSessions != tc.minimum || len(s.Baselines[0].Pending) != 1 || s.Baselines[0].Pending[0].DistinctSessions != 0 {
+			t.Fatalf("raw session values: %+v", s.Rules)
+		}
+		page := string(f.manage("GET", mgmtPrefix+managementStatusPagePath, nil, nil).Body)
+		for _, want := range []string{tc.rule, `<td class="num">` + tc.sessions + `</td>`, ">" + tc.status + "</span>"} {
+			if !strings.Contains(page, want) {
+				t.Errorf("minimum %d: missing %s", tc.minimum, want)
+			}
+		}
+		f.rt.Shutdown()
+	}
 }

@@ -8,7 +8,7 @@
 // storage writer rather than an independently invented encryption format.
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
-const { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } = require('node:fs');
+const { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, rmdirSync } = require('node:fs');
 const { stripTypeScriptTypes } = require('node:module');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
@@ -40,8 +40,12 @@ writeFileSync(initPath, `(() => {
     return response.then(async (value) => {
       const body = await value.arrayBuffer();
       const buffered = new Response(body, { status: value.status, headers: value.headers });
+      const held = fixture.held = { record, delivered: false };
       return new Promise((resolve) => {
-        const held = fixture.held = { record, released: false, release() { held.released = true; resolve(buffered); } };
+        held.release = () => resolve(buffered);
+      }).then((response) => {
+        held.delivered = true;
+        return response;
       });
     });
   };
@@ -97,11 +101,12 @@ function setup({ scenario = 'normal', prefix = '', record = modern(base + prefix
   settled();
 }
 function page() {
-  return evaluate(`({ notice: document.getElementById('notice').textContent, statistics: !document.getElementById('statistics').hidden, workspace: !document.getElementById('workspace').hidden, state: document.getElementById('collection-state').textContent, input: document.getElementById('input-total').textContent, output: document.getElementById('output-total').textContent, events: document.getElementById('events-total').textContent, interval: document.getElementById('interval').textContent, rangeNote: document.getElementById('range-note').textContent, rows: document.getElementById('model-rows').textContent, privateMarkup: document.getElementById('workspace').textContent, fixture: { requests: window.__fixture.requests, violations: window.__fixture.violations }, xss: window.fixtureXSS === true, images: document.querySelectorAll('img').length })`);
+  return evaluate(`({ notice: document.getElementById('notice').textContent, statistics: !document.getElementById('statistics').hidden, workspace: !document.getElementById('workspace').hidden, state: document.getElementById('collection-state').checkVisibility() ? document.getElementById('collection-state').innerText : '', input: document.getElementById('input-total').textContent, output: document.getElementById('output-total').textContent, events: document.getElementById('events-total').textContent, interval: document.getElementById('interval').textContent, rangeNote: document.getElementById('range-note').textContent, rows: document.getElementById('model-rows').textContent, privateMarkup: document.getElementById('workspace').textContent, fixture: { requests: window.__fixture.requests, violations: window.__fixture.violations }, xss: window.fixtureXSS === true, images: document.querySelectorAll('img').length })`);
 }
-function assertLoaded() {
+function assertLoaded(state = 'running') {
   const p = page();
   assert.equal(p.statistics, true, p.notice);
+  assert.equal(p.state, 'Collection: ' + state);
   assert.equal(p.input, '9,007,199,254,740,993');
   assert.equal(p.events, '9,007,199,254,740,995');
   assert.equal(p.output, '200');
@@ -122,10 +127,10 @@ async function test(name, fn) { await fn(); passed++; process.stdout.write('PASS
   await test('modern plaintext autoload, exact large counters, inert hostile model, three allowlisted fetches and CSP', async () => {
     setup({ query: '?managementKey=URL-KEY&provider=SHOULD-NOT-FORWARD&redirect=https://example.invalid' });
     assertLoaded();
+    assert(evaluate("document.querySelector('#model-rows tr:first-child td:nth-child(2)').checkVisibility()"));
+    assert.equal(evaluate("document.querySelector('#model-rows tr:first-child td:nth-child(2)').innerText"), '<img src=x onerror="window.fixtureXSS=true"> & model');
     const calls = await events();
     assert.deepEqual(calls.map((c) => c.path.split('/').pop()), ['status', 'summary', 'models']);
-    assert.equal(calls[1].query.from[0], '2026-09-08T12:00:00.123456789Z');
-    assert.equal(calls[1].query.to[0], '2026-09-09T12:00:00.123456789Z');
     assert.deepEqual(calls[0].query, {});
     assert.deepEqual(calls[1].query, { from: ['2026-09-08T12:00:00.123456789Z'], to: ['2026-09-09T12:00:00.123456789Z'] });
     assert.deepEqual(calls[2].query, { ...calls[1].query, limit: ['25'], offset: ['0'] });
@@ -147,18 +152,14 @@ async function test(name, fn) { await fn(); passed++; process.stdout.write('PASS
     assert(evaluate("document.querySelector('#row-details-0 .details-body').firstChild === window.__fixture.firstDetail"));
     assert(evaluate("Array.from(document.querySelectorAll('#model-rows .details-body')).slice(1).every(body => body.childNodes.length === 0)"));
     browser('set', 'viewport', '1280', '960');
-    browser('set', 'media', 'light');
-    browser('screenshot', join(artifacts, 'sidebar-light.png'), '--full');
-    const lightAudit = browser('a11y', '--tags', 'wcag2a,wcag2aa');
-    writeFileSync(join(artifacts, 'accessibility-light.json'), JSON.stringify(lightAudit, null, 2));
-    assert.equal(lightAudit.violations?.length, 0, JSON.stringify(lightAudit));
-    assert.equal(lightAudit.incomplete?.length, 0, JSON.stringify(lightAudit));
-    browser('set', 'media', 'dark');
-    browser('screenshot', join(artifacts, 'sidebar-dark.png'), '--full');
-    const darkAudit = browser('a11y', '--tags', 'wcag2a,wcag2aa');
-    writeFileSync(join(artifacts, 'accessibility-dark.json'), JSON.stringify(darkAudit, null, 2));
-    assert.equal(darkAudit.violations?.length, 0, JSON.stringify(darkAudit));
-    assert.equal(darkAudit.incomplete?.length, 0, JSON.stringify(darkAudit));
+    for (const theme of ['light', 'dark']) {
+      browser('set', 'media', theme);
+      browser('screenshot', join(artifacts, 'sidebar-' + theme + '.png'), '--full');
+      const audit = browser('a11y', '--tags', 'wcag2a,wcag2aa');
+      writeFileSync(join(artifacts, 'accessibility-' + theme + '.json'), JSON.stringify(audit, null, 2));
+      assert.equal(audit.violations?.length, 0, JSON.stringify(audit));
+      assert.equal(audit.incomplete?.length, 0, JSON.stringify(audit));
+    }
     assert.equal(evaluate("getComputedStyle(document.body).backgroundColor"), 'rgb(12, 17, 29)');
     browser('set', 'viewport', '390', '844');
     browser('screenshot', join(artifacts, 'sidebar-narrow-dark.png'), '--full');
@@ -168,6 +169,27 @@ async function test(name, fn) { await fn(); passed++; process.stdout.write('PASS
     assert.equal(evaluate('document.activeElement.id'), 'period');
     browser('set', 'viewport', '1280', '960');
     browser('set', 'media', 'light');
+  });
+  await test('provider, model and executor labels and filters accept up to 512 UTF-8 bytes', async () => {
+    setup({ scenario: 'metadata' }); assertLoaded();
+    const labels = ['a'.repeat(256), 'b'.repeat(257), 'c'.repeat(512), 'é'.repeat(256)];
+    assert.deepEqual(evaluate("Array.from(document.querySelectorAll('#model-rows td.name'), cell => cell.innerText).slice(0, 8)"), labels.flatMap(label => [label, label]));
+    assert.equal(evaluate("document.querySelector('#summary-details dl:last-child dd').textContent"), labels.join(', '));
+    browser('fill', '#provider', labels[2]); browser('fill', '#model', labels[3]);
+    click('#apply'); settled(); assertLoaded();
+    const calls = await events();
+    for (const call of calls.slice(-2)) {
+      assert.deepEqual(call.query.provider, [labels[2]]);
+      assert.deepEqual(call.query.model, [labels[3]]);
+    }
+    for (const field of ['provider', 'model']) {
+      browser('fill', '#' + field, (field === 'provider' ? labels[2] : labels[3]) + 'x');
+      click('#apply'); settled();
+      assert.equal(page().statistics, false);
+      assert.match(page().notice, /512 UTF-8 bytes/);
+      assert.equal((await events()).length, calls.length, 'an oversized filter cannot submit a partial match');
+      browser('fill', '#' + field, '');
+    }
   });
   for (const [writer, prefix] of [['v1.27.2', 'enc::v2::'], ['v1.22.15', 'enc::v1::']]) await test('actual official ' + writer + ' ' + prefix + ' storage codec supports remembered modern state', () => {
     setup({ obfuscated: true, writer });
@@ -203,6 +225,10 @@ async function test(name, fn) { await fn(); passed++; process.stdout.write('PASS
     setup({ record: null, legacy: { url: base + '/v0/management' } }); assertLoaded();
   });
   const stale = { base };
+  const padded = JSON.stringify(modern(base)).padEnd(32768);
+  await test('valid session at the storage size limit loads', () => {
+    setup({ raw: padded }); assertLoaded();
+  });
   const denied = [
     ['missing session', { record: null }], ['remember off', { record: modern(base, { rememberPassword: false }), legacy: stale }],
     ['v1.27.2 enc::v2:: remember off', { record: modern(base, { rememberPassword: false }), obfuscated: true, legacy: stale }],
@@ -220,7 +246,7 @@ async function test(name, fn) { await fn(); passed++; process.stdout.write('PASS
     ['wrong prefix', { prefix: '/proxy', record: modern(base) }], ['userinfo', { record: modern(base.replace('http://', 'http://person@')) }],
     ['base query', { record: modern(base + '?key=bad') }], ['base fragment', { record: modern(base + '#x') }],
     ['unknown storage version', { record: { ...modern(base), version: 1 } }],
-    ['oversized storage', { raw: 'x'.repeat(32769) }], ['invalid header credential', { record: modern(base, { managementKey: 'key\r\nInjected: bad' }) }],
+    ['oversized storage', { raw: padded + ' ' }], ['invalid header credential', { record: modern(base, { managementKey: 'key\r\nInjected: bad' }) }],
     ['NUL header credential', { record: modern(base, { managementKey: 'key' + String.fromCharCode(0) + 'value' }) }],
     ['non-ByteString Unicode credential', { record: modern(base, { managementKey: 'key-€' }) }],
     ['untrimmed credential', { record: modern(base, { managementKey: ' key with space ' }) }],
@@ -234,9 +260,11 @@ async function test(name, fn) { await fn(); passed++; process.stdout.write('PASS
     ['401', 1, /rejected/], ['403', 1, /rejected/], ['summary401', 2, /rejected/],
     ['redirect', 1, /redirected/], ['html', 1, /incompatible/], ['wrongmime', 1, /incompatible/],
     ['invalidjson', 1, /incompatible/], ['schema', 1, /incompatible/], ['source', 1, /incompatible/], ['badcounter', 2, /incompatible/],
+    ['longprovider', 3, /incompatible/], ['longmodel', 3, /incompatible/], ['longexecutor', 2, /incompatible/],
     ['unavailable', 1, /storage is unavailable/], ['stopped', 1, /stopped/], ['timeout', 1, /timed out/]
   ]) await test(scenario + ' stops safely without invented counters', async () => {
     setup({ scenario }); const p = page(); assert.equal(p.statistics, false); assert.match(p.notice, copy); assert.equal((await events()).length, expectedCalls); assert.equal(p.input, '—'); assert.equal(p.xss, false);
+    if (scenario === 'unavailable' || scenario === 'stopped') assert.equal(p.state, 'Collection: ' + scenario);
   });
   for (const scenario of ['stream401', 'stream403', 'streamwrongmime']) await test(scenario + ' closes the rejected streaming body and stops management requests', async () => {
     setup({ scenario });
@@ -250,10 +278,17 @@ async function test(name, fn) { await fn(); passed++; process.stdout.write('PASS
     assert.match(p.notice, scenario === 'streamwrongmime' ? /incompatible/ : /rejected/);
   });
   await test('empty retained history differs from unavailable coverage', () => {
-    setup({ scenario: 'empty' }); assert.equal(page().statistics, true); assert.equal(page().input, '0'); assert.match(evaluate("document.getElementById('empty').textContent"), /No observed usage events/);
+    setup({ scenario: 'empty' });
+    const p = page();
+    assert.equal(p.statistics, true);
+    assert.deepEqual([p.input, p.output, p.events], ['0', '0', '0']);
+    assert.equal(evaluate("document.getElementById('model-rows').children.length"), 0);
+    assert(evaluate("document.getElementById('empty').checkVisibility()"));
+    assert.match(evaluate("document.getElementById('empty').innerText"), /No observed usage events/);
+    assert.match(evaluate("document.getElementById('summary-details').textContent"), /None reported/);
     setup({ scenario: 'emptycoverage' }); assert.equal(page().statistics, false); assert.match(page().notice, /No elapsed interval/);
   });
-  await test('degraded collection keeps committed counters and visible warning', () => { setup({ scenario: 'degraded' }); assertLoaded(); assert.match(page().notice, /degraded/); });
+  await test('degraded collection keeps committed counters and visible warning', () => { setup({ scenario: 'degraded' }); assertLoaded('degraded'); assert.match(page().notice, /degraded/); });
   for (const [scenario, period, hours] of [['mature720h', '30d', 720], ['mature168h', '7d', 168], ['mature24h', '24h', 24], ['mature12h', '24h', 12], ['mature168h', '30d', 168]]) await test(scenario + ' ' + period + ' loads once with a disclosed moving-boundary exclusion', async () => {
     setup({ scenario }); assertLoaded();
     if (hours > 24) assert.equal(page().rangeNote, '', 'interior presets must not lose an arbitrary minute');
@@ -282,10 +317,15 @@ async function test(name, fn) { await fn(); passed++; process.stdout.write('PASS
   });
   await test('young installation preserves every available nanosecond for all presets', async () => {
     setup({ scenario: 'young24h' });
-    for (const period of ['24h', '7d', '30d']) {
+    for (const [index, period] of ['24h', '7d', '30d'].entries()) {
       if (period !== '24h') { browser('select', '#period', period); settled(); }
       assertLoaded();
-      const [status, summary, models] = (await events()).slice(-3);
+      const calls = await events();
+      assert.equal(calls.length, (index + 1) * 3, 'each preset must trigger a fresh request sequence');
+      const [status, summary, models] = calls.slice(-3);
+      assert.deepEqual(calls.slice(-3).map(call => call.path.split('/').pop()), ['status', 'summary', 'models']);
+      assert.equal(summary.query.to[0], status.coverage_to);
+      assert.equal(models.query.to[0], status.coverage_to);
       assert(instantNS(status.coverage_from) > instantNS(status.retention_floor));
       assert.equal(summary.query.from[0], '2026-09-09T11:59:50.123456789Z');
       assert.equal(summary.query.from[0], status.coverage_from);
@@ -328,6 +368,25 @@ async function test(name, fn) { await fn(); passed++; process.stdout.write('PASS
     click('#apply'); settled(); assertLoaded();
     assert.equal((await events()).at(-1).query.from[0], from);
   });
+  await test('custom retention disclosure follows the suggested start across other edits', async () => {
+    setup({ scenario: 'mature24h' }); assertLoaded();
+    const [status, summary] = await events();
+    const from = summary.query.from[0];
+    const excluded = '[' + shownUTC(status.retention_floor) + ', ' + shownUTC(from) + ')';
+    browser('select', '#period', 'custom');
+    for (const [field, value] of [['provider', 'provider-a'], ['model', 'model-01'], ['to', '2026-09-09T11:59:59Z']]) {
+      browser('fill', '#' + field, value); click('#apply'); settled(); assertLoaded();
+      const call = (await events()).at(-1);
+      assert.equal(call.query[field][0], value);
+      assert.equal(call.query.from[0], from);
+      assert(evaluate("document.getElementById('range-note').checkVisibility()"));
+      assert(page().rangeNote.includes(excluded));
+    }
+    browser('fill', '#from', '2026-09-08T12:03:00Z');
+    assert.equal(evaluate("document.getElementById('range-note').checkVisibility()"), false);
+    click('#apply'); settled(); assertLoaded();
+    assert.equal(page().rangeNote, '');
+  });
   await test('typed custom starts are never adjusted, including expired moving-boundary dates', async () => {
     setup({ scenario: 'mature24h' });
     const expired = (await events())[0].coverage_from;
@@ -364,7 +423,18 @@ async function test(name, fn) { await fn(); passed++; process.stdout.write('PASS
     assert.match(page().rangeNote, /usage is not estimated/);
   });
   await test('pagination and case-sensitive URLSearchParams filters reset the page', async () => {
-    setup(); click('#next'); settled(); assert.match(evaluate("document.getElementById('page-label').textContent"), /Page 2/);
+    const checkRows = count => {
+      assert.equal(evaluate("document.querySelectorAll('#model-rows > tr').length"), count * 2);
+      assert.equal(evaluate("document.querySelectorAll('#model-rows button').length"), count);
+      assert.equal(evaluate("document.querySelectorAll('#summary-details .detail-grid').length"), 3);
+      assert.equal(evaluate("document.querySelectorAll('#diagnostics .detail-grid').length"), 2);
+    };
+    setup(); checkRows(25);
+    click('#refresh'); settled(); checkRows(25);
+    click('#next'); settled(); checkRows(2);
+    click('#previous'); settled(); checkRows(25);
+    click('#next'); settled(); checkRows(2);
+    assert.match(evaluate("document.getElementById('page-label').textContent"), /Page 2/);
     let calls = await events(); assert.equal(calls.at(-1).query.offset[0], '25');
     browser('fill', '#provider', 'OpenAI & provider=other'); browser('fill', '#model', 'Model/Case + <tag>');
     assert.equal(page().statistics, false);
@@ -384,16 +454,38 @@ async function test(name, fn) { await fn(); passed++; process.stdout.write('PASS
     browser('fill', '#from', '2026-09-01T01:02:04.123456789Z'); click('#refresh'); settled(); calls = await events(); assert.equal(calls.at(-1).query.from[0], '2026-09-01T01:02:04.123456789Z');
     const before = calls.length; browser('fill', '#to', '2026-02-30T00:00:00Z'); click('#apply'); settled(); assert.equal((await events()).length, before + 1); assert.match(page().notice, /valid UTC timestamps/); assert.equal(page().statistics, false);
   });
+  await test('custom dates reject pre-epoch starts and accept the exact coverage floor', async () => {
+    setup();
+    const calls = await events();
+    browser('select', '#period', 'custom');
+    browser('fill', '#from', '1969-12-31T23:59:59Z'); click('#apply'); settled();
+    assert.equal((await events()).length, calls.length + 1);
+    assert.match(page().notice, /fit entirely inside the available coverage/);
+    assert.equal(page().statistics, false);
+    browser('fill', '#from', calls[0].coverage_from); click('#apply'); settled(); assertLoaded();
+    assert.equal((await events()).at(-1).query.from[0], calls[0].coverage_from);
+    assert.equal(page().rangeNote, '');
+  });
   await test('storage logout clears private DOM, filters and in-flight work despite stale legacy', async () => {
     setup({ legacy: stale }); assertLoaded();
+    browser('select', '#period', 'custom');
+    browser('fill', '#provider', 'private-provider'); browser('fill', '#model', 'private-model');
+    click('#apply'); settled(); assertLoaded();
+    const values = () => evaluate("['provider', 'model', 'from', 'to'].map(id => document.getElementById(id).value)");
+    assert.deepEqual(values(), ['private-provider', 'private-model', '2026-09-08T12:00:00.123456789Z', '2026-09-09T12:00:00.123456789Z']);
+    assert.match(page().interval, /private-provider.*private-model/);
+    const before = (await events()).length;
     evaluate("localStorage.setItem('cli-proxy-auth', JSON.stringify({state:{apiBase:'',managementKey:'',rememberPassword:true},version:0})); window.dispatchEvent(new StorageEvent('storage',{key:'cli-proxy-auth'})); true");
-    assert.equal(page().workspace, false); assert.equal(page().input, '—'); assert.equal(page().rows, ''); assert.equal(evaluate("document.getElementById('provider').value"), '');
-    const before = (await events()).length; click('#refresh'); settled(); assert.equal((await events()).length, before);
+    assert.equal(page().workspace, false); assert.equal(page().input, '—'); assert.equal(page().rows, '');
+    assert.deepEqual(values(), ['', '', '', '']);
+    assert.equal(page().interval, '');
+    click('#refresh'); settled(); assert.equal((await events()).length, before);
   });
   for (const mutation of ['logout', 'filter']) await test('held late response cannot restore private data after ' + mutation, async () => {
     setup();
     evaluate("window.__fixture.holdNextSummary = true; document.getElementById('refresh').click(); true");
     browser('wait', '--fn', "window.__fixture.held !== null");
+    assert.equal(evaluate('window.__fixture.held.delivered'), false);
     assert.equal(evaluate('window.__fixture.held.record.aborted'), false);
     const heldCalls = await events();
     assert.equal(heldCalls.at(-1).path.split('/').pop(), 'summary');
@@ -409,7 +501,7 @@ async function test(name, fn) { await fn(); passed++; process.stdout.write('PASS
     // checkpoint runs after the response's promise/microtask continuations,
     // rather than guessing server timing with a fixed sleep.
     evaluate("(async () => { window.__fixture.held.release(); await new Promise(requestAnimationFrame); return true; })()");
-    assert.equal(evaluate('window.__fixture.held.released'), true);
+    assert.equal(evaluate('window.__fixture.held.delivered'), true);
     assert.equal((await events()).length, heldCalls.length, 'no model request may follow the stale summary');
     assert.equal(page().statistics, false); assert.equal(page().rows, ''); assert.equal(page().input, '—');
   });
@@ -418,4 +510,5 @@ async function test(name, fn) { await fn(); passed++; process.stdout.write('PASS
   try { browser('close'); } catch {}
   // Keep screenshots for review when no explicit artifact directory was supplied.
   rmSync(initPath, { force: true });
+  if (process.env.TOKEN_USAGE_BROWSER_ARTIFACTS) rmdirSync(temp);
 });

@@ -103,6 +103,24 @@ func TestChooseGrantNeverTakesAnotherKind(t *testing.T) {
 				grant("grant-b", full, "2026-10-30T00:00:00Z", `,"usable_now":false`) + `]}`,
 			kind: qc.ResetKindFable, blocked: OutcomePaused,
 		},
+		"the later blocked recommendation explains the hold": {
+			block: `{"eligible":true,"at_limit":false,"next_grant_id":"grant-b","grants":[` +
+				grant("grant-a", full, "2026-10-07T00:00:00Z", `,"paused":true`) + `,` +
+				grant("grant-b", full, "2026-10-30T00:00:00Z", `,"usable_now":true,"use_requires_limit":true`) + `]}`,
+			kind: qc.ResetKindFull, blocked: OutcomeNotLimited,
+		},
+		"an earlier expiry cannot replace the recommended hold": {
+			block: `{"eligible":true,"at_limit":false,"next_grant_id":"grant-b","grants":[` +
+				grant("grant-b", full, "2026-10-30T00:00:00Z", `,"usable_now":true,"use_requires_limit":true`) + `,` +
+				grant("grant-a", full, "2026-10-07T00:00:00Z", `,"paused":true`) + `]}`,
+			kind: qc.ResetKindFull, blocked: OutcomeNotLimited,
+		},
+		"without a recommendation the earliest blocked grant explains the hold": {
+			block: `{"eligible":true,"at_limit":false,"grants":[` +
+				grant("grant-b", full, "2026-10-30T00:00:00Z", `,"usable_now":true,"use_requires_limit":true`) + `,` +
+				grant("grant-a", full, "2026-10-07T00:00:00Z", `,"paused":true`) + `]}`,
+			kind: qc.ResetKindFull, blocked: OutcomePaused,
+		},
 		"the account's own reasons hold for every kind": {
 			block: `{"eligible":true,"at_limit":true,"cooldown_until":"2026-10-05T13:00:00Z","grants":[` +
 				grant("grant-a", fable, "2026-10-07T00:00:00Z", `,"usable_now":true`) + `]}`,
@@ -264,10 +282,21 @@ func TestAPressMustNameAKindItsProviderHas(t *testing.T) {
 			t.Fatalf("%s: %d requests were made for a press naming the wrong kind", name, len(host.requests))
 		}
 	}
-	// And each of the four is accepted on Claude, as none is on Codex.
-	for _, kind := range []string{qc.ResetKindFull, qc.ResetKindFable, qc.ResetKindWeekly, qc.ResetKindSession} {
-		if _, err := redeemerOn(claudeHost(mixedStatus(), `{"result":"reset"}`), newClock()).Redeem(context.Background(), "claude", "c", kind); errors.Is(err, ErrInvalidKind) {
-			t.Fatalf("%s was refused as a kind", kind)
+	// The mixed inventory has only full and Fable grants. All four
+	// supported kinds must reach status, only those two can claim.
+	for kind, want := range map[string]string{
+		qc.ResetKindFull: OutcomeReset, qc.ResetKindFable: OutcomeReset,
+		qc.ResetKindWeekly: OutcomeNoCredit, qc.ResetKindSession: OutcomeNoCredit,
+	} {
+		host := claudeHost(mixedStatus(), `{"result":"reset"}`)
+		result, err := redeemerOn(host, newClock()).Redeem(t.Context(), "claude", "c", kind)
+		claims := 0
+		if want == OutcomeReset {
+			claims = 1
+		}
+		if err != nil || result.Kind != kind || result.Outcome != want || host.calls(claudeProfileURL) != 1 ||
+			host.calls(claudeStatusURL) != 1 || host.calls(claudeClaimURL) != claims || len(host.requests) != 2+claims {
+			t.Fatalf("%s: %+v, %v, %d requests", kind, result, err, len(host.requests))
 		}
 	}
 	codex := hostWith(map[string]string{codexCreditsURL: oneAvailable, codexConsumeURL: `{"code":"reset"}`})

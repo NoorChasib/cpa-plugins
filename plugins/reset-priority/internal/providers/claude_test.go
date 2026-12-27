@@ -17,15 +17,11 @@ type captureDoer struct {
 	calls   int
 	status  int
 	body    string
-	err     error
 }
 
 func (d *captureDoer) HTTPDo(ctx context.Context, req hostapi.HTTPRequest) (hostapi.HTTPResponse, error) {
 	d.lastReq = req
 	d.calls++
-	if d.err != nil {
-		return hostapi.HTTPResponse{}, d.err
-	}
 	status := d.status
 	if status == 0 {
 		status = 200
@@ -60,8 +56,8 @@ func TestClaudeParsesSevenDayResetExactly(t *testing.T) {
 	if !obs.ResetAt.Equal(want) {
 		t.Errorf("ResetAt = %s, want %s", obs.ResetAt, want)
 	}
-	if obs.ResetAt.Nanosecond() != 123456789 {
-		t.Errorf("nanoseconds truncated: %d", obs.ResetAt.Nanosecond())
+	if _, offset := obs.ResetAt.Zone(); offset != -7*3600 {
+		t.Errorf("reset offset = %d seconds, want -07:00", offset)
 	}
 	if !obs.ObservedAt.Equal(testNow) {
 		t.Errorf("ObservedAt = %s, want %s", obs.ObservedAt, testNow)

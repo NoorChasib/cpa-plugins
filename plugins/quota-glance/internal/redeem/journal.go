@@ -68,7 +68,7 @@ func (r *Redeemer) unresolved(authIndex, provider string) (pendingClaim, bool) {
 	if !ok {
 		return pendingClaim{}, false
 	}
-	if claim.provider != provider || !r.withinWindowLocked(claim) {
+	if claim.provider != provider || !r.withinWindow(claim) {
 		delete(r.pending, authIndex)
 		return pendingClaim{}, false
 	}
@@ -81,11 +81,8 @@ func (r *Redeemer) unresolved(authIndex, provider string) (pendingClaim, bool) {
 func (r *Redeemer) remember(authIndex string, claim pendingClaim) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.pending == nil {
-		r.pending = map[string]pendingClaim{}
-	}
 	for key, existing := range r.pending {
-		if !r.withinWindowLocked(existing) {
+		if !r.withinWindow(existing) {
 			delete(r.pending, key)
 		}
 	}
@@ -100,18 +97,5 @@ func (r *Redeemer) forget(authIndex string) {
 }
 
 func (r *Redeemer) withinWindow(claim pendingClaim) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.withinWindowLocked(claim)
-}
-
-func (r *Redeemer) withinWindowLocked(claim pendingClaim) bool {
-	return r.clock().Sub(claim.createdAt) < retryWindow
-}
-
-func (r *Redeemer) clock() time.Time {
-	if r.now == nil {
-		return time.Now()
-	}
-	return r.now()
+	return r.now().Sub(claim.createdAt) < retryWindow
 }

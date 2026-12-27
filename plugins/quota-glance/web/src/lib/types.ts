@@ -193,10 +193,9 @@ export interface ResetCredits {
    */
   expiries?: ResetExpiry[]
   /**
-   * Whether this dashboard may spend it. False when redeeming is switched off,
-   * when the credential is parked, or when it is not one this plugin can
-   * authenticate. The count still shows; only the button goes. Never offer
-   * redemption without this.
+   * False if redemption is off, the credential is disabled or the provider
+   * is unsupported. CPA routing cooldown alone does not remove an offer.
+   * A count remains only while Quota Cache still reports one.
    *
    * Always false on Claude, whose press has to name a kind: there it is each
    * entry of `kinds` that says.
@@ -295,11 +294,9 @@ export interface Aggregate {
    */
   projectedGainFraction?: number
   /**
-   * When the row would read 100% if nothing more were used — the latest reset
-   * among the members below full, and on Claude's Fable row a member's weekly
-   * reset as well when its weekly is below full — or null when that cannot be
-   * said: every member already full, or a reset one below full waits for has
-   * no instant at all.
+   * When the row can reach 100% without more use. Claude Session waits
+   * for weekly unlocks and Fable waits for the weekly cap to refill.
+   * Null if already full or a required reset has no known time.
    */
   fullAtEpoch?: number | null
   fullInSeconds?: number | null
@@ -318,10 +315,8 @@ export interface Aggregate {
 export interface RowEntry {
   credentialId: string
   /**
-   * False when this credential reported nothing for this window. Every numeric
-   * field below is then zero and means nothing — print a dash, not 0% — and
-   * `level` is "", which falls through to the neutral rendering every unknown
-   * enum value gets.
+   * False when this credential has no reading for the window. Render a
+   * dash for the quota. A scheduled nextAttemptEpoch can still be present.
    */
   hasReading: boolean
   remainingFraction: number
@@ -342,11 +337,9 @@ export interface RowEntry {
    */
   recoveryShare?: number
   /**
-   * Part of the row's next recovery: its window resets at the row's soonest
-   * reset or within the minute after — on Claude's Fable row, its Fable window
-   * or its weekly does. True too for a credential whose reset returns nothing,
-   * one already full or a Fable reset under a weekly that still caps it, which
-   * the recovery names anyway. Always false when held out.
+   * A reset during the next recovery minute, including a zero-gain
+   * refill on ordinary or Fable rows. Claude Session marks only positive
+   * contributions to usable capacity, including weekly unlocks.
    */
   resetsNext?: boolean
   recoveryKind?: "session" | "weekly" | (string & {})
@@ -355,8 +348,8 @@ export interface RowEntry {
    * row, an account whose weekly limit is spent: its session can sit at 100%
    * with nothing able to use it, and counting it would make the pool look
    * fuller than it is. The figures above are still its real reading; its
-   * shares are zero and `resetsNext` is false. Absent from an older plugin,
-   * which held nothing out.
+   * current poolShare is zero. A weekly unlock may set resetsNext and
+   * add a recoveryShare. Absent from plugins predating weekly gating.
    */
   heldOut?: boolean
   /**
@@ -590,7 +583,7 @@ export interface APICreditRefill {
 export interface APICreditPool {
   /** False when nothing is counted: amounts are 0 with "" text and `level` is "". */
   hasEstimate: boolean
-  /** Some counted account may have spent more than it shows: `used` is at least, `left` at most. */
+  /** `left` is an upper bound. Only refilled credits also give a lower bound on `used`. */
   lowerBound: boolean
   monthlyCredit: number
   monthlyCreditText: string
@@ -693,9 +686,9 @@ export interface APICreditSettings {
   updatedAtEpoch: number | null
 }
 
-/** One Claude Console organization's credit this cycle, estimated from CPA traffic. */
+/** A Claude, OpenAI or Google credit account. OpenAI spend can include its cost report. */
 export interface APICreditAccount {
-  /** "org-<12 hex>" for a linked organization, "item-<n>" otherwise. */
+  /** Opaque provider identifier, including legacy item and label IDs. */
   id: string
   /** "" when the item has no usable label. */
   label: string
@@ -708,7 +701,7 @@ export interface APICreditAccount {
   /** `left` and `used` mean something. */
   hasEstimate: boolean
   basis: Open<"reading" | "credit" | "">
-  /** `used` is at least what is printed, `left` at most. */
+  /** `left` is an upper bound. Only refilled credits also give a lower bound on `used`. */
   lowerBound: boolean
   monthlyCredit: number
   /** "" when the credit is not known. */

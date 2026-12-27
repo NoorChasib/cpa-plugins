@@ -22,8 +22,8 @@ import subprocess
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
+
+from smoke_support import TRANSIENT_ERRORS, answer_of, commit, header, request_for, require_assertions, run, stamp
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = 'eceasy/cli-proxy-api@sha256:72205ea2dff7e3e3ef23b03de4e17b169ff7449c02b12f2924a3d4d3eee68b7d'
@@ -43,36 +43,6 @@ ACCOUNT = 'org-' + hashlib.sha256(CREDITS_ORG.encode()).hexdigest()[:12]
 # Quota Cache publishes at least once a minute while it runs, and the router
 # stops trusting a state older than three minutes, so the stand-in does too.
 PUBLISH_EVERY = 60
-
-
-def run(*args):
-    return subprocess.check_output(args, text=True).strip()
-
-
-def stamp(epoch):
-    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
-
-
-def commit(path, document):
-    """Write the way quota-cache does: temporary file, then atomic rename."""
-    temporary = path.with_suffix('.tmp')
-    temporary.write_text(json.dumps(document))
-    os.replace(temporary, path)
-
-
-def header(headers, name):
-    """One response header, by name in any case."""
-    return next((value for key, value in headers.items() if key.lower() == name.lower()), None)
-
-
-def answer_of(body, headers):
-    """A JSON answer, or None when the body is not one."""
-    if (header(headers, 'Content-Encoding') or '').lower() == 'gzip':
-        body = gzip.decompress(body)
-    try:
-        return json.loads(body)
-    except ValueError:
-        return None
 
 
 def snapshot(now):
@@ -218,20 +188,7 @@ plugins:
 def checks(container):
     base = 'http://' + run('docker', 'port', container, '8317/tcp').splitlines()[0]
 
-    def request(path, token=None, management=False, headers=None, timeout=5, method=None, body=None):
-        req = urllib.request.Request(base + path, data=body, method=method)
-        if management:
-            req.add_header('Authorization', 'Bearer ' + MANAGEMENT_KEY)
-        elif token:
-            req.add_header('Authorization', 'Bearer ' + token)
-        for name, value in (headers or {}).items():
-            req.add_header(name, value)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                return response.status, response.read(), dict(response.headers)
-        except urllib.error.HTTPError as error:
-            return error.code, error.read(), dict(error.headers)
-
+    request = request_for(base, MANAGEMENT_KEY)
     json_header = {'Content-Type': 'application/json'}
 
     # 1. The library loads, CPA accepts the ABI handshake, and the panel
@@ -246,7 +203,7 @@ def checks(container):
                 if PLUGIN in records:
                     registered = records[PLUGIN]
                     break
-        except Exception:
+        except TRANSIENT_ERRORS:
             pass
         time.sleep(0.2)
     assert registered, 'reset-priority never registered; the library did not load'
@@ -257,7 +214,8 @@ def checks(container):
 
     def status_document():
         status, raw, headers = request(f'/v0/management/plugins/{PLUGIN}/status', management=True)
-        assert status == 200, f'status: {status}'
+        if status != 200:
+            raise AssertionError(f'status: {status}')
         return answer_of(raw, headers)
 
     def router_status():
@@ -370,4 +328,5 @@ def checks(container):
 
 
 if __name__ == '__main__':
+    require_assertions()
     main()

@@ -35,23 +35,24 @@ type Host interface {
 }
 
 type Status struct {
-	PluginEnabled       bool            `json:"plugin_enabled"`
-	MonitoringStale     bool            `json:"monitoring_stale"`
-	LastMonitoringError string          `json:"last_monitoring_error,omitempty"`
-	LastScan            time.Time       `json:"last_scan,omitempty"`
-	LastSuccessfulScan  time.Time       `json:"last_successful_scan,omitempty"`
-	NextScan            time.Time       `json:"next_scan,omitempty"`
-	StateFile           string          `json:"state_file,omitempty"`
-	StateFileHealth     string          `json:"state_file_health"`
-	DisplayTimezone     string          `json:"display_timezone"`
-	Warnings            []string        `json:"warnings,omitempty"`
-	QuotaAlerts         bool            `json:"quota_alerts"`
-	QuotaWarningPercent float64         `json:"quota_warning_percent,omitempty"`
-	LastQuotaPoll       time.Time       `json:"last_quota_poll,omitempty"`
-	NextQuotaPoll       time.Time       `json:"next_quota_poll,omitempty"`
-	LastQuotaPollError  string          `json:"last_quota_poll_error,omitempty"`
-	Notifier            notifier.Status `json:"pushover"`
-	Accounts            []AccountStatus `json:"accounts"`
+	PluginEnabled         bool            `json:"plugin_enabled"`
+	MonitoringStale       bool            `json:"monitoring_stale"`
+	LastMonitoringError   string          `json:"last_monitoring_error,omitempty"`
+	LastScan              time.Time       `json:"last_scan,omitempty"`
+	LastSuccessfulScan    time.Time       `json:"last_successful_scan,omitempty"`
+	NextScan              time.Time       `json:"next_scan,omitempty"`
+	StateFile             string          `json:"state_file,omitempty"`
+	StateFileHealth       string          `json:"state_file_health"`
+	DisplayTimezone       string          `json:"display_timezone"`
+	Warnings              []string        `json:"warnings,omitempty"`
+	QuotaAlerts           bool            `json:"quota_alerts"`
+	QuotaWarningPercent   float64         `json:"quota_warning_percent,omitempty"`
+	QuotaExhaustedPercent float64         `json:"quota_exhausted_percent,omitempty"`
+	LastQuotaPoll         time.Time       `json:"last_quota_poll,omitempty"`
+	NextQuotaPoll         time.Time       `json:"next_quota_poll,omitempty"`
+	LastQuotaPollError    string          `json:"last_quota_poll_error,omitempty"`
+	Notifier              notifier.Status `json:"pushover"`
+	Accounts              []AccountStatus `json:"accounts"`
 }
 
 type AccountStatus struct {
@@ -86,6 +87,7 @@ type Monitor struct {
 	data                state.Data
 	store               state.Store
 	stateLoaded         bool
+	stateWritable       bool // only a successful load (including first run) permits writes
 	rollbackPending     atomic.Bool
 	status              Status
 
@@ -112,9 +114,10 @@ type Monitor struct {
 	evidence  map[string]health.FailureEvidence
 
 	// quotaHost is non-nil when the host supports the callbacks weekly-quota
-	// polling needs. baselined is closed after the startup reconciliation so
-	// the quota loop only annotates accounts that already exist.
+	// polling needs. baselined releases the initial quota poll once.
 	quotaHost    QuotaHost
+	quotaSources map[string]*quotaSource // protected by stateMu
+	quotaSavedAt time.Time               // last save of a nonempty roster loaded at startup
 	quotaSignals chan struct{}
 	baselined    chan struct{}
 	baselineOnce sync.Once
@@ -123,7 +126,10 @@ type Monitor struct {
 func New(cfg config.Config, host Host, client *notifier.Client, dispatcher *notifier.Dispatcher) *Monitor {
 	ctx, cancel := context.WithCancel(context.Background())
 	quotaHost, _ := host.(QuotaHost)
-	warnings := configWarnings(cfg)
+	var warnings []string
+	if cfg.DisplayTimezoneWarning != "" {
+		warnings = append(warnings, cfg.DisplayTimezoneWarning)
+	}
 	if cfg.QuotaAlerts && quotaHost == nil {
 		warnings = append(warnings, quotaHostWarning)
 	}
@@ -136,12 +142,13 @@ func New(cfg config.Config, host Host, client *notifier.Client, dispatcher *noti
 		now:         time.Now,
 		data:        state.NewData(),
 		status: Status{
-			PluginEnabled:       cfg.Enabled,
-			StateFileHealth:     "not_initialized",
-			DisplayTimezone:     cfg.DisplayTimezone,
-			Warnings:            warnings,
-			QuotaAlerts:         cfg.QuotaAlerts && quotaHost != nil,
-			QuotaWarningPercent: cfg.QuotaWarningPercent,
+			PluginEnabled:         cfg.Enabled,
+			StateFileHealth:       "not_initialized",
+			DisplayTimezone:       cfg.DisplayTimezone,
+			Warnings:              warnings,
+			QuotaAlerts:           cfg.QuotaAlerts && quotaHost != nil,
+			QuotaWarningPercent:   cfg.QuotaWarningPercent,
+			QuotaExhaustedPercent: cfg.QuotaExhaustedPercent,
 		},
 		ctx:            ctx,
 		cancel:         cancel,
@@ -197,7 +204,6 @@ func (m *Monitor) Stop() {
 func (m *Monitor) StopWithin(timeout time.Duration) bool {
 	m.beginStop()
 	deadline := time.Now().Add(timeout)
-	drained := false
 	if timeout > 0 {
 		// Reserve half of the lifecycle budget for notifier cancellation,
 		// unattempted terminal bookkeeping, and retirement handoff.
@@ -205,31 +211,19 @@ func (m *Monitor) StopWithin(timeout time.Duration) bool {
 		timer := time.NewTimer(operationBudget)
 		select {
 		case <-m.drained:
-			drained = true
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
+			timer.Stop()
 		case <-timer.C:
-		}
-	} else {
-		select {
-		case <-m.drained:
-			drained = true
-		default:
 		}
 	}
 	m.finishStop(deadline)
-	if !drained {
-		select {
-		case <-m.drained:
-			drained = true
-		default:
-		}
+	// The operation barrier only closes. It may have closed while the
+	// dispatcher was draining, including after the operation budget expired.
+	select {
+	case <-m.drained:
+		return true
+	default:
+		return false
 	}
-	return drained
 }
 
 func (m *Monitor) beginStop() {
@@ -303,7 +297,7 @@ func (m *Monitor) completeRetirement() {
 func (m *Monitor) completeRetirementLocked() {
 	loaded := m.stateLoaded
 	store := m.store
-	shouldSave := loaded && m.rollbackPending.Load()
+	shouldSave := m.stateWritable && m.rollbackPending.Load()
 	var snapshot state.Data
 	if shouldSave {
 		snapshot = state.Clone(m.data)
@@ -533,24 +527,25 @@ func (m *Monitor) Reconcile(ctx context.Context, trigger string) error {
 		observation health.Observation
 		err         error
 	}
-	results := make(chan result, len(candidates))
+	// Discover already sorted these candidates. Workers own separate slots,
+	// and only the completed scan may correlate identities or enqueue alerts.
+	items := make([]result, len(candidates))
 	semaphore := make(chan struct{}, m.cfg.MaxConcurrentChecks)
 	var wg sync.WaitGroup
-	for _, candidate := range candidates {
-		candidate := candidate
+	for i, candidate := range candidates {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			select {
 			case semaphore <- struct{}{}:
 			case <-ctx.Done():
-				results <- result{entry: candidate, err: ctx.Err()}
+				items[i] = result{entry: candidate, err: ctx.Err()}
 				return
 			}
 			defer func() { <-semaphore }()
 			runtimeEntry, runtimeErr := m.host.GetRuntime(ctx, candidate.AuthIndex)
 			if runtimeErr != nil {
-				results <- result{entry: candidate, err: runtimeErr}
+				items[i] = result{entry: candidate, err: runtimeErr}
 				return
 			}
 			if runtimeEntry.Provider == "" {
@@ -563,46 +558,32 @@ func (m *Monitor) Reconcile(ctx context.Context, trigger string) error {
 			snapshot := health.FromHostEntry(runtimeEntry, evidence, now)
 			classifier := m.classifiers[snapshot.Provider]
 			if classifier == nil {
-				results <- result{entry: candidate, err: fmt.Errorf("no classifier for provider %s", snapshot.Provider)}
+				items[i] = result{entry: candidate, err: fmt.Errorf("no classifier for provider %s", snapshot.Provider)}
 				return
 			}
-			results <- result{entry: candidate, snapshot: snapshot, observation: classifier.Classify(snapshot)}
+			items[i] = result{entry: candidate, snapshot: snapshot, observation: classifier.Classify(snapshot)}
 		}()
 	}
 	wg.Wait()
-	close(results)
 	if m.isRetired() {
 		return ErrStopping
-	}
-
-	items := make([]result, 0, len(candidates))
-	for item := range results {
-		items = append(items, item)
-	}
-	sort.Slice(items, func(i, j int) bool {
-		return health.AccountKey(items[i].entry.Provider, items[i].entry.AuthIndex) < health.AccountKey(items[j].entry.Provider, items[j].entry.AuthIndex)
-	})
-
-	activeKeys := make(map[string]struct{}, len(candidates))
-	for _, candidate := range candidates {
-		activeKeys[health.AccountKey(candidate.Provider, candidate.AuthIndex)] = struct{}{}
 	}
 
 	// Correlation authority comes from the complete scan. Count each identity at
 	// most once per candidate even when auth.list and get_runtime report the same
 	// value, while allowing runtime enrichment to expose cross-candidate
 	// ambiguity before either the exact pre-pass or fallback can move state.
+	activeKeys := make(map[string]struct{}, len(items))
 	scanIdentityCounts := make(map[string]int, len(items))
 	runtimeIdentities := make(map[string]string, len(items))
-	runtimeObserved := make(map[string]bool, len(items))
 	for _, item := range items {
+		accountKey := health.AccountKey(item.entry.Provider, item.entry.AuthIndex)
+		activeKeys[accountKey] = struct{}{}
 		candidateIdentities := make(map[string]struct{}, 2)
 		if identity := health.IdentityFingerprint(item.entry); identity != "" {
 			candidateIdentities[identityCountKey(item.entry.Provider, identity)] = struct{}{}
 		}
 		if item.err == nil {
-			accountKey := health.AccountKey(item.entry.Provider, item.entry.AuthIndex)
-			runtimeObserved[accountKey] = true
 			runtimeIdentities[accountKey] = item.snapshot.Identity
 			if item.snapshot.Identity != "" {
 				candidateIdentities[identityCountKey(item.snapshot.Provider, item.snapshot.Identity)] = struct{}{}
@@ -612,14 +593,12 @@ func (m *Monitor) Reconcile(ctx context.Context, trigger string) error {
 			scanIdentityCounts[key]++
 		}
 	}
-	m.correlateReplacementCandidates(candidates, scanIdentityCounts, runtimeIdentities, runtimeObserved)
+	m.correlateReplacementCandidates(candidates, scanIdentityCounts, runtimeIdentities)
 
-	partialFailure := false
 	var runtimeContextErr error
 	failedEntries := make([]protocol.HostAuthFileEntry, 0)
 	for _, item := range items {
 		if item.err != nil {
-			partialFailure = true
 			if errors.Is(item.err, context.DeadlineExceeded) {
 				runtimeContextErr = context.DeadlineExceeded
 			} else if runtimeContextErr == nil && errors.Is(item.err, context.Canceled) {
@@ -630,10 +609,11 @@ func (m *Monitor) Reconcile(ctx context.Context, trigger string) error {
 		}
 		m.applyObservation(item.snapshot, item.observation, activeKeys, scanIdentityCounts, now)
 	}
+	partialFailure := len(failedEntries) != 0
 	for _, entry := range failedEntries {
 		identity := health.IdentityFingerprint(entry)
 		if identity != "" && scanIdentityCounts[identityCountKey(entry.Provider, identity)] == 1 {
-			m.preserveReplacementCandidate(entry, activeKeys)
+			m.preserveReplacementCandidate(entry, identity, activeKeys)
 		}
 	}
 	m.markRemoved(activeKeys, now)
@@ -643,6 +623,7 @@ func (m *Monitor) Reconcile(ctx context.Context, trigger string) error {
 		m.stateMu.Unlock()
 		return ErrStopping
 	}
+	m.reconcileQuotaSourcesLocked(candidates, runtimeIdentities, now)
 	state.PruneRemoved(&m.data, now, m.effectiveRemovedStateRetention())
 	persistErr := m.persistLocked()
 	m.status.LastScan = now
@@ -673,16 +654,23 @@ func (m *Monitor) CheckNow(ctx context.Context) (Status, error) {
 	if err == nil {
 		// A management check also refreshes quota, but asynchronously: provider
 		// usage requests must not extend the bounded management response.
-		m.markBaselined()
-		m.RequestQuotaPoll()
+		if !m.markBaselined() {
+			m.RequestQuotaPoll()
+		}
 	}
 	return m.Snapshot(), err
 }
 
-// markBaselined releases the quota loop once at least one health
-// reconciliation has populated account rows.
-func (m *Monitor) markBaselined() {
-	m.baselineOnce.Do(func() { close(m.baselined) })
+// markBaselined reports whether this call released the initial quota poll.
+// The startup attempt (even if it failed) or an earlier successful manual
+// check opens the gate. Only subsequent manual checks need an extra wake.
+func (m *Monitor) markBaselined() bool {
+	first := false
+	m.baselineOnce.Do(func() {
+		close(m.baselined)
+		first = true
+	})
+	return first
 }
 
 func (m *Monitor) notificationDrainTimeout() time.Duration {
@@ -755,22 +743,25 @@ func (m *Monitor) ensureStateLoaded(ctx context.Context, roster []protocol.HostA
 			m.status.StateFileHealth = "writer_claim_stopping"
 			return false, ErrStopping
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			m.status.StateFileHealth = "writer_claim_wait_timeout"
-			return false, err
-		}
-		m.data = state.NewData()
-		m.status.StateFileHealth = "writer_claim_error_in_memory_only"
-		m.stateLoaded = true
-		return false, nil
+		m.status.StateFileHealth = "writer_claim_wait_timeout"
+		return false, err
 	}
 	if m.ctx.Err() != nil || m.retiring.Load() || m.retired {
 		m.store.Release()
 		m.status.StateFileHealth = "writer_claim_stopping"
 		return false, ErrStopping
 	}
-	if migrated, migrateErr := m.store.MigrateLegacy(); migrateErr != nil {
+	m.stateLoaded = true
+	defer m.initQuotaSourcesLocked()
+	migrated, migrateErr := m.store.MigrateLegacy(authDir)
+	if migrateErr != nil {
 		m.host.Log(ctx, "warn", "account-health legacy state migration failed", map[string]any{"migrated": migrated})
+		if !migrated {
+			// Saving an empty state here would permanently mask the legacy
+			// files on the next startup. Continue monitoring in memory.
+			m.status.StateFileHealth = "load_error_in_memory_only"
+			return true, nil
+		}
 	} else if migrated {
 		m.host.Log(ctx, "info", "account-health state migrated from legacy state.json", nil)
 	}
@@ -780,9 +771,9 @@ func (m *Monitor) ensureStateLoaded(ctx context.Context, roster []protocol.HostA
 		m.status.StateFileHealth = "load_error_in_memory_only"
 	} else {
 		m.data = data
+		m.stateWritable = true
 		m.status.StateFileHealth = "healthy"
 	}
-	m.stateLoaded = true
 	return err != nil, nil
 }
 
@@ -813,14 +804,10 @@ func (m *Monitor) applyObservation(snapshot health.RuntimeSnapshot, observation 
 			account = m.data.Accounts[oldKey]
 			delete(m.data.Accounts, oldKey)
 			account.AccountKey = snapshot.AuthKey
-			account.AuthIndex = snapshot.AuthIndex
-			account.RemovedAt = time.Time{}
 			m.data.Accounts[snapshot.AuthKey] = account
 		} else {
 			account = &state.Account{
 				AccountKey: snapshot.AuthKey,
-				Provider:   snapshot.Provider,
-				AuthIndex:  snapshot.AuthIndex,
 				Health:     health.Unknown,
 			}
 			m.data.Accounts[snapshot.AuthKey] = account
@@ -879,11 +866,11 @@ func (m *Monitor) applyObservation(snapshot health.RuntimeSnapshot, observation 
 	}
 
 	previous := account.Health
+	account.LastReasonCode = observation.ReasonCode
 	if previous != newState {
 		account.PreviousHealth = previous
 		account.Health = newState
 		account.LastChangedAt = now
-		account.LastReasonCode = observation.ReasonCode
 		if health.IsFailure(newState) {
 			if !health.IsFailure(previous) {
 				account.IncidentGeneration++
@@ -901,13 +888,6 @@ func (m *Monitor) applyObservation(snapshot health.RuntimeSnapshot, observation 
 			if !account.AlertSent {
 				m.enqueueFailureLocked(account, false, now)
 			}
-		} else if health.IsCredentialHealthy(newState) {
-			if account.AlertSent {
-				m.beginRecoveryLocked(account, previous, now)
-			}
-			if !health.IsFailure(previous) && account.RecoveryPendingFrom == "" {
-				account.FirstDetectedAt = time.Time{}
-			}
 		} else if newState == health.Disabled {
 			account.AlertSent = false
 			account.RecoveryPendingFrom = ""
@@ -915,17 +895,19 @@ func (m *Monitor) applyObservation(snapshot health.RuntimeSnapshot, observation 
 				m.enqueueInformationalLocked(account, "disabled")
 			}
 		}
-	} else {
-		account.LastReasonCode = observation.ReasonCode
-		if health.IsFailure(newState) {
-			if !account.AlertSent && due(account.LastAlertAttemptAt, notificationRetryAfter, now) {
-				m.enqueueFailureLocked(account, false, now)
-			} else if account.AlertSent && m.cfg.ReminderInterval > 0 && due(account.LastAlertAt, m.cfg.ReminderInterval, now) && due(account.LastAlertAttemptAt, notificationRetryAfter, now) {
-				m.enqueueFailureLocked(account, true, now)
-			}
+	} else if health.IsFailure(newState) {
+		if !account.AlertSent && due(account.LastAlertAttemptAt, notificationRetryAfter, now) {
+			m.enqueueFailureLocked(account, false, now)
+		} else if account.AlertSent && m.cfg.ReminderInterval > 0 && due(account.LastAlertAt, m.cfg.ReminderInterval, now) && due(account.LastAlertAttemptAt, notificationRetryAfter, now) {
+			m.enqueueFailureLocked(account, true, now)
 		}
-		if health.IsCredentialHealthy(newState) && account.RecoveryPendingFrom != "" && due(account.LastRecoveryAttemptAt, notificationRetryAfter, now) {
-			m.enqueueRecoveryLocked(account, now)
+	}
+	if health.IsCredentialHealthy(newState) {
+		if account.AlertSent || account.RecoveryPendingFrom != "" {
+			m.updateRecoveryLocked(account, previous, now)
+		}
+		if previous != newState && !health.IsFailure(previous) && account.RecoveryPendingFrom == "" {
+			account.FirstDetectedAt = time.Time{}
 		}
 	}
 }
@@ -934,9 +916,8 @@ func identityCountKey(provider, identity string) string {
 	return strings.ToLower(strings.TrimSpace(provider)) + "\x00" + identity
 }
 
-func (m *Monitor) correlateReplacementCandidates(candidates []protocol.HostAuthFileEntry, identityCounts map[string]int, runtimeIdentities map[string]string, runtimeObserved map[string]bool) {
+func (m *Monitor) correlateReplacementCandidates(candidates []protocol.HostAuthFileEntry, identityCounts map[string]int, runtimeIdentities map[string]string) {
 	type replacementMove struct {
-		oldKey    string
 		newKey    string
 		authIndex string
 		account   *state.Account
@@ -945,7 +926,7 @@ func (m *Monitor) correlateReplacementCandidates(candidates []protocol.HostAuthF
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
 
-	moves := make([]replacementMove, 0)
+	moves := make(map[string]replacementMove)
 	for _, candidate := range candidates {
 		identity := health.IdentityFingerprint(candidate)
 		provider := strings.ToLower(strings.TrimSpace(candidate.Provider))
@@ -953,7 +934,7 @@ func (m *Monitor) correlateReplacementCandidates(candidates []protocol.HostAuthF
 			continue
 		}
 		newKey := health.AccountKey(provider, candidate.AuthIndex)
-		if runtimeObserved[newKey] && runtimeIdentities[newKey] != "" && runtimeIdentities[newKey] != identity {
+		if id := runtimeIdentities[newKey]; id != "" && id != identity {
 			// A successful runtime read that contradicts the roster identity vetoes
 			// roster-only continuity. The runtime fallback may still correlate its
 			// own identity if that identity is unique across the complete scan.
@@ -971,57 +952,40 @@ func (m *Monitor) correlateReplacementCandidates(candidates []protocol.HostAuthF
 			}
 			if matched != nil {
 				matched = nil
-				oldKey = ""
 				break
 			}
 			oldKey = key
 			matched = account
 		}
 		if matched != nil {
-			moves = append(moves, replacementMove{oldKey: oldKey, newKey: newKey, authIndex: strings.TrimSpace(candidate.AuthIndex), account: matched})
+			moves[oldKey] = replacementMove{newKey: newKey, authIndex: strings.TrimSpace(candidate.AuthIndex), account: matched}
 		}
 	}
-	if len(moves) == 0 {
-		return
-	}
-
-	validBySource := make(map[string]replacementMove, len(moves))
-	for _, move := range moves {
-		validBySource[move.oldKey] = move
-	}
+	// Drop any chain ending at an occupant that will not move. Repeat
+	// until rejecting a destination can no longer invalidate another move.
 	for changed := true; changed; {
 		changed = false
-		for source, move := range validBySource {
+		for source, move := range moves {
 			if occupant := m.data.Accounts[move.newKey]; occupant != nil {
-				if _, moving := validBySource[move.newKey]; !moving {
-					delete(validBySource, source)
+				if _, moving := moves[move.newKey]; !moving {
+					delete(moves, source)
 					changed = true
 				}
 			}
 		}
 	}
-	valid := make([]replacementMove, 0, len(validBySource))
+	// A swap must vacate both sources before either destination is filled.
+	for source := range moves {
+		delete(m.data.Accounts, source)
+	}
 	for _, move := range moves {
-		if _, ok := validBySource[move.oldKey]; ok {
-			valid = append(valid, move)
-		}
-	}
-	for _, move := range valid {
-		delete(m.data.Accounts, move.oldKey)
-	}
-	for _, move := range valid {
 		move.account.AccountKey = move.newKey
 		move.account.AuthIndex = move.authIndex
-		move.account.RemovedAt = time.Time{}
 		m.data.Accounts[move.newKey] = move.account
 	}
 }
 
-func (m *Monitor) preserveReplacementCandidate(candidate protocol.HostAuthFileEntry, activeKeys map[string]struct{}) {
-	identity := health.IdentityFingerprint(candidate)
-	if identity == "" {
-		return
-	}
+func (m *Monitor) preserveReplacementCandidate(candidate protocol.HostAuthFileEntry, identity string, activeKeys map[string]struct{}) {
 	candidateKey := health.AccountKey(candidate.Provider, candidate.AuthIndex)
 	match := ""
 	m.stateMu.RLock()
@@ -1082,6 +1046,7 @@ func (m *Monitor) markRemoved(activeKeys map[string]struct{}, now time.Time) {
 		}
 		account.PreviousHealth = account.Health
 		account.Health = health.Removed
+		account.ClearSuspect()
 		account.RemovedAt = now
 		account.LastChangedAt = now
 		account.LastReasonCode = health.ReasonRemoved
@@ -1093,14 +1058,21 @@ func (m *Monitor) markRemoved(activeKeys map[string]struct{}, now time.Time) {
 	}
 }
 
-func (m *Monitor) beginRecoveryLocked(account *state.Account, from health.State, now time.Time) {
-	account.RecoveryPendingFrom = from
-	if m.cfg.NotifyRecovery {
-		m.enqueueRecoveryLocked(account, now)
-	} else {
+func (m *Monitor) updateRecoveryLocked(account *state.Account, from health.State, now time.Time) {
+	if !m.cfg.NotifyRecovery {
 		account.AlertSent = false
 		account.RecoveryPendingFrom = ""
+		account.LastRecoveryAttemptAt = time.Time{}
+		return
 	}
+	// Transitions between healthy and quota-limited are still the same
+	// recovery. Keep its original cause and retry clock, including on reload.
+	if account.RecoveryPendingFrom == "" {
+		account.RecoveryPendingFrom = from
+	} else if !due(account.LastRecoveryAttemptAt, notificationRetryAfter, now) {
+		return
+	}
+	m.enqueueRecoveryLocked(account, now)
 }
 
 func (m *Monitor) enqueueFailureLocked(account *state.Account, reminder bool, now time.Time) {
@@ -1125,14 +1097,13 @@ func (m *Monitor) enqueueRecoveryLocked(account *state.Account, now time.Time) {
 func (m *Monitor) enqueueInformationalLocked(account *state.Account, kind string) {
 	provider := titleProvider(account.Provider)
 	message := notifier.Message{
-		Kind:       kind,
-		Title:      fmt.Sprintf("CLIProxyAPI: %s account %s", provider, kind),
-		Body:       fmt.Sprintf("%s account %s is now %s.", provider, account.Label, kind),
-		Priority:   0,
-		Provider:   provider,
-		AccountKey: account.AccountKey,
-		Label:      account.Label,
-		Reason:     kind,
+		Kind:     kind,
+		Title:    fmt.Sprintf("CLIProxyAPI: %s account %s", provider, kind),
+		Body:     fmt.Sprintf("%s account %s is now %s.", provider, account.Label, kind),
+		Priority: 0,
+		Provider: provider,
+		Label:    account.Label,
+		Reason:   kind,
 	}
 	m.enqueueLocked(account, kind, account.IncidentGeneration, time.Time{}, message)
 }
@@ -1155,39 +1126,34 @@ func (m *Monitor) enqueueLocked(account *state.Account, kind string, generation 
 }
 
 func (m *Monitor) accountCurrentLocked(target *state.Account) bool {
-	if target == nil {
-		return false
-	}
-	for _, account := range m.data.Accounts {
-		if account == target {
-			return true
-		}
-	}
-	return false
+	return target != nil && m.data.Accounts[target.AccountKey] == target
 }
 
 func (m *Monitor) deliveryAbandon(account *state.Account, kind string, generation uint64, attemptAt time.Time) func() {
-	if account == nil || attemptAt.IsZero() || generation == 0 {
+	if account == nil || attemptAt.IsZero() {
 		return nil
 	}
-	rollbackKind := state.AlertSuppression
-	if kind == "recovery" {
-		rollbackKind = state.RecoverySuppression
-	} else if kind != "failure" && kind != "reminder" {
+	rollback := state.SuppressionRollback{
+		AccountKey: account.AccountKey,
+		Identity:   account.Identity,
+		Generation: generation,
+		AttemptAt:  attemptAt,
+	}
+	switch kind {
+	case "failure", "reminder":
+		rollback.Kind = state.AlertSuppression
+	case "recovery":
+		rollback.Kind = state.RecoverySuppression
+	case quotaWarningKind, quotaExhaustedKind:
+		rollback.Kind = state.SuppressionKind(kind)
+		rollback.WindowKey = account.Quota.WindowKey
+	default:
 		return nil
 	}
-	path := m.store.Path
-	accountKey := account.AccountKey
-	identity := account.Identity
+	store := m.store
 	return func() {
+		store.RegisterSuppressionRollback(rollback)
 		m.rollbackPending.Store(true)
-		state.RegisterSuppressionRollback(path, state.SuppressionRollback{
-			AccountKey: accountKey,
-			Identity:   identity,
-			Kind:       rollbackKind,
-			Generation: generation,
-			AttemptAt:  attemptAt,
-		})
 	}
 }
 
@@ -1262,7 +1228,7 @@ func (m *Monitor) deliveryCallback(account *state.Account, kind string, generati
 						account.LastAlertAt = result.At
 					}
 					if health.IsCredentialHealthy(account.Health) {
-						m.beginRecoveryLocked(account, account.PreviousHealth, result.At)
+						m.updateRecoveryLocked(account, account.PreviousHealth, result.At)
 					} else if account.Health == health.Disabled || account.Health == health.Removed {
 						account.AlertSent = false
 					}
@@ -1290,6 +1256,13 @@ func (m *Monitor) deliveryCallback(account *state.Account, kind string, generati
 	}
 }
 
+func incidentDuration(now, firstDetected time.Time) time.Duration {
+	if firstDetected.IsZero() {
+		return 0
+	}
+	return max(0, now.Sub(firstDetected).Round(time.Second))
+}
+
 func (m *Monitor) failureMessage(account *state.Account, notificationKind string, now time.Time) notifier.Message {
 	provider := titleProvider(account.Provider)
 	incidentKind := string(account.Health)
@@ -1302,52 +1275,38 @@ func (m *Monitor) failureMessage(account *state.Account, notificationKind string
 		body = fmt.Sprintf("%s is unavailable because its OAuth credentials were rejected.\nManual sign-in is required.\nIncident: %s\nReason: %s\nDetected: %s\nOther healthy accounts will continue routing if available.", account.Label, incidentKind, account.LastReasonCode, m.formatTime(account.FirstDetectedAt))
 	} else {
 		title = fmt.Sprintf("CLIProxyAPI: %s account down", provider)
-		duration := time.Duration(0)
-		if !account.FirstDetectedAt.IsZero() {
-			duration = now.Sub(account.FirstDetectedAt).Round(time.Second)
-		}
-		if duration < 0 {
-			duration = 0
-		}
+		duration := incidentDuration(now, account.FirstDetectedAt)
 		body = fmt.Sprintf("%s has been unusable for %s because of a persistent credential error.\nIncident: %s\nReason: %s\nCheck the CLIProxyAPI auth status.", account.Label, duration, incidentKind, account.LastReasonCode)
 	}
 	if m.cfg.ManagementURL != "" {
 		body += "\nManagement: " + m.cfg.ManagementURL
 	}
 	return notifier.Message{
-		Kind:       notificationKind,
-		Title:      title,
-		Body:       body,
-		Priority:   m.cfg.FailurePriority,
-		Provider:   provider,
-		AccountKey: account.AccountKey,
-		Label:      account.Label,
-		Reason:     string(account.LastReasonCode),
+		Kind:     notificationKind,
+		Title:    title,
+		Body:     body,
+		Priority: m.cfg.FailurePriority,
+		Provider: provider,
+		Label:    account.Label,
+		Reason:   string(account.LastReasonCode),
 	}
 }
 
 func (m *Monitor) recoveryMessage(account *state.Account, now time.Time) notifier.Message {
 	provider := titleProvider(account.Provider)
-	downtime := time.Duration(0)
-	if !account.FirstDetectedAt.IsZero() {
-		downtime = now.Sub(account.FirstDetectedAt).Round(time.Second)
-	}
-	if downtime < 0 {
-		downtime = 0
-	}
+	downtime := incidentDuration(now, account.FirstDetectedAt)
 	body := fmt.Sprintf("%s is healthy and available again.\nDowntime: %s", account.Label, downtime)
 	if account.Health == health.QuotaLimited {
 		body = fmt.Sprintf("%s is authenticated again and currently quota limited; its credential is healthy.\nDowntime: %s", account.Label, downtime)
 	}
 	return notifier.Message{
-		Kind:       "recovery",
-		Title:      fmt.Sprintf("CLIProxyAPI: %s account recovered", provider),
-		Body:       body,
-		Priority:   m.cfg.RecoveryPriority,
-		Provider:   provider,
-		AccountKey: account.AccountKey,
-		Label:      account.Label,
-		Reason:     "recovered",
+		Kind:     "recovery",
+		Title:    fmt.Sprintf("CLIProxyAPI: %s account recovered", provider),
+		Body:     body,
+		Priority: m.cfg.RecoveryPriority,
+		Provider: provider,
+		Label:    account.Label,
+		Reason:   "recovered",
 	}
 }
 
@@ -1355,7 +1314,7 @@ func (m *Monitor) persistLocked() error {
 	if m.retiring.Load() || m.retired {
 		return state.ErrWriterSuperseded
 	}
-	if !m.stateLoaded {
+	if !m.stateWritable {
 		return nil
 	}
 	if err := m.store.Save(m.data); err != nil {
@@ -1460,13 +1419,6 @@ func titleProvider(provider string) string {
 // timezone, e.g. "Tue Sep 1 2026 - 6:25:36 PM PDT".
 func (m *Monitor) formatTime(value time.Time) string {
 	return m.cfg.FormatDisplayTime(value, "unknown")
-}
-
-func configWarnings(cfg config.Config) []string {
-	if cfg.DisplayTimezoneWarning == "" {
-		return nil
-	}
-	return []string{cfg.DisplayTimezoneWarning}
 }
 
 func safeField(value string) string {

@@ -75,7 +75,7 @@ func gatedBy(m member, gate weeklyGate) member {
 	}
 	switch rowIDOf(m.window) {
 	case qc.WindowSession:
-		m.heldOut = gate.spent()
+		m.heldOut, m.weekly.reset = gate.spent(), gate.reset
 	case qc.WindowWeeklyFable:
 		if gate.known {
 			m.weekly = gate

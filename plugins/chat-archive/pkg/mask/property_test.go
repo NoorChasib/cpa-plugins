@@ -17,9 +17,7 @@ import (
 func TestIdempotenceProperty(t *testing.T) {
 	var frags []string
 	for _, sp := range append(append([]ruleSpec(nil), caRules...), gitleaksRules...) {
-		if text, _, ok := synthPositive(t, sp); ok {
-			frags = append(frags, strings.TrimSuffix(strings.TrimPrefix(text, "synthetic line before\n"), "\nsynthetic line after"))
-		}
+		frags = append(frags, requiredPositive(t, sp))
 	}
 	exactVals := []string{"Q7v0mZr3Lk2Pw9Xs4Nd8Hc1Bt6Yg5Fa0", "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00", "opsValue_With-Dashes.and~tilde=="}
 	cfg := Config{}

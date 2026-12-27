@@ -1,10 +1,10 @@
 package hooks
 
-// K10 harness pins for design revision 4 (W's ingress terms): what plugin 0.1.5's admission does
-// with a burst that W's envelope and byte terms allow, and how the queued header-init's decoded
-// headers are charged (none before 0.1.7). Both pin current behaviour; every value is synthetic.
+// These K10 ingress tests exercise the current queue limits and charges
+// with the synthetic workload from design revision 4.
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 	"strings"
@@ -66,5 +66,46 @@ func TestHeaderInitHeadersCharged(t *testing.T) {
 	}
 	if e.Pool.StreamUsed() != it.Charge || e.Pool.Used() != it.Charge || e.usageBytes.Load() != 0 {
 		t.Fatalf("header-init charge %d: pool %d stream %d usage %d", it.Charge, e.Pool.Used(), e.Pool.StreamUsed(), e.usageBytes.Load())
+	}
+}
+
+func TestHeaderAndPayloadHaveIndependentRPCLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		maxMiB, sizeMiB, index int
+		accepted               bool
+	}{
+		{"small config header", 8, 9, -1, false},
+		{"same size payload", 8, 9, 0, true},
+		{"large header", 160, 17, -1, true},
+		{"large payload", 160, 17, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := running(t, "full")
+			e.SetConfig(&Config{Configured: true, Capture: "full", MaxRPC: tc.maxMiB << 20})
+			field, hook := "Body", HookStreamChunk
+			if tc.index < 0 {
+				field, hook = "OriginalRequest", HookStreamHeaderInit
+			}
+			raw := rpc(map[string]any{"RequestID": "limit", "ChunkIndex": tc.index, field: strings.Repeat("A", tc.sizeMiB<<20)})
+			if got := e.StreamChunk(raw); !bytes.Equal(got, OK) {
+				t.Fatal("stream RPC did not pass through")
+			}
+			dropped := e.Stats.Dropped()["oversize_rpc"]
+			if tc.accepted {
+				if len(e.Stream) != 1 || dropped != 0 {
+					t.Fatalf("queue=%d drops=%d", len(e.Stream), dropped)
+				}
+				item := <-e.Stream
+				if item.ChunkIndex != tc.index || tc.index >= 0 && len(item.Body) != (tc.sizeMiB<<20)*3/4 {
+					t.Fatal("wrong retained chunk")
+				}
+			} else if len(e.Stream) != 0 || dropped != 1 {
+				t.Errorf("queue=%d drops=%d, want one oversized refusal", len(e.Stream), dropped)
+			}
+			if got := e.Stats.Hooks().Calls[hook.String()]; got != 1 {
+				t.Errorf("%s calls=%d", hook, got)
+			}
+		})
 	}
 }

@@ -61,6 +61,12 @@ func Open(dir string) (*Store, error) {
 	return s, nil
 }
 
+// SamePath compares the destinations of two stores opened by the plugin.
+// Their paths are fixed at open time.
+func (s *Store) SamePath(other *Store) bool {
+	return other != nil && s.path == other.path
+}
+
 // Samples returns a copy so a reader cannot be mutated by a concurrent append.
 func (s *Store) Samples() []aggregate.Sample {
 	s.mu.Lock()
@@ -71,8 +77,8 @@ func (s *Store) Samples() []aggregate.Sample {
 }
 
 // Append records one round of samples and prunes anything past the retention
-// window. A persistence failure is returned but never stops the caller: losing
-// history degrades the arrows, not the numbers.
+// window. On a write failure the samples remain in memory. Append(nil, now)
+// retries the write with the usual retention limits, without resampling.
 func (s *Store) Append(samples []aggregate.Sample, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -103,7 +109,8 @@ func (s *Store) persistLocked() error {
 	// make the encoded form exceed the read cap, and a file that always reloads
 	// as zero samples is worse than a shorter history.
 	for len(raw) > maxBytes && len(s.samples) > 0 {
-		s.samples = s.samples[len(s.samples)/2:]
+		// A single sample can exceed the cap after JSON escaping.
+		s.samples = s.samples[max(1, len(s.samples)/2):]
 		if raw, err = json.Marshal(document{Schema: 1, Samples: s.samples}); err != nil {
 			return errors.New("history cannot be encoded")
 		}

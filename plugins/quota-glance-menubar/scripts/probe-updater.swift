@@ -20,8 +20,16 @@ final class Probe: NSObject, SPUUpdaterDelegate {
         requiresArm64 = appcast.items.first?.hardwareRequirements.contains("arm64") == true
     }
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
-        let noNewUpdate = (error as NSError?)?.code == 1001 // SUNoUpdateError
-        if expectValid ? (validated && requiresArm64 && (error == nil || noNewUpdate)) : (!validated && error != nil && !noNewUpdate) {
+        func matches(_ failure: NSError?, _ code: SUError) -> Bool {
+            failure?.domain == SUSparkleErrorDomain && failure?.code == Int(code.rawValue)
+        }
+        let failure = error as NSError?
+        let accepted = validated && requiresArm64 && (error == nil || matches(failure, .noUpdateError))
+        // Sparkle 2.10.0's SUAppcastDriver wraps the signature verifier's
+        // validation error in a parse error. Transport and XML errors differ.
+        let rejected = !validated && matches(failure, .appcastParseError)
+            && matches(failure?.userInfo[NSUnderlyingErrorKey] as? NSError, .validationError)
+        if expectValid ? accepted : rejected {
             print(expectValid ? "Sparkle accepted the signed feed with the app's public key, and its update requires arm64." : "Sparkle rejected the altered feed.")
             exit(0)
         }

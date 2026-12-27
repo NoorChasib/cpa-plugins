@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import re
 import unittest
@@ -18,10 +19,10 @@ SIBLING = re.compile(r'strings\.TrimSuffix\(\w+, "\.json"\) \+ "(\.[a-z.-]+\.jso
 
 LINK = re.compile(r'\]\(([^)\s]+)\)')
 
-# Where one sentence of a Markdown line ends and the next begins.
+# Where one sentence of a Markdown paragraph ends and the next begins.
 SENTENCE_BREAK = re.compile(r'(?<=[.!?])\s+(?=[A-Z*\[`(])')
 
-# Where one clause of a Markdown line ends and the next begins.
+# Where one clause of a Markdown paragraph ends and the next begins.
 CLAUSE_BREAK = re.compile(r'[.!?;:,\u2014]\s+|\s+\u2014\s+')
 
 # A sentence that says to keep a copy of Quota Glance's settings file.
@@ -92,16 +93,22 @@ def operator_docs():
     return paths
 
 
-def sentences(path):
-    """Each sentence of a Markdown file, none spanning two lines."""
-    for line in path.read_text(encoding='utf-8').split('\n'):
-        yield from SENTENCE_BREAK.split(line)
+def paragraphs(text):
+    """Join wrapped prose without combining headings, list items or table rows."""
+    for part in re.split(r'(^#+ .*$)', text, flags=re.MULTILINE):
+        for paragraph in re.split(r'\n\s*\n|\n(?=[ \t]*(?:[-*+]\s|\d+[.)]\s|\|))', part):
+            if paragraph.strip():
+                yield ' '.join(paragraph.split())
+
+
+def sentences(text):
+    for paragraph in paragraphs(text):
+        yield from SENTENCE_BREAK.split(paragraph)
 
 
 def clauses(text):
-    """Each clause of Markdown text, none spanning two lines."""
-    for line in text.split('\n'):
-        yield from CLAUSE_BREAK.split(line)
+    for paragraph in paragraphs(text):
+        yield from CLAUSE_BREAK.split(paragraph)
 
 
 def describes_copy_back(sentence):
@@ -140,7 +147,7 @@ def update_section(path):
 
 def update_steps(path):
     """The numbered steps under a document's update heading."""
-    return re.findall(r'^[0-9]+\. .*$', update_section(path), re.MULTILINE)
+    return [p for p in paragraphs(update_section(path)) if re.match(r'^[0-9]+\. ', p)]
 
 
 def sections(text):
@@ -148,7 +155,7 @@ def sections(text):
     paragraphs with every run of whitespace made one space, so a sentence
     reads the same however the file wraps it."""
     for section in re.split(r'^#+ .*$', text, flags=re.MULTILINE):
-        yield [' '.join(paragraph.split()) for paragraph in re.split(r'\n\s*\n', section) if paragraph.strip()]
+        yield list(paragraphs(section))
 
 
 def orders_the_updates(paragraph):
@@ -186,6 +193,22 @@ class MigrationGuideTests(unittest.TestCase):
         named = set(re.findall(r'`snapshot(\.[a-z.-]+\.json)`', GUIDE.read_text(encoding='utf-8')))
         self.assertEqual(sorted('snapshot' + suffix for suffix in named - siblings()), [])
 
+    def test_backup_table_covers_every_published_plugin(self):
+        catalog = json.loads((ROOT/'registry.json').read_text(encoding='utf-8'))
+        rows = preserve_rows()
+        self.assertEqual([p['name'] for p in catalog['plugins'] if not rows.get(p['name'])], [])
+
+    def test_backup_includes_the_outbox_and_saved_model_lists(self):
+        rows = preserve_rows()
+        for name, plugin, files in [
+            ('Chat Archive', 'chat-archive', ('outbox.sqlite', '-wal', '-shm', 'blobs/')),
+            ('Model Picker', 'codex-catalog-filter', ('catalog.json', 'clients.json')),
+        ]:
+            with self.subTest(plugin=plugin):
+                row = rows.get(name, '')
+                for item in ('data-dir', f'<CPA cwd>/plugins/data/{plugin}', *files):
+                    self.assertIn(f'`{item}`', row)
+
     # Quota Glance 0.7 kept the credits, refill dates, readings and renewal
     # dates in settings.json in its data-dir. Nothing reads it since, but until
     # they are entered again on Quota Cache's page it is their only copy, and
@@ -213,7 +236,8 @@ class MigrationGuideTests(unittest.TestCase):
     # CPA is stopped.
     def test_copying_settings_back_to_quota_glance_07_waits_for_cpa_to_stop(self):
         instructions = [
-            (path, sentence) for path in operator_docs() for sentence in sentences(path) if describes_copy_back(sentence)
+            (path, sentence) for path in operator_docs() for sentence in sentences(path.read_text(encoding='utf-8'))
+            if describes_copy_back(sentence)
         ]
         self.assertTrue(instructions, 'no document describes copying the settings back any more, or the pattern no longer matches it')
         untimed = [f'{path.relative_to(ROOT)}: {sentence}' for path, sentence in instructions if 'CPA is stopped' not in sentence]
@@ -226,13 +250,13 @@ class MigrationGuideTests(unittest.TestCase):
     # wherever the copy is described, the same paragraph says to keep a copy
     # of Quota Glance's file first.
     def test_copying_settings_back_says_to_keep_quota_glance_07_settings_first(self):
-        paragraphs = [
-            (path, line) for path in operator_docs() for line in path.read_text(encoding='utf-8').split('\n')
+        matches = [
+            (path, line) for path in operator_docs() for line in paragraphs(path.read_text(encoding='utf-8'))
             if any(map(describes_copy_back, SENTENCE_BREAK.split(line)))
         ]
-        self.assertTrue(paragraphs, 'no document describes copying the settings back any more, or the pattern no longer matches it')
+        self.assertTrue(matches, 'no document describes copying the settings back any more, or the pattern no longer matches it')
         unwarned = [
-            f'{path.relative_to(ROOT)}: {line[:80]}…' for path, line in paragraphs if not KEEP_GLANCE_SETTINGS.search(line)
+            f'{path.relative_to(ROOT)}: {line[:80]}…' for path, line in matches if not KEEP_GLANCE_SETTINGS.search(line)
         ]
         self.assertEqual(unwarned, [])
 
@@ -300,7 +324,7 @@ class MigrationGuideTests(unittest.TestCase):
             str(path.relative_to(ROOT)) for path in documents
             if not any(
                 says_to_save_nothing_in_quota_glance_07(sentence)
-                for line in update_section(path).split('\n') for sentence in SENTENCE_BREAK.split(line))
+                for sentence in sentences(update_section(path)))
         ]
         self.assertEqual(unwarned, [])
 
@@ -359,6 +383,20 @@ class MigrationGuideTests(unittest.TestCase):
         self.assertEqual([text for text in ordered if not orders_the_updates(text)], [])
         self.assertEqual([text for text in unordered if orders_the_updates(text)], [])
 
+    def test_wrapped_copy_migration_and_gap_checks_respect_paragraph_boundaries(self):
+        move = 'Organizations in the configuration\nare migrated to the page once.'
+        copy = "Copy `snapshot.settings.json` over\nQuota Glance's `settings.json`."
+        gap = 'After the update\nthere is a counting gap.'
+        self.assertTrue(any(map(says_organizations_move_from_configuration, clauses(move))))
+        self.assertTrue(any(map(describes_copy_back, sentences(copy))))
+        self.assertTrue(any(map(describes_the_gap_across_the_update, paragraphs(gap))))
+        self.assertFalse(any(map(says_organizations_move_from_configuration,
+                                 clauses(move.replace('are migrated', 'are never migrated')))))
+        for boundary in ('\n\n', '\n## Next\n', '\n- ', '\n2. '):
+            with self.subTest(boundary=boundary):
+                self.assertFalse(any(map(describes_copy_back, sentences(copy.replace('\n', boundary)))))
+                self.assertFalse(any(map(describes_the_gap_across_the_update, paragraphs(gap.replace('\n', boundary)))))
+
     def test_reads_a_wrapped_sentence_whole(self):
         found = list(sections(
             '## Updating\n\nUpdate Quota Cache first. Until Quota\nGlance is updated, save nothing in its\neditor.\n\n'
@@ -377,12 +415,12 @@ class MigrationGuideTests(unittest.TestCase):
     # the gap across the update, it says the gap ends when the first
     # organization is added.
     def test_says_the_gap_across_the_update_ends_when_the_first_organization_is_added(self):
-        paragraphs = [
-            (path, line) for path in operator_docs() for line in path.read_text(encoding='utf-8').split('\n')
+        matches = [
+            (path, line) for path in operator_docs() for line in paragraphs(path.read_text(encoding='utf-8'))
             if describes_the_gap_across_the_update(line)
         ]
-        self.assertTrue(paragraphs, 'no document describes the gap across the update any more, or the pattern no longer finds it')
-        unended = [f'{path.relative_to(ROOT)}: {line[:80]}…' for path, line in paragraphs if not FIRST_ADD.search(line)]
+        self.assertTrue(matches, 'no document describes the gap across the update any more, or the pattern no longer finds it')
+        unended = [f'{path.relative_to(ROOT)}: {line[:80]}…' for path, line in matches if not FIRST_ADD.search(line)]
         self.assertEqual(unended, [])
 
     def test_recognises_the_gap_across_the_update_and_its_end(self):

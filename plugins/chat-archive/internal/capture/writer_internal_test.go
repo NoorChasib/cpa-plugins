@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,7 +18,6 @@ import (
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/hooks"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/outbox"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/internal/safego"
-	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/mask"
 	"github.com/NoorChasib/cpa-plugins/plugins/chat-archive/pkg/wire"
 )
 
@@ -35,21 +33,13 @@ func fastRetry(t *testing.T, window time.Duration) {
 // (given the real write to call).
 func writerRuntime(t *testing.T, write func(ctx context.Context, envs []outbox.NewEnvelope, real func(context.Context, []outbox.NewEnvelope) (outbox.WriteResult, error)) (outbox.WriteResult, error)) (*Runtime, *hooks.Engine, *outbox.Outbox) {
 	t.Helper()
-	e := hooks.NewEngine()
-	ob, err := outbox.Open(outbox.Options{Dir: filepath.Join(t.TempDir(), "data"), CapBytes: 1 << 40, Retention: time.Hour})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ob.Close() })
-	m, _ := mask.New(mask.Config{})
-	rt := &Runtime{opts: Options{Engine: e, Outbox: ob, Workers: 1, Masker: NewMaskerHolder(m, 0, 1<<20)}, prefix: NewPrefixMap()}
-	rt.initContexts()
+	rt, e := queueRuntime(t, 1)
+	ob := rt.opts.Outbox
 	rt.obWrite = func(ctx context.Context, envs []outbox.NewEnvelope) (outbox.WriteResult, error) {
 		return write(ctx, envs, ob.Write)
 	}
 	safego.Loop(rt.writerCtx, &rt.writerWG, "writer", e.Stats.Panic, rt.writer)
-	var once sync.Once
-	t.Cleanup(func() { once.Do(func() { rt.StopBy(time.Now().Add(2 * time.Second)) }) })
+	t.Cleanup(func() { rt.StopBy(time.Now().Add(2 * time.Second)) })
 	return rt, e, ob
 }
 
@@ -68,6 +58,15 @@ func waitUntil(t *testing.T, what string, d time.Duration, cond func() bool) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
 	}
+}
+
+// A committed row is visible before flush dispatches callbacks and
+// publishes its counters. Call this after observing the final expected row.
+func waitWriterPublished(t *testing.T, rt *Runtime) {
+	t.Helper()
+	waitUntil(t, "writer callbacks and accounting", 5*time.Second, func() bool {
+		return queued(rt) == 0 && rt.inflightAt.Load() == 0
+	})
 }
 
 // pendingKeys returns the keys of the outbox's pending envelopes in seq order.
@@ -113,6 +112,7 @@ func TestWriterRetriesInOrder(t *testing.T) {
 				}
 			}
 			waitUntil(t, "every envelope written", 10*time.Second, func() bool { return len(pendingKeys(t, ob)) == n })
+			waitWriterPublished(t, rt)
 			keys := pendingKeys(t, ob)
 			for i, k := range keys {
 				if want := syntheticEnv(i).Key; k != want {
@@ -235,9 +235,9 @@ func TestWriterPermanentErrorDropsAtOnce(t *testing.T) {
 func TestStopCutsWriterWaits(t *testing.T) {
 	for _, mode := range []string{"connection_wait", "backoff"} {
 		t.Run(mode, func(t *testing.T) {
-			old := RetryBackoffMin
+			oldMin, oldMax := RetryBackoffMin, RetryBackoffMax
 			RetryBackoffMin, RetryBackoffMax = 5*time.Second, 5*time.Second
-			t.Cleanup(func() { RetryBackoffMin, RetryBackoffMax = old, 2*time.Second })
+			t.Cleanup(func() { RetryBackoffMin, RetryBackoffMax = oldMin, oldMax })
 			var attempts atomic.Int32
 			var afterCut atomic.Int32
 			rt, e, ob := writerRuntime(t, func(ctx context.Context, envs []outbox.NewEnvelope, real func(context.Context, []outbox.NewEnvelope) (outbox.WriteResult, error)) (outbox.WriteResult, error) {
@@ -252,10 +252,23 @@ func TestStopCutsWriterWaits(t *testing.T) {
 				return outbox.WriteResult{}, sqlite.Error{Code: sqlite.ErrIoErr}
 			})
 			const n = 200
-			for i := 0; i < n; i++ {
-				queueEnv(rt, syntheticEnv(i))
+			if !queueEnv(rt, syntheticEnv(0)) {
+				t.Fatal("first envelope refused")
 			}
 			waitUntil(t, "the first attempt", 2*time.Second, func() bool { return attempts.Load() >= 1 })
+			if mode == "backoff" {
+				waitUntil(t, "write failure before stop", 2*time.Second, func() bool {
+					return e.Stats.HasFault("write_unavailable")
+				})
+			}
+			for i := 1; i < n; i++ {
+				if !queueEnv(rt, syntheticEnv(i)) {
+					t.Fatalf("envelope %d refused", i)
+				}
+			}
+			if got := queued(rt); got != n-1 {
+				t.Fatalf("stop backlog=%d, want %d", got, n-1)
+			}
 			start := time.Now()
 			rt.StopBy(time.Now().Add(300 * time.Millisecond))
 			if d := time.Since(start); d > time.Second {

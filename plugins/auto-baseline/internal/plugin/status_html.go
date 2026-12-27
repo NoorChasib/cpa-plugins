@@ -4,7 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"html/template"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -45,17 +46,14 @@ type statusPageData struct {
 	Faulted              bool
 	DryRun               bool
 	DryRunAwaitingReload bool
-	DryRunTarget         bool
 	Warnings             []string
 	LastError            string
 	LastErrorAt          pageTime
 	Config               engine.ConfigStatus
-	ConfigRead           pageTime
 	Backup               engine.BackupStatus
 	State                engine.StateStatus
 	StateSaved           pageTime
 	Rules                engine.RulesStatus
-	Entrypoints          string
 	CPAVersion           string
 	CodexCloakingWarning string
 	Providers            []pageProvider
@@ -66,13 +64,9 @@ type statusPageData struct {
 
 type pageProvider struct {
 	Name           string
-	Provider       string
 	Managed        bool
 	MinVersion     string
 	Effective      engine.EffectiveStatus
-	Warnings       []string
-	LastPromotion  *pageHistory
-	NextWriteAfter pageTime
 	AwaitingReload bool
 	PendingCount   int
 	// Sources summarizes where each baseline value comes from (upstream, v8,
@@ -190,7 +184,6 @@ button:disabled{opacity:.55;cursor:default}
 .stat .hint{font-size:12px;color:var(--muted);margin-top:2px}
 .alert{border-radius:10px;padding:10px 14px;margin:12px 0;border:1px solid var(--err-bd);background:var(--err-bg);color:var(--err-fg)}
 .alert.warn{border-color:var(--warn-bd);background:var(--warn-bg);color:var(--warn-fg)}
-.alert.info{border-color:var(--info-bd);background:var(--info-bg);color:var(--info-fg)}
 .alert ul{margin:4px 0 0;padding-left:18px}
 .section{margin-top:26px}
 .section-head{display:flex;align-items:baseline;gap:10px;margin-bottom:10px}
@@ -203,16 +196,12 @@ th,td{padding:10px 12px;text-align:left;vertical-align:top;border-bottom:1px sol
 th{font-size:11px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);background:var(--neutral-bg);white-space:nowrap}
 tbody tr:last-child td{border-bottom:0}
 tbody tr:hover td{background:color-mix(in srgb,var(--neutral-bg) 55%,transparent)}
-td.account{min-width:180px;max-width:320px}
-td.account .name{font-weight:550;overflow-wrap:anywhere}
 code{font-family:var(--mono);font-size:12px;background:var(--neutral-bg);border:1px solid var(--neutral-bd);padding:1px 6px;border-radius:5px;overflow-wrap:anywhere}
 .sub{display:block;font-size:12px;color:var(--muted);margin-top:2px}
-.flags{display:flex;flex-wrap:wrap;gap:4px}
 time{font-variant-numeric:tabular-nums}
 time .d,time .t{white-space:nowrap}
 .rel{display:block;font-size:12px;color:var(--muted)}
 .dash{color:var(--faint)}
-.error-text{color:var(--err-fg)}
 .empty{padding:18px 14px;color:var(--muted);font-style:italic}
 .footnote{margin-top:28px;padding-top:14px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);line-height:1.55}
 .footnote code{font-size:11px}
@@ -241,7 +230,7 @@ button.row{padding:4px 10px;font-size:12px}
       <button type="button" class="secondary" data-action="reset">Clear pending</button>
       {{if .DryRun}}<button type="button" data-action="dry-run" data-enabled="false">Switch to live writes</button>{{else}}<button type="button" data-action="dry-run" data-enabled="true">Switch to dry-run</button>{{end}}
     </div>
-    <span id="action-result" class="result"></span>
+    <span id="action-result" class="result" role="status"></span>
   </div>
   {{end}}
 </div>
@@ -258,7 +247,7 @@ button.row{padding:4px 10px;font-size:12px}
   {{end}}
   <div class="stat">
     <div class="label">Quorum</div>
-    <div class="value">{{.Rules.MinObservations}} observations · {{.Rules.MinDistinctSessions}} sessions</div>
+    <div class="value">{{.Rules.MinObservations}} observations · {{if gt .Rules.MinDistinctSessions 1}}{{.Rules.MinDistinctSessions}} named sessions{{else}}no session minimum{{end}}</div>
     <div class="hint">window {{.Rules.ObservationWindow}} · cooldown {{.Rules.PromotionCooldown}}</div>
   </div>
   <div class="stat">
@@ -295,7 +284,10 @@ button.row{padding:4px 10px;font-size:12px}
 {{if .LastError}}<div class="alert"><strong>Last error{{if .LastErrorAt.Set}} ({{.LastErrorAt.Relative}}){{end}}:</strong> {{.LastError}}</div>{{end}}
 {{if .CodexCloakingWarning}}<div class="alert warn"><strong>Codex:</strong> {{.CodexCloakingWarning}}</div>{{end}}
 {{if .Warnings}}<div class="alert warn"><strong>Warnings</strong><ul>{{range .Warnings}}<li>{{.}}</li>{{end}}</ul></div>{{end}}
-{{if not .Authenticated}}<p class="footnote" id="session-note"></p>{{end}}
+{{if not .Authenticated}}
+<p class="footnote" id="session-note" role="status"></p>
+<button type="button" class="secondary" id="proxy-session" hidden>Use authenticated proxy</button>
+{{end}}
 
 <div class="section">
   <div class="section-head">
@@ -330,7 +322,7 @@ button.row{padding:4px 10px;font-size:12px}
         <td class="num">{{if .PackageVersion}}<code>{{.PackageVersion}}</code>{{else}}<span class="dash">—</span>{{end}}</td>
         <td class="num">{{if .RuntimeVersion}}<code>{{.RuntimeVersion}}</code>{{else}}<span class="dash">—</span>{{end}}</td>
         <td class="num">{{.Observations}} / {{.NeedObs}}</td>
-        <td class="num">{{.Sessions}} / {{.NeedSessions}}</td>
+        <td class="num">{{.Sessions}}{{if gt .NeedSessions 1}} / {{.NeedSessions}}{{else}} (optional){{end}}</td>
         <td>{{template "when" .FirstSeen}}</td>
         <td>{{template "when" .LastSeen}}</td>
         <td>{{if .Blocked}}<span class="pill err">{{.Blocked}}</span>{{else if .QuorumMet}}<span class="pill ok">quorum met</span>{{else}}<span class="pill">collecting</span>{{end}}</td>
@@ -382,7 +374,7 @@ button.row{padding:4px 10px;font-size:12px}
   </tbody></table></div></div>
 </div>
 
-<p class="footnote">{{if .Authenticated}}Promote now queues an immediate promotion of that exact tuple, the dry-run switch edits only <code>plugins.configs.auto-baseline.dry-run</code> in CPA's config.yaml (CPA hot-reloads it), and Clear pending discards collected evidence and resumes a provider paused after a promotion that did not take effect. All actions post to same-origin management routes with the plugin action header; CPA must receive the management authentication header through the browser session or reverse proxy.{{else}}File paths, error text, and session identifiers are redacted on this unauthenticated page. When opened from the same origin as a signed-in management console, the full authenticated view loads in place.{{end}} Hover any timestamp for the exact UTC instant.</p>
+<p class="footnote">{{if .Authenticated}}Promote now requests an immediate promotion of the selected tuple. The dry-run switch edits only <code>plugins.configs.auto-baseline.dry-run</code> in CPA's config.yaml (CPA hot-reloads it), and Clear pending discards collected evidence and resumes a provider paused after a promotion that did not take effect. All actions post to same-origin management routes with the plugin action header; CPA must receive the management authentication header through the browser session or reverse proxy.{{else}}File paths, error text, and session identifiers are redacted on this unauthenticated page. The full view loads automatically when the console remembers a management key on this origin.{{end}} Hover any timestamp for the exact UTC instant.</p>
 </div>
 <script>` + browserAuthScript + `{{if .Authenticated}}` + managementActionsScript + `{{else}}` + resourceBootstrapScript + `{{end}}</script>
 </body>
@@ -415,17 +407,14 @@ func buildStatusPageData(snap engine.Snapshot, authenticated bool) statusPageDat
 		Faulted:              snap.Faulted,
 		DryRun:               snap.DryRun,
 		DryRunAwaitingReload: snap.DryRunAwaitingReload,
-		DryRunTarget:         snap.DryRunTarget,
 		Warnings:             snap.Warnings,
 		LastError:            snap.LastError,
 		LastErrorAt:          when(snap.LastErrorAt),
 		Config:               snap.Config,
-		ConfigRead:           when(snap.Config.ReadAt),
 		Backup:               snap.Backup,
 		State:                snap.State,
 		StateSaved:           when(snap.State.SavedAt),
 		Rules:                snap.Rules,
-		Entrypoints:          strings.Join(snap.Rules.ClaudeEntrypoints, ", "),
 		CPAVersion:           snap.CPAVersion,
 	}
 	data.GeneratedAt.Relative = ""
@@ -433,11 +422,9 @@ func buildStatusPageData(snap engine.Snapshot, authenticated bool) statusPageDat
 	for _, p := range snap.Baselines {
 		prov := pageProvider{
 			Name:           providerName(p.Provider),
-			Provider:       string(p.Provider),
 			Managed:        p.Managed,
 			MinVersion:     p.MinVersion.String(),
 			Effective:      p.Effective,
-			NextWriteAfter: when(p.NextWriteAfter),
 			AwaitingReload: p.AwaitingReload,
 			PendingCount:   len(p.Pending),
 			Sources:        sourcesHint(p.Effective.Sources),
@@ -450,12 +437,7 @@ func buildStatusPageData(snap engine.Snapshot, authenticated bool) statusPageDat
 				data.CodexCloakingWarning = w
 				continue
 			}
-			prov.Warnings = append(prov.Warnings, w)
 			data.Warnings = append(data.Warnings, providerName(p.Provider)+": "+w)
-		}
-		if p.LastPromotion != nil {
-			h := historyRow(*p.LastPromotion, when)
-			prov.LastPromotion = &h
 		}
 		for _, ev := range p.Pending {
 			data.Pending = append(data.Pending, pageCandidate{
@@ -494,10 +476,10 @@ func buildStatusPageData(snap engine.Snapshot, authenticated bool) statusPageDat
 		{"Accepted observations", snap.Counters.Accepted},
 		{"Rejected (client-shaped but failed validation)", snap.Counters.Rejected},
 	}
-	for _, key := range sortedKeys(snap.Counters.RejectReasons) {
+	for _, key := range slices.Sorted(maps.Keys(snap.Counters.RejectReasons)) {
 		data.Counters = append(data.Counters, pageCounter{"rejected: " + key, snap.Counters.RejectReasons[key]})
 	}
-	for _, key := range sortedKeys(snap.Counters.Decisions) {
+	for _, key := range slices.Sorted(maps.Keys(snap.Counters.Decisions)) {
 		data.Counters = append(data.Counters, pageCounter{"decision: " + key, snap.Counters.Decisions[key]})
 	}
 	return data
@@ -514,8 +496,8 @@ func historyRow(p statefile.Promotion, when func(time.Time) pageTime) pageHistor
 		DryRun:       p.DryRun,
 		Forced:       p.Forced,
 		Awaiting:     p.AwaitingReload,
-		Confirmed:    !p.DryRun && !p.AwaitingReload && !p.ConfirmedAt.IsZero(),
-		NotEffective: !p.DryRun && !p.NotEffectiveAt.IsZero(),
+		Confirmed:    !p.ConfirmedAt.IsZero(),
+		NotEffective: !p.NotEffectiveAt.IsZero(),
 		Target:       p.Target,
 	}
 }
@@ -547,15 +529,6 @@ func providerName(p fingerprint.Provider) string {
 	default:
 		return string(p)
 	}
-}
-
-func sortedKeys(m map[string]uint64) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }
 
 func newPageTime(t, now time.Time, loc *time.Location) pageTime {

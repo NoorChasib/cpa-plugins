@@ -13,11 +13,16 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
-import time
 
 import canaries as canarylib
 import harness as H
 import mockup
+
+
+def check_frozen(beats):
+    for beat in beats:
+        count = beat["calls"].get("before_auth")
+        assert type(count) is int and count == 0, "missing or moving calls.before_auth while fused"
 
 
 def main():
@@ -61,8 +66,7 @@ def main():
             beats = [h for h in fake.get("/heartbeats") if h["boot_id"] not in boots_before]
             return beats if len(beats) >= 2 else None
         beats = H.wait_until(new_heartbeats, 150, "two heartbeats from the fused plugin", 2)
-        frozen = {h["calls"].get("before_auth", 0) for h in beats}
-        assert frozen == {0}, ("calls.before_auth moved while fused", sorted(frozen))
+        check_frozen(beats)
         for _ in range(3):
             assert H.request(fused.base, "/v1/messages", body=body, headers=headers)[0] == 200
         fused.stop()

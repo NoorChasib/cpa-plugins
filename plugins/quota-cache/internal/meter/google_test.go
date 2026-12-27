@@ -38,16 +38,6 @@ var googleCanaries = []string{"FAKE-", "not-a-secret", "gemini:apikey:", "gemini
 	"vertex-relay", "config-inline", "PREPAID", "prepaid credit", "FAILED_PRECONDITION", "ErrorInfo", "context canceled", "GeminiExecutor",
 	"SOURCE-CANARY", "APIKEY-CANARY", "AUTHID-CANARY", "BASEURL-CANARY", "ALIAS-CANARY", "BODY-CANARY", "SESSION-CANARY", "HEADER-CANARY"}
 
-func googleCanaryIn(text string) string {
-	lower := strings.ToLower(text)
-	for _, canary := range googleCanaries {
-		if strings.Contains(lower, strings.ToLower(canary)) {
-			return canary
-		}
-	}
-	return ""
-}
-
 // gWire is a Google usage record as CPA marshals pluginapi.UsageRecord: Go
 // field names, no tags. It carries the fields the Google meter must never
 // read, with canaries in them. Provider is any so a test can give it a JSON
@@ -137,7 +127,7 @@ func TestGoogleGoldenRecordsDecode(t *testing.T) {
 		if !keep || rejected || e != tc.want {
 			t.Errorf("%s: event=%+v keep=%v rejected=%v\nwant %+v", tc.name, e, keep, rejected, tc.want)
 		}
-		if canary := googleCanaryIn(fmt.Sprintf("%+v %#v", e, e)); canary != "" {
+		if canary := canaryIn(googleCanaries, fmt.Sprintf("%+v %#v", e, e)); canary != "" {
 			t.Errorf("%s: the event carries %q", tc.name, canary)
 		}
 		if !strings.Contains(string(raw), `"Source":"FAKE-`) || !strings.Contains(string(raw), `"APIKey":"FAKE-client-key"`) {
@@ -174,7 +164,7 @@ func TestGoogleWireNeverMaterializesSecrets(t *testing.T) {
 		if err := json.Unmarshal(fixture(t, name), &w); err != nil || w.Provider == googleNone {
 			t.Fatalf("%s: provider %v err %v", name, w.Provider, err)
 		}
-		if canary := googleCanaryIn(fmt.Sprintf("%+v %#v", w, w)); canary != "" {
+		if canary := canaryIn(googleCanaries, fmt.Sprintf("%+v %#v", w, w)); canary != "" {
 			t.Errorf("%s: the wire carries %q", name, canary)
 		}
 	}
@@ -203,7 +193,7 @@ func TestGoogleCanariesNeverLeaveTheRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	for what, text := range map[string]string{"file": string(file), "log": log.text()} {
-		if canary := googleCanaryIn(text); canary != "" {
+		if canary := canaryIn(googleCanaries, text); canary != "" {
 			t.Fatalf("the %s carries %q", what, canary)
 		}
 	}
@@ -505,76 +495,14 @@ func TestTheGoogleMeterWatchesWithNoCredentialAssigned(t *testing.T) {
 // Every line the Google meter logs names the Google meter, never Claude or
 // OpenAI, and no line carries a credential's secret.
 func TestGoogleLogLinesNameGoogle(t *testing.T) {
-	dir := t.TempDir()
-	lines := map[string]logLine{}
-	pick := func(log *fakeLog, level string) {
-		t.Helper()
-		for _, line := range log.logged() {
-			if line.level == level {
-				lines[line.message] = line
-				return
-			}
-		}
-		t.Fatalf("no %s line: %+v", level, log.logged())
-	}
-
-	log := &fakeLog{}
-	started := OpenFor(Google, filepath.Join(dir, "started.json"), []string{credA, credB}, googleFixtureAt, log)
-	started.Stop(client.MeterStopShutdown, googleFixtureAt)
-	if logged := log.logged(); len(logged) != 1 || logged[0].fields["organizations"] != 2 {
-		t.Fatalf("logged %+v", logged)
-	}
-	pick(log, "info")
-
-	unreadable := filepath.Join(dir, "unreadable.json")
-	if err := os.WriteFile(unreadable, []byte("not json"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	log = &fakeLog{}
-	OpenFor(Google, unreadable, nil, googleFixtureAt, log).Stop(client.MeterStopShutdown, googleFixtureAt)
-	pick(log, "warn")
-
-	dropping, log := testGoogleMeter(t, []string{credA}, googleFixtureAt)
-	for i := 0; i <= intakeSize; i++ {
-		dropping.Offer(googleRecord(credA, googleFixtureAt).bytes(), googleReceived)
-	}
-	dropping.flushIfDue(googleReceived.Add(time.Minute))
-	pick(log, "warn")
-
-	log = &fakeLog{}
-	unsaved := newMeterFor(Google, filepath.Join(dir, "gone", "snapshot.google-meter.json"), log)
-	unsaved.restore([]string{credA}, googleFixtureAt)
-	unsaved.flushIfDue(googleReceived.Add(time.Minute))
-	pick(log, "warn")
-
-	log = &fakeLog{}
-	failed := OpenFor(Google, filepath.Join(dir, "failed.json"), []string{credA}, googleFixtureAt, log)
-	failed.beforeApply = func(*event) { panic("injected: BODY-CANARY") }
-	failed.Offer(googleRecord(credA, googleFixtureAt).bytes(), googleReceived)
-	select {
-	case <-failed.exited:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the worker did not exit")
-	}
-	pick(log, "error")
-
-	want := []string{
+	want := [5]string{
 		"quota-cache Google meter counting Gemini API-key traffic",
 		"quota-cache could not read its Google meter file and starts counting again",
 		"quota-cache Google meter is dropping usage records; Google Cloud credit estimates will be low",
 		"quota-cache cannot save its Google meter; Google Cloud credit estimates may lose recent spend",
 		"quota-cache Google meter stopped after an internal error; Google Cloud credit estimates are incomplete until Quota Cache reloads",
 	}
-	for _, message := range want {
-		if _, logged := lines[message]; !logged {
-			t.Fatalf("never logged %q: %v", message, lines)
-		}
-	}
-	for message := range lines {
-		if strings.Contains(message, "Claude") || strings.Contains(message, "OpenAI") || !strings.Contains(message, "Google meter") || googleCanaryIn(message) != "" {
-			t.Fatalf("logged %q", message)
-		}
-	}
+	checkSourceLogs(t, Google, []string{credA, credB}, googleFixtureAt, googleReceived, googleRecord(credA, googleFixtureAt).bytes(), want)
 }
 
 // Each of the three meters takes in the others' records and counts none of
@@ -606,5 +534,48 @@ func TestEachMeterIgnoresTheGoogleRecordsAndTheyIgnoreTheirs(t *testing.T) {
 		if m.rejected.Load() != 0 || m.data.Counted != 0 || len(m.data.Auths) != 0 || len(m.data.AuthIDs) != 0 || len(m.data.Unlinked) != 0 || m.entries != 0 {
 			t.Fatalf("%s meter: received=%d rejected=%d data=%+v", name, m.received.Load(), m.rejected.Load(), m.data)
 		}
+	}
+}
+
+func TestRelinkingAtCapacityPreservesHistoryInEitherOrder(t *testing.T) {
+	for _, ids := range [][]string{{"0000000000000000", "0000000000000001"}, {"0000000000000001", "0000000000000000"}} {
+		t.Run(ids[0], func(t *testing.T) {
+			m, _ := testGoogleMeter(t, nil, base)
+			const oldest = "0000000000000001"
+			for i := 1; i <= 32; i++ {
+				at := base.Add(time.Duration(i) * time.Minute)
+				m.SetLinked([]string{fmt.Sprintf("%016x", i)}, at)
+				if i == 1 {
+					w := googleRecord(oldest, at)
+					feed(m, w.bytes(), at)
+					w.Failed, w.Failure.StatusCode = true, 402
+					feed(m, w.bytes(), at)
+				}
+				if err := m.flush(at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := load(t, m.path).Organizations[oldest]
+			if want.UnlinkedAt == nil || len(want.Hours) != 1 || len(want.Days) != 1 || want.Refusals != 1 {
+				t.Fatal("missing dormant history", want)
+			}
+			want.UnlinkedAt = nil
+			at := base.Add(time.Hour)
+			m.SetLinked(ids, at)
+			checkEntries(t, m)
+			if err := m.flush(at); err != nil {
+				t.Fatal(err)
+			}
+			got := load(t, m.path).Organizations
+			if len(got) != 32 || !reflect.DeepEqual(got[oldest], want) {
+				t.Fatalf("history after relink: %+v, want %+v", got[oldest], want)
+			}
+			if _, kept := got["0000000000000002"]; kept {
+				t.Fatal("next oldest dormant credential kept")
+			}
+			if !got["0000000000000000"].Since.Equal(at) {
+				t.Fatal("missing new credential")
+			}
+		})
 	}
 }

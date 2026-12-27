@@ -76,6 +76,7 @@ const results = cases.map((c) => {
 	const headers = auth.authHeaders({ "X-Extra": "kept" });
 	return {
 		name: c.name,
+		paths: ["/status/html", "/check", "/test"].map(suffix => auth.managementPath(suffix)),
 		key: key,
 		authorization: Object.prototype.hasOwnProperty.call(headers, "Authorization") ? headers.Authorization : null,
 		extra: headers["X-Extra"],
@@ -95,6 +96,7 @@ type browserAuthCase struct {
 }
 
 type browserAuthResult struct {
+	Paths         [3]string         `json:"paths"`
 	Name          string            `json:"name"`
 	Key           *string           `json:"key"`
 	Authorization *string           `json:"authorization"`
@@ -170,6 +172,10 @@ func TestBrowserAuthScriptRecoversConsoleSessions(t *testing.T) {
 	for i := range cases {
 		cases[i].Pathname = pathname
 	}
+	const management = "/v0/management/plugins/account-health-pushover"
+	for _, path := range []string{management + "/status/html", "/desk/cpa" + pathname + "/", "/desk/cpa" + management + "/status/html/"} {
+		cases = append(cases, browserAuthCase{Name: path, Host: consoleTestHost, Pathname: path, UserAgent: consoleTestUserAgent, Storage: map[string]string{}})
+	}
 
 	results := runBrowserAuthScript(t, node, "accountHealthAuth", cases)
 	if len(results) != len(cases) {
@@ -177,6 +183,13 @@ func TestBrowserAuthScriptRecoversConsoleSessions(t *testing.T) {
 	}
 	for i, tc := range cases {
 		got := results[i]
+		base := management
+		if strings.HasPrefix(tc.Pathname, "/desk/cpa/") {
+			base = "/desk/cpa" + management
+		}
+		if want := [3]string{base + "/status/html", base + "/check", base + "/test"}; got.Paths != want {
+			t.Errorf("routes from %q = %v, want %v", tc.Pathname, got.Paths, want)
+		}
 		if got.Name != tc.Name {
 			t.Fatalf("result %d is %q, want %q", i, got.Name, tc.Name)
 		}

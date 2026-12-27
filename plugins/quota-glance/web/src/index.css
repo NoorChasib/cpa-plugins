@@ -783,18 +783,9 @@
     color: var(--color-ink-2);
   }
 
-  /* The answer was lost, and the reset may be gone. Not the refusal's red,
-   * which on this line means "nothing was spent": a different edge, a mark,
-   * and the brightest ink, because this is the one message that has to be
-   * read before the button is pressed again. */
-  .qg-notice.is-unknown {
-    border-left-color: var(--color-warn);
-    color: var(--color-ink);
-  }
-
-  /* The reset was spent and CPA may still be skipping the account. The same
-   * warning edge, mark and ink: it asks for something before the button is
-   * pressed again, and what it asks is not to press it. */
+  /* A lost answer and a spent reset with an unresolved cooldown have
+   * distinct messages. Both need a warning before another press. */
+  .qg-notice.is-unknown,
   .qg-notice.is-partial {
     border-left-color: var(--color-warn);
     color: var(--color-ink);
@@ -924,32 +915,21 @@
     color: #f29393;
   }
 
-  /* The account chips that are not a property of the account like its plan
-   * share an outline. */
+  /* Keep the weekly chip bright because it explains the pooled figure.
+   * The routing chip shares its outline and uses dimmer ink. */
   .qg-chip-route,
   .qg-chip-weekly {
     border: 1px solid #2e3239;
     background: transparent;
   }
 
-  /* CPA's routing state: a fact about where requests go, so it says nothing
-   * about how the pool counts the account. In the dimmer ink. */
   .qg-chip-route {
     color: var(--color-ink-3);
   }
 
-  /* Why the pool counts an account as less than its own figure. In the
-   * brighter ink, because it explains why the figure on this row is not the
-   * one the pool's mean uses. */
-  .qg-chip-weekly {
-    color: var(--color-ink-2);
-  }
-
-  /* Quota Cache polling the account after a banked reset: the figures on the
-   * row are from before it. In the accent, because it is news rather than a
-   * warning, and the first thing on the row to give up width — down to an
-   * ellipsis, the full words in its title — because it lasts a minute and
-   * the name and the chips before it do not. */
+  /* While Quota Cache checks the new limits, this temporary chip gives
+   * up width before the name and persistent chips. The full text stays
+   * available in its title. */
   .qg-chip-checking {
     /* Shrinking is shared out in proportion, so a name beside it would still
      * lose a fraction of a pixel — enough for its ellipsis — at any modest
@@ -1133,11 +1113,6 @@
   .qg-full {
     margin-left: auto;
     white-space: nowrap;
-  }
-
-  .qg-full b {
-    font-weight: 500;
-    color: var(--color-ink-2);
   }
 
   /* The fold: the line between the pool and its accounts, and the control
@@ -1378,7 +1353,6 @@
   }
 
   .qg-fold.qg-fold-head {
-    align-items: flex-start;
     min-height: 50px;
     margin-top: 0;
     padding: 12px 0;
@@ -1412,7 +1386,8 @@
    * a row with no counter would otherwise close the track and shift its
    * renewal out of line with the rows above. */
   .qg-arow.qg-arow-acct {
-    grid-template-columns: minmax(0, 1fr) 146px max(0px, calc(var(--qg-act-n, 0) * 6.5px - 1.5px)) 158px;
+    --qg-strip-width: max(0px, calc(var(--qg-act-n, 0) * 6.5px - 1.5px));
+    grid-template-columns: minmax(0, 1fr) 146px var(--qg-strip-width) 158px;
     grid-template-areas: "who sub act txt";
     column-gap: 14px;
   }
@@ -1476,27 +1451,29 @@
     white-space: nowrap;
   }
 
-  /* The foot of an opened list: where its figures come from. */
-  .qg-cfoot {
-    padding: 10px 0 6px;
-    border-top: 1px solid var(--color-rule);
-    font-size: 11px;
-    color: var(--color-ink-3);
-  }
-
-  .qg-cfoot b {
-    font-weight: 500;
-    color: var(--color-ink-2);
-  }
-
   /* ---------- the monthly API credit ---------- */
 
   /* Where the figures come from, where a window card keeps its level chip. */
-  .qg-src {
+  .qg-api .qg-whead {
+    flex-wrap: wrap;
+    row-gap: 3px;
+  }
+
+  .qg-api .qg-wtitle {
     flex: none;
+    max-width: 100%;
+  }
+
+  .qg-src {
+    min-width: 0;
     font-size: 10.5px;
     color: var(--color-ink-3);
-    white-space: nowrap;
+    overflow-wrap: anywhere;
+  }
+
+  .qg-api .qg-afoot,
+  .qg-api .qg-cnote {
+    overflow-wrap: anywhere;
   }
 
   .qg-hsub b {
@@ -1624,12 +1601,7 @@
     display: none;
   }
 
-  /* A figure that is only a bound, and how far spend passed the credit,
-   * beside the row's figures. */
-  .qg-cmark {
-    color: var(--color-ink-3);
-  }
-
+  /* How far spend passed the credit. */
   .qg-cpast {
     display: block;
     font-size: 10.5px;
@@ -1698,10 +1670,6 @@
   .qg-afoot b {
     font-weight: 500;
     color: var(--color-ink-2);
-  }
-
-  .qg-edot {
-    color: var(--color-ink-4);
   }
 
   /* A link in a line or a foot. */
@@ -1905,6 +1873,63 @@
     background: var(--color-crit);
   }
 
+  /* The wide credit grid needs 582px before its bar gets any space.
+   * Use the card's content width so the switch follows changes in padding. */
+  .qg-api,
+  .qg-roster {
+    container-type: inline-size;
+  }
+
+  @container (max-width: 680px) {
+    .qg-crow .qg-long {
+      display: none;
+    }
+
+    .qg-crow .qg-short {
+      display: inline;
+    }
+
+    /* An organization: who and what is left; then the bar, the spend and
+     * the refill, each saying what it is now that the heads are gone. */
+    .qg-chead {
+      display: none;
+    }
+
+    .qg-arow.qg-crow {
+      grid-template-columns: minmax(0, 1fr) auto auto;
+      grid-template-areas:
+        "who left left"
+        "bar spent rnw";
+      column-gap: 10px;
+      row-gap: 7px;
+    }
+
+    /* State chips must not reduce a short label to two letters. They wrap
+     * under the name before the amount or refill column gives up space. */
+    .qg-crow .qg-aname {
+      flex: 1 0 60px;
+    }
+
+    .qg-cspent,
+    .qg-crnw {
+      font-size: 11px;
+    }
+
+    /* An account: who, its plan and renewal; then its requests. */
+    .qg-arow.qg-arow-acct {
+      grid-template-columns: var(--qg-strip-width) minmax(0, 1fr) min(39%, 154px);
+      grid-template-areas:
+        "who who sub"
+        "act txt txt";
+      column-gap: 9px;
+      row-gap: 7px;
+    }
+
+    .qg-asub {
+      text-align: right;
+    }
+  }
+
   /* ---------- 640px and under: a phone, and the menu bar's 400px popover ---------- */
 
   @media (max-width: 640px) {
@@ -1975,6 +2000,10 @@
      * age beside it too narrow to finish "1h 54m ago" — the half of that line
      * the strip cannot say for itself. A pixel off each block and its gap
      * buys the room, and twenty blocks are still twenty blocks. */
+    .qg-arow-acct {
+      --qg-strip-width: max(0px, calc(var(--qg-act-n, 0) * 5px - 1px));
+    }
+
     .act {
       gap: 1px;
     }
@@ -2023,37 +2052,7 @@
       padding: 0 6px;
     }
 
-    /* An organization: who and what is left; then the bar, the spend and
-     * the refill, each saying what it is now that the heads are gone. */
-    .qg-chead {
-      display: none;
-    }
-
-    .qg-arow.qg-crow {
-      grid-template-columns: minmax(0, 1fr) auto auto;
-      grid-template-areas:
-        "who left left"
-        "bar spent rnw";
-      column-gap: 10px;
-    }
-
-    /* State chips must not reduce a short label to two letters. They wrap
-     * under the name before the amount or refill column gives up space. */
-    .qg-crow > .qg-awho {
-      flex-wrap: wrap;
-    }
-
-    .qg-crow .qg-aname {
-      flex: 1 0 60px;
-    }
-
-    .qg-cspent,
-    .qg-crnw {
-      font-size: 11px;
-    }
-
-    /* The API pool's gain gets a line of its own under the figure rather than
-     * wrapping ragged beside it, and its source drops under the title. */
+    /* The API pool's gain gets a line of its own under the figure. */
     .qg-api .qg-hfig {
       flex-wrap: wrap;
     }
@@ -2064,32 +2063,9 @@
       text-align: left;
     }
 
-    .qg-api .qg-whead {
-      flex-wrap: wrap;
-      row-gap: 3px;
-    }
-
-    .qg-api .qg-wtitle {
-      flex: none;
-    }
-
     .qg-fold.qg-fold-head {
       min-height: 46px;
       padding: 11px 0;
-    }
-
-    /* An account: who, its plan and renewal; then its requests. */
-    .qg-arow.qg-arow-acct {
-      grid-template-columns: auto minmax(0, 1fr) auto;
-      grid-template-areas:
-        "who who sub"
-        "act txt txt";
-      column-gap: 9px;
-      row-gap: 7px;
-    }
-
-    .qg-asub {
-      text-align: right;
     }
 
     .qg-win.qg-solo {
@@ -2165,7 +2141,6 @@
     /* A row of its own that only a row with a button has, so the unknown
      * kind's rows, which have none, keep their height. */
     .qg-kgroup .qg-use {
-      grid-area: auto;
       grid-row: 3;
       grid-column: 2;
       justify-self: start;
@@ -2173,7 +2148,6 @@
     }
 
     .qg-kgroup .qg-brow:has(.qg-fable-gain) {
-      grid-template-columns: 26px minmax(0, 1fr);
       grid-template-areas:
         "ico who"
         "ico st"

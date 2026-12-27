@@ -155,7 +155,7 @@ type HostAuthGetRuntimeResponse struct {
 
 // HostAuthGetResponse is the host.auth.get result. JSON is the complete
 // physical credential document and therefore contains OAuth tokens; callers
-// must decode only the fields they need and never log, persist, or render it.
+// must never log, persist or render the document or retain its tokens.
 type HostAuthGetResponse struct {
 	AuthIndex string          `json:"auth_index"`
 	Name      string          `json:"name,omitempty"`

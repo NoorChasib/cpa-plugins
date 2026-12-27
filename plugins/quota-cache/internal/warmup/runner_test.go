@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -90,26 +90,30 @@ func TestCPAPinsTheRequestToTheExactCredential(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	request := host.requests[0]
-	if request.AuthID != "claude-one@example.com.json" || request.ForcedProvider != "claude" {
-		t.Fatalf("request is not pinned to the credential ID: auth_id=%q forced_provider=%q", request.AuthID, request.ForcedProvider)
+	if len(host.requests) != 2 {
+		t.Fatalf("got %d warm-ups", len(host.requests))
 	}
-	if request.EntryProtocol != "claude" || request.ExitProtocol != "claude" || request.Stream || request.Model != "claude-future-model" {
-		t.Fatalf("request shape = %+v", request)
-	}
-	var body map[string]any
-	if err := json.Unmarshal(request.Body, &body); err != nil {
-		t.Fatal(err)
-	}
-	messages, _ := body["messages"].([]any)
-	effort, _ := body["output_config"].(map[string]any)
-	tokens, _ := body["max_tokens"].(float64)
-	if body["model"] != "claude-future-model" || len(messages) != 1 || effort["effort"] != "medium" || tokens <= 1 || tokens > 64 {
-		t.Fatalf("body = %s", request.Body)
-	}
-	for _, absent := range []string{"thinking", "system", "tools", "stream"} {
-		if _, present := body[absent]; present {
-			t.Fatalf("body sets %s: %s", absent, request.Body)
+	for _, request := range host.requests {
+		if request.AuthID != "claude-one@example.com.json" || request.ForcedProvider != "claude" {
+			t.Fatalf("request is not pinned to the credential ID: auth_id=%q forced_provider=%q", request.AuthID, request.ForcedProvider)
+		}
+		if request.EntryProtocol != "claude" || request.ExitProtocol != "claude" || request.Stream || request.Model != "claude-future-model" {
+			t.Fatalf("request shape = %+v", request)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(request.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		messages, _ := body["messages"].([]any)
+		effort, _ := body["output_config"].(map[string]any)
+		tokens, _ := body["max_tokens"].(float64)
+		if body["model"] != "claude-future-model" || !reflect.DeepEqual(messages, []any{map[string]any{"role": "user", "content": "Reply only OK."}}) || effort["effort"] != "medium" || tokens != 32 {
+			t.Fatalf("body = %s", request.Body)
+		}
+		for _, absent := range []string{"thinking", "system", "tools", "stream"} {
+			if _, present := body[absent]; present {
+				t.Fatalf("body sets %s: %s", absent, request.Body)
+			}
 		}
 	}
 	if len(host.probes) != 2 || host.probes[0] == "" || host.probes[0] == host.probes[1] {
@@ -201,7 +205,7 @@ func TestCPAProviderAnswersAreNotReturned(t *testing.T) {
 			host := newFakeHost()
 			host.execute = answer
 			err := NewCPA(host).Warm(context.Background(), warmOptions(t), subscriber)
-			if err == nil || err.Error() != "request_failed" || strings.Contains(err.Error(), "sensitive") {
+			if err == nil || err.Error() != "request_failed" {
 				t.Fatalf("error = %v", err)
 			}
 		})
@@ -264,6 +268,22 @@ func TestAllowlistChecksCurrentAccountBeforeSending(t *testing.T) {
 			}
 		} else if err == nil || err.Error() != "identity_unknown" || host.sent() != 0 {
 			t.Fatalf("runtime email %q: %v, sent %d", email, err, host.sent())
+		}
+	}
+}
+
+func TestConflictingRuntimeEmailWithoutAllowlist(t *testing.T) {
+	o := warmOptions(t)
+	for _, email := range []string{"", " ONE@example.com ", "two@example.com"} {
+		host := newFakeHost()
+		host.runtime.Email = email
+		err := NewCPA(host).Warm(t.Context(), o, subscriber)
+		if email == "two@example.com" {
+			if err == nil || err.Error() != "identity_unknown" || host.sent() != 0 {
+				t.Errorf("contradictory runtime identity: %v, sent %d", err, host.sent())
+			}
+		} else if err != nil || host.sent() != 1 {
+			t.Errorf("compatible runtime email %q: %v, sent %d", email, err, host.sent())
 		}
 	}
 }

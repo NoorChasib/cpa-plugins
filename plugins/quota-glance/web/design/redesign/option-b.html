@@ -20,7 +20,6 @@ body {
   background: #1a1c20;
   color: #eef0f3;
 }
-[hidden] { display: none !important; }
 
 /* ───────────────────────── App ───────────────────────── */
 .qg {
@@ -166,7 +165,6 @@ body {
 .win-figs .u { font-weight: 400; color: var(--ink-2); }
 .win-figs .lead { font-weight: 400; font-size: 11.5px; color: var(--ink-3); }
 .win-det { display: flex; justify-content: space-between; gap: 10px; margin-top: 2px; font-size: 10.5px; color: var(--ink-3); }
-.win-det .num { font-size: 10.5px; }
 
 /* Card footer: banked reset as a "Select disk"-style tile button */
 .ac-ft { margin-top: 15px; padding-top: 12px; border-top: 1px solid var(--rule); }
@@ -503,7 +501,7 @@ body[data-view="menubar"] .desk-cap { display: none; }
         <div class="ps-name">Weekly</div>
         <div class="ps-bar warn"><i style="width:21%" title="ops · 21 pts"></i><i style="width:8%" title="cy · 8 pts"></i></div>
         <div class="ps-fig warn"><b>29</b><span>% left</span></div>
-        <div class="ps-sub">+100% when <span class="who">ops</span> resets in 19h</div>
+        <div class="ps-sub"><span class="who">ops</span> resets in 19h 22m</div>
       </div>
       <div class="ps">
         <div class="ps-name">5-hour</div>
@@ -700,7 +698,7 @@ document.addEventListener('click', (event) => {
 });
 function aimArrow() {
   const item = document.querySelector('.si'), pop = document.querySelector('.pop');
-  if (!item || !pop || !pop.offsetParent) return;
+  if (!pop.offsetParent) return;
   const a = item.getBoundingClientRect(), p = pop.getBoundingClientRect();
   pop.querySelector('.pop-arrow').style.left = `${a.left + a.width / 2 - p.left}px`;
 }

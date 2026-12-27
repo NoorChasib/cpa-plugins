@@ -3,6 +3,7 @@ package capture
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 
@@ -87,8 +88,11 @@ func Requeued(ctx context.Context, raw []byte, remask bool, load PieceLoader, h 
 		pieces = append(pieces, p)
 	}
 	body := env.Body
-	for o, n := range repl {
-		body = bytes.ReplaceAll(body, []byte(`"`+o.String()+`"`), []byte(`"`+n.String()+`"`))
+	if len(repl) > 0 {
+		body, err = rewriteReferences(env.Kind, body, repl)
+		if err != nil {
+			return outbox.NewEnvelope{}, held, err
+		}
 	}
 	bctx, cancel := context.WithTimeout(ctx, MaskTimeout)
 	body, _, _, err = canon.CanonicalizeMaskedContext(bctx, body, ms.Masker, 0)
@@ -133,6 +137,62 @@ func remaskPiece(ctx context.Context, kind wire.PieceKind, b []byte, ms *MaskerS
 	return nb, err
 }
 
+// Keep extension fields and number literals when editing a stored body.
+func bodyFields(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var obj map[string]any
+	err := dec.Decode(&obj)
+	return obj, err
+}
+
+// Only wire reference fields identify pieces. An unrelated header digest,
+// frame string or extension can have exactly the same hexadecimal value.
+func rewriteReferences(kind wire.Kind, raw []byte, repl map[wire.Hash]wire.Hash) ([]byte, error) {
+	obj, err := bodyFields(raw)
+	if err != nil {
+		return nil, err
+	}
+	replace := func(fields map[string]any, key string) {
+		s, ok := fields[key].(string)
+		if !ok {
+			return
+		}
+		h, err := wire.ParseHash(s)
+		if err != nil {
+			return
+		}
+		if next, ok := repl[h]; ok {
+			fields[key] = next.String()
+		}
+	}
+	items := func(list any) {
+		values, _ := list.([]any)
+		for _, value := range values {
+			item, _ := value.(map[string]any)
+			replace(item, "p")
+		}
+	}
+	switch kind {
+	case wire.KindExchangeBegin, wire.KindExchangeResponse:
+		body, _ := obj["body"].(map[string]any)
+		replace(body, "skeleton")
+		replace(body, "tools")
+		items(body["system"])
+		items(body["items"])
+	case wire.KindUsage:
+		replace(obj, "failure_body")
+	case wire.KindImportRecord:
+		replace(obj, "extra")
+		items(obj["items"])
+	case wire.KindImportFile:
+		replace(obj, "content")
+	default:
+		return raw, nil
+	}
+	return json.Marshal(obj)
+}
+
 // relist recomputes N and ListSHA of a begin or response body whose items changed.
 func relist(kind wire.Kind, oldBody, newBody []byte, ms *MaskerState) ([]byte, error) {
 	oldV, err := wire.DecodeBody(kind, oldBody)
@@ -159,7 +219,14 @@ func relist(kind wire.Kind, oldBody, newBody []byte, ms *MaskerState) ([]byte, e
 	if nb.Base != nil {
 		return nil, ErrRemaskBase
 	}
-	nb.N = uint32(len(newIDs))
-	nb.ListSHA = canon.ListSHA(newIDs)
-	return finalBody(newV, ms.Masker)
+	obj, err := bodyFields(newBody)
+	if err != nil {
+		return nil, err
+	}
+	body, ok := obj["body"].(map[string]any)
+	if !ok {
+		return nil, wire.ErrSchema
+	}
+	body["n"], body["list_sha"] = len(newIDs), canon.ListSHA(newIDs).String()
+	return finalBody(obj, ms.Masker)
 }

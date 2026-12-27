@@ -118,7 +118,6 @@ svg{display:block;flex:none}
 /* chips, as in the reference ("APFS" "Internal") */
 .chips{display:flex;gap:5px;margin-left:auto;flex:none}
 .chip{font-size:10.5px;line-height:1;color:var(--ink2);background:var(--card2);border:1px solid var(--line);border-radius:7px;padding:4px 7px;white-space:nowrap}
-.chip.st{color:var(--ink2)}
 .chip.st::before{content:"";display:inline-block;width:5px;height:5px;border-radius:50%;border:1px solid var(--ink3);margin-right:5px;vertical-align:1px}
 .chip.tr{color:var(--ink3)}
 .chip.plan{color:#c3cad4}
@@ -159,7 +158,6 @@ svg{display:block;flex:none}
 .ar .fig .r,.ar .fig .w{color:var(--ink2);font-weight:500}
 .ar .chips{align-items:center;gap:8px}
 .ar .fig .r .n{color:var(--ink);font-weight:600}
-.ar.dim .em{color:var(--ink2)}
 
 /* banked-reset tiles, styled after "Select disk" */
 .tiles{display:grid;grid-template-columns:1fr 1fr;gap:8px}
@@ -210,7 +208,6 @@ svg{display:block;flex:none}
 
 /* accounts panel */
 .acc{padding:11px 0 10px;border-bottom:1px solid var(--rule)}
-.acc:first-of-type{padding-top:2px}
 .acc:last-child{border-bottom:0;padding-bottom:0}
 .actrow{display:flex;align-items:center;gap:9px;margin:8px 0 2px}
 .act{display:flex;gap:2px;flex:none}
@@ -297,8 +294,8 @@ svg{display:block;flex:none}
 
 <script>
 /* ---------- icons (inline, like the app) ---------- */
-const S = (d, w = 18, extra = '') =>
-  `<svg width="${w}" height="${w}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"${extra}>${d}</svg>`;
+const S = (d, w) =>
+  `<svg width="${w}" height="${w}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
 const ICON = {
   overview: w => S('<path d="M3.2 14.2a7 7 0 1 1 13.6 0"/><path d="M10 13.6l3.4-4"/><circle cx="10" cy="13.6" r="1.3" fill="currentColor" stroke="none"/>', w),
   codex: w => S('<rect x="2.5" y="3.5" width="15" height="13" rx="3.2"/><path d="M6.2 8.2 8.7 10.2 6.2 12.2M10.6 12.6h3.4"/>', w),
@@ -310,7 +307,6 @@ const ICON = {
   fivehr: w => S('<circle cx="10" cy="10.6" r="6.4"/><path d="M10 7.2v3.4l2.3 1.5M8 2.6h4"/>', w),
   model: w => S('<rect x="3" y="4.2" width="14" height="12.6" rx="2.6"/><path d="M3 8.2h14M7 2.6v3M13 2.6v3"/><path d="M10 10.1v4.2M7.9 12.2h4.2" stroke-width="1.5"/>', w),
   coins: w => S('<ellipse cx="10" cy="5.6" rx="5.8" ry="2.4"/><path d="M4.2 5.6v4.4c0 1.3 2.6 2.4 5.8 2.4s5.8-1.1 5.8-2.4V5.6M4.2 10v4.4c0 1.3 2.6 2.4 5.8 2.4s5.8-1.1 5.8-2.4V10"/>', w),
-  people: w => S('<circle cx="7.6" cy="7" r="2.8"/><path d="M2.8 16.2c.6-2.7 2.5-4.2 4.8-4.2s4.2 1.5 4.8 4.2"/><path d="M13 4.6a2.6 2.6 0 0 1 0 5M14.2 12.2c1.6.5 2.6 1.8 3 4"/>', w),
   arrow: w => S('<path d="M5 10h10M11 6l4 4-4 4"/>', w),
 };
 
@@ -344,7 +340,7 @@ const P = [
       rows: [['ada', 100, '—'], ['ben', 28, '3h 2m']] },
   ]},
   { id: 'claude', name: 'Claude', accts: ['ops', 'cy', 'dee'], windows: [
-    { name: 'Weekly', short: 'weekly', icon: 'week', pct: 29, trend: 'down', gain: '+100%', in: '19h', who: 'ops',
+    { name: 'Weekly', short: 'weekly', icon: 'week', pct: 38, trend: 'down', gain: null, in: '19h 22m', who: 'ops',
       rows: [['ops', 100, '19h 22m'], ['cy', 13, '2d 4h'], ['dee', 0, '2d 1h']] },
     { name: '5-hour', icon: 'fivehr', pct: 6, trend: 'down', gain: '+32%', in: '1h', who: 'ops',
       rows: [['ops', 5, '1h'], ['cy', 5, '4h'], ['dee', 8, '2h 40m']] },
@@ -370,7 +366,7 @@ const seen = a => {
   return `<span class="seen ${s === 'now' ? 'live' : s === 'idle' ? 'idle' : ''}">${s}</span>`;
 };
 const strip = a => `<span class="act" role="img" aria-label="request activity, last 3h 20m">${
-  STRIP[A[a].strip].map(b => `<i class="${b === 'f' ? 'af' : b ? 'a' + b : ''}"></i>`).join('')}</span>`;
+  STRIP[A[a].strip].map(b => `<i class="${b ? 'a' + b : ''}"></i>`).join('')}</span>`;
 const trendChip = t => (t === 'down' ? chip('▼ falling', 'tr') : t === 'up' ? chip('▲ rising', 'tr') : '');
 
 /* ---------- panels ---------- */
@@ -390,7 +386,7 @@ function bankPanel(pr, st, mode) {
   const none = without.length
     ? `<div class="none">${without.map(em).join(', ')} ${without.length === 1 ? 'holds' : 'hold'} no banked resets</div>` : '';
   let inset = '';
-  if (mode === 'page' && st.pressed && A[st.pressed] && A[st.pressed].bank && pr.accts.includes(st.pressed)) {
+  if (mode === 'page' && holders.includes(st.pressed)) {
     const a = st.pressed, b = A[a].bank, addr = A[a].local + A[a].dom;
     inset = `<div class="inset"><div class="il"><b>${ICON.arrow(12)}On click</b>Pressing ${A[a].local}’s tile opens this. Nothing is spent until “Use one reset”.</div>
       <div class="dlg" role="dialog" aria-labelledby="dlg-t">
@@ -417,8 +413,8 @@ function windowPanel(w) {
   return `<section class="pnl win">
     <div class="wt">${ICON[w.icon](17)}<h3>${w.name}</h3><span class="chips">${chip(plural(n, 'account'))}${trendChip(w.trend)}</span></div>
     ${bar(w.pct, L === 'ok' ? '' : L)}
-    <div class="fig"><span><span class="n lv-${L}">${w.pct}%</span> left</span><span><span class="n">${w.gain}</span> in <span class="n">${w.in}</span></span></div>
-    <div class="sub"><span>${n === 1 ? em(w.who) : at ? `${at} of ${n} at limit` : 'none at limit'}</span><span>when ${A[w.who].local} resets</span></div>
+    <div class="fig"><span><span class="n lv-${L}">${w.pct}%</span> left</span><span>${w.gain ? `<span class="n">${w.gain}</span>` : 'resets'} in <span class="n">${w.in}</span></span></div>
+    <div class="sub"><span>${n === 1 ? em(w.who) : at ? `${at} of ${n} at limit` : 'none at limit'}</span><span>${w.gain ? 'when ' + A[w.who].local + ' resets' : A[w.who].local + ' is already full'}</span></div>
     ${rows}
   </section>`;
 }
@@ -465,7 +461,7 @@ function overviewTab() {
         return `<div class="ow">
           <div class="fig"><span class="l">${w.name}</span><span><span class="n lv-${L}">${w.pct}%</span> left</span></div>
           ${bar(w.pct, 'md ' + (L === 'ok' ? '' : L))}
-          <div class="sub"><span>${w.gain} when ${A[w.who].local} resets in <span class="n">${w.in}</span></span><span>${w.trend === 'down' ? '▼ falling' : w.trend === 'up' ? '▲ rising' : ''}</span></div>
+          <div class="sub"><span>${w.gain ? w.gain + ' when ' : ''}${A[w.who].local} resets in <span class="n">${w.in}</span></span><span>${w.trend === 'down' ? '▼ falling' : w.trend === 'up' ? '▲ rising' : ''}</span></div>
         </div>`;
       }).join('')}
     </section>`).join('')}`;

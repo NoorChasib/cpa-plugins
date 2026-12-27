@@ -153,7 +153,7 @@ func TestPolicyCodexMonthlyOnlyYieldsUnknown(t *testing.T) {
 	body := `{
 		"rate_limit": {
 			"primary_window": {"used_percent": 10, "limit_window_seconds": 18000, "reset_after_seconds": 60},
-			"secondary_window": {"used_percent": 10, "limit_window_seconds": 2592000, "reset_at": "` + rfc(baseTime.Add(400*time.Hour)) + `"}
+			"secondary_window": {"used_percent": 10, "limit_window_seconds": 2592000, "reset_at": "` + rfc(day(5)) + `"}
 		}
 	}`
 	env := newPolicyEnv(t, map[string]string{token("a"): body})
@@ -189,12 +189,21 @@ func TestPolicyUtilizationCannotReorderEqualResets(t *testing.T) {
 	// back to the deterministic stable key, proving utilization is not even
 	// a tie-breaker.
 	reset := baseTime.Add(48 * time.Hour)
-	aBody := claudeBody(`"`+rfc(reset)+`"`, 99, "")
-	bBody := claudeBody(`"`+rfc(reset)+`"`, 1, "")
-	env := newPolicyEnv(t, map[string]string{token("a"): aBody, token("b"): bBody})
-	env.addAccount("claude", "a", time.Time{})
-	env.addAccount("claude", "b", time.Time{})
-	env.reconcile()
-	// Stable key order: a.json < b.json.
-	env.assertDesired(map[string]int{"a": 200, "b": 100})
+	for _, used := range []int{99, 1} {
+		t.Run(fmt.Sprintf("a_%d_percent", used), func(t *testing.T) {
+			env := newPolicyEnv(t, map[string]string{
+				token("a"): claudeBody(`"`+rfc(reset)+`"`, used, ""),
+				token("b"): claudeBody(`"`+rfc(reset)+`"`, 100-used, ""),
+			})
+			env.addAccount("claude", "a", time.Time{})
+			env.addAccount("claude", "b", time.Time{})
+			env.reconcile()
+			for _, name := range []string{"a", "b"} {
+				if row, _ := env.statusRow(name); row.ResetState != string(ResetConfirmed) || row.ResetAtUTC != rfc(reset) {
+					t.Fatalf("%s reset = %s/%s, want confirmed at %s", name, row.ResetState, row.ResetAtUTC, rfc(reset))
+				}
+			}
+			env.assertDesired(map[string]int{"a": 200, "b": 100})
+		})
+	}
 }

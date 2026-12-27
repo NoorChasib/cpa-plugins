@@ -72,7 +72,6 @@ type member struct {
 
 type document struct {
 	members []member
-	data    int // index of the data member
 	entries []entry
 }
 
@@ -84,7 +83,7 @@ const maxEntries = 5000
 // that each have one non-empty string id, plus first_id, last_id, and
 // has_more members, and nothing after it.
 func parse(body []byte) (document, error) {
-	doc := document{data: -1}
+	var doc document
 	dec := json.NewDecoder(bytes.NewReader(body))
 	if !expectDelim(dec, '{') {
 		return doc, errNotList
@@ -136,7 +135,6 @@ func parse(body []byte) (document, error) {
 		if !expectDelim(dec, ']') {
 			return doc, errNotList
 		}
-		doc.data = len(doc.members)
 		doc.members = append(doc.members, member{key: key, start: start, end: int(dec.InputOffset())})
 	}
 	if !expectDelim(dec, '}') {
@@ -145,7 +143,7 @@ func parse(body []byte) (document, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return doc, errNotList
 	}
-	if doc.data < 0 || len(doc.entries) == 0 || !keys["first_id"] || !keys["last_id"] || !keys["has_more"] {
+	if len(doc.entries) == 0 || !keys["first_id"] || !keys["last_id"] || !keys["has_more"] {
 		return doc, errNotList
 	}
 	for _, m := range doc.members {
@@ -156,16 +154,27 @@ func parse(body []byte) (document, error) {
 	return doc, nil
 }
 
+// UnmarshalJSON runs once per matching field, including escaped spellings.
+// Reject a second id before a row with conflicting ids can be copied verbatim.
+type entryID string
+
+func (id *entryID) UnmarshalJSON(raw []byte) error {
+	if *id != "" || json.Unmarshal(raw, (*string)(id)) != nil || *id == "" {
+		return errNotList
+	}
+	return nil
+}
+
 func parseEntry(raw []byte) (entry, error) {
 	var fields struct {
-		ID          *string `json:"id"`
+		ID          entryID `json:"id"`
 		DisplayName any     `json:"display_name"`
 	}
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(raw, &fields) != nil || fields.ID == nil || *fields.ID == "" {
+	if len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(raw, &fields) != nil || fields.ID == "" {
 		return entry{}, errNotList
 	}
-	e := entry{id: *fields.ID}
+	e := entry{id: string(fields.ID)}
 	if name, ok := fields.DisplayName.(string); ok {
 		e.display = name
 	}
@@ -175,15 +184,6 @@ func parseEntry(raw []byte) (entry, error) {
 func expectDelim(dec *json.Decoder, want json.Delim) bool {
 	tok, err := dec.Token()
 	return err == nil && tok == want
-}
-
-// Summarize lists a Claude-format model list's entries in order, de-cloaked.
-func Summarize(body []byte) ([]Entry, bool) {
-	doc, err := parse(body)
-	if err != nil {
-		return nil, false
-	}
-	return summarize(doc), true
 }
 
 func summarize(doc document) []Entry {

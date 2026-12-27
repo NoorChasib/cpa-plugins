@@ -112,6 +112,15 @@ func TestClassifyClaudeLowercaseHeaderKeysFallback(t *testing.T) {
 	}
 }
 
+func TestCanonicalEmptyHeaderTakesPrecedence(t *testing.T) {
+	h := claudeHeaders()
+	h["user-agent"] = h[HeaderUserAgent]
+	h[HeaderUserAgent] = nil
+	if res := Classify(h, defaultRules()); res.OK || res.Reason != ReasonNotClient {
+		t.Errorf("canonical empty entry was bypassed: %+v", res)
+	}
+}
+
 func TestClassifyClaudeRejections(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -216,6 +225,18 @@ func TestClassifyCodexSessionFallbacks(t *testing.T) {
 	h["Thread-Id"] = []string{"thread-123"}
 	if res := Classify(h, defaultRules()); res.SessionID != "thread-123" {
 		t.Errorf("session = %q", res.SessionID)
+	}
+	h["Session-Id"] = []string{"alternate-123"}
+	if res := Classify(h, defaultRules()); !res.OK || res.SessionID != "alternate-123" {
+		t.Errorf("alternate session lost precedence: %+v", res)
+	}
+	h["Session_id"] = []string{"  "}
+	if res := Classify(h, defaultRules()); !res.OK || res.SessionID != "alternate-123" {
+		t.Errorf("blank primary blocked fallback: %+v", res)
+	}
+	h["Session-Id"] = []string{"invalid session"}
+	if res := Classify(h, defaultRules()); !res.OK || res.SessionID != "thread-123" {
+		t.Errorf("invalid alternate blocked fallback: %+v", res)
 	}
 	delete(h, "Thread-Id")
 	h["Session-Id"] = []string{"sess 1"} // spaces are not identifier-safe
@@ -411,6 +432,54 @@ func TestValidSessionID(t *testing.T) {
 	for _, bad := range []string{"has space", "a/b", strings.Repeat("a", 129), "x\n"} {
 		if ValidSessionID(bad) {
 			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestStoredUserAgentVersionRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		ua    string
+		parse func(string) (Version, bool)
+	}{
+		{"claude-cli/2.1.1000000 (external, cli)", ParseClaudeUserAgentVersion},
+		{"codex-tui/1000000.2.3", ParseCodexUserAgentVersion},
+	} {
+		v, ok := tc.parse(tc.ua)
+		if !ok {
+			t.Fatalf("did not parse %s", tc.ua)
+		}
+		if _, err := ParseVersion(v.String()); err == nil {
+			t.Errorf("operator grammar accepted %s", v)
+		}
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got Version
+		if err := json.Unmarshal(raw, &got); err != nil || got != v {
+			t.Errorf("restore %s = %s, %v", raw, got, err)
+		}
+	}
+	var v Version
+	for _, bad := range []string{"2.-1.3", "2.1.9223372036854775808", "2.1." + strings.Repeat("9", 40)} {
+		if err := v.UnmarshalText([]byte(bad)); err == nil {
+			t.Errorf("decoded %s", bad)
+		}
+	}
+}
+
+func TestLiveAgentSDKMatchesRestoreBound(t *testing.T) {
+	for _, length := range []int{64, 65, 92} {
+		sdk := strings.Repeat("1", length-4) + ".2.3"
+		h := claudeHeaders()
+		h[HeaderUserAgent] = []string{"claude-cli/2.1.318 (external, sdk-ts, agent-sdk/" + sdk + ")"}
+		res := Classify(h, defaultRules())
+		if length == 64 {
+			if !res.OK || res.Candidate.AgentSDK != sdk || ValidateCandidate(res.Candidate, defaultRules()) != nil {
+				t.Errorf("valid SDK lost: %+v", res)
+			}
+		} else if res.OK || res.Reason != ReasonUnsafeFieldContents || res.Provider != ProviderClaude {
+			t.Errorf("%d-byte SDK: %+v", length, res)
 		}
 	}
 }

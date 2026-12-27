@@ -24,8 +24,7 @@ package engine
 
 import (
 	"fmt"
-	"strings"
-	"sync"
+	"slices"
 	"testing"
 	"time"
 
@@ -65,21 +64,12 @@ func restartFileOrder() map[string]int {
 func restartEntries(observedAt time.Time, names ...string) map[string]cacheEntry {
 	out := make(map[string]cacheEntry)
 	for _, a := range restartPool {
-		if len(names) > 0 && !containsName(names, a.name) {
+		if len(names) > 0 && !slices.Contains(names, a.name) {
 			continue
 		}
 		out[a.name] = cacheEntry{resetAt: day(a.resetDays), observedAt: observedAt}
 	}
 	return out
-}
-
-func containsName(names []string, name string) bool {
-	for _, n := range names {
-		if n == name {
-			return true
-		}
-	}
-	return false
 }
 
 // newRestartEnv builds a cache-mode engine over the restart pool. Each auth's
@@ -553,23 +543,13 @@ func TestCacheDryRunWaveLogsNoProposalsWhileCacheMisses(t *testing.T) {
 	cfg := cacheConfig(t) // the snapshot is never written
 	cfg.DryRun = true
 	env := newPoolEnv(t, cfg, func(i int) int { return i + 1 }, func(int) int { return 1 })
-	var mu sync.Mutex
-	proposals := 0
 	// Install the logger before the engine does any work; nothing runs yet.
-	env.eng.logf = func(_, message string) {
-		if strings.Contains(message, "would set priority") {
-			mu.Lock()
-			proposals++
-			mu.Unlock()
-		}
-	}
+	proposals := env.countDryRunProposals()
 	env.restart()
 	env.advanceSinceRestart(59 * time.Minute)
 
-	mu.Lock()
-	defer mu.Unlock()
-	if proposals != poolSize {
-		t.Fatalf("dry-run proposals logged through +59m = %d, want %d (startup only)", proposals, poolSize)
+	if got := proposals.Load(); got != poolSize {
+		t.Fatalf("dry-run proposals logged through +59m = %d, want %d (startup only)", got, poolSize)
 	}
 	if got := env.host.saveCount(); got != 0 {
 		t.Fatalf("dry-run saved %d times, want 0", got)

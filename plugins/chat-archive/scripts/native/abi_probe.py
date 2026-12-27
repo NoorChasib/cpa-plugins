@@ -9,11 +9,11 @@ prints check names and counts, never a value.
 import base64
 import ctypes as c
 import json
-import os
 from pathlib import Path
 import stat
 import sys
 import tempfile
+import threading
 
 
 class Buffer(c.Structure):
@@ -92,7 +92,7 @@ def main():
 
     configured = {"enabled": True, "priority": 0, "archive-url": "http://127.0.0.1:9", "source-token-file": str(token_file),
                   "hmac-key-file": str(key_file), "data-dir": str(data), "max-rpc-mib": 8,
-                  "store": {"id": "chat-archive", "version": "0.1.7", "install": {"type": "direct"}}}
+                  "store": {"id": "chat-archive", "version": "0.2.0", "install": {"type": "direct"}}}
     try:
         # Strict, sanitized configuration and schema 7 floor.
         for bad in ({"unknown-key": True}, {"archive-url": "http://u:" + CANARY + "@h/"}, {"data-dir": "relative"},
@@ -102,6 +102,9 @@ def main():
             assert CANARY not in json.dumps(result)
             checks += 1
         assert register({}, schema=6)[0] != 0
+        rc, floor = register({}, schema=7)
+        assert rc == 0 and floor["result"]["schema_version"] == 7, floor
+        checks += 1
         assert call(b"plugin.register", b'{"schema_version":10,"config_yaml":"!!"}')[0] != 0
         rc, reg = register({"enabled": True, "store": {"id": "chat-archive"}})
         assert rc == 0 and reg["result"]["schema_version"] == 7, reg
@@ -111,7 +114,7 @@ def main():
             assert caps.get(name) is True, name
         assert not caps.get("request_interceptor_omit_body_before") and not caps.get("websocket_response_observer")
         meta = reg["result"]["metadata"]
-        assert meta["Name"] == "Chat Archive" and meta["Version"] == "0.1.7" and meta["Author"] == "NoorChasib", meta
+        assert meta["Name"] == "Chat Archive" and meta["Version"] == "0.2.0" and meta["Author"] == "NoorChasib", meta
         assert status()["state"] == "unconfigured"
         checks += 4
         rc, routes = call(b"management.register")
@@ -174,10 +177,45 @@ def main():
         assert call(b"request.intercept_before", json.dumps(before).encode()) == (0, OK)
         assert call(b"management.register")[1]["error"]["code"] == "not_initialized"
         api.shutdown()
+
+        # Re-init against a working host. Retain both response buffers until
+        # shutdown and check the exact pointers and lengths returned to us.
+        replies = {
+            b"host.auth.list": c.create_string_buffer(b'{"ok":true,"result":{"files":[]}}'),
+            b"host.auth.get_runtime": c.create_string_buffer(b'{"ok":true,"result":{"auth":{"auth_index":"probe"}}}'),
+        }
+        requests, freed = [], []
+        released = threading.Event()
+
+        @HostCall
+        def reply(ctx, method, req, length, resp):
+            requests.append((method, c.string_at(req, length) if req and length <= 256 else None))
+            if method not in replies:
+                return 1
+            buf = replies[method]
+            resp[0] = Buffer(c.addressof(buf), len(buf.value))
+            return 0
+
+        @Free
+        def release(ptr, length):
+            freed.append((ptr, length))
+            if len(freed) == len(replies):
+                released.set()
+
+        host = Host(1, None, reply, c.cast(release, c.c_void_p))
         assert library.cliproxy_plugin_init(c.byref(host), c.byref(api)) == 0
         assert register(configured)[0] == 0
         assert status()["state"] in ("running", "degraded")
         checks += 4
+        assert call(b"usage.handle", b"", null_request=True) == (0, OK)
+        usage = {"RequestID": "usage-probe", "Provider": "test", "Model": "test", "AuthIndex": "probe",
+                 "AuthType": "oauth", "Source": "synthetic"}
+        assert call(b"usage.handle", json.dumps(usage).encode()) == (0, OK)
+        assert released.wait(10), "host callback buffers were not released"
+        api.shutdown()
+        assert requests == [(b"host.auth.list", b"{}"), (b"host.auth.get_runtime", b'{"auth_index":"probe"}')]
+        assert freed == [(c.addressof(buf), len(buf.value)) for buf in replies.values()]
+        checks += 5
     finally:
         api.shutdown()
     for path in data.rglob("*"):
@@ -185,7 +223,7 @@ def main():
             assert CANARY.encode() not in path.read_bytes()
     print("PASS: direct native ABI: %d checks (init negatives, schema 7 floor, strict sanitized config, routes, "
           "hooks always OK, X-Archive-* cleared, oversize pass-through counted, quiesce/rollback, idempotent "
-          "reconfigure, shutdown and re-init); no CPA, no network" % checks)
+          "reconfigure, shutdown, re-init and host buffer ownership); no CPA, no network" % checks)
 
 
 if __name__ == "__main__":

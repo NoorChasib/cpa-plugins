@@ -26,7 +26,11 @@ final class QuotaReadoutTests: XCTestCase {
         var state = QuotaReadoutState()
         XCTAssertEqual(state.presentation(for: selection, at: now).text, "—%")
         state.receive(try snapshot(), at: now)
-        XCTAssertEqual(state.presentation(for: selection, at: now.addingTimeInterval(151)).text, "—%")
+        for (age, text) in [(-1.0, "—"), (150.0, "18"), (151.0, "—")] {
+            let time = now.addingTimeInterval(age)
+            XCTAssertEqual(state.cells(for: [selection], at: time).first?.text, text)
+            XCTAssertEqual(state.presentation(for: selection, at: time).text, text + "%")
+        }
         XCTAssertEqual(state.presentation(for: .init(providerID: "codex", rowID: "weekly"), at: now).text, "—%")
         state.markUnavailable()
         XCTAssertEqual(state.presentation(for: selection, at: now).text, "—%")
@@ -120,6 +124,25 @@ final class QuotaReadoutTests: XCTestCase {
             """)
     }
 
+    func testAnAcceptedEmptySummaryMarksSavedWindowsMissingEvenAfterAReading() throws {
+        for startWithRows in [false, true] {
+            var state = QuotaReadoutState()
+            state.receive(try snapshot(percent: "101"), at: now)
+            XCTAssertFalse(state.hasSummary, "Invalid data is not a summary")
+            if startWithRows { state.receive(try summary(), at: now) }
+            state.receive(QuotaReadoutSnapshot(stale: true, windows: []), at: now)
+            XCTAssertTrue(state.hasSummary)
+            XCTAssertTrue(state.windows.isEmpty)
+            let cells = state.cells(for: MenuBarReadout.defaultWindows, at: now)
+            XCTAssertEqual(cells.map(\.available), [false, false])
+            XCTAssertTrue(ReadoutText.tooltip(cells).contains("Claude · Session: not in your dashboard."))
+            state.markUnavailable()
+            XCTAssertTrue(state.hasSummary, "A temporary failure keeps the last known list")
+            state.receive(try summary(), at: now)
+            XCTAssertTrue(state.cells(for: MenuBarReadout.defaultWindows, at: now).allSatisfy(\.available))
+        }
+    }
+
     func testFallbackTitlesMatchQuotaGlance() throws {
         XCTAssertEqual(QuotaTitles.row("session"), "Session")
         XCTAssertEqual(QuotaTitles.row("weekly"), "Weekly")
@@ -129,11 +152,25 @@ final class QuotaReadoutTests: XCTestCase {
         XCTAssertEqual(QuotaTitles.row("model_session:spark"), "Session (spark)")
         XCTAssertEqual(QuotaTitles.row("model_weekly:sonnet"), "Weekly (sonnet)")
         XCTAssertEqual(QuotaTitles.row("raw:xai:product/BUILD"), "product/BUILD")
+        XCTAssertEqual(QuotaTitles.row("raw:xai:a:b"), "a:b")
+        XCTAssertEqual(QuotaTitles.row("raw:solo"), "solo")
+        XCTAssertEqual(QuotaTitles.row("raw"), "raw")
+        XCTAssertEqual(QuotaTitles.row("unknown:model"), "unknown:model")
+        XCTAssertEqual(QuotaTitles.row("model_weekly:a:b"), "Weekly (a:b)")
         XCTAssertEqual(QuotaTitles.row("something_new"), "something_new")
         XCTAssertEqual(QuotaTitles.provider("xai"), "xAI")
         XCTAssertEqual(QuotaTitles.provider("openrouter"), "openrouter")
-        // After a summary, a gone window of a listed provider takes that provider's title.
+        // A listed provider supplies its own title, even for a missing row.
         var state = QuotaReadoutState()
+        let listed = QuotaWindow(selection: .init(providerID: "antigravity", rowID: "session"),
+                                 title: "Antigravity · Session", remainingPercent: 75)
+        state.receive(QuotaReadoutSnapshot(stale: false, windows: [listed]), at: now)
+        let weekly = QuotaSelection(providerID: "antigravity", rowID: "weekly")
+        let missing = try XCTUnwrap(state.cells(for: [weekly], at: now).first)
+        XCTAssertFalse(missing.available)
+        XCTAssertEqual(missing.title, "Antigravity · Weekly")
+
+        // With no listed sibling, fall back to the built-in provider title.
         state.receive(try summary(), at: now)
         let gone = try XCTUnwrap(state.cells(for: [QuotaSelection(providerID: "xai", rowID: "raw:xai:product/BUILD")], at: now).first)
         XCTAssertFalse(gone.available)

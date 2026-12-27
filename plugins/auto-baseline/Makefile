@@ -1,11 +1,8 @@
 # Makefile for auto-baseline.
 #
-# The plugin is a CGO c-shared library, so `build` targets the native platform
-# of the machine running make. Release Linux libraries are built on matching-
-# architecture runners inside pinned manylinux2014 containers; macOS and
-# Windows release libraries are built natively on their hosted runners.
-#
-# On Linux, `make build` produces auto-baseline.so in the repository root.
+# Build the native CGO c-shared library in this plugin directory
+# (auto-baseline.so on Linux). The active publisher targets Linux amd64.
+# Plugin-local workflows document the historical five-platform matrix.
 
 GO       ?= go
 # Keep formatting tied to the selected Go toolchain. This matters when GO is
@@ -16,11 +13,8 @@ ID       := auto-baseline
 DIST     ?= dist
 GLIBC_MAX ?= 2.17
 
-# GLIBC_ENFORCE=0 makes `make package` skip the strict Linux GLIBC gate so
-# ordinary CI on a modern distribution (e.g. Ubuntu 24.04, GLIBC 2.39) can
-# still exercise packaging and archive verification. The default stays strict,
-# so the pinned manylinux2014 release jobs keep enforcing GLIBC <= $(GLIBC_MAX)
-# without passing anything extra.
+# Local Linux packaging defaults to the strict glibc gate. Active CI and
+# publishing use GLIBC_ENFORCE=0 for packaging on a modern distribution.
 GLIBC_ENFORCE ?= 1
 
 # VERSION is derived from the compiled-in plugin version so the Makefile,
@@ -56,7 +50,7 @@ fmt:
 
 ## fmt-check: fail if any Go source is not gofmt-formatted
 fmt-check:
-	@files="$$($(GOFMT) -l .)"; \
+	@files="$$($(GOFMT) -l .)" || exit $$?; \
 	if [ -n "$$files" ]; then \
 		echo "gofmt required for:"; echo "$$files"; exit 1; \
 	fi

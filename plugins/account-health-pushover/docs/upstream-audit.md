@@ -59,8 +59,8 @@ Exact callback names:
 host.auth.list
 host.auth.get_runtime
 host.log
-host.auth.get      (only while quota-alerts is enabled)
-host.http.do       (only while quota-alerts is enabled)
+host.auth.get      (standalone quota polling only)
+host.http.do       (standalone quota polling only)
 ```
 
 `host.auth.list` request is `{}` and returns `{"files":[...]}`.
@@ -144,11 +144,11 @@ Therefore v0.1 classifies callback-visible health conservatively from current `s
 
 `NextRetryAfter` is deliberately not treated as quota evidence by itself. At the audited commit CPA uses that field for quota, 401, 403, 404, and transient 5xx cooldowns, so doing so would hide real credential or upstream failures. Recent structured evidence expires after a short TTL and is cleared by a newer or active/available runtime observation.
 
-The plugin does not call `host.auth.get` to fill the health-classification gap. That callback returns raw auth-file JSON containing OAuth/access/refresh tokens and is unnecessary for current safe identity because list/runtime entries already expose `email`, `label`, `name`, and `auth_index`. It is called only for weekly quota polling (below), where the access token is unavoidable.
+The plugin does not call `host.auth.get` to fill the health-classification gap. That callback returns raw auth-file JSON containing OAuth/access/refresh tokens and is unnecessary for current safe identity because list/runtime entries already expose `email`, `label`, `name`, and `auth_index`. Only standalone weekly quota polling uses it. Cache-only mode reads the configured snapshot.
 
 ## Weekly quota endpoints
 
-Quota alerts do not use CPA's quota observation: at the audited commit `host.auth.get_runtime` omits `Quota.Signals`, and the `usage.handle` record's `ResponseHeaders` carry rate-limit headers for Claude and Codex only (`sdk/cliproxy/auth/quota_signals.go` `ProviderSupportsQuotaObservation`); xAI responses carry none. The plugin therefore reads each provider's own usage endpoint with the account's access token, verified against live accounts on 2026-09-04:
+Quota alerts do not use CPA's quota observation: at the audited commit `host.auth.get_runtime` omits `Quota.Signals`, and the `usage.handle` record's `ResponseHeaders` carry rate-limit headers for Claude and Codex only (`sdk/cliproxy/auth/quota_signals.go` `ProviderSupportsQuotaObservation`); xAI responses carry none. The following standalone provider requests were verified with the account access token on 2026-09-04.
 
 | Provider | Request | Response fields used |
 |---|---|---|

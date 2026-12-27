@@ -3,8 +3,6 @@ package plugin
 import (
 	"context"
 	"errors"
-	"io/fs"
-	"os"
 	"sync/atomic"
 	"time"
 
@@ -37,7 +35,7 @@ type refreshWatch struct {
 	// stamp is the file as last read; the file is read again only when it
 	// changes, or when that read did not settle (retry), so a malformed file
 	// is warned about once per change.
-	stamp refreshStamp
+	stamp fileStamp
 	// retry is set when the last read failed for a reason other than what
 	// the file holds: it could not be looked at, opened or read, as when CPA
 	// is out of file descriptors. The next check reads it again whether or
@@ -59,35 +57,6 @@ func newRefreshWatch(snapshotPath string) *refreshWatch {
 	return &refreshWatch{path: client.RefreshRequestPath(snapshotPath), applied: map[string]time.Time{}, load: client.LoadRefreshRequests}
 }
 
-// refreshStamp is what tells the file has changed: whether it is there, and
-// its identity (device and inode), size and modification time.
-type refreshStamp struct {
-	exists bool
-	// info is Lstat's answer, nil when it failed.
-	info fs.FileInfo
-}
-
-func stampRefresh(path string) refreshStamp {
-	info, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return refreshStamp{}
-	}
-	if err != nil {
-		return refreshStamp{exists: true}
-	}
-	return refreshStamp{exists: true, info: info}
-}
-
-func (a refreshStamp) same(b refreshStamp) bool {
-	if a.exists != b.exists || (a.info == nil) != (b.info == nil) {
-		return false
-	}
-	if a.info == nil {
-		return true
-	}
-	return os.SameFile(a.info, b.info) && a.info.Size() == b.info.Size() && a.info.ModTime().Equal(b.info.ModTime())
-}
-
 // due returns the requests to act on now, oldest first: those not applied
 // yet that are still live. The first read to settle, as the poller starts,
 // marks every request at least refreshStartupAge old as applied without
@@ -95,11 +64,11 @@ func (a refreshStamp) same(b refreshStamp) bool {
 // file that could not be read at all (client.ErrRefreshNotRead) is read again
 // at the next check, and failing again unchanged is not reported again.
 func (w *refreshWatch) due(now time.Time) (requests []client.RefreshRequest, failed error) {
-	stamp := stampRefresh(w.path)
-	if w.started && !w.retry && stamp.same(w.stamp) {
+	stamp := stampOf(w.path)
+	if w.started && !w.retry && stamp.sameFile(w.stamp) {
 		return nil, nil
 	}
-	again := w.retry && stamp.same(w.stamp)
+	again := w.retry && stamp.sameFile(w.stamp)
 	w.stamp = stamp
 	found, err := w.load(w.path)
 	w.retry = errors.Is(err, client.ErrRefreshNotRead)

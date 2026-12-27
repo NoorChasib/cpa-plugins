@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,24 +32,78 @@ func TestPackageNeverReadsTheClock(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ast.Inspect(file, func(node ast.Node) bool {
-			call, ok := node.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			selector, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			pkg, ok := selector.X.(*ast.Ident)
-			if !ok {
-				return true
-			}
-			if pkg.Name == "time" && (selector.Sel.Name == "Now" || selector.Sel.Name == "Since") {
-				t.Errorf("%s calls time.%s; Build must take now as an argument", fset.Position(call.Pos()), selector.Sel.Name)
-			}
-			return true
+		ambientClockReads(file, func(pos token.Pos, fn string) {
+			t.Errorf("%s uses time.%s, Build must take now as an argument", fset.Position(pos), fn)
 		})
+	}
+}
+
+func ambientClockReads(file *ast.File, report func(token.Pos, string)) {
+	aliases := map[string]bool{}
+	for _, imp := range file.Imports {
+		if path, _ := strconv.Unquote(imp.Path.Value); path == "time" {
+			name := "time"
+			if imp.Name != nil {
+				name = imp.Name.Name
+			}
+			aliases[name] = true
+		}
+	}
+	// Inspect references, including function values saved for later calls.
+	ast.PreorderStack(file, nil, func(node ast.Node, stack []ast.Node) bool {
+		id, ok := node.(*ast.Ident)
+		if !ok || (id.Name != "Now" && id.Name != "Since" && id.Name != "Until") {
+			return true
+		}
+		if selector, ok := stack[len(stack)-1].(*ast.SelectorExpr); ok && selector.Sel == id {
+			pkg, ok := selector.X.(*ast.Ident)
+			if ok && aliases[pkg.Name] {
+				report(id.Pos(), id.Name)
+			}
+		} else if aliases["."] {
+			// An injected field named Now is a declaration or a label.
+			switch parent := stack[len(stack)-1].(type) {
+			case *ast.Field:
+				return true
+			case *ast.KeyValueExpr:
+				if parent.Key == id {
+					return true
+				}
+			}
+			report(id.Pos(), id.Name)
+		}
+		return true
+	})
+}
+
+func TestClockCheckFollowsTimeImports(t *testing.T) {
+	for src, want := range map[string]string{
+		`import "time"
+		var t = time.Now()`: "Now",
+		`import clock "time"
+		var elapsed = clock.Since`: "Since",
+		`import clock "time"
+		var _ = clock.Until(clock.Time{})`: "Until",
+		`import . "time"
+		var _ = Now()`: "Now",
+		`import . "time"
+		var remaining = Until`: "Until",
+		`import . "time"
+		type clock struct { Now func() Time }
+		func f(box clock) Time {return box.Now()}
+		var stub = clock{Now: nil}`: "",
+		`import "time"
+		func f(now time.Time) time.Time {return now.UTC()}`: "",
+	} {
+		file, err := parser.ParseFile(token.NewFileSet(), "fixture.go", "package fixture\n"+src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := ""
+		ambientClockReads(file, func(_ token.Pos, fn string) { got += fn })
+		if got != want {
+			t.Errorf("%s: detected %q, want %q", src, got, want)
+		}
 	}
 }
 

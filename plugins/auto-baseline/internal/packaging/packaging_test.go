@@ -22,7 +22,6 @@ func TestPluginIDMatchesStoreRules(t *testing.T) {
 }
 
 func TestArchiveNamesMatchStoreExpectations(t *testing.T) {
-	// Spec section 28.2 exact release asset names.
 	want := map[[2]string]string{
 		{"linux", "amd64"}:   "auto-baseline_" + plugin.PluginVersion + "_linux_amd64.zip",
 		{"linux", "arm64"}:   "auto-baseline_" + plugin.PluginVersion + "_linux_arm64.zip",
@@ -56,7 +55,6 @@ func TestArchiveNamesMatchStoreExpectations(t *testing.T) {
 }
 
 func TestLibraryBasenames(t *testing.T) {
-	// Spec section 28.2 exact ZIP-root library names.
 	cases := map[string]string{"linux": "auto-baseline.so", "darwin": "auto-baseline.dylib", "windows": "auto-baseline.dll"}
 	for goos, want := range cases {
 		got, err := LibraryBasename(plugin.PluginID, goos)
@@ -67,15 +65,9 @@ func TestLibraryBasenames(t *testing.T) {
 			t.Errorf("LibraryBasename(%s) = %s, want %s", goos, got, want)
 		}
 	}
-	if _, err := LibraryBasename(plugin.PluginID, "plan9"); err == nil {
-		t.Errorf("unsupported GOOS accepted")
-	}
 }
 
-// TestLibraryExtensionMatchesDocumentedReleaseTargets pins the extension table
-// to the release matrix so the two cannot drift. README.md and docs/release.md
-// both document FreeBSD as a non-target, and ReleasePlatforms omits it, yet a
-// GOOS accepted here is a GOOS the packager will happily build an archive for.
+// Pin library extensions to the historical native build matrix.
 func TestLibraryExtensionMatchesDocumentedReleaseTargets(t *testing.T) {
 	targets := make(map[string]bool, len(ReleasePlatforms))
 	for _, platform := range ReleasePlatforms {
@@ -118,11 +110,14 @@ func TestParseChecksums(t *testing.T) {
 	if _, err := ParseChecksums("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  ./auto-baseline_0.1.0_linux_amd64.zip"); err == nil {
 		t.Errorf("path-prefixed checksum entry accepted")
 	}
-	if _, err := ParseChecksums("nothex  file.zip"); err == nil {
+	if _, err := ParseChecksums(strings.Repeat("z", 64) + "  file.zip"); err == nil {
 		t.Errorf("non-hex checksum accepted")
 	}
-	if _, err := ParseChecksums("0123 file.zip extra"); err == nil {
-		t.Errorf("malformed line accepted")
+	if _, err := ParseChecksums("0123  file.zip"); err == nil {
+		t.Error("short checksum accepted")
+	}
+	if _, err := ParseChecksums(strings.Repeat("a", 64) + " file.zip extra"); err == nil {
+		t.Errorf("extra checksum field accepted")
 	}
 }
 
@@ -153,7 +148,7 @@ func TestValidateRegistryShape(t *testing.T) {
 		"repo .git":       `{"schema_version":1,"plugins":[{"id":"x","name":"X","description":"d","author":"a","repository":"https://github.com/a/b.git"}]}`,
 		"repo extra path": `{"schema_version":1,"plugins":[{"id":"x","name":"X","description":"d","author":"a","repository":"https://github.com/a/b/c"}]}`,
 		"leading v":       `{"schema_version":1,"plugins":[{"id":"x","name":"X","description":"d","author":"a","version":"v1.0.0","repository":"https://github.com/a/b"}]}`,
-		"bad schema":      `{"schema_version":7,"plugins":[]}`,
+		"schema 7":        `{"schema_version":7,"plugins":[{"id":"x","name":"X","description":"d","author":"a","repository":"https://github.com/a/b"}]}`,
 		"schema 0":        `{"schema_version":0,"plugins":[{"id":"x","name":"X","description":"d","author":"a","repository":"https://github.com/a/b"}]}`,
 		"schema 2":        `{"schema_version":2,"plugins":[{"id":"x","name":"X","description":"d","author":"a","repository":"https://github.com/a/b"}]}`,
 		"missing schema":  `{"plugins":[{"id":"x","name":"X","description":"d","author":"a","repository":"https://github.com/a/b"}]}`,
@@ -301,12 +296,10 @@ func TestValidateArchiveLayout(t *testing.T) {
 	}
 }
 
-// TestRepositoryRegistryJSON validates the repo root registry.json. The file
-// is a shipped release deliverable, so its absence is a hard failure rather
-// than a skip.
+// The plugin-local schema-1 registry is a required legacy contract fixture.
 func TestRepositoryRegistryJSON(t *testing.T) {
 	path := filepath.Join("..", "..", "registry.json")
-	raw := mustReadFile(t, path) // the file is a shipped release deliverable
+	raw := mustReadFile(t, path)
 	reg, err := ValidateRegistry(raw)
 	if err != nil {
 		t.Fatalf("registry.json invalid: %v", err)

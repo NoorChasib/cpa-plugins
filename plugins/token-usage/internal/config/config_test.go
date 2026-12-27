@@ -54,6 +54,22 @@ func TestDefaultDoesNotAcceptMalformedOrUnboundedConfiguration(t *testing.T) {
 	}
 }
 
+func TestConfigPolicyBoundaries(t *testing.T) {
+	for _, tc := range []struct{ valid, invalid string }{
+		{"batch-size: 4096", "batch-size: 4097"},
+		{"queue-capacity: 1\nbatch-size: 1", "queue-capacity: 1\nbatch-size: 2"},
+		{"raw-retention: 8760h", "raw-retention: 8761h"},
+		{"max-disk-bytes: 1099511627776", "max-disk-bytes: 1099511627777"},
+	} {
+		if _, err := Parse([]byte(tc.valid)); err != nil {
+			t.Errorf("rejected boundary %q: %v", tc.valid, err)
+		}
+		if _, err := Parse([]byte(tc.invalid)); err == nil {
+			t.Errorf("accepted above boundary %q", tc.invalid)
+		}
+	}
+}
+
 func TestStrictConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "private", "usage.sqlite")
 	base := fmt.Sprintf("database-path: %q\n", path)

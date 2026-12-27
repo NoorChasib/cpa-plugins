@@ -23,8 +23,8 @@ import subprocess
 import tempfile
 import re
 import time
-import urllib.error
-import urllib.request
+
+from smoke_support import TRANSIENT_ERRORS, answer_of, commit, header, request_for, require_assertions, run, stamp
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = 'eceasy/cli-proxy-api@sha256:72205ea2dff7e3e3ef23b03de4e17b169ff7449c02b12f2924a3d4d3eee68b7d'
@@ -52,18 +52,9 @@ CLAUDE = [
 ]
 
 
-def run(*args):
-    return subprocess.check_output(args, text=True).strip()
-
-
-def stamp(epoch):
-    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
-
-
 def window(key, title, used, reset, now):
     item = {'key': key, 'title': title, 'used_percent': used}
-    if reset is not None:
-        item['reset_at'] = stamp(now + reset)
+    item['reset_at'] = stamp(now + reset)
     item['observed_at'] = stamp(now - 60)
     return item
 
@@ -147,23 +138,6 @@ def credit_state(now):
     }
 
 
-def header(headers, name):
-    """One response header, by name in any case. Go canonicalises what CPA
-    sends (X-CPA-VERSION arrives as X-Cpa-Version), and the response headers
-    here are a plain dict."""
-    return next((value for key, value in headers.items() if key.lower() == name.lower()), None)
-
-
-def answer_of(body, headers):
-    """A JSON answer, or None when the body is not one."""
-    if (header(headers, 'Content-Encoding') or '').lower() == 'gzip':
-        body = gzip.decompress(body)
-    try:
-        return json.loads(body)
-    except ValueError:
-        return None
-
-
 def error_of(body, headers):
     """The JSON error code of a refusal, or None when the body is not one."""
     try:
@@ -172,11 +146,41 @@ def error_of(body, headers):
         return None
 
 
-def commit(path, document):
-    """Write the way quota-cache does: temporary file, then atomic rename."""
-    temporary = path.with_suffix('.tmp')
-    temporary.write_text(json.dumps(document))
-    os.replace(temporary, path)
+def check_summary_routes(management, resource):
+    def document(response):
+        status, raw, headers = response
+        if status != 200:
+            raise AssertionError(f'summary status: {status}')
+        tag = header(headers, 'ETag')
+        if not tag or not tag.strip():
+            raise AssertionError('missing summary ETag')
+        if (header(headers, 'Content-Encoding') or '').lower() == 'gzip':
+            raw = gzip.decompress(raw)
+        return tag, json.loads(raw)
+
+    cpa_tag, cpa_doc = document(management)
+    token_tag, token_doc = document(resource)
+    if cpa_tag != token_tag:
+        raise AssertionError(f'the two paths disagree on the ETag: {cpa_tag} vs {token_tag}')
+    if cpa_doc != token_doc:
+        raise AssertionError('the two paths served different documents')
+
+
+def wait_for_reload(summary_document):
+    # Adding ten points of usage to every session lowers the mean remaining
+    # from 93.8% to 83.8%. A partial reload can also change the rounded value.
+    deadline = time.monotonic() + 75
+    remaining = None
+    while time.monotonic() < deadline:
+        document = summary_document()
+        if document is not None:
+            row = next(r for p in document['providers'] if p['id'] == 'claude'
+                       for r in p['rows'] if r['rowId'] == 'session')
+            remaining = row['aggregate']['remainingPercent']
+            if remaining == 84:
+                return
+        time.sleep(0.25)
+    raise AssertionError(f'expected 84% remaining after atomic rename, last saw {remaining!r}')
 
 
 def main():
@@ -244,21 +248,7 @@ def checks(container, cache_path, now):
     def origin():
         return 'http://' + run('docker', 'port', container, '8317/tcp').splitlines()[0]
 
-    base = origin()
-
-    def request(path, token=None, management=False, headers=None, timeout=5, method=None, body=None):
-        req = urllib.request.Request(base + path, data=body, method=method)
-        if management:
-            req.add_header('Authorization', 'Bearer ' + MANAGEMENT_KEY)
-        elif token:
-            req.add_header('Authorization', 'Bearer ' + token)
-        for name, value in (headers or {}).items():
-            req.add_header(name, value)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                return response.status, response.read(), dict(response.headers)
-        except urllib.error.HTTPError as error:
-            return error.code, error.read(), dict(error.headers)
+    request = request_for(origin(), MANAGEMENT_KEY)
 
     # 1. The library loads and CPA accepts the ABI handshake.
     deadline = time.monotonic() + 60
@@ -271,7 +261,7 @@ def checks(container, cache_path, now):
                 if PLUGIN in records:
                     registered = records[PLUGIN]
                     break
-        except Exception:
+        except TRANSIENT_ERRORS:
             pass
         time.sleep(0.2)
     assert registered, 'quota-glance never registered; the library did not load'
@@ -320,17 +310,8 @@ def checks(container, cache_path, now):
     # than wire bytes: CPA compresses the management response and does not
     # compress the resource one, so identical documents arrive as different
     # byte counts. The ETag is the plugin's own and must match either way.
-    def document(response):
-        status, raw, headers = response
-        assert status == 200, status
-        if (headers.get('Content-Encoding') or '').lower() == 'gzip':
-            raw = gzip.decompress(raw)
-        return headers.get('Etag'), json.loads(raw)
-
-    cpaTag, cpaDoc = document(request(f'/v0/management/plugins/{PLUGIN}/summary', management=True))
-    tokTag, tokDoc = document(request(f'/v0/resource/plugins/{PLUGIN}/summary', token=WEB_TOKEN))
-    assert cpaTag == tokTag, f'the two paths disagree on the ETag: {cpaTag} vs {tokTag}'
-    assert cpaDoc == tokDoc, 'the two paths served different documents'
+    check_summary_routes(request(f'/v0/management/plugins/{PLUGIN}/summary', management=True),
+                         request(f'/v0/resource/plugins/{PLUGIN}/summary', token=WEB_TOKEN))
     print('  summary       401 bare on both paths; CPA key and web token each serve it')
 
     # 4. Learn the roster CPA actually reports, then write a snapshot keyed by
@@ -404,7 +385,7 @@ def checks(container, cache_path, now):
           f'roster; idle reads as empty, not absent')
 
     # 5. Conditional request.
-    etag = headers.get('Etag') or headers.get('ETag')
+    etag = header(headers, 'ETag')
     assert etag, headers
     status, _, _ = request(f'/v0/management/plugins/{PLUGIN}/summary', management=True,
                            headers={'If-None-Match': etag})
@@ -579,7 +560,7 @@ def checks(container, cache_path, now):
         status, raw, headers = request(f'/v0/management/plugins/{PLUGIN}/summary', management=True)
         if status != 200:
             return None
-        if (headers.get('Content-Encoding') or '').lower() == 'gzip':
+        if (header(headers, 'Content-Encoding') or '').lower() == 'gzip':
             raw = gzip.decompress(raw)
         return json.loads(raw)
 
@@ -641,26 +622,14 @@ def checks(container, cache_path, now):
     #    so this also reports whether the event or the stat backstop won.
     before = json.loads(request(f'/v0/management/plugins/{PLUGIN}/health', management=True)[1])
     commit(cache_path, snapshot(now, indices, nudge=10))
-    deadline = time.monotonic() + 75
-    updated = None
-    while time.monotonic() < deadline:
-        status, body, _ = request(f'/v0/management/plugins/{PLUGIN}/summary', management=True)
-        if status == 200:
-            document = json.loads(body)
-            row = next(r for p in document['providers'] if p['id'] == 'claude'
-                       for r in p['rows'] if r['rowId'] == 'session')
-            if row['aggregate']['remainingPercent'] != 94:
-                updated = time.monotonic()
-                break
-        time.sleep(0.25)
-    assert updated, 'an atomic-rename update never reached the served document'
+    wait_for_reload(summary_document)
     after = json.loads(request(f'/v0/management/plugins/{PLUGIN}/health', management=True)[1])
     via = 'stat backstop' if after['watcher']['backstops'] > before['watcher']['backstops'] else 'fsnotify event'
     print(f'  reload        picked up via {via}')
 
     # 8. Restart. The plugin must come back without intervention.
     run('docker', 'restart', container)
-    base = origin()  # the mapped port can change across a restart
+    request = request_for(origin(), MANAGEMENT_KEY)  # the mapped port can change across a restart
     deadline = time.monotonic() + 60
     ok = False
     while time.monotonic() < deadline:
@@ -669,7 +638,7 @@ def checks(container, cache_path, now):
             if status == 200:
                 ok = True
                 break
-        except Exception:
+        except TRANSIENT_ERRORS:
             pass
         time.sleep(0.25)
     assert ok, 'the plugin did not serve again after a restart'
@@ -687,4 +656,5 @@ def checks(container, cache_path, now):
 
 
 if __name__ == '__main__':
+    require_assertions()
     main()

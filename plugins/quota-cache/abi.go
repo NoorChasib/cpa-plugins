@@ -78,18 +78,16 @@ import (
 var _ warmup.Host = hostBridge{}
 
 var (
-	nativeLifecycleMu  sync.Mutex
-	globalMu           sync.RWMutex
-	globalPlugin       *pluginimpl.Plugin
-	hostCalls          hostCallGate
-	clearStoredHostAPI = func() { C.clear_host_api() }
+	nativeLifecycleMu sync.Mutex
+	globalMu          sync.RWMutex
+	globalPlugin      *pluginimpl.Plugin
+	hostCalls         hostCallGate
 )
 
 type hostCallGate struct {
-	mu          sync.Mutex
-	stopping    bool
-	calls       sync.WaitGroup
-	waitStarted func()
+	mu       sync.Mutex
+	stopping bool
+	calls    sync.WaitGroup
 }
 
 func (g *hostCallGate) reset() {
@@ -105,8 +103,7 @@ func (g *hostCallGate) begin() (func(), bool) {
 		return nil, false
 	}
 	g.calls.Add(1)
-	var once sync.Once
-	return func() { once.Do(g.calls.Done) }, true
+	return g.calls.Done, true
 }
 
 func (g *hostCallGate) stopAccepting() {
@@ -116,9 +113,6 @@ func (g *hostCallGate) stopAccepting() {
 }
 
 func (g *hostCallGate) wait() {
-	if g.waitStarted != nil {
-		g.waitStarted()
-	}
 	g.calls.Wait()
 }
 
@@ -208,7 +202,6 @@ func cliproxyPluginFree(ptr unsafe.Pointer, length C.size_t) {
 	if ptr != nil {
 		C.free(ptr)
 	}
-	_ = length
 }
 
 //export cliproxyPluginShutdown
@@ -220,17 +213,15 @@ func cliproxyPluginShutdown() {
 	globalPlugin = nil
 	globalMu.Unlock()
 
-	// Close native host-call admission before stopping the Go plugin. Monitor
-	// shutdown drains every reconciliation that was already admitted, and the
-	// gate below additionally covers any host call outside monitor lifecycle
-	// accounting. The host API pointer is cleared only after all callbacks have
-	// returned, so CPA may safely free its table and unload the shared object.
+	// Close admission before stopping the poller and warm-up manager.
+	// An already-sent model callback may outlive both. Drain all callbacks
+	// before clearing the host pointer so CPA can safely unload the plugin.
 	hostCalls.stopAccepting()
 	if current != nil {
 		current.Shutdown()
 	}
 	hostCalls.wait()
-	clearStoredHostAPI()
+	C.clear_host_api()
 }
 
 func (hostBridge) ListAuth(ctx context.Context) ([]protocol.HostAuthFileEntry, error) {
@@ -338,15 +329,9 @@ func callHost(ctx context.Context, method string, payload any) (json.RawMessage,
 	cMethod := C.CString(method)
 	defer C.free(unsafe.Pointer(cMethod))
 	var response C.cliproxy_buffer
-	var requestPtr *C.uint8_t
-	if len(rawPayload) > 0 {
-		allocated := C.CBytes(rawPayload)
-		if allocated == nil {
-			return nil, errors.New("allocate host callback request")
-		}
-		defer C.free(allocated)
-		requestPtr = (*C.uint8_t)(allocated)
-	}
+	allocated := C.CBytes(rawPayload)
+	defer C.free(allocated)
+	requestPtr := (*C.uint8_t)(allocated)
 	code := C.call_host_api(cMethod, requestPtr, C.size_t(len(rawPayload)), &response)
 	var rawResponse []byte
 	if response.len > 4<<20 {
@@ -381,11 +366,11 @@ func callHost(ctx context.Context, method string, payload any) (json.RawMessage,
 }
 
 func okEnvelope(result any) ([]byte, error) {
-	raw, err := json.Marshal(result)
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(protocol.Envelope{OK: true, Result: raw})
+	// Encode the response once. Even a nil success has an explicit result.
+	return json.Marshal(struct {
+		OK     bool `json:"ok"`
+		Result any  `json:"result"`
+	}{OK: true, Result: result})
 }
 
 // callErrorEnvelope answers a request Handle failed. The code tells CPA what
@@ -417,11 +402,7 @@ func writeResponse(response *C.cliproxy_buffer, raw []byte) {
 	if response == nil || len(raw) == 0 {
 		return
 	}
-	ptr := C.CBytes(raw)
-	if ptr == nil {
-		return
-	}
-	response.ptr = ptr
+	response.ptr = C.CBytes(raw)
 	response.len = C.size_t(len(raw))
 }
 

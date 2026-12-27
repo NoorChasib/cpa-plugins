@@ -69,9 +69,10 @@ final class ReadoutRendererTests: XCTestCase {
     }
 
     func testTwoDigitsOneDigitAndDashKeepTheWidth() throws {
+        let loadedMarks = try marks()
         for style in lettered {
             let widths = [[94, 59], [6, 3], [nil, nil], [0, 0]].map {
-                ReadoutRenderer.image(cells: cells($0), options: options(style), marks: (try? marks()) ?? [:]).size.width
+                ReadoutRenderer.image(cells: cells($0), options: options(style), marks: loadedMarks).size.width
             }
             XCTAssertEqual(Set(widths).count, 1, "\(style): \(widths)")
         }
@@ -188,6 +189,8 @@ final class ReadoutRendererTests: XCTestCase {
         XCTAssertNotNil(provider.image(for: "codex", size: 14))
         XCTAssertNil(provider.mark(for: "../Logos/claude"))
         XCTAssertNil(provider.mark(for: "openrouter"))
+        XCTAssertEqual(Set(provider.marks(for: ["claude", "codex", "openrouter"]).keys), ["claude", "codex"])
+        XCTAssertTrue(provider.marks(for: []).isEmpty)
         XCTAssertNil(ProviderLogos(directory: nil).mark(for: "claude"))
     }
 
@@ -250,13 +253,28 @@ final class ReadoutRendererTests: XCTestCase {
             XCTAssertEqual(Set(value.halves.map(\.width)).count, 1, "Every half is the same width")
             XCTAssertEqual(value.halves[0].width, value.halves[0].width.rounded())
         }
+        for (plan, box) in [(normalPlan, normal.box), (hundredPlan, hundred.box)] {
+            let logos = logoRects(plan)
+            let runs = texts(plan)
+            XCTAssertEqual(logos.count, 3)
+            XCTAssertEqual(runs.count, 6)
+            for logo in logos {
+                XCTAssertGreaterThanOrEqual(logo.minY, box.minY)
+                XCTAssertLessThanOrEqual(logo.maxY, box.maxY)
+            }
+            for (index, run) in runs.enumerated() where index % 2 == 1 {
+                let ink = CTLineGetBoundsWithOptions(run.line, .useGlyphPathBounds)
+                XCTAssertGreaterThanOrEqual(run.origin.y + ink.minY, box.minY)
+                XCTAssertLessThanOrEqual(run.origin.y + ink.maxY, box.maxY)
+            }
+        }
         // The 100's ink keeps at least the minimum room at each edge of its half.
         let half = hundred.halves[0]
         let number = try XCTUnwrap(texts(hundredPlan).first)
         let numberInk = CTLineGetBoundsWithOptions(number.line, .useGlyphPathBounds)
         let room = CGFloat(ReadoutMetrics.pillMinimumRoom)
         XCTAssertGreaterThanOrEqual(number.origin.x + numberInk.minX - half.minX, room - 0.5)
-        let logo = logoRects(hundredPlan)[0]
+        let logo = try XCTUnwrap(logoRects(hundredPlan).first)
         let claude = try XCTUnwrap(m["claude"])
         let logoInkRight = logo.maxX - CGFloat(claude.rightInkInset) * logo.width
         XCTAssertLessThanOrEqual(logoInkRight, half.maxX - room + 0.5)
@@ -322,8 +340,6 @@ final class ReadoutRendererTests: XCTestCase {
 
     /// Writes the real renderer's output as PNGs for a person to look at, only
     /// when READOUT_RENDER_DIR is set (CI uploads them as "readout-renders").
-    /// Nobody can run AppKit where the stacked styles were written, so these
-    /// are how their drawing is checked by eye.
     func testWriteReadoutRendersForReview() throws {
         guard let path = ProcessInfo.processInfo.environment["READOUT_RENDER_DIR"], !path.isEmpty else {
             throw XCTSkip("Set READOUT_RENDER_DIR to write readout renders")

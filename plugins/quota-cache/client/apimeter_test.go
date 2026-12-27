@@ -544,13 +544,7 @@ func TestAPIMeterWireNames(t *testing.T) {
 	if string(raw) != want {
 		t.Fatalf("meter =\n%s\nwant\n%s", raw, want)
 	}
-	path := filepath.Join(t.TempDir(), "snapshot.meter.json")
-	if err := os.WriteFile(path, raw, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if loaded, err := LoadMeter(path); err != nil || !reflect.DeepEqual(loaded, meter) {
-		t.Fatalf("round trip = %+v, %v", loaded, err)
-	}
+	checkMeterRoundTrip(t, "snapshot.meter.json", raw, meter)
 
 	start := utc(2026, 10, 9, 8, 0)
 	bare, err := json.Marshal(APIMeter{
@@ -573,6 +567,49 @@ func TestAPIMeterWireNames(t *testing.T) {
 	}
 }
 
+func fillMaximalMeter(meter *APIMeter, orgID func(int) string, organization func() MeterOrganization,
+	usage func(int) MeterUsage) (entries, spare int) {
+	at, most := meter.FlushedAt, uint64(math.MaxUint64)
+	for range MaxMeterGaps {
+		meter.Gaps = append(meter.Gaps, MeterGap{From: at, To: at, Reason: MeterGapUncleanStop})
+	}
+	for i := range MaxMeterUnlinked {
+		meter.Unlinked = append(meter.Unlinked, MeterUnlinked{OrganizationID: orgID(0x1000 + i), FirstSeenAt: at, LastSeenAt: at, Requests: most})
+	}
+	for i := range MaxMeterAuths {
+		// The meter keeps auth indexes of up to 64 bytes.
+		meter.Auths[fmt.Sprintf("%064x", i)] = MeterAuth{OrganizationID: orgID(i + 1), SeenAt: at}
+	}
+
+	// A bucket exists only with an entry, so every bucket of every
+	// organization holds one, and the entries left over go one more to each
+	// bucket until they run out.
+	spare = MaxMeterUsageEntries - MaxMeterOrganizations*(MeterDays+1+MeterHours+1)
+	bucket := func(start time.Time) MeterBucket {
+		n := 1
+		if spare > 0 {
+			n, spare = 2, spare-1
+		}
+		b := MeterBucket{Start: start}
+		for k := range n {
+			b.Usage = append(b.Usage, usage(k))
+		}
+		entries += n
+		return b
+	}
+	for i := range MaxMeterOrganizations {
+		org := organization()
+		for d := MeterDays; d >= 0; d-- {
+			org.Days = append(org.Days, bucket(MeterDayStart(at).AddDate(0, 0, -d)))
+		}
+		for h := MeterHours; h >= 0; h-- {
+			org.Hours = append(org.Hours, bucket(MeterHourStart(at).Add(-time.Duration(h)*time.Hour)))
+		}
+		meter.Organizations[orgID(i+1)] = org
+	}
+	return entries, spare
+}
+
 // The caps bound the file: a meter at every one of them, with the longest
 // model names and every count at its maximum, still fits MaxMeterBytes, and
 // LoadMeter reads it back whole.
@@ -590,16 +627,6 @@ func TestMaximalMeterFitsMaxMeterBytes(t *testing.T) {
 		Gaps: []MeterGap{}, Organizations: map[string]MeterOrganization{}, Unlinked: []MeterUnlinked{}, Auths: map[string]MeterAuth{},
 		AuthIDsSince: stamp(), AuthIDs: map[string]MeterAuthID{},
 	}
-	for range MaxMeterGaps {
-		meter.Gaps = append(meter.Gaps, MeterGap{From: at, To: at, Reason: MeterGapUncleanStop})
-	}
-	for i := range MaxMeterUnlinked {
-		meter.Unlinked = append(meter.Unlinked, MeterUnlinked{OrganizationID: orgID(0x1000 + i), FirstSeenAt: at, LastSeenAt: at, Requests: most})
-	}
-	for i := range MaxMeterAuths {
-		// The meter keeps auth indexes of up to 64 bytes.
-		meter.Auths[fmt.Sprintf("%064x", i)] = MeterAuth{OrganizationID: orgID(i + 1), SeenAt: at}
-	}
 	for i := range MaxMeterAuthIDs {
 		// The longest auth ID the meter keeps is 31 bytes: a hash and a
 		// four-digit duplicate count.
@@ -611,36 +638,15 @@ func TestMaximalMeterFitsMaxMeterBytes(t *testing.T) {
 			LastSuccessAt: stamp(), LastFailureAt: stamp(), Failures: math.MaxUint16}
 	}
 
-	// A bucket exists only with an entry, so every bucket of every
-	// organization holds one, and the entries left over go one more to each
-	// bucket until they run out.
-	spare := MaxMeterUsageEntries - MaxMeterOrganizations*(MeterDays+1+MeterHours+1)
-	entries := 0
-	bucket := func(start time.Time) MeterBucket {
-		n := 1
-		if spare > 0 {
-			n, spare = 2, spare-1
-		}
-		b := MeterBucket{Start: start}
-		for k := range n {
-			model := fmt.Sprintf("claude-%057d", k)
-			b.Usage = append(b.Usage, MeterUsage{Model: model, Prompt: MeterPromptOver100K,
-				Requests: most, Failed: most, Input: most, Output: most, CacheRead: most, CacheWrite: most})
-		}
-		entries += n
-		return b
-	}
-	for i := range MaxMeterOrganizations {
-		org := MeterOrganization{Since: at, UnlinkedAt: stamp(), LastSeenAt: stamp(), LastSuccessAt: stamp(),
+	organization := func() MeterOrganization {
+		return MeterOrganization{Since: at, UnlinkedAt: stamp(), LastSeenAt: stamp(), LastSuccessAt: stamp(),
 			Refusals: most, LastRefusalAt: stamp(), ClaudeCodeRefusals: most, LastClaudeCodeRefusalAt: stamp(), LastOverflowAt: stamp()}
-		for d := MeterDays; d >= 0; d-- {
-			org.Days = append(org.Days, bucket(MeterDayStart(at).AddDate(0, 0, -d)))
-		}
-		for h := MeterHours; h >= 0; h-- {
-			org.Hours = append(org.Hours, bucket(MeterHourStart(at).Add(-time.Duration(h)*time.Hour)))
-		}
-		meter.Organizations[orgID(i+1)] = org
 	}
+	usage := func(k int) MeterUsage {
+		return MeterUsage{Model: fmt.Sprintf("claude-%057d", k), Prompt: MeterPromptOver100K,
+			Requests: most, Failed: most, Input: most, Output: most, CacheRead: most, CacheWrite: most}
+	}
+	entries, spare := fillMaximalMeter(meter, orgID, organization, usage)
 	if entries != MaxMeterUsageEntries || spare != 0 || len(meter.Organizations) != MaxMeterOrganizations || len(meter.Auths) != MaxMeterAuths || len(meter.AuthIDs) != MaxMeterAuthIDs {
 		t.Fatalf("not a maximal meter: %d entries, %d spare, %d organizations, %d auths, %d auth IDs",
 			entries, spare, len(meter.Organizations), len(meter.Auths), len(meter.AuthIDs))
@@ -649,25 +655,7 @@ func TestMaximalMeterFitsMaxMeterBytes(t *testing.T) {
 		t.Fatalf("model %q is not a 64-character name the meter keeps", model)
 	}
 
-	raw, err := json.Marshal(meter)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(raw) > MaxMeterBytes {
-		t.Fatalf("a maximal meter is %d bytes, over MaxMeterBytes (%d)", len(raw), MaxMeterBytes)
-	}
-	t.Logf("a maximal meter is %d bytes of %d", len(raw), MaxMeterBytes)
-	path := filepath.Join(t.TempDir(), "snapshot.meter.json")
-	if err := os.WriteFile(path, raw, 0600); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := LoadMeter(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(loaded, meter) {
-		t.Fatal("a maximal meter did not survive the round trip")
-	}
+	checkMeterSize(t, "snapshot.meter.json", meter)
 }
 
 // A usage entry's tier is written after its prompt class, and only when it has
@@ -717,13 +705,7 @@ func TestOpenAIMeterUsageWireNames(t *testing.T) {
 	if string(raw) != want {
 		t.Fatalf("meter =\n%s\nwant\n%s", raw, want)
 	}
-	path := filepath.Join(t.TempDir(), "snapshot.openai-meter.json")
-	if err := os.WriteFile(path, raw, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if loaded, err := LoadMeter(path); err != nil || !reflect.DeepEqual(loaded, meter) {
-		t.Fatalf("round trip = %+v, %v", loaded, err)
-	}
+	checkMeterRoundTrip(t, "snapshot.openai-meter.json", raw, meter)
 }
 
 // An OpenAI meter at every cap, with the longest slugs and model names, a tier
@@ -744,44 +726,15 @@ func TestMaximalOpenAIMeterFitsMaxMeterBytes(t *testing.T) {
 		Gaps: []MeterGap{}, Organizations: map[string]MeterOrganization{}, Unlinked: []MeterUnlinked{}, Auths: map[string]MeterAuth{},
 		AuthIDs: map[string]MeterAuthID{},
 	}
-	for range MaxMeterGaps {
-		meter.Gaps = append(meter.Gaps, MeterGap{From: at, To: at, Reason: MeterGapUncleanStop})
-	}
-	for i := range MaxMeterUnlinked {
-		meter.Unlinked = append(meter.Unlinked, MeterUnlinked{OrganizationID: slug(0x1000 + i), FirstSeenAt: at, LastSeenAt: at, Requests: most})
-	}
-	for i := range MaxMeterAuths {
-		meter.Auths[fmt.Sprintf("%064x", i)] = MeterAuth{OrganizationID: slug(i + 1), SeenAt: at}
-	}
-
-	// As in the Claude meter: one entry in every bucket, and the entries
-	// left over one more to each bucket until they run out.
-	spare := MaxMeterUsageEntries - MaxMeterOrganizations*(MeterDays+1+MeterHours+1)
-	entries := 0
-	bucket := func(start time.Time) MeterBucket {
-		n := 1
-		if spare > 0 {
-			n, spare = 2, spare-1
-		}
-		b := MeterBucket{Start: start}
-		for k := range n {
-			b.Usage = append(b.Usage, MeterUsage{Model: fmt.Sprintf("gpt-%060d", k), Prompt: MeterPromptOver272K, Tier: MeterTierUltrafast,
-				Requests: most, Failed: most, Input: most, Output: most, CacheRead: most, CacheWrite: most})
-		}
-		entries += n
-		return b
-	}
-	for i := range MaxMeterOrganizations {
-		org := MeterOrganization{Since: at, UnlinkedAt: stamp(), LastSeenAt: stamp(), LastSuccessAt: stamp(),
+	organization := func() MeterOrganization {
+		return MeterOrganization{Since: at, UnlinkedAt: stamp(), LastSeenAt: stamp(), LastSuccessAt: stamp(),
 			Refusals: most, LastRefusalAt: stamp(), LastOverflowAt: stamp()}
-		for d := MeterDays; d >= 0; d-- {
-			org.Days = append(org.Days, bucket(MeterDayStart(at).AddDate(0, 0, -d)))
-		}
-		for h := MeterHours; h >= 0; h-- {
-			org.Hours = append(org.Hours, bucket(MeterHourStart(at).Add(-time.Duration(h)*time.Hour)))
-		}
-		meter.Organizations[slug(i+1)] = org
 	}
+	usage := func(k int) MeterUsage {
+		return MeterUsage{Model: fmt.Sprintf("gpt-%060d", k), Prompt: MeterPromptOver272K, Tier: MeterTierUltrafast,
+			Requests: most, Failed: most, Input: most, Output: most, CacheRead: most, CacheWrite: most}
+	}
+	entries, spare := fillMaximalMeter(meter, slug, organization, usage)
 	if entries != MaxMeterUsageEntries || spare != 0 || len(meter.Organizations) != MaxMeterOrganizations || len(meter.Auths) != MaxMeterAuths {
 		t.Fatalf("not a maximal meter: %d entries, %d spare, %d organizations, %d auths", entries, spare, len(meter.Organizations), len(meter.Auths))
 	}
@@ -792,25 +745,7 @@ func TestMaximalOpenAIMeterFitsMaxMeterBytes(t *testing.T) {
 		t.Fatalf("model %q is not a 64-character name the meter keeps", model)
 	}
 
-	raw, err := json.Marshal(meter)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(raw) > MaxMeterBytes {
-		t.Fatalf("a maximal OpenAI meter is %d bytes, over MaxMeterBytes (%d)", len(raw), MaxMeterBytes)
-	}
-	t.Logf("a maximal OpenAI meter is %d bytes of %d", len(raw), MaxMeterBytes)
-	path := filepath.Join(t.TempDir(), "snapshot.openai-meter.json")
-	if err := os.WriteFile(path, raw, 0600); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := LoadMeter(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(loaded, meter) {
-		t.Fatal("a maximal OpenAI meter did not survive the round trip")
-	}
+	checkMeterSize(t, "snapshot.openai-meter.json", meter)
 }
 
 // The meter lives in its own file. The snapshot's keys are pinned so that it
@@ -827,4 +762,32 @@ func TestSnapshotHasNoMeterField(t *testing.T) {
 	if !slices.Equal(keys, want) {
 		t.Fatalf("snapshot keys = %q, want %q", keys, want)
 	}
+}
+
+func checkMeterRoundTrip(t *testing.T, name string, raw []byte, want *APIMeter) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadMeter(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s did not survive the round trip", name)
+	}
+}
+
+func checkMeterSize(t *testing.T, name string, meter *APIMeter) {
+	t.Helper()
+	raw, err := json.Marshal(meter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > MaxMeterBytes {
+		t.Fatalf("%s: maximal meter is %d bytes, over MaxMeterBytes (%d)", name, len(raw), MaxMeterBytes)
+	}
+	t.Logf("%s: maximal meter is %d bytes of %d", name, len(raw), MaxMeterBytes)
+	checkMeterRoundTrip(t, name, raw, meter)
 }

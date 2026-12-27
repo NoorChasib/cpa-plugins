@@ -2,6 +2,7 @@ package aggregate
 
 import (
 	"math/big"
+	"strconv"
 	"strings"
 )
 
@@ -37,24 +38,42 @@ func accountCreditsOf(r record) *Credits {
 		if balance.Unlimited != nil && *balance.Unlimited {
 			return &Credits{Display: "Unlimited", Unlimited: true, Unit: creditsUnitCredits}
 		}
-		amount, ok := amountOf(balance.Remaining)
-		if !ok {
-			return nil
-		}
-		return &Credits{Display: creditsTextOf(amount), Amount: exactDecimalOf(amount, 0), Unit: creditsUnitCredits}
+		return finiteCredits(balance.Remaining, creditsUnitCredits)
 	case "xai":
 		balance, ok := r.entry.Quota.Balances["prepaid"]
 		if !ok || balance.Unit != "usd_cents" {
 			return nil
 		}
-		cents, ok := amountOf(balance.Remaining)
-		if !ok {
-			return nil
-		}
-		dollars := new(big.Rat).Quo(cents, big.NewRat(100, 1))
-		return &Credits{Display: moneyOf(dollars), Amount: exactDecimalOf(dollars, 2), Unit: creditsUnitUSD}
+		return finiteCredits(balance.Remaining, creditsUnitUSD)
 	}
 	return nil
+}
+
+// A short exponent can expand to an enormous comparison string. Bound the
+// work before parsing and omit unsupported balances instead of rounding them
+// to zero. The final bound applies after the conversion from cents.
+func finiteCredits(text, unit string) *Credits {
+	const maxPlaces = 1024
+	if i := strings.IndexAny(text, "eEpP"); i >= 0 {
+		// At most 64 input digits can cancel part of a negative exponent.
+		if exp, err := strconv.Atoi(text[i+1:]); err != nil || exp < -maxPlaces-64 {
+			return nil
+		}
+	}
+	amount, ok := amountOf(text)
+	if !ok {
+		return nil
+	}
+	minPlaces, format := 0, creditsTextOf
+	if unit == creditsUnitUSD {
+		amount.Quo(amount, big.NewRat(100, 1))
+		minPlaces, format = 2, moneyOf
+	}
+	places, exact := amount.FloatPrec()
+	if !exact || places > maxPlaces {
+		return nil
+	}
+	return &Credits{Display: format(amount), Amount: amount.FloatString(max(places, minPlaces)), Unit: unit}
 }
 
 // creditsTextOf prints a credit balance the way the dashboard shows it:
@@ -90,24 +109,4 @@ func groupThousands(whole string) string {
 		grouped = append(grouped, whole[i])
 	}
 	return string(grouped)
-}
-
-// exactDecimalOf writes an amount as a plain decimal, with no exponent and no
-// grouping, carrying every digit it has and at least minDigits after the point.
-// Every amount here was parsed from a terminating decimal, so the expansion
-// ends; the cap is only there so a pathological one cannot run on.
-func exactDecimalOf(amount *big.Rat, minDigits int) string {
-	const maxDigits = 18
-	scaled := new(big.Rat)
-	ten := big.NewRat(10, 1)
-	digits := minDigits
-	scaled.Set(amount)
-	for range digits {
-		scaled.Mul(scaled, ten)
-	}
-	for !scaled.IsInt() && digits < maxDigits {
-		scaled.Mul(scaled, ten)
-		digits++
-	}
-	return amount.FloatString(digits)
 }

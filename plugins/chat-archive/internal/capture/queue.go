@@ -115,9 +115,10 @@ func (q *writeQueue) push(r writeReq) bool {
 
 // writeGroup is the envelopes of one outbox transaction.
 type writeGroup struct {
-	reqs   []writeReq
-	bytes  int64
-	pieces bool
+	inflightAt *atomic.Int64 // writer gauge, published under the queue lock on the first pop
+	reqs       []writeReq
+	bytes      int64
+	pieces     bool
 }
 
 // Writer grouping: up to groupMetaEnvelopes envelopes while the group holds no pieces, else up to
@@ -145,46 +146,34 @@ func (g *writeGroup) limit(pieces bool) int {
 	return groupMetaEnvelopes
 }
 
-// accepts reports whether r may join the group: always as its first envelope, else while the group
-// is under groupBytes and under its envelope limit counting r's pieces.
-func (g *writeGroup) accepts(r writeReq) bool {
-	if len(g.reqs) == 0 {
-		return true
-	}
-	return g.bytes < groupBytes && len(g.reqs) < g.limit(g.pieces || len(r.env.Pieces) > 0)
-}
-
 // full reports whether no envelope can join the group.
 func (g *writeGroup) full() bool {
 	return g.bytes >= groupBytes || len(g.reqs) >= g.limit(g.pieces)
 }
 
 func (g *writeGroup) add(r writeReq) {
+	if len(g.reqs) == 0 && g.inflightAt != nil {
+		g.inflightAt.Store(r.at)
+	}
 	g.reqs = append(g.reqs, r)
 	g.bytes += reqBytes(r)
 	g.pieces = g.pieces || len(r.env.Pieces) > 0
 }
 
-// popInto moves the queue's head into g while g accepts it: a contiguous prefix of the FIFO. It
-// reports whether the group is closed, full or stopped by a head it cannot take.
-func (q *writeQueue) popInto(g *writeGroup) (closed bool) { return q.popShed(g, nil) }
-
-// popShed is popInto that, when swap is not nil, first swaps each node it reaches that has a fallback
-// for that fallback, in place, so a shed body joins the group under the metadata limit. A full group
-// takes nothing, so the node after it is left unswapped: the next pop decides its shed again.
+// popShed moves a contiguous FIFO prefix into g and reports whether the
+// group is full or blocked by the next node's limit. A swap replaces the
+// head by its fallback before counting pieces. A full group leaves the
+// next node untouched so the next pop can decide whether to shed it.
 func (q *writeQueue) popShed(g *writeGroup, swap func(*writeReq)) (closed bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for q.head < len(q.nodes) {
-		if g.full() {
-			closed = true
-			break
-		}
+	for q.head < len(q.nodes) && !g.full() {
 		if swap != nil && q.nodes[q.head].fb != nil {
 			swap(&q.nodes[q.head])
 		}
 		r := q.nodes[q.head]
-		if !g.accepts(r) {
+		// The first incoming piece can lower the limit of a metadata group.
+		if len(g.reqs) >= g.limit(g.pieces || len(r.env.Pieces) > 0) {
 			closed = true
 			break
 		}

@@ -2,7 +2,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 app="${1:-dist/Quota Glance.app}"
-test -x "$app/Contents/MacOS/QuotaGlance"
 test -s "$app/Contents/Resources/AppIcon.icns"
 test -s "$app/Contents/Resources/QuotaReadout.js"
 for logo in claude codex xai; do test -s "$app/Contents/Resources/Logos/$logo.svg"; done

@@ -262,7 +262,8 @@ func TestParseCodexActivationIgnoredWithWarning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], "not implemented") {
+	if len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], "not implemented") ||
+		!strings.Contains(cfg.Warnings[0], "passive") || strings.Contains(cfg.Warnings[0], "v0.1.0") {
 		t.Errorf("warnings = %v, want a not-implemented warning", cfg.Warnings)
 	}
 
@@ -276,12 +277,27 @@ func TestParseCodexActivationIgnoredWithWarning(t *testing.T) {
 	}
 }
 
+func TestFalseDefaultFlagsRespectYAMLMerge(t *testing.T) {
+	const defaults = "<<: {enabled: true, dry-run: true, route-api-credits: true, codex-reset-window-activation: true}\n"
+	cfg, err := Parse([]byte(defaults))
+	if err != nil || !cfg.Enabled || !cfg.DryRun || !cfg.Routing() || len(cfg.Warnings) != 1 {
+		t.Fatalf("merged flags = %+v, err = %v", cfg, err)
+	}
+	for _, value := range []string{"false", "null"} {
+		overrides := "enabled: " + value + "\ndry-run: " + value + "\nroute-api-credits: " + value + "\ncodex-reset-window-activation: " + value
+		cfg, err := Parse([]byte(defaults + overrides))
+		if err != nil || cfg.Enabled || cfg.DryRun || cfg.RouteAPICredits || len(cfg.Warnings) != 0 {
+			t.Errorf("%s overrides = %+v, err = %v", value, cfg, err)
+		}
+	}
+}
+
 func TestParseDisplayTimezone(t *testing.T) {
 	cfg, err := Parse([]byte("enabled: true\n"))
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if cfg.DisplayTimezone != "UTC" || cfg.DisplayLocation() != time.UTC {
+	if cfg.DisplayTimezone != "UTC" || LoadDisplayLocation(cfg.DisplayTimezone) != time.UTC {
 		t.Errorf("default display timezone = %q, want UTC", cfg.DisplayTimezone)
 	}
 
@@ -289,8 +305,8 @@ func TestParseDisplayTimezone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if cfg.DisplayTimezone != "America/Los_Angeles" || cfg.DisplayLocation().String() != "America/Los_Angeles" {
-		t.Errorf("display timezone = %q / %s", cfg.DisplayTimezone, cfg.DisplayLocation())
+	if cfg.DisplayTimezone != "America/Los_Angeles" || LoadDisplayLocation(cfg.DisplayTimezone).String() != "America/Los_Angeles" {
+		t.Errorf("display timezone = %q / %s", cfg.DisplayTimezone, LoadDisplayLocation(cfg.DisplayTimezone))
 	}
 	if len(cfg.Warnings) != 0 {
 		t.Errorf("warnings = %v, want none", cfg.Warnings)
@@ -300,7 +316,7 @@ func TestParseDisplayTimezone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
 	}
-	if cfg.DisplayTimezone != "Local" || cfg.DisplayLocation() != time.Local {
+	if cfg.DisplayTimezone != "Local" || LoadDisplayLocation(cfg.DisplayTimezone) != time.Local {
 		t.Errorf("local display timezone = %q", cfg.DisplayTimezone)
 	}
 

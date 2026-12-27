@@ -87,8 +87,8 @@ func TestBudgetsReturnUnderConcurrency(t *testing.T) {
 			e.Stopped()
 			d := nonZero(e.Stats.Dropped())
 			t.Logf("%s: writes %d, dropped %v, metadata peak %d of %d, by kind %v", capture, writes.Load(), d, e.Metadata.Peak(), e.Metadata.Cap(), nonZero(e.Stats.Other()))
-			if e.Metadata.Peak() > e.Metadata.Cap()+64<<10 {
-				t.Fatalf("metadata peak %d past its %d bytes by more than the estimate error of a few records", e.Metadata.Peak(), e.Metadata.Cap())
+			if e.Metadata.Peak() > e.Metadata.Cap() {
+				t.Fatalf("metadata peak %d above hard cap %d", e.Metadata.Peak(), e.Metadata.Cap())
 			}
 			if d["metadata_budget"] == 0 || d["stopped"] == 0 {
 				t.Fatalf("dropped %v: want refusals by the metadata budget and envelopes cut by the stop", d)

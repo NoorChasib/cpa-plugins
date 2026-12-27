@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -39,8 +40,9 @@ type Response struct {
 type Reassembler interface {
 	// Feed applies one event and returns the responses it completed.
 	Feed(ev Event, at time.Time) []Response
-	// Flush closes every open response with status (failed, canceled or incomplete; chat and
-	// Gemini report completed when a finish reason arrived) and returns them.
+	// Flush closes open responses with the requested status. On normal
+	// completion Chat and Gemini require a finish reason. Stop and idle
+	// flushes remain incomplete even when a finish reason arrived.
 	Flush(status string, at time.Time) []Response
 }
 
@@ -104,14 +106,20 @@ func list(o obj, k string) []any {
 	return l
 }
 
+func sortedIndexes[V any](m map[int]V) []int {
+	idx := make([]int, 0, len(m))
+	for i := range m {
+		idx = append(idx, i)
+	}
+	sort.Ints(idx)
+	return idx
+}
+
 func intOf(v any, def int) int {
-	switch n := v.(type) {
-	case json.Number:
+	if n, ok := v.(json.Number); ok {
 		if i, err := n.Int64(); err == nil {
 			return int(i)
 		}
-	case float64:
-		return int(n)
 	}
 	return def
 }
@@ -181,12 +189,11 @@ type claude struct {
 	blocks  map[int]obj
 	partial map[int]*strings.Builder
 	flags   []string
-	failed  bool
 	open    bool
 }
 
 func (c *claude) reset() {
-	c.msg, c.blocks, c.partial, c.flags, c.failed, c.open = obj{}, map[int]obj{}, map[int]*strings.Builder{}, nil, false, true
+	c.msg, c.blocks, c.partial, c.flags, c.open = obj{}, map[int]obj{}, map[int]*strings.Builder{}, nil, true
 }
 
 func (c *claude) Feed(ev Event, at time.Time) []Response {
@@ -259,7 +266,6 @@ func (c *claude) Feed(ev Event, at time.Time) []Response {
 		return []Response{c.finish(StatusCompleted, at, true)}
 	case "error":
 		c.msg["error"] = o["error"]
-		c.failed = true
 		return []Response{c.finish(StatusFailed, at, true)}
 	case "message":
 		c.msg = o
@@ -300,7 +306,7 @@ func decodeAny(b []byte) (any, bool) {
 	d := json.NewDecoder(bytes.NewReader(b))
 	d.UseNumber()
 	var v any
-	if d.Decode(&v) != nil || d.More() {
+	if d.Decode(&v) != nil || d.Decode(new(json.RawMessage)) != io.EOF {
 		return nil, false
 	}
 	return v, true
@@ -310,11 +316,7 @@ func (c *claude) finish(status string, at time.Time, terminal bool) Response {
 	for i := range c.partial {
 		c.closeBlock(i)
 	}
-	idx := make([]int, 0, len(c.blocks))
-	for i := range c.blocks {
-		idx = append(idx, i)
-	}
-	sort.Ints(idx)
+	idx := sortedIndexes(c.blocks)
 	content := make([]any, 0, len(idx))
 	for _, i := range idx {
 		content = append(content, c.blocks[i])
@@ -327,7 +329,7 @@ func (c *claude) finish(status string, at time.Time, terminal bool) Response {
 	if terminal {
 		r.TerminalAt = at
 	}
-	c.open = false
+	*c = claude{}
 	return r
 }
 
@@ -346,7 +348,6 @@ func (c *claude) Flush(status string, at time.Time) []Response {
 type chat struct {
 	top     obj
 	choices map[int]*chatChoice
-	failed  bool
 	open    bool
 }
 
@@ -370,7 +371,7 @@ func (c *chat) Feed(ev Event, at time.Time) []Response {
 		return nil
 	}
 	if !c.open {
-		c.top, c.choices, c.failed, c.open = obj{}, map[int]*chatChoice{}, false, true
+		c.top, c.choices, c.open = obj{}, map[int]*chatChoice{}, true
 	}
 	if e, ok := o["error"]; ok && o["choices"] == nil {
 		c.top["error"] = e
@@ -494,29 +495,17 @@ func (cc *chatChoice) mergeDetail(m obj) {
 			return
 		}
 	}
-	cp := obj{}
-	for k, v := range m {
-		cp[k] = v
-	}
-	cc.details = append(cc.details, cp)
+	cc.details = append(cc.details, m)
 }
 
 func (c *chat) finish(status string, at time.Time, terminal bool) Response {
-	idx := make([]int, 0, len(c.choices))
-	for i := range c.choices {
-		idx = append(idx, i)
-	}
-	sort.Ints(idx)
+	idx := sortedIndexes(c.choices)
 	choices := make([]any, 0, len(idx))
 	anyFinish := false
 	for _, i := range idx {
 		cc := c.choices[i]
 		if len(cc.tools) > 0 {
-			ti := make([]int, 0, len(cc.tools))
-			for k := range cc.tools {
-				ti = append(ti, k)
-			}
-			sort.Ints(ti)
+			ti := sortedIndexes(cc.tools)
 			tools := make([]any, 0, len(ti))
 			for _, k := range ti {
 				tools = append(tools, cc.tools[k])
@@ -533,7 +522,7 @@ func (c *chat) finish(status string, at time.Time, terminal bool) Response {
 		if _, ok := cc.msg["role"]; !ok {
 			cc.msg["role"] = "assistant"
 		}
-		ch := obj{"index": json.Number(itoa(i)), "message": cc.msg, "finish_reason": cc.finish}
+		ch := obj{"index": i, "message": cc.msg, "finish_reason": cc.finish}
 		for k, v := range cc.extra {
 			ch[k] = v
 		}
@@ -551,7 +540,7 @@ func (c *chat) finish(status string, at time.Time, terminal bool) Response {
 	if terminal {
 		r.TerminalAt = at
 	}
-	c.open = false
+	*c = chat{}
 	return r
 }
 
@@ -562,16 +551,10 @@ func (c *chat) Flush(status string, at time.Time) []Response {
 	return []Response{c.finish(status, at, false)}
 }
 
-func itoa(i int) string {
-	b, _ := json.Marshal(i)
-	return string(b)
-}
-
 // ---- OpenAI Responses ----
 
 type responses struct {
-	cur  *respState
-	prev string // id of the last closed response
+	cur *respState
 }
 
 type respState struct {
@@ -579,11 +562,9 @@ type respState struct {
 	items    map[int]obj
 	fallback []obj
 	byID     map[string]obj
-	doneSeen bool
 	events   []wire.StreamEvent
 	partials []any
 	metaEvs  []any
-	created  bool
 }
 
 func newRespState() *respState {
@@ -608,13 +589,12 @@ func (r *responses) Feed(ev Event, at time.Time) []Response {
 	case "response.created", "response.in_progress", "response.queued":
 		resp := sub(o, "response")
 		id := str(resp, "id")
-		if r.cur != nil && r.cur.created && id != "" && str(r.cur.base, "id") != "" && str(r.cur.base, "id") != id {
+		if r.cur != nil && id != "" && str(r.cur.base, "id") != "" && str(r.cur.base, "id") != id {
 			out = append(out, r.close(StatusSuperseded, at, false))
 		}
 		if r.cur == nil {
 			r.cur = newRespState()
 		}
-		r.cur.created = true
 		for k, v := range resp {
 			if k != "output" {
 				r.cur.base[k] = v
@@ -639,9 +619,6 @@ func (r *responses) Feed(ev Event, at time.Time) []Response {
 		}
 		if id := str(it, "id"); id != "" {
 			s.byID[id] = it
-		}
-		if t == "response.output_item.done" {
-			s.doneSeen = true
 		}
 	case "response.content_part.added", "response.content_part.done":
 		if it := s.item(o); it != nil {
@@ -711,7 +688,7 @@ func (r *responses) Feed(ev Event, at time.Time) []Response {
 		sum, n := hashBase64(b64)
 		s.partials = append(s.partials, obj{
 			"output_index": o["output_index"], "partial_image_index": o["partial_image_index"],
-			"sha256": sum, "len": json.Number(itoa(n)),
+			"sha256": sum, "len": n,
 		})
 	case "response.metadata":
 		keys := make([]string, 0, len(o))
@@ -719,11 +696,7 @@ func (r *responses) Feed(ev Event, at time.Time) []Response {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		ks := make([]any, len(keys))
-		for i, k := range keys {
-			ks[i] = k
-		}
-		s.metaEvs = append(s.metaEvs, obj{"type": t, "keys": ks})
+		s.metaEvs = append(s.metaEvs, obj{"type": t, "keys": keys})
 	case "response.steer.accepted", "response.steer.failed", "response.steer.pending":
 		st := sub(o, "steer")
 		s.events = append(s.events, wire.StreamEvent{Type: t, At: at.UTC(), SteerID: str(st, "id"), PrevResponseID: str(st, "previous_response_id")})
@@ -740,7 +713,7 @@ func (r *responses) Feed(ev Event, at time.Time) []Response {
 				s.base[k] = v
 			}
 		}
-		if !s.doneSeen && len(s.items) == 0 && len(s.fallback) == 0 {
+		if len(s.items) == 0 && len(s.fallback) == 0 {
 			for i, it := range list(resp, "output") {
 				if m, ok := it.(map[string]any); ok {
 					s.items[i] = m
@@ -809,11 +782,7 @@ func setIndexed(it obj, k string, i int, v obj) {
 func (r *responses) close(status string, at time.Time, terminal bool) Response {
 	s := r.cur
 	r.cur = nil
-	idx := make([]int, 0, len(s.items))
-	for i := range s.items {
-		idx = append(idx, i)
-	}
-	sort.Ints(idx)
+	idx := sortedIndexes(s.items)
 	output := make([]any, 0, len(idx)+len(s.fallback))
 	for _, i := range idx {
 		output = append(output, s.items[i])
@@ -844,7 +813,6 @@ func (r *responses) close(status string, at time.Time, terminal bool) Response {
 	if terminal {
 		resp.TerminalAt = at
 	}
-	r.prev = resp.ResponseID
 	return resp
 }
 
@@ -879,7 +847,6 @@ type geminiCand struct {
 	c      obj
 	role   any
 	parts  []obj
-	finish bool
 	chunks []any
 }
 
@@ -922,9 +889,6 @@ func (g *gemini) Feed(ev Event, at time.Time) []Response {
 				gc.c[k] = v
 			}
 		}
-		if _, ok := c["finishReason"]; ok {
-			gc.finish = true
-		}
 		content := sub(c, "content")
 		if r, ok := content["role"]; ok {
 			gc.role = r
@@ -951,21 +915,13 @@ func (gc *geminiCand) addPart(p obj) {
 			return
 		}
 	}
-	cp := obj{}
-	for k, v := range p {
-		cp[k] = v
-	}
-	gc.parts = append(gc.parts, cp)
+	gc.parts = append(gc.parts, p)
 }
 
 func boolOf(v any) bool { b, _ := v.(bool); return b }
 
 func (g *gemini) finish(status string, at time.Time, terminal bool) Response {
-	idx := make([]int, 0, len(g.cands))
-	for i := range g.cands {
-		idx = append(idx, i)
-	}
-	sort.Ints(idx)
+	idx := sortedIndexes(g.cands)
 	cands := make([]any, 0, len(idx))
 	anyFinish := false
 	for _, i := range idx {
@@ -985,9 +941,9 @@ func (g *gemini) finish(status string, at time.Time, terminal bool) Response {
 			}
 		}
 		if _, ok := gc.c["index"]; !ok {
-			gc.c["index"] = json.Number(itoa(i))
+			gc.c["index"] = i
 		}
-		if gc.finish {
+		if _, ok := gc.c["finishReason"]; ok {
 			anyFinish = true
 		}
 		cands = append(cands, gc.c)
@@ -1000,7 +956,7 @@ func (g *gemini) finish(status string, at time.Time, terminal bool) Response {
 	if terminal {
 		r.TerminalAt = at
 	}
-	g.open = false
+	*g = gemini{}
 	return r
 }
 
@@ -1015,7 +971,6 @@ func (g *gemini) Flush(status string, at time.Time) []Response {
 
 type generic struct {
 	events       []any
-	open         bool
 	id           string
 	interactions bool
 }
@@ -1031,7 +986,7 @@ func stubThoughtSignatures(v any) {
 		if str(x, "type") == "thought_signature" {
 			if s, ok := x["signature"].(string); ok {
 				sum := sha256.Sum256([]byte(s))
-				x["signature"] = obj{"$opaque": obj{"sha256": hex.EncodeToString(sum[:]), "len": json.Number(itoa(len(s)))}}
+				x["signature"] = obj{"$opaque": obj{"sha256": hex.EncodeToString(sum[:]), "len": len(s)}}
 			}
 		}
 		for k, e := range x {
@@ -1054,16 +1009,13 @@ func (g *generic) Feed(ev Event, at time.Time) []Response {
 	if !ok {
 		return nil
 	}
-	g.open = true
-	if t := typeOf(ev, o); t != "" {
-		if _, has := o["type"]; !has {
-			o["type"] = t
-		}
+	if _, has := o["type"]; !has && ev.Name != "" {
+		o["type"] = ev.Name
 	}
 	if s := str(o, "partial_image_b64"); s != "" {
 		sum, n := hashBase64(s)
 		delete(o, "partial_image_b64")
-		o["partial_image"] = obj{"sha256": sum, "len": json.Number(itoa(n))}
+		o["partial_image"] = obj{"sha256": sum, "len": n}
 	}
 	if id := str(o, "id"); id != "" && g.id == "" {
 		g.id = id
@@ -1076,10 +1028,9 @@ func (g *generic) Feed(ev Event, at time.Time) []Response {
 }
 
 func (g *generic) Flush(status string, at time.Time) []Response {
-	if !g.open {
+	if len(g.events) == 0 {
 		return nil
 	}
-	g.open = false
 	body := marshal(obj{"object": "stream.events", "events": g.events})
 	g.events = nil
 	return []Response{{ResponseID: g.id, Body: body, TerminalStatus: status}}

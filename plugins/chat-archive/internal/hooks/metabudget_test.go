@@ -129,19 +129,19 @@ func TestControlChargeCoversAllocation(t *testing.T) {
 	}
 	meta := map[string]any{"request_path": "/v1/messages", "execution_session_id": "sess-synthetic", "idempotency_key": "idem-synthetic",
 		"requested_model": "model-x", "reasoning_effort": "high", "selected_auth_id": "auth-synthetic", "canonical_session_id": "canon-synthetic"}
-	calls := map[string]func(e *Engine, i int){
-		"begin": func(e *Engine, i int) {
+	calls := map[string]func(e *Engine){
+		"begin": func(e *Engine) {
 			e.BeforeAuth(rpc(map[string]any{"RequestID": "alloc", "SourceFormat": "claude", "Model": "model-x", "RequestedModel": "model-x",
 				"Headers": hdr, "Metadata": meta}))
 		},
-		"attempt": func(e *Engine, i int) {
+		"attempt": func(e *Engine) {
 			e.AfterAuth(rpc(map[string]any{"RequestID": "alloc", "Model": "model-x", "ToFormat": "claude", "Metadata": meta}))
 		},
-		"response": func(e *Engine, i int) {
+		"response": func(e *Engine) {
 			e.Response(rpc(map[string]any{"RequestID": "alloc", "SourceFormat": "claude", "Model": "model-x", "StatusCode": 200,
 				"ResponseHeaders": hdr, "Body": []byte("{}"), "Metadata": meta}))
 		},
-		"completion": func(e *Engine, i int) {
+		"completion": func(e *Engine) {
 			e.Complete(rpc(map[string]any{"RequestID": "alloc", "Model": "model-x", "Outcome": "failed", "StatusCode": 529,
 				"Error": strings.Repeat("e", 1500), "Metadata": meta}))
 		},
@@ -150,14 +150,14 @@ func TestControlChargeCoversAllocation(t *testing.T) {
 	for name, call := range calls {
 		t.Run(name, func(t *testing.T) {
 			e := running(t, "metadata")
-			call(e, 0) // warm up: the request's entry and lazily built tables
+			call(e) // warm up: the request's entry and lazily built tables
 			<-e.Control
 			e.Metadata.Release(e.Metadata.Used())
 			var before, after runtime.MemStats
 			runtime.GC()
 			runtime.ReadMemStats(&before)
-			for i := 0; i < n; i++ {
-				call(e, i)
+			for range n {
+				call(e)
 			}
 			runtime.GC()
 			runtime.ReadMemStats(&after)
@@ -220,17 +220,19 @@ func TestChargesCountEveryString(t *testing.T) {
 // TestStreamResponseChargeCoversSliceCapacity: a queued stream response holds the whole backing array
 // of its events and flags, not only the slots in use, so the charge counts their capacity.
 func TestStreamResponseChargeCoversSliceCapacity(t *testing.T) {
-	var events []wire.StreamEvent
-	for i := 0; i < 75; i++ {
-		events = append(events, wire.StreamEvent{Type: "response.steer.pending"})
-	}
-	if cap(events) <= len(events) {
-		t.Fatalf("setup: capacity %d does not exceed length %d", cap(events), len(events))
-	}
+	events := make([]wire.StreamEvent, 75, 128)
 	r := &Response{Events: events}
+	base := StreamResponseCharge(&Response{})
 	backing := int64(cap(events)) * int64(unsafe.Sizeof(wire.StreamEvent{}))
-	if got := StreamResponseCharge(r); got < backing {
-		t.Errorf("stream response charge %d is below its event array's %d bytes", got, backing)
+	if got := StreamResponseCharge(r) - base; got != backing {
+		t.Errorf("event array charge %d, want %d", got, backing)
+	}
+	const label = "response.steer.pending"
+	for i := range events {
+		events[i].Type = label
+	}
+	if got := StreamResponseCharge(r) - base - backing; got != int64(len(events)*len(label)) {
+		t.Errorf("event string charge %d", got)
 	}
 	flags := make([]string, 1, 64)
 	flagBacking := int64(cap(flags)) * int64(unsafe.Sizeof(""))
@@ -239,12 +241,7 @@ func TestStreamResponseChargeCoversSliceCapacity(t *testing.T) {
 	}
 }
 
-// TestHookLatencyWithEverythingFull: hooks never wait on a queue or a budget. With the Control,
-// Handoff, Stream and Usage queues full and the metadata budget, the pool and the usage budget
-// exhausted, every hook returns, counting its loss; the slowest call stays far under anything a wait
-// would show (the bound is loose for a loaded host).
-func TestHookLatencyWithEverythingFull(t *testing.T) {
-	e := running(t, "full")
+func fillHookQueues(e *Engine) {
 	for len(e.Control) < cap(e.Control) {
 		e.Control <- Control{}
 	}
@@ -257,6 +254,44 @@ func TestHookLatencyWithEverythingFull(t *testing.T) {
 	for len(e.Usage) < cap(e.Usage) {
 		e.Usage <- UsageItem{}
 	}
+}
+
+// Full channels with free budgets reach the nonblocking send branches.
+// There is no consumer to save a blocking implementation.
+func TestFullHookChannelsRollbackCharges(t *testing.T) {
+	e := running(t, "full")
+	fillHookQueues(e)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.BeforeAuth(rpc(map[string]any{"RequestID": "full", "Body": []byte("{}")}))
+		e.AfterAuth(rpc(map[string]any{"RequestID": "full", "Model": "m"}))
+		e.StreamChunk(rpc(map[string]any{"RequestID": "full", "ChunkIndex": 0, "Body": []byte("data: {}\n\n")}))
+		e.Response(rpc(map[string]any{"RequestID": "full", "Model": "m", "Body": []byte("{}"), "StatusCode": 200}))
+		e.UsageHook(rpc(map[string]any{"RequestID": "usage", "Provider": "claude", "Model": "m"}))
+		e.Complete(rpc(map[string]any{"RequestID": "full", "Model": "m", "Outcome": "succeeded"}))
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a hook blocked on a full channel")
+	}
+	d := e.Stats.Dropped()
+	if d["handoff_full"] != 2 || d["control_full"] != 4 || d["usage_queue"] != 1 || e.Stats.Other()["stream_overflow_chunks"] != 1 || d["body_budget"] != 0 || d["metadata_budget"] != 0 {
+		t.Fatalf("wrong full-channel outcomes: %v other=%v", d, e.Stats.Other())
+	}
+	if e.Pool.Used() != 0 || e.Pool.StreamUsed() != 0 || e.Metadata.Used() != 0 || e.UsageBytes() != 0 {
+		t.Fatal("failed sends leaked charges")
+	}
+}
+
+// TestHookLatencyWithEverythingFull: hooks never wait on a queue or a budget. With the Control,
+// Handoff, Stream and Usage queues full and the metadata budget, the pool and the usage budget
+// exhausted, every hook returns, counting its loss; the slowest call stays far under anything a wait
+// would show (the bound is loose for a loaded host).
+func TestHookLatencyWithEverythingFull(t *testing.T) {
+	e := running(t, "full")
+	fillHookQueues(e)
 	e.Metadata.Adjust(e.Metadata.Cap())
 	e.Pool.TryReserve(PoolBytes)
 	e.usageBytes.Add(UsageQueueBytes)
@@ -333,7 +368,11 @@ func TestQueueSlotsBounded(t *testing.T) {
 // so the last eighth stays for response bodies, the only copy of the model's output.
 func TestRequestBodiesStopAtSevenEighths(t *testing.T) {
 	e := running(t, "full")
-	limit := int64(PoolBytes) * RequestPoolPermille / 1000
+	limit := int64(PoolBytes) * 7 / 8
+	if !e.Pool.TryReserveRequest(limit) || e.Pool.TryReserveRequest(1) {
+		t.Fatal("request boundary must be exactly seven eighths")
+	}
+	e.Pool.Release(limit)
 	if !e.Pool.TryReserve(limit - 100) {
 		t.Fatal("reserve")
 	}
@@ -355,7 +394,7 @@ func TestRequestBodiesStopAtSevenEighths(t *testing.T) {
 // record is kept, and bare records are admitted up to the whole budget.
 func TestUsageExtrasOnlyBelowHalf(t *testing.T) {
 	e := running(t, "full")
-	half := int64(UsageQueueBytes) * UsageExtrasPermille / 1000
+	half := int64(UsageQueueBytes) / 2
 	e.usageBytes.Add(half - 500) // room under half for less than the record's headers and metadata
 	e.UsageHook(rpc(map[string]any{"RequestID": "ux-1", "Provider": "claude", "Model": "m", "Failure": map[string]any{"Body": strings.Repeat("f", 4000)},
 		"ResponseHeaders": map[string][]string{"Retry-After": {"1"}}}))
@@ -375,5 +414,46 @@ func TestUsageExtrasOnlyBelowHalf(t *testing.T) {
 	e.UsageHook(rpc(map[string]any{"RequestID": "ux-3", "Provider": "claude", "Model": "m"}))
 	if len(e.Usage) != 1 || e.Stats.Dropped()["usage_queue"] != 1 {
 		t.Fatalf("a bare record near the full budget: queued %d, usage_queue %d", len(e.Usage), e.Stats.Dropped()["usage_queue"])
+	}
+}
+
+// An extra-bearing input one byte over half still fits with just
+// the failure body removed. The header is specific to this input.
+func TestUsageAtHalfAndHeaderFallback(t *testing.T) {
+	e := running(t, "full")
+	const body = "synthetic failure text"
+	raw := rpc(map[string]any{"RequestID": "usage-boundary", "Provider": "claude", "Model": "m", "Failure": map[string]any{"Body": body},
+		"ResponseHeaders": map[string][]string{"Retry-After": {"17"}}})
+	take := func() UsageItem {
+		t.Helper()
+		e.UsageHook(raw)
+		if len(e.Usage) != 1 {
+			t.Fatal("missing usage record")
+		}
+		return <-e.Usage
+	}
+	first := take()
+	if first.Rec.FailureBody != body || first.Rec.ResponseHeaders.Get("Retry-After") != "17" {
+		t.Fatal("missing initial usage extras")
+	}
+	e.UsageDequeued(first.Bytes)
+	half := int64(UsageQueueBytes) / 2
+	for extra := range int64(2) {
+		occupied := half - first.Bytes + extra
+		e.usageBytes.Add(occupied)
+		u := take()
+		want, charge := body, first.Bytes
+		if extra == 1 {
+			want = ""
+			charge -= int64(len(body))
+		}
+		if u.Rec.FailureBody != want || u.Rec.ResponseHeaders.Get("Retry-After") != "17" || u.Bytes != charge || e.UsageBytes() != occupied+charge || e.Stats.Dropped()["usage_queue"] != uint64(extra) {
+			t.Errorf("usage half + %d: body bytes=%d headers=%d charge=%d drops=%d", extra, len(u.Rec.FailureBody), len(u.Rec.ResponseHeaders), u.Bytes, e.Stats.Dropped()["usage_queue"])
+		}
+		e.UsageDequeued(u.Bytes)
+		e.usageBytes.Add(-occupied)
+		if e.UsageBytes() != 0 {
+			t.Fatal("usage reservation not returned")
+		}
 	}
 }

@@ -148,27 +148,32 @@
   const READING_MAX_AHEAD = 5 * 60;
   const READING_PICK_AGE = 47 * 3600 + 55 * 60;
 
-  // A datetime-local value, read in the reader's own zone; null when it is not
-  // one, or when the clock time does not exist there.
-  function localInstant(value) {
-    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(value)) return null;
-    if (readDate(value.slice(0, 10)).kind !== 'ok') return null;
-    const at = new Date(value);
-    const [hour, minute, second = 0] = value.slice(11).split(':').map(Number);
-    if (!Number.isFinite(at.getTime()) || at.getHours() !== hour || at.getMinutes() !== minute || at.getSeconds() !== second) return null;
-    return Math.floor(at.getTime() / 1000);
-  }
   function localInputValue(epoch) {
     const at = new Date(epoch * 1000);
     const pad = n => String(n).padStart(2, '0');
-    return at.getFullYear() + '-' + pad(at.getMonth() + 1) + '-' + pad(at.getDate()) + 'T' + pad(at.getHours()) + ':' + pad(at.getMinutes());
+    const seconds = at.getSeconds() ? ':' + pad(at.getSeconds()) : '';
+    return at.getFullYear() + '-' + pad(at.getMonth() + 1) + '-' + pad(at.getDate()) + 'T' + pad(at.getHours()) + ':' + pad(at.getMinutes()) + seconds;
   }
-  // When a reading entered now was taken: to the minute, or to the second when
-  // the stored reading is of this very minute, so the same amount again is a
-  // new reading and not the stored one sent back.
-  function newReadingAt(stored, now) {
-    const minute = localInputValue(now);
-    return stored && localInstant(minute) === stored.atEpoch ? minute + ':' + String(Math.floor(now) % 60).padStart(2, '0') : minute;
+  // A datetime-local input has no offset. Date picks the earlier instant
+  // during a repeated hour and moves a skipped time forward. Round-trip
+  // both possible offsets, including changes shorter than an hour.
+  function localInstants(value) {
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(value) || readDate(value.slice(0, 10)).kind !== 'ok') return [];
+    const date = new Date(value);
+    const first = date.getTime() / 1000;
+    const wall = value.length === 19 && value.endsWith(':00') ? value.slice(0, 16) : value;
+    if (!Number.isFinite(first) || localInputValue(first) !== wall) return [];
+    const shift = new Date((first + 86400) * 1000).getTimezoneOffset() - date.getTimezoneOffset();
+    const second = first + shift * 60;
+    return shift > 0 && localInputValue(second) === wall ? [first, second] : [first];
+  }
+  // Keep known instants until the time input changes. A replacement for a
+  // saved minute also keeps the current second so it can seed a new baseline.
+  function readingEdit(stored, now, change = false) {
+    const minute = Math.floor(now / 60) * 60;
+    const sameMinute = stored && Math.floor(stored.atEpoch / 60) * 60 === minute;
+    const atEpoch = change ? stored.atEpoch : sameMinute ? Math.floor(now) : minute;
+    return {kind: 'set', amount: change ? stored.remainingUsd : '', at: localInputValue(atEpoch), atEpoch};
   }
   // An instant as the plugin takes one: RFC 3339 in UTC, whole seconds.
   const rfc3339 = epoch => new Date(Math.floor(epoch) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -209,12 +214,12 @@
       default:
         // Typed back to what it opened with: no change.
         if (saved !== '' && same(value.value, saved)) return state;
-        return Object.assign(state, {desired: value.value, changed: value.value !== current});
+        return Object.assign(state, {desired: value.value, changed: true});
     }
   }
-  const moneyReader = message => edit => { const value = readMoney(edit.text); return value.kind === 'invalid' ? {kind: 'invalid', message} : value; };
+  const moneyReader = edit => { const value = readMoney(edit.text); return value.kind === 'invalid' ? {kind: 'invalid', message: AMOUNT_MESSAGE} : value; };
   const dateReader = edit => readDate(edit.text, edit.incomplete === true);
-  const creditField = (settings, edit) => field(settings.monthlyUsd, edit, moneyReader(AMOUNT_MESSAGE), sameAmount, 'Enter a dollar amount.');
+  const creditField = (settings, edit) => field(settings.monthlyUsd, edit, moneyReader, sameAmount, 'Enter a dollar amount.');
   const refillField = (settings, edit) => field(settings.renews, edit, dateReader, (a, b) => a === b, 'Enter a full date.');
   // A Claude renewal date. Its fallback is the estimate, which has no value to show.
   const renewalField = (setting, edit) => field(setting ? setting.date : '', edit, dateReader, (a, b) => a === b, 'Enter a full date.');
@@ -240,13 +245,17 @@
       error: amount.kind === 'ok' ? null : amount.kind === 'ambiguous' ? ambiguousMessage(amount) : amount.kind === 'empty' ? words.empty : words.amount,
       ambiguous: amount.kind === 'ambiguous' ? {decimal: amount.decimal, thousands: amount.thousands} : null,
     };
-    const at = localInstant(edit.at);
+    const choices = Number.isInteger(edit.atEpoch) ? [edit.atEpoch] : localInstants(edit.at);
+    const at = choices.length === 1 ? choices[0] : null;
     const cycle = context.renews ? cycleOn(context.renews, context.now) : null;
     const desired = amount.kind === 'ok' && at !== null ? {remainingUsd: amount.value, at: rfc3339(at)} : null;
     // The stored reading sent back as it was is not judged against the clock
     // again, by the plugin or here.
     const same = desired !== null && sent !== null && desired.remainingUsd === sent.remainingUsd && desired.at === sent.at;
-    if (at === null) state.atError = 'Enter a full date and time.';
+    if (choices.length > 1) {
+      state.choices = choices;
+      state.atError = 'This local time occurs twice. Choose the UTC time of the reading.';
+    } else if (at === null) state.atError = 'Enter a full date and time.';
     else if (same) state.atError = null;
     else if (at < context.now - READING_MAX_AGE || at > context.now + READING_MAX_AHEAD) state.atError = READING_TIME_MESSAGE;
     else if (cycle !== null && at < cycle.start && words.stacking !== true) state.atError = beforeRefillMessage(cycle.start);
@@ -341,8 +350,7 @@
   }
   // The draft after the rows changed: rows no longer listed are dropped, each
   // with the sentence that says so, and removals of orphans already gone are
-  // forgotten. Everything else is kept. where names the card the
-  // organizations are listed on.
+  // forgotten. Everything else is kept.
   function reconcile(draft, listed, orphaned, gone) {
     const rows = {};
     const dropped = [];
@@ -506,7 +514,10 @@
   // or the plain space; unicode.IsPrint).
   const PRINTABLE = /^[\p{L}\p{M}\p{N}\p{P}\p{S} ]+$/u;
   const validOrganizationLabel = label => typeof label === 'string' && label !== '' && label === label.trim() && [...label].length <= 64 && PRINTABLE.test(label);
-  const sameLabel = (a, b) => a.toLowerCase() === b.toLowerCase();
+  // Go lowercases each rune independently. Whole-string lowercasing
+  // changes final sigma, and JavaScript expands dotted capital I.
+  const lowerLabel = value => Array.from(value, rune => rune === 'İ' ? 'i' : rune.toLowerCase()).join('');
+  const sameLabel = (a, b) => lowerLabel(a) === lowerLabel(b);
   const LABEL_MESSAGE = 'Enter a label of 1 to 64 letters, numbers, spaces or punctuation.';
   const DUPLICATE_LABEL_MESSAGE = 'Another organization already has this label.';
   const ORGANIZATION_ID_MESSAGE = 'Enter the Organization ID as Console shows it: 32 hex digits in five groups, like 00000000-0000-4000-8000-000000000000.';
@@ -666,7 +677,7 @@
     }
     const count = Object.keys(errors).length;
     // changes already counts the edits still to fix, so it is also unsaved.
-    const result = {changes, errors, count, unsaved: changes, ops, refs, normalized, batch: null, tooLarge: false};
+    const result = {changes, errors, count, unsaved: changes, refs, normalized, batch: null, tooLarge: false};
     if (count > 0 || ops.length === 0) return result;
     const batch = {kind: rules.kind, baseRevision: revision, ops};
     result.tooLarge = ops.length > limits.maxOps || new TextEncoder().encode(JSON.stringify(batch)).length > limits.maxBytes;
@@ -874,7 +885,6 @@
       if (body === null || body.ok !== true) return {kind: 'lost', text: LOST};
       return {
         kind: 'saved', unchanged: body.unchanged === true, revision: typeof body.revision === 'string' ? body.revision : '',
-        settings: isObject(body.settings) ? body.settings : {}, organizations: Array.isArray(body.organizations) ? body.organizations : null,
       };
     }
     const code = body !== null && typeof body.error === 'string' ? body.error : '';
@@ -1220,7 +1230,7 @@
   // The rules above, for scripts/tests/editor.test.mjs, openai.test.mjs and
   // google.test.mjs.
   const logic = Object.freeze({
-    readMoney, moneyText, sameAmount, readDate, dateEpoch, utcDay, cycleOn, cycleText, refillRule, ordinal, localInstant, localInputValue, newReadingAt, rfc3339, utcClock,
+    readMoney, moneyText, sameAmount, readDate, dateEpoch, utcDay, cycleOn, cycleText, refillRule, ordinal, localInstants, localInputValue, readingEdit, rfc3339, utcClock,
     READING_MAX_AGE, READING_MAX_AHEAD, AMOUNT_MESSAGE, READING_AMOUNT_MESSAGE, READING_TIME_MESSAGE, READING_TIME_REFUSED, creditField, refillField, renewalField, readingField,
     creditRow, emptyDraft, editCredit, markRemoved, creditPlan, reconcileCredits, reconcileRenewals, editRenewal, renewalPlan, dropConflicts, dropRefused, refusedRowsText,
     liveOrphans, orphanAfterConflict, newerRevision,
@@ -1466,6 +1476,14 @@
     if (changes === 0) return 'no changes';
     return plural(changes, 'change', 'changes');
   }
+  function updateFoot(root, target, help, plan, cancel) {
+    const session = sessionState() || {};
+    const blocked = session.block || (plan.tooLarge ? 'Too many changes for one save; undo some, save, then make the rest.' : null);
+    const foot = root.querySelector('.edit-foot');
+    if (foot) { fillFoot(foot, target, plan, blocked, session.note || null); return; }
+    const slot = root.querySelector('.foot-slot');
+    if (slot) slot.replaceWith(editFoot(target, help, plan, blocked, cancel, session.note || null));
+  }
   // The pinned foot of a card being edited: what its fields mean, then the
   // change count, Cancel and Save; the reason a save failed, or cannot be
   // pressed, or what the next press does after a refusal (note), sits above
@@ -1490,7 +1508,7 @@
   // The alert is added when there is something to say and removed when
   // there is not.
   function fillFoot(foot, target, plan, blocked, note) {
-    const off = target.saving || blocked !== null || plan.errors > 0 || plan.changes === 0;
+    const disabled = !target.saving && (blocked !== null || plan.errors > 0 || plan.changes === 0);
     const notice = blocked || note || (target.status && target.status.text) || '';
     const tone = blocked ? 'error' : note ? 'warn' : target.status ? (target.status.tone === 'bad' ? 'error' : 'warn') : '';
     let shown = foot.querySelector(':scope > .notice');
@@ -1508,8 +1526,8 @@
     // itself checks), but it stays focusable, so the press that started the
     // save keeps focus until its answer moves it (renderAndRefocus).
     const save = foot.querySelector('button.save');
-    save.className = 'save' + (off && !target.saving ? ' idle' : '');
-    save.disabled = off && !target.saving;
+    save.className = 'save' + (disabled ? ' idle' : '');
+    save.disabled = disabled;
     if (target.saving) save.setAttribute('aria-disabled', 'true');
     else save.removeAttribute('aria-disabled');
     const label = target.saving ? 'Saving…' : target.failed && plan.changes > 0 ? 'Try again' : 'Save';
@@ -1589,6 +1607,13 @@
       h('h2', {id}, title),
       h('span', {class: 'pill' + (target.failed ? ' error' : '')}, target.saving ? 'Saving' : target.failed ? 'Not saved' : 'Editing'),
       unsaved > 0 ? h('span', {class: 'hint'}, unsaved + ' unsaved') : null);
+  }
+  function updateUnsavedHint(section, unsaved) {
+    const head = section.querySelector('.section-head');
+    const hint = head && head.querySelector('.hint');
+    if (hint && unsaved === 0) hint.remove();
+    else if (hint) hint.textContent = unsaved + ' unsaved';
+    else if (head && unsaved > 0) head.append(h('span', {class: 'hint'}, unsaved + ' unsaved'));
   }
   function savedLine(text) {
     return h('span', {class: 'saved', role: 'status'}, tick(), text);
@@ -1751,7 +1776,7 @@
     if (to) assign[key] = to;
     else delete assign[key];
     orgs.draft = Object.assign({}, orgs.draft, {assign});
-    for (const mark of Object.keys(orgs.marks)) if (mark === 'credentials' || mark.endsWith(':credentials')) delete orgs.marks[mark];
+    for (const mark of Object.keys(orgs.marks)) if (mark.endsWith(':credentials')) delete orgs.marks[mark];
     renderAll();
   }
   // A key item lists, taken off it (on) or kept again, then focus on focus,
@@ -1767,7 +1792,6 @@
     else delete unassign[item.id];
     orgs.draft = Object.assign({}, orgs.draft, {unassign}, on ? {} : {assign: keysUnmoved(orgs.draft.assign, [key])});
     delete orgs.marks[item.id + ':credentials'];
-    delete orgs.marks.credentials;
     renderAll();
     focusFirst(focus);
   }
@@ -1819,6 +1843,16 @@
           link('Add', pick(one.organizationId), {id: p.ids.org + '-seen-' + index, disabled: off, 'aria-label': 'Add ' + one.organizationId}))))
         : h('p', null, 'Nothing seen yet.'));
   }
+  function assignmentPicker(lane, key, prefix, items) {
+    const {orgs} = lane;
+    const id = prefix + '-to';
+    const to = isObject(orgs.draft.assign) && typeof orgs.draft.assign[key] === 'string' ? orgs.draft.assign[key] : '';
+    return [h('span', {id: id + '-label'}, 'assign to '),
+      h('select', {id, disabled: orgs.saving, 'aria-labelledby': prefix + '-key ' + id + '-label', on: {change: event => assignKeyOf(lane, key, event.target.value)}},
+        h('option', {value: '', selected: to === ''}, 'Not assigned'),
+        items.map(item => h('option', {value: item.id, selected: to === item.id, disabled: orgs.draft.remove[item.id] === true}, item.label + (orgs.draft.remove[item.id] === true ? ' (removing)' : ''))),
+        h('option', {value: 'add', selected: to === 'add'}, 'A new billing account, below'))];
+  }
   // Google's keys seen in traffic that no billing account lists, each named
   // by its CPA auth index, shortened, with its requests and when it was last
   // seen. At rest each has Assign, which opens the card to assign it, or,
@@ -1844,16 +1878,10 @@
           ? link('Assign', start, {id: p.ids.org + '-seen-' + index, disabled: off, 'aria-label': 'Assign key ' + short})
           : link(p.addLabel, start, {id: p.ids.org + '-seen-' + index, disabled: off, 'aria-label': p.addLabel + ' for key ' + short});
       }
-      const id = p.ids.org + '-seen-' + index + '-to';
-      const to = isObject(orgs.draft.assign) && typeof orgs.draft.assign[one.organizationId] === 'string' ? orgs.draft.assign[one.organizationId] : '';
-      return [h('span', {id: id + '-label'}, 'assign to '),
-        h('select', {id, disabled: off, 'aria-labelledby': p.ids.org + '-seen-' + index + '-key ' + id + '-label', on: {change: event => assignKeyOf(lane, one.organizationId, event.target.value)}},
-          h('option', {value: '', selected: to === ''}, 'Not assigned'),
-          items.map(item => h('option', {value: item.id, selected: to === item.id, disabled: orgs.draft.remove[item.id] === true}, item.label + (orgs.draft.remove[item.id] === true ? ' (removing)' : ''))),
-          h('option', {value: 'add', selected: to === 'add'}, 'A new billing account, below'))];
+      return assignmentPicker(lane, one.organizationId, p.ids.org + '-seen-' + index, items);
     };
     const assigned = items.some(item => keysOf(item).length > 0);
-    const total = result && (result.errors.credentials || (orgs.marks.credentials && orgs.marks.credentials.text));
+    const total = result && result.errors.credentials;
     return h('div', {class: 'seen'}, h('h3', null, 'Seen in traffic'),
       seen.length
         ? h('ul', {class: 'meter-list'}, seen.map((one, index) => line(one, index, pick(one, index))))
@@ -1880,16 +1908,7 @@
     const idOf = k => p.ids.org + '-' + index + '-key-' + k;
     const items = organizationsInfoOf(lane).items || [];
     const moved = key => typeof assign[key] === 'string' && assign[key] !== '' && orgs.draft.remove[assign[key]] !== true;
-    // Where a key freed from item moves, as Seen in traffic's assign to.
-    const moveTo = (key, k) => {
-      const id = idOf(k) + '-to';
-      const to = typeof assign[key] === 'string' ? assign[key] : '';
-      return [sep(), h('span', {id: id + '-label'}, 'assign to '),
-        h('select', {id, disabled: busy, 'aria-labelledby': idOf(k) + '-key ' + id + '-label', on: {change: event => assignKeyOf(lane, key, event.target.value)}},
-          h('option', {value: '', selected: to === ''}, 'Not assigned'),
-          items.filter(other => other.id !== item.id).map(other => h('option', {value: other.id, selected: to === other.id, disabled: orgs.draft.remove[other.id] === true}, other.label + (orgs.draft.remove[other.id] === true ? ' (removing)' : ''))),
-          h('option', {value: 'add', selected: to === 'add'}, 'A new billing account, below'))];
-    };
+    const moveTo = (key, k) => [sep(), assignmentPicker(lane, key, idOf(k), items.filter(other => other.id !== item.id))];
     const keys = listed.map((key, k) => {
       const short = shortCredentialID(key);
       const act = removing ? moveTo(key, k) : off[key] === true
@@ -1987,8 +2006,9 @@
         row.append(h('div', {class: 'alert warn confirm', role: 'group', 'aria-labelledby': org + '-remove-question'},
           h('p', {id: org + '-remove-question'}, removeQuestion(label, p.sameOrganization) + p.removeNote),
           h('div', {class: 'edit-acts'},
-            h('button', {id: org + '-keep', type: 'button', class: 'secondary', on: {click: () => { orgs.confirmRemove = null; renderAll(); focusFirst(org + '-' + index + '-remove'); }}}, 'Keep'),
-            h('button', {id: org + '-remove', type: 'button', class: 'danger', on: {click: () => {
+            h('button', {id: org + '-keep', type: 'button', class: 'secondary', disabled: busy, on: {click: () => { if (orgs.saving) return; orgs.confirmRemove = null; renderAll(); focusFirst(org + '-' + index + '-remove'); }}}, 'Keep'),
+            h('button', {id: org + '-remove', type: 'button', class: 'danger', disabled: busy, on: {click: () => {
+              if (orgs.saving) return;
               orgs.draft.remove = Object.assign({}, orgs.draft.remove, {[item.id]: true});
               orgs.confirmRemove = null;
               renderAll();
@@ -2019,7 +2039,7 @@
       rows, addRow, seen, h('div', {class: 'foot-slot'}));
     const nodes = [editHead(p.orgsSection + '-heading', p.orgsHeading, orgs, result.unsaved), form];
     fillOrganizationAddCapsOf(lane, form, result);
-    form.querySelector('.foot-slot').replaceWith(organizationsFootOf(lane, result, null));
+    organizationsFootOf(lane, form, result);
     return nodes;
   }
   // A label's caption, which keeps every node that did not change (settle),
@@ -2073,14 +2093,9 @@
     nodes.push(h('span', {class: 'cap help'}, p.idHelp(seenOf(lane).length > 0)));
     settle(idCaps, nodes);
   }
-  // The organizations card's foot: foot brought up to date, or a new one.
-  function organizationsFootOf(lane, result, foot) {
-    const {p, orgs} = lane;
-    const session = sessionState() || {};
-    const blocked = session.block || (result.tooLarge ? 'Too many changes for one save; undo some, save, then make the rest.' : null);
-    const plan = {changes: result.changes, errors: result.count};
-    if (foot) return fillFoot(foot, orgs, plan, blocked, session.note || null);
-    return editFoot(orgs, p.orgsEditHelp, plan, blocked, () => cancelOrganizationsOf(lane), session.note || null);
+  function organizationsFootOf(lane, root, result) {
+    const plan = {changes: result.changes, errors: result.count, tooLarge: result.tooLarge};
+    updateFoot(root, lane.orgs, lane.p.orgsEditHelp, plan, () => cancelOrganizationsOf(lane));
   }
   // On each keystroke only the captions, the boxes and the foot change, so
   // the field being typed in is never rebuilt.
@@ -2107,17 +2122,9 @@
     if (label) fillBox(label, '', {changed: orgs.draft.add.label !== '', bad: Boolean(addErrorOf(orgs, result, 'add:label')), busy: orgs.saving});
     if (id) fillBox(id, ' id', {changed: orgs.draft.add.organizationId !== '', bad: Boolean(addErrorOf(orgs, result, 'add:organizationId')), busy: orgs.saving});
     fillOrganizationAddCapsOf(lane, section, result);
-    const foot = section.querySelector('.edit-foot');
-    if (foot) organizationsFootOf(lane, result, foot);
-    const hint = section.querySelector('.section-head .hint');
-    const head = section.querySelector('.section-head');
-    if (hint) hint.textContent = result.unsaved + ' unsaved';
-    else if (head && result.unsaved > 0) head.append(h('span', {class: 'hint'}, result.unsaved + ' unsaved'));
-    if (hint && result.unsaved === 0) hint.remove();
+    organizationsFootOf(lane, section, result);
+    updateUnsavedHint(section, result.unsaved);
   }
-  const renderOrganizations = () => renderOrganizationsOf(claudeLane);
-  const organizationsPlanNow = () => organizationsPlanNowOf(claudeLane);
-  const updateOrganizations = () => updateOrganizationsOf(claudeLane);
   // What a refusal says on a lane's card: the organization and the reading
   // named as its provider names them. outcomeOf's words are Claude's.
   function refusalWords(lane, outcome) {
@@ -2225,6 +2232,7 @@
       case 'tooOld': return p.tooOld;
       // Google's only: the keys its spend is counted from are no longer the
       // ones the reading was entered with.
+      case 'baselineIncomplete': return 'on ' + utcDay(at) + ', incomplete usage baseline; not used';
       case 'credentialsChanged': return 'on ' + utcDay(at) + ', entered before its keys changed; not used';
       case 'future': return 'dated in the future; not used';
       default: return 'on ' + utcDay(at) + '; not used';
@@ -2262,7 +2270,7 @@
     const statusCell = [h('span', {class: 'pill' + (tone ? ' ' + tone : '')}, word), account.issue ? secondary(account.issue) : null];
     const info = editorInfoOf(lane);
     if (info && info.available === true && s.editable && wantsReading(account)) {
-      statusCell.push(h('span', {class: 'secondary'}, link(p.statusLink, () => enterReadingOf(lane, account.id),
+      statusCell.push(h('span', {class: 'secondary'}, link(p.statusLink, () => startCreditsOf(lane, account.id),
         {id: p.ids.reading + account.id, 'data-account': account.id, disabled: editing(), 'aria-label': p.statusLink + ' for ' + creditName(account)})));
     }
     return [credit, refill, reading, used, statusCell];
@@ -2273,26 +2281,25 @@
     if (!pool.hasEstimate) return noneCountedText(accounts, p);
     return poolHint(doc, p, id => { const account = accounts.find(item => item.id === id); return account ? creditName(account) : id; });
   }
-  // A reading for the account id names, as the status now lists it.
-  function enterReadingOf(lane, id) {
-    const {p, credits} = lane;
-    const account = accountsOf(creditDocumentOf(lane)).find(item => item.id === id);
-    if (!account || editing()) return;
-    startCreditsOf(lane);
-    credits.draft = editCredit(credits.draft, {id: account.id, settings: settingsIn(lane, account)}, creditName(account), 'reading', {kind: 'set', amount: '', at: newReadingAt(settingsIn(lane, account).reading, nowSeconds())});
-    renderAll();
-    const index = accountsOf(creditDocumentOf(lane)).findIndex(item => item.id === account.id);
-    focusLater(p.ids.credit + '-' + index + '-amount');
-  }
-  function startCreditsOf(lane) {
+  // Resolve a reading shortcut against the current list before opening the
+  // card, so a removed account cannot redirect focus to another row.
+  function startCreditsOf(lane, readingID) {
     const {p, credits} = lane;
     if (editing()) return;
+    const accounts = accountsOf(creditDocumentOf(lane));
+    const index = readingID === undefined ? -1 : accounts.findIndex(item => item.id === readingID);
+    if (readingID !== undefined && index < 0) return;
     credits.draft = emptyDraft();
     credits.overlay = {};
+    if (index >= 0) {
+      const account = accounts[index];
+      const settings = settingsIn(lane, account);
+      credits.draft = editCredit(credits.draft, {id: account.id, settings}, creditName(account), 'reading', readingEdit(settings.reading, nowSeconds()));
+    }
     setEditing(credits, true);
     renderAll();
-    const first = firstControl(p.creditsSection);
-    if (first) first.focus();
+    if (index >= 0) focusLater(p.ids.credit + '-' + index + '-amount');
+    else firstControl(p.creditsSection)?.focus();
   }
   function cancelCreditsOf(lane) {
     const {credits} = lane;
@@ -2407,7 +2414,7 @@
         h('div', {class: 'edit-grid'},
           h('div', {class: 'field'}, h('label', {class: 'label', for: idOf('monthly'), id: idOf('monthly-label')}, 'Monthly credit, USD'), box('', '$', monthly), h('span', {id: idOf('monthly-caps'), class: 'caps', 'data-caps': 'monthlyUsd'})),
           h('div', {class: 'field'}, h('label', {class: 'label', for: idOf('refill'), id: idOf('refill-label')}, p.refillLabel), box('', null, refill), h('span', {id: idOf('refill-caps'), class: 'caps', 'data-caps': 'renews'})),
-          readingPartOf(lane, account, settings, row, index, busy, now)));
+          readingPartOf(lane, account, row, index, busy, now)));
     });
     const orphans = liveOrphans(orphansOf(lane), credits.gone, credits.revised).map((orphan, index) => {
       const removing = credits.draft.remove[orphan.id] !== undefined;
@@ -2423,7 +2430,7 @@
     fillCreditsOf(lane, form, plan);
     return nodes;
   }
-  function readingPartOf(lane, account, settings, row, index, busy, now) {
+  function readingPartOf(lane, account, row, index, busy, now) {
     const {p, credits} = lane;
     const reading = row.reading;
     const idOf = part => p.ids.credit + '-' + index + '-' + part;
@@ -2436,9 +2443,9 @@
       const amount = h('input', {id: idOf('amount'), type: 'text', inputmode: 'decimal', value: reading.amount.text, disabled: busy, spellcheck: 'false', autocomplete: 'off',
         'aria-labelledby': [idOf('name'), idOf('amount-label')].join(' '), 'aria-describedby': idOf('reading-caps'),
         on: {input: event => { editCreditFieldOf(lane, account, 'reading', Object.assign({}, credits.draft.rows[account.id].reading, {amount: event.target.value})); updateCreditsOf(lane); }}});
-      const at = h('input', {id: idOf('at'), type: 'datetime-local', value: edit.at, min: localInputValue(now - READING_PICK_AGE), max: localInputValue(now + READING_MAX_AHEAD), disabled: busy,
+      const at = h('input', {id: idOf('at'), type: 'datetime-local', value: edit.at, step: '1', min: localInputValue(now - READING_PICK_AGE), max: localInputValue(now + READING_MAX_AHEAD), disabled: busy,
         'aria-labelledby': [idOf('name'), idOf('reading-label'), idOf('at-label')].join(' '), 'aria-describedby': idOf('reading-caps'),
-        on: {input: event => { editCreditFieldOf(lane, account, 'reading', Object.assign({}, credits.draft.rows[account.id].reading, {at: event.target.value})); updateCreditsOf(lane); }}});
+        on: {input: event => { editCreditFieldOf(lane, account, 'reading', Object.assign({}, credits.draft.rows[account.id].reading, {at: event.target.value, atEpoch: undefined})); updateCreditsOf(lane); }}});
       return h('div', {class: 'field'}, h('span', {class: 'label', id: idOf('reading-label')}, p.readingNoun),
         h('div', {class: 'reading-fields'},
           h('div', null, h('label', {class: 'sublabel', for: idOf('amount'), id: idOf('amount-label')}, p.readingLeft), box(' is-changed', '$', amount)),
@@ -2448,8 +2455,8 @@
         h('span', {class: 'cap help'}, p.readingHelp));
     }
     const stored = reading.stored;
-    const change = () => { set({kind: 'set', amount: stored ? stored.remainingUsd : '', at: localInputValue(stored ? stored.atEpoch : nowSeconds())}); focusLater(idOf('amount')); };
-    const add = () => { set({kind: 'set', amount: '', at: newReadingAt(stored, nowSeconds())}); focusLater(idOf('amount')); };
+    const change = () => { set(readingEdit(stored, nowSeconds(), true)); focusLater(idOf('amount')); };
+    const add = () => { set(readingEdit(stored, nowSeconds())); focusLater(idOf('amount')); };
     let line;
     if (reading.edit && reading.edit.kind === 'clear') line = [h('span', {class: 'dirty'}, 'cleared'), sep(), link('Undo', () => set(undefined, ...atRest), {id: idOf('reading-undo'), disabled: busy})];
     else if (!stored) line = [p.noReading, sep(), link('Add', add, {id: idOf('reading-add'), disabled: busy, 'aria-label': 'Add ' + p.aReading + ' for ' + creditName(account)})];
@@ -2513,6 +2520,16 @@
           : reading.amount.error));
       }
       if (reading.atError !== null) out.push(h('span', {class: 'cap bad'}, reading.atError));
+      if (reading.choices) {
+        for (const instant of reading.choices) {
+          out.push(link(utcClock(instant), () => {
+            const current = credits.draft.rows[account.id].reading;
+            editCreditFieldOf(lane, account, 'reading', {...current, atEpoch: instant});
+            updateCreditsOf(lane);
+            focusLater(p.ids.credit + '-' + index + '-at');
+          }, {disabled: credits.saving, 'data-instant': instant}));
+        }
+      }
       if (reading.onRefillDay) out.push(h('span', {class: 'cap warn'}, p.refillDay));
     }
     if (mark) out.push(h('span', {class: 'cap ' + mark.tone}, mark.text));
@@ -2535,10 +2552,10 @@
       if (!holder) return;
       const row = creditRow(settings, credits.draft.rows[account.id], now, p.words);
       const refillValue = row.renews.error === null ? row.renews.desired || row.renews.text : '';
-      const cycle = refillValue ? cycleOn(refillValue, now) : null;
-      const rule = refillValue ? refillRule(refillValue, p.refillVerb) : null;
-      const hint = (credits.focused === account.id || row.renews.changed) && (cycle || rule)
-        ? [h('span', {class: 'cap help'}, rule, rule && cycle ? h('br') : null, cycle ? cycleText(cycle, p.stacking) : null)] : [];
+      const showHint = credits.focused === account.id || row.renews.changed;
+      const cycle = showHint && refillValue ? cycleOn(refillValue, now) : null;
+      const hint = cycle
+        ? [h('span', {class: 'cap help'}, refillRule(refillValue, p.refillVerb), h('br'), cycleText(cycle, p.stacking))] : [];
       // Captions keep every node that did not change (settle): focus
       // entering or leaving a refill date, which shows or hides its hint,
       // and the window taking focus again (resync) must not take away the
@@ -2560,12 +2577,7 @@
       if (amount && row.reading.amount) fillBox(amount, '', {changed: true, bad: row.reading.amount.error !== null || refused('reading.remainingUsd'), busy});
       if (at) fillBox(at, ' when', {changed: true, bad: row.reading.atError !== null || refused('reading.at'), busy});
     });
-    const session = sessionState() || {};
-    const blocked = session.block || (plan.tooLarge ? 'Too many changes for one save; undo some, save, then make the rest.' : null);
-    const foot = root.querySelector('.edit-foot');
-    if (foot) { fillFoot(foot, credits, plan, blocked, session.note || null); return; }
-    const slot = root.querySelector('.foot-slot');
-    if (slot) slot.replaceWith(editFoot(credits, p.creditsEditHelp, plan, blocked, () => cancelCreditsOf(lane), session.note || null));
+    updateFoot(root, credits, p.creditsEditHelp, plan, () => cancelCreditsOf(lane));
   }
   function updateCreditsOf(lane) {
     const {p, credits} = lane;
@@ -2573,19 +2585,34 @@
     if (!section || !credits.editing) return;
     const plan = creditsPlanNowOf(lane);
     fillCreditsOf(lane, section, plan);
-    const head = section.querySelector('.section-head');
-    const hint = head && head.querySelector('.hint');
-    if (hint && plan.unsaved === 0) hint.remove();
-    else if (hint) hint.textContent = plan.unsaved + ' unsaved';
-    else if (head && plan.unsaved > 0) head.append(h('span', {class: 'hint'}, plan.unsaved + ' unsaved'));
+    updateUnsavedHint(section, plan.unsaved);
   }
-  const renderCredits = () => renderCreditsOf(claudeLane);
   const creditsPlanNow = () => creditsPlanNowOf(claudeLane);
-  const updateCredits = () => updateCreditsOf(claudeLane);
+  function failedValueSave(target, outcome, nameOf) {
+    // A missing session or refused key is already shown by the footer.
+    if (outcome.signIn) return;
+    if (outcome.code === 'not_editable' && outcome.ids.length > 0) {
+      // Drop just the refused rows, by name. The held view cannot
+      // discover they are gone until editing ends.
+      const next = dropRefused(target.draft, outcome.ids, nameOf);
+      for (const id of outcome.ids) target.gone.add(id);
+      target.draft = next.draft;
+      target.status = {tone: 'bad', text: refusedRowsText(next.names, next.retry)};
+      target.failed = next.retry;
+      return;
+    }
+    const text = target === googleCredits && outcome.code === 'organizations_unavailable'
+      ? 'The Google billing accounts are unavailable or still updating. Nothing was saved. Check the assigned keys before trying again.'
+      : outcome.text;
+    target.status = {tone: 'bad', text};
+    target.failed = true;
+  }
   async function saveCreditsOf(lane) {
     const {p, credits} = lane;
+    if (credits.saving) return;
     const plan = creditsPlanNowOf(lane);
-    if (plan.batch === null || credits.saving) return;
+    // A reading can expire or cross a refill since the last input event.
+    if (plan.batch === null) { updateCreditsOf(lane); return; }
     credits.saving = true;
     credits.status = null;
     credits.marks = {};
@@ -2626,21 +2653,7 @@
         credits.failed = true;
         break;
       case 'failed':
-        // Without a session, or with a key CPA refused, the foot says so
-        // itself from the session, for as long as it holds.
-        if (outcome.signIn) break;
-        if (outcome.code === 'not_editable' && outcome.ids.length > 0) {
-          // The rows the plugin no longer offers go, by name, so the others
-          // can be saved; the held view would never drop them itself.
-          const next = dropRefused(credits.draft, outcome.ids, id => id);
-          for (const id of outcome.ids) credits.gone.add(id);
-          credits.draft = next.draft;
-          credits.status = {tone: 'bad', text: refusedRowsText(next.names, next.retry)};
-          credits.failed = next.retry;
-          break;
-        }
-        credits.status = {tone: 'bad', text: outcome.text};
-        credits.failed = true;
+        failedValueSave(credits, outcome, id => id);
         break;
       default:
         credits.status = {tone: 'unknown', text: outcome.text};
@@ -2801,23 +2814,14 @@
       const mark = renewals.marks[credential.auth_index];
       if (input) fillBox(input, '', {changed: state.changed, dropped: Boolean(state.edit && state.edit.kind === 'drop'), bad: state.error !== null || Boolean(mark && mark.tone === 'bad'), busy: renewals.saving});
     });
-    const session = sessionState() || {};
-    const blocked = session.block || (plan.tooLarge ? 'Too many changes for one save; undo some, save, then make the rest.' : null);
-    const foot = root.querySelector('.edit-foot');
-    if (foot) { fillFoot(foot, renewals, plan, blocked, session.note || null); return; }
-    const slot = root.querySelector('.foot-slot');
-    if (slot) slot.replaceWith(editFoot(renewals, 'The date on claude.ai under Settings, Billing. It repeats monthly, or yearly on an annual plan, and replaces the estimate. Codex reports its own date, so Codex accounts are not listed.', plan, blocked, cancelRenewals, session.note || null));
+    updateFoot(root, renewals, 'The date on claude.ai under Settings, Billing. It repeats monthly, or yearly on an annual plan, and replaces the estimate. Codex reports its own date, so Codex accounts are not listed.', plan, cancelRenewals);
   }
   function updateRenewals() {
     const section = $('renewals');
     if (!section || !renewals.editing) return;
     const plan = renewalsPlanNow();
     fillRenewals(section, plan);
-    const head = section.querySelector('.section-head');
-    const hint = head && head.querySelector('.hint');
-    if (hint && plan.unsaved === 0) hint.remove();
-    else if (hint) hint.textContent = plan.unsaved + ' unsaved';
-    else if (head && plan.unsaved > 0) head.append(h('span', {class: 'hint'}, plan.unsaved + ' unsaved'));
+    updateUnsavedHint(section, plan.unsaved);
   }
   async function saveRenewals() {
     const plan = renewalsPlanNow();
@@ -2858,19 +2862,7 @@
         renewals.failed = true;
         break;
       case 'failed':
-        // Without a session, or with a key CPA refused, the foot says so
-        // itself from the session, for as long as it holds.
-        if (outcome.signIn) break;
-        if (outcome.code === 'not_editable' && outcome.ids.length > 0) {
-          const next = dropRefused(renewals.draft, outcome.ids, shortCredentialID);
-          for (const id of outcome.ids) renewals.gone.add(id);
-          renewals.draft = next.draft;
-          renewals.status = {tone: 'bad', text: refusedRowsText(next.names, next.retry)};
-          renewals.failed = next.retry;
-          break;
-        }
-        renewals.status = {tone: 'bad', text: outcome.text};
-        renewals.failed = true;
+        failedValueSave(renewals, outcome, shortCredentialID);
         break;
       default:
         renewals.status = {tone: 'unknown', text: outcome.text};
@@ -2883,8 +2875,8 @@
   // Rendering and the page's hooks
 
   function renderAll() {
-    renderOrganizations();
-    renderCredits();
+    renderOrganizationsOf(claudeLane);
+    renderCreditsOf(claudeLane);
     renderRenewals();
     renderOrganizationsOf(openaiLane);
     renderCreditsOf(openaiLane);
@@ -2896,8 +2888,8 @@
   // edited is not rebuilt: its draft cannot hold a date typed halfway, which
   // a rebuild would clear, and the control the reader is on would lose focus.
   function renderAtRest() {
-    if (!orgs.editing) renderOrganizations();
-    if (!credits.editing) renderCredits();
+    if (!orgs.editing) renderOrganizationsOf(claudeLane);
+    if (!credits.editing) renderCreditsOf(claudeLane);
     if (!renewals.editing) renderRenewals();
     if (!openaiOrgs.editing) renderOrganizationsOf(openaiLane);
     if (!openaiCredits.editing) renderCreditsOf(openaiLane);
@@ -2959,7 +2951,7 @@
   }
   // Leaving with unsaved edits asks first, those still to fix included.
   window.addEventListener('beforeunload', event => {
-    const unsaved = (orgs.editing && organizationsPlanNow().unsaved > 0) || (credits.editing && creditsPlanNow().unsaved > 0) || (renewals.editing && renewalsPlanNow().unsaved > 0) ||
+    const unsaved = (orgs.editing && organizationsPlanNowOf(claudeLane).unsaved > 0) || (credits.editing && creditsPlanNow().unsaved > 0) || (renewals.editing && renewalsPlanNow().unsaved > 0) ||
       (openaiOrgs.editing && organizationsPlanNowOf(openaiLane).unsaved > 0) || (openaiCredits.editing && creditsPlanNowOf(openaiLane).unsaved > 0) ||
       (googleOrgs.editing && organizationsPlanNowOf(googleLane).unsaved > 0) || (googleCredits.editing && creditsPlanNowOf(googleLane).unsaved > 0);
     if (unsaved) { event.preventDefault(); event.returnValue = ''; }
@@ -2967,7 +2959,7 @@
   // Save follows the console's session: signing in again with another key in
   // another tab turns it back on without a reload.
   const resync = () => {
-    if (orgs.editing) updateOrganizations(); if (credits.editing) updateCredits(); if (renewals.editing) updateRenewals();
+    if (orgs.editing) updateOrganizationsOf(claudeLane); if (credits.editing) updateCreditsOf(claudeLane); if (renewals.editing) updateRenewals();
     if (openaiOrgs.editing) updateOrganizationsOf(openaiLane); if (openaiCredits.editing) updateCreditsOf(openaiLane);
     if (googleOrgs.editing) updateOrganizationsOf(googleLane); if (googleCredits.editing) updateCreditsOf(googleLane);
   };

@@ -51,8 +51,7 @@ jobs:
         run: make build
 
       # GLIBC_ENFORCE=0: an Ubuntu-built binary is not a manylinux2014
-      # artifact, so CI exercises packaging without the GLIBC 2.17 gate. The
-      # pinned manylinux release jobs keep the strict default gate.
+      # artifact, so CI exercises packaging without the GLIBC 2.17 gate.
       - name: Package native release artifact (GLIBC gate skipped on Ubuntu)
         run: make package GLIBC_ENFORCE=0
 

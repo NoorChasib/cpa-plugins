@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"crypto/sha256"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 
@@ -18,6 +19,7 @@ const (
 	prefixKeyframe  = 32
 	prefixMaxBytes  = 32 << 20
 	prefixMaxByResp = 4096
+	prefixMaxConvs  = 16384 // skeleton-only exchanges otherwise carry no ID charge
 )
 
 // PrefixMap holds, per conversation key, the last committed exchanges with their S(X) id lists
@@ -110,6 +112,26 @@ type Delta struct {
 	Keyframe string
 }
 
+// alignMessage keeps a changed block with its message frame. PieceRoles
+// runs on the suffix before the archive expands the base. A native turn
+// already sends all its items (From == 0), regardless of Base.Kept.
+func (d *Delta) alignMessage(items []wire.Item) {
+	if d.From == 0 || d.From == len(items) || len(items[d.From].M) != 0 {
+		return
+	}
+	for i := d.From - 1; i >= 0; i-- {
+		if len(items[i].M) == 0 {
+			continue
+		}
+		if i*2 < len(items) {
+			d.From, d.Base, d.Keyframe = 0, nil, KeyframeShortPrefix
+		} else {
+			d.From, d.Base.Kept = i, uint32(i)
+		}
+		return
+	}
+}
+
 // Keyframe reasons (Delta.Keyframe), counted as begin_keyframe.<reason>.
 const (
 	KeyframeNoBase      = "no_base"      // no committed and acked exchange of the conversation to build on
@@ -149,16 +171,18 @@ func (p *PrefixMap) Choose(key wire.Hash, ids []wire.Hash, execSession, prevResp
 	}
 	var best *exRec
 	bestK := 0
+	anyAcked := false
 	for _, r := range c.recs {
 		if !r.acked {
 			continue
 		}
+		anyAcked = true
 		if k := canon.LCP(ids, r.ids); k > bestK {
 			best, bestK = r, k
 		}
 	}
 	switch {
-	case best == nil && !c.anyAcked():
+	case !anyAcked:
 		return full(KeyframeNoBase)
 	case best == nil || bestK*2 < len(ids):
 		return full(KeyframeShortPrefix)
@@ -170,16 +194,6 @@ func (p *PrefixMap) Choose(key wire.Hash, ids []wire.Hash, execSession, prevResp
 		resp = best.resp
 	}
 	return Delta{Base: &wire.Base{Key: best.beginKey, Resp: resp, Kept: uint32(bestK)}, From: bestK, Expanded: ids}
-}
-
-// anyAcked reports whether one of the conversation's exchanges was acked (a possible base).
-func (c *conv) anyAcked() bool {
-	for _, r := range c.recs {
-		if r.acked {
-			return true
-		}
-	}
-	return false
 }
 
 // Committed records a begin the outbox committed, with its expanded input ids.
@@ -199,17 +213,17 @@ func (p *PrefixMap) Committed(key wire.Hash, beginKey string, ids []wire.Hash, d
 	for len(c.recs) > prefixKeep {
 		p.dropRec(c.recs[0])
 	}
-	for p.bytes > prefixMaxBytes {
-		e := p.lru.Back()
-		if e == nil {
-			break
-		}
-		old := e.Value.(*conv)
+	p.trim()
+}
+
+// Apply the same LRU policy to both ID storage and conversation indexes.
+// A zero-item begin is worth retaining: its response can extend a native turn.
+func (p *PrefixMap) trim() {
+	for p.bytes > prefixMaxBytes || len(p.convs) > prefixMaxConvs {
+		old := p.lru.Back().Value.(*conv)
 		for len(old.recs) > 0 {
 			p.dropRec(old.recs[0])
 		}
-		p.lru.Remove(e)
-		delete(p.convs, old.key)
 	}
 }
 
@@ -238,6 +252,7 @@ func (p *PrefixMap) ResponseCommitted(beginKey, responseKey string, index uint32
 		}
 		p.byResp[respKey(execSession, responseID)] = r
 	}
+	p.trim()
 }
 
 // Acked records that the archive acked the envelope with key ok or duplicate (a conflict holds
@@ -257,12 +272,19 @@ func (p *PrefixMap) Acked(key string) {
 	}
 }
 
-// Dead removes a dead-lettered begin from the map.
-func (p *PrefixMap) Dead(beginKey string) {
+// Dead invalidates the rejected IDs before a remasked envelope can be
+// acknowledged under the same key. A response rejection leaves the input
+// available for ordinary prefix matches.
+func (p *PrefixMap) Dead(key string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if r := p.byBegin[beginKey]; r != nil {
+	if r := p.byBegin[key]; r != nil {
 		p.dropRec(r)
+	} else if r := p.byRKey[key]; r != nil {
+		p.dropResponse(r)
+		if len(r.ids) > r.inputN {
+			r.ids = slices.Clone(r.ids[:r.inputN])
+		}
 	}
 }
 
@@ -270,15 +292,27 @@ func (p *PrefixMap) dropRec(r *exRec) {
 	c := r.conv
 	for i, x := range c.recs {
 		if x == r {
-			c.recs = append(c.recs[:i], c.recs[i+1:]...)
+			c.recs = slices.Delete(c.recs, i, i+1)
+			if len(c.recs) == 0 {
+				p.lru.Remove(c.elem)
+				delete(p.convs, c.key)
+			}
 			break
 		}
 	}
-	p.bytes -= int64(r.inputN+len(r.respIDs)) * 32
+	p.bytes -= int64(r.inputN) * 32
 	delete(p.byBegin, r.beginKey)
-	if r.respKey != "" {
-		delete(p.byRKey, r.respKey)
+	p.dropResponse(r)
+}
+
+func (p *PrefixMap) dropResponse(r *exRec) {
+	if r.respKey == "" && r.resp < 0 && len(r.respIDs) == 0 {
+		return
 	}
+	p.bytes -= int64(len(r.respIDs)) * 32
+	r.respIDs, r.resp, r.respAcked = nil, -1, false
+	delete(p.byRKey, r.respKey)
+	r.respKey = ""
 	for k, v := range p.byResp {
 		if v == r {
 			delete(p.byResp, k)

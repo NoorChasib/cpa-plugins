@@ -2,6 +2,7 @@ package fingerprint_test
 
 import (
 	"bytes"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/printer"
@@ -96,22 +97,13 @@ func TestHMAC(t *testing.T) {
 }
 
 func TestTokenHashAndExactFP(t *testing.T) {
-	if got := hexOf(fingerprint.TokenHash("cha_src_synthetic")); got != "4ddb07a332867f84b6ba3ee894bf415931cc63417075e52335d68d4793b8b502" {
+	if got := fmt.Sprintf("%x", fingerprint.TokenHash("cha_src_synthetic")); got != "4ddb07a332867f84b6ba3ee894bf415931cc63417075e52335d68d4793b8b502" {
 		t.Errorf("TokenHash = %s", got)
 	}
-	if got := hexOf(fingerprint.ExactFP("synthetic-value")); got != "d898e5f94041344c77a832b135ceb91df198c817fec777aba95fde1c32ab6f54" {
+	if got := fmt.Sprintf("%x", fingerprint.ExactFP("synthetic-value")); got != "d898e5f94041344c77a832b135ceb91df198c817fec777aba95fde1c32ab6f54" {
 		t.Errorf("ExactFP = %s", got)
 	}
 	if fingerprint.TokenHash("v") == fingerprint.ExactFP("v") {
 		t.Error("token hash and exact fingerprint share a domain")
 	}
-}
-
-func hexOf(b [32]byte) string {
-	const digits = "0123456789abcdef"
-	out := make([]byte, 64)
-	for i, c := range b {
-		out[2*i], out[2*i+1] = digits[c>>4], digits[c&15]
-	}
-	return string(out)
 }

@@ -28,7 +28,7 @@ func TestWarmupSummaryUsesEpochSecondsAndNullUnknownTimes(t *testing.T) {
 	}
 	accounts := wire["accounts"].([]any)
 	account := accounts[0].(map[string]any)
-	if account["authIndex"] != "0123456789abcdef" || account["lastAttemptEpoch"] != float64(now.Unix()) {
+	if account["authIndex"] != "0123456789abcdef" || account["state"] != "awaiting_confirmation" || account["lastAttemptEpoch"] != float64(now.Unix()) {
 		t.Fatalf("account contract: %s", raw)
 	}
 	for _, key := range []string{"lastSuccessEpoch", "nextAttemptEpoch", "resetAtEpoch"} {

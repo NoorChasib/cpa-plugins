@@ -10,10 +10,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// route-api-credits is a plain boolean: true, false, absent and null are
-// accepted, and anything else fails the configuration, which makes CPA drop the
-// record and so fails open. Routing needs the plugin enabled too, and nothing
-// else: dry-run and the manage-* flags do not touch it.
+// Routing requires the enabled flag and a true value in yaml.v3's typed
+// boolean decoder. Dry-run and the manage-* flags do not affect it.
 func TestRouteAPICreditsDecodes(t *testing.T) {
 	for _, tc := range []struct {
 		name, yaml   string
@@ -23,6 +21,12 @@ func TestRouteAPICreditsDecodes(t *testing.T) {
 		{"null", "enabled: true\nroute-api-credits:\n", false, false},
 		{"false", "enabled: true\nroute-api-credits: false\n", false, false},
 		{"true", "enabled: true\nroute-api-credits: true\n", true, true},
+		{"quoted on", "enabled: true\ndry-run: true\nroute-api-credits: \"on\"\n", true, true},
+		{"quoted off", "enabled: true\nroute-api-credits: \"off\"\n", false, false},
+		{"quoted yes", "enabled: true\nroute-api-credits: 'yes'\n", true, true},
+		{"quoted no", "enabled: true\nroute-api-credits: 'no'\n", false, false},
+		{"legacy y", "enabled: true\nroute-api-credits: Y\n", true, true},
+		{"legacy n", "enabled: true\nroute-api-credits: n\n", false, false},
 		{"disabled", "enabled: false\nroute-api-credits: true\n", true, false},
 		{"enabled absent", "route-api-credits: true\n", true, false},
 		{"dry run", "enabled: true\ndry-run: true\nroute-api-credits: true\n", true, true},
@@ -38,7 +42,7 @@ func TestRouteAPICreditsDecodes(t *testing.T) {
 			}
 		})
 	}
-	for _, value := range []string{"sometimes", "1", "[true]", "{on: true}"} {
+	for _, value := range []string{"sometimes", "1", "[true]", "{on: true}", `"true"`, `"false"`} {
 		if _, err := Parse([]byte("enabled: true\nroute-api-credits: " + value + "\n")); err == nil {
 			t.Errorf("route-api-credits: %s was accepted", value)
 		}
@@ -46,10 +50,12 @@ func TestRouteAPICreditsDecodes(t *testing.T) {
 }
 
 // The router reads quota-cache-path, else Quota Cache's default, whatever
-// use-quota-cache says. The OAuth engine's own path keeps its rules
-// (TestQuotaCacheOptIn): use-quota-cache: false clears it, and a bare path opts
-// the engine in.
+// use-quota-cache says. Only the OAuth engine opts out on explicit false
+// and opts in on a bare path.
 func TestRouterQuotaCachePathIgnoresUseQuotaCache(t *testing.T) {
+	if qc.DefaultPath != "plugins/data/quota-cache/snapshot.json" {
+		t.Fatalf("Quota Cache default path changed to %q", qc.DefaultPath)
+	}
 	for _, tc := range []struct{ name, yaml, router, engine string }{
 		{"empty", "", qc.DefaultPath, ""},
 		{"standalone default", "enabled: true\n", qc.DefaultPath, ""},
@@ -57,7 +63,8 @@ func TestRouterQuotaCachePathIgnoresUseQuotaCache(t *testing.T) {
 		{"toggle off", "use-quota-cache: false\n", qc.DefaultPath, ""},
 		{"custom path", "use-quota-cache: true\nquota-cache-path: /data/quota.json\n", "/data/quota.json", "/data/quota.json"},
 		{"toggle off keeps the router's path", "use-quota-cache: false\nquota-cache-path: /data/quota.json\n", "/data/quota.json", ""},
-		{"legacy opt in", "quota-cache-path: ' /data/quota.json '\n", "/data/quota.json", "/data/quota.json"},
+		{"legacy opt in", "quota-cache-path: /data/quota.json\n", "/data/quota.json", "/data/quota.json"},
+		{"padded legacy opt in", "quota-cache-path: ' /data/quota.json '\n", "/data/quota.json", "/data/quota.json"},
 		{"blank path", "quota-cache-path: '  '\n", qc.DefaultPath, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

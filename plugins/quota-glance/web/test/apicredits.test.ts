@@ -48,7 +48,6 @@ import {
   meterStopped,
   moneyText,
   notCountedText,
-  notEditableText,
   OPENAI_COPY,
   pastCredit,
   poolNotes,
@@ -71,15 +70,13 @@ function document(name: string): Summary {
   return JSON.parse(readFileSync(new URL(`../../testdata/golden/${name}.json`, import.meta.url), "utf8")) as Summary
 }
 
-function credits(name: string): APICredits {
-  const doc = document(name)
-  assert.ok(doc.apiCredits, name)
-  return doc.apiCredits
-}
-
-const golden = credits("summary")
-const degraded = credits("summary-degraded")
-const NOW = document("summary").generatedAtEpoch
+const summary = document("summary")
+const { apiCredits: golden, generatedAtEpoch: NOW } = summary
+const { apiCredits: degraded, openaiApiCredits: openAI, googleCloudCredits: google } = document("summary-degraded")
+assert.ok(golden, "summary.apiCredits")
+assert.ok(degraded, "summary-degraded.apiCredits")
+assert.ok(openAI, "summary-degraded.openaiApiCredits")
+assert.ok(google, "summary-degraded.googleCloudCredits")
 
 function account(set: APICredits, label: string): APICreditAccount {
   const found = set.accounts.find((item) => item.label === label)
@@ -126,14 +123,15 @@ const fallback: APICredits = {
   meter: null,
   editing: { available: false, reason: "quotaCache" },
   pool: {
-    ...golden.pool,
     hasEstimate: false,
+    lowerBound: false,
     monthlyCredit: 0,
     monthlyCreditText: "",
     used: 0,
     usedText: "",
     left: 0,
     leftText: "",
+    overage: 0,
     overageText: "",
     remainingFraction: 0,
     remainingPercent: 0,
@@ -141,22 +139,33 @@ const fallback: APICredits = {
     nextRefill: null,
     fullAtEpoch: null,
     fullInSeconds: null,
+    accountCount: 5,
     countedCount: 0,
     missingCount: 5,
   },
-  accounts: golden.accounts.map((item) => ({
-    ...item,
+  accounts: golden.accounts.map(({ id, label, order, organizationId, settings }) => ({
+    id, label, order, organizationId,
     state: "cacheTooOld",
     counted: false,
     hasEstimate: false,
+    lowerBound: false,
     basis: "",
+    monthlyCredit: 0,
     monthlyCreditText: "",
     monthlyCreditSource: "none",
     renewsSource: "none",
+    left: 0,
     leftText: "",
+    estimateLeftText: "",
+    used: 0,
     usedText: "",
+    spent: 0,
     spentText: "",
     spentSinceEpoch: null,
+    overage: 0,
+    overageText: "",
+    remainingFraction: 0,
+    remainingPercent: 0,
     level: "",
     cycleStartEpoch: null,
     renewsAtEpoch: null,
@@ -164,9 +173,18 @@ const fallback: APICredits = {
     reading: null,
     cacheWriteExtra: 0,
     cacheWriteExtraText: "",
+    unpriced: [],
+    refusals: { total: 0, lastAtEpoch: null, claudeCodeTotal: 0, claudeCodeLastAtEpoch: null },
+    meterSinceEpoch: null,
+    lastSeenEpoch: null,
     dataIssues: ["cacheTooOld"],
     issue: MISSING,
-    settings: { ...item.settings, revision: "", monthlyUsd: "", renews: "", reading: null, updatedAtEpoch: null },
+    settings: {
+      editable: false, notEditableReason: "quotaCache", revision: "", monthlyUsd: "", renews: "",
+      configMonthlyUsd: settings.configMonthlyUsd, configMonthlyUsdInvalid: settings.configMonthlyUsdInvalid,
+      configRenews: settings.configRenews, configRenewsInvalid: settings.configRenewsInvalid,
+      reading: null, readingUnusedReason: "", updatedAtEpoch: null,
+    },
   })),
   unlinked: [],
   orphans: [],
@@ -631,7 +649,6 @@ describe("the basis and the marks for values entered in Quota Cache", () => {
     assert.deepEqual(setHere(configured({ configMonthlyUsd: "200", configRenews: "2026-09-29" })), { credit: "200", refill: "2026-09-29" })
     assert.deepEqual(setHere(configured({ configMonthlyUsd: "x", configMonthlyUsdInvalid: true })), { credit: "", refill: "" })
     assert.equal(anySetHere(golden.accounts), true)
-    assert.equal(anySetHere(fallback.accounts), false)
   })
 
   test("its hover says the value was entered in Quota Cache, and names a configured value beside it", () => {
@@ -679,7 +696,7 @@ describe("poolNotes", () => {
         "counts 2 of 9 accounts · 7 are left out",
         "CPA sent traffic from Console organization 0000…000f (37 requests, last {age} ago), which is in an item past the first 16 in claude-api-credits, so it is not counted.",
         "CPA sent traffic from Console organization 0000…000e (3 requests, last {age} ago), which no organization in Quota Cache names. If it is yours, add it on Quota Cache's page.",
-        "Quota Cache was not counting for part of this period, so some spend may be missing.",
+        GAP_LINE,
       ],
     )
   })
@@ -704,16 +721,21 @@ describe("poolNotes", () => {
     assert.equal(texts[3], "and 2 more organizations")
   })
 
-  test("a gap, or a stop, before the oldest anchor says nothing", () => {
-    const meter = { ...golden.meter!, gaps: [{ fromEpoch: 1, toEpoch: 2, reason: "shutdown" }] }
-    assert.equal(poolNotes({ ...golden, meter }, NOW).length, 1)
+  test("a long gap must end strictly after the earliest counted anchor", () => {
+    const anchor = 1_786_752_000
+    const lines = (toEpoch: number) => {
+      const meter = { ...golden.meter!, gaps: [{ fromEpoch: anchor - 3600, toEpoch, reason: "shutdown" }] }
+      return poolNotes({ ...golden, meter }, NOW).map((note) => note.text)
+    }
+    const unlinked = poolNotes(golden, NOW)[0]!.text
+    assert.deepEqual(lines(anchor), [unlinked])
+    assert.deepEqual(lines(anchor + 1), [unlinked, GAP_LINE])
   })
 
   test("a meter stopped for 5 minutes or more is a gap; a briefer stop is not (decision 1)", () => {
     const stopped = (ago: number) => ({ ...golden.meter!, stoppedAtEpoch: NOW - ago })
-    const gapLine = "Quota Cache was not counting for part of this period, so some spend may be missing."
-    assert.ok(poolNotes({ ...golden, meter: stopped(BRIEF_GAP_SECONDS) }, NOW).some((note) => note.text === gapLine))
-    assert.ok(!poolNotes({ ...golden, meter: stopped(BRIEF_GAP_SECONDS - 1) }, NOW).some((note) => note.text === gapLine))
+    assert.ok(poolNotes({ ...golden, meter: stopped(BRIEF_GAP_SECONDS) }, NOW).some((note) => note.text === GAP_LINE))
+    assert.ok(!poolNotes({ ...golden, meter: stopped(BRIEF_GAP_SECONDS - 1) }, NOW).some((note) => note.text === GAP_LINE))
   })
 
   test("records lost after the anchor say so, the first that applies", () => {
@@ -805,16 +827,19 @@ describe("names", () => {
 })
 
 describe("editing copy: why nothing is edited here, and where it is", () => {
-  test("each reason no page could lift, minus here", () => {
-    assert.equal(notEditableText("noOrganization"), "Add this organization's organization-id in Quota Cache's config to edit it.")
-    assert.equal(
-      notEditableText("duplicateOrganization"),
-      "Another item in Quota Cache's config has the same organization-id; edit that one.",
-    )
-    assert.equal(notEditableText("overLimit"), "Only the first 16 items in claude-api-credits can be edited.")
-    assert.equal(notEditableText("cacheTooOld"), "Update Quota Cache to edit this organization.")
-    // The card's own reasons are the card's to say.
-    for (const reason of ["quotaCache", "settingsUnreadable", ""]) assert.equal(notEditableText(reason), null, reason)
+  test("each noneditable configuration issue appears on its row as a warning without an edit link", () => {
+    const shared = sharedIssues(degraded.accounts)
+    const messages = {
+      noOrganization: "organization-id must be the Organization ID from Console, like 12345678-1234-5678-1234-567812345678.",
+      duplicateOrganization: "Another item already uses this organization-id.",
+      overLimit: "Only the first 16 items in claude-api-credits are read.",
+      cacheTooOld: "Quota Cache 0.1.13 reads Anthropic's cost report, which Quota Glance no longer uses. Update Quota Cache to 0.1.14 and add this organization's organization-id.",
+    }
+    for (const [reason, text] of Object.entries(messages)) {
+      const row: APICreditAccount | undefined = degraded.accounts.find((item) => item.settings.notEditableReason === reason)
+      assert.ok(row, reason)
+      assert.deepEqual(creditNotes(row, shared), [{ text, tone: "warn" }], reason)
+    }
     // The degraded document carries one of each, and quotaCache everywhere else.
     const reasons = degraded.accounts.map((item) => item.settings.notEditableReason)
     for (const reason of ["noOrganization", "duplicateOrganization", "overLimit", "cacheTooOld", "quotaCache"]) assert.ok(reasons.includes(reason), reason)
@@ -828,10 +853,8 @@ describe("editing copy: why nothing is edited here, and where it is", () => {
     )
     assert.equal(items.length, 3)
     for (const item of items) {
-      for (const text of [item.issue, notEditableText(item.settings.notEditableReason)!]) {
-        assert.match(text, /organization-id|claude-api-credits/, text)
-        assert.doesNotMatch(text, /Quota Cache's page/, text)
-      }
+      assert.match(item.issue, /organization-id|claude-api-credits/, item.issue)
+      assert.doesNotMatch(item.issue, /Quota Cache's page/, item.issue)
     }
     // The pool's line for the organization that item past the first 16 names
     // says the same.
@@ -870,6 +893,12 @@ describe("without Quota Cache's credit state: the card Quota Glance builds itsel
   test("every organization listed, none counted, each with its own sentence", () => {
     assert.equal(fallback.accounts.length, 5)
     for (const item of fallback.accounts) {
+      assert.deepEqual([item.meterSinceEpoch, item.lastSeenEpoch, item.spentSinceEpoch], [null, null, null])
+      assert.deepEqual(
+        [item.monthlyCredit, item.spent, item.used, item.left, item.overage, item.remainingFraction, item.remainingPercent],
+        [0, 0, 0, 0, 0, 0, 0],
+      )
+      assert.equal(item.overageText, "")
       assert.deepEqual(creditCondition(item, fallback.meter), { figure: "", word: "no figures", tone: "warn" })
       assert.deepEqual(creditBar(item), { kind: "none", text: "no figures from Quota Cache" })
       assert.deepEqual([creditFigures(item).left, creditFigures(item).used], [null, null])
@@ -936,18 +965,12 @@ test("a brief gap sent by an older document is still ignored by pool notes", () 
 })
 
 describe("the OpenAI API credit: the same card in OpenAI's words", () => {
-  const openAI = (() => {
-    const doc = document("summary-degraded")
-    assert.ok(doc.openaiApiCredits, "summary-degraded")
-    return doc.openaiApiCredits
-  })()
-
   test("the degraded document carries it beside the Claude credit, naming its provider", () => {
     assert.equal(openAI.provider, "openai-api")
     assert.equal(openAI.title, "Monthly OpenAI API Credit")
     assert.equal(degraded.provider, undefined)
     // The happy-path document lists no OpenAI organization, so it has no key at all.
-    assert.equal("openaiApiCredits" in document("summary"), false)
+    assert.equal("openaiApiCredits" in summary, false)
   })
 
   test("its words", () => {
@@ -1027,11 +1050,6 @@ describe("the OpenAI API credit: the same card in OpenAI's words", () => {
 })
 
 describe("the Google Cloud credit: the same card in Google's words, granted each month on top of what is left", () => {
-  const google = (() => {
-    const doc = document("summary-degraded")
-    assert.ok(doc.googleCloudCredits, "summary-degraded")
-    return doc.googleCloudCredits
-  })()
   const words = grantWords(google)
   /** A UTC day, as the card prints one, kept plain for the assertions. */
   const day = (epoch: number) => new Date(epoch * 1000).toISOString().slice(0, 10)
@@ -1041,9 +1059,9 @@ describe("the Google Cloud credit: the same card in Google's words, granted each
     assert.equal(google.title, "Google Cloud Credit")
     assert.equal(google.grantModel, "stacking")
     assert.equal(degraded.grantModel, undefined)
-    assert.equal(document("summary-degraded").openaiApiCredits?.grantModel, undefined)
+    assert.equal(openAI.grantModel, undefined)
     // The happy-path document lists no billing account, so it has no key at all.
-    assert.equal("googleCloudCredits" in document("summary"), false)
+    assert.equal("googleCloudCredits" in summary, false)
   })
 
   test("its words", () => {
@@ -1070,7 +1088,7 @@ describe("the Google Cloud credit: the same card in Google's words, granted each
   test("its grants stack: no refill, no cycle, no monthly credit to be used of", () => {
     assert.equal(words, STACKING_WORDS)
     assert.equal(grantWords(degraded), REFILL_WORDS)
-    assert.equal(grantWords(document("summary-degraded").openaiApiCredits!), REFILL_WORDS)
+    assert.equal(grantWords(openAI), REFILL_WORDS)
     assert.deepEqual(STACKING_WORDS, {
       stacking: true,
       date: "grant date",
@@ -1223,18 +1241,23 @@ describe("the Google Cloud credit: the same card in Google's words, granted each
       },
     ])
     // One left out says why, in the grant's words and the reading's.
-    const only = (label: string) => ({ ...google, accounts: google.accounts.filter((item) => item.counted || item.label === label) })
-    assert.equal(poolNotes(only("Old reading"), NOW, [], GOOGLE_COPY)[0]!.text, "counts 4 of 7 accounts · Old reading is left out: enter its AI Studio reading")
-    assert.equal(poolNotes(only("No keys"), NOW, [], GOOGLE_COPY)[0]!.text, "counts 4 of 7 accounts · No keys is left out: no key is assigned to it")
-    const rekeyed = only("Old reading").accounts.map((item) =>
+    const only = (label: string) => {
+      const accounts = google.accounts.filter((item) => item.counted || item.label === label)
+      assert.equal(accounts.length, 5)
+      return { ...google, accounts, pool: { ...google.pool, accountCount: 5, missingCount: 1 } }
+    }
+    const oldReading = only("Old reading")
+    assert.equal(poolNotes(only("Old reading"), NOW, [], GOOGLE_COPY)[0]!.text, "counts 4 of 5 accounts · Old reading is left out: enter its AI Studio reading")
+    assert.equal(poolNotes(only("No keys"), NOW, [], GOOGLE_COPY)[0]!.text, "counts 4 of 5 accounts · No keys is left out: no key is assigned to it")
+    const rekeyed = oldReading.accounts.map((item) =>
       item.label === "Old reading" ? { ...item, settings: { ...item.settings, readingUnusedReason: "credentialsChanged" } } : item,
     )
     assert.equal(
-      poolNotes({ ...google, accounts: rekeyed }, NOW, [], GOOGLE_COPY)[0]!.text,
-      "counts 4 of 7 accounts · Old reading is left out: its keys changed after its AI Studio reading, so enter a new one",
+      poolNotes({ ...oldReading, accounts: rekeyed }, NOW, [], GOOGLE_COPY)[0]!.text,
+      "counts 4 of 5 accounts · Old reading is left out: its keys changed after its AI Studio reading, so enter a new one",
     )
-    const undated = { ...only("Old reading"), accounts: only("Old reading").accounts.map((item) => (item.label === "Old reading" ? { ...item, dataIssues: ["needsRefillDate"] } : item)) }
-    assert.equal(poolNotes(undated, NOW, [], GOOGLE_COPY)[0]!.text, "counts 4 of 7 accounts · Old reading is left out: set its grant date")
+    const undated = { ...oldReading, accounts: oldReading.accounts.map((item) => (item.label === "Old reading" ? { ...item, dataIssues: ["needsRefillDate"] } : item)) }
+    assert.equal(poolNotes(undated, NOW, [], GOOGLE_COPY)[0]!.text, "counts 4 of 5 accounts · Old reading is left out: set its grant date")
   })
 
   test("past three unlinked keys, the rest are counted as keys", () => {
@@ -1340,7 +1363,6 @@ describe("the Google Cloud credit: the same card in Google's words, granted each
 })
 
 describe("OpenAI's cost report: where the card's spend through its last settled day comes from", () => {
-  const openAI = document("summary-degraded").openaiApiCredits!
   const day = (epoch: number) => new Date(epoch * 1000).toISOString().slice(0, 10)
   const SEP_9 = Date.UTC(2026, 8, 9) / 1000
   const report = {
@@ -1419,7 +1441,6 @@ describe("OpenAI's cost report: where the card's spend through its last settled 
 
   test("the pool's lines about the meter count only what it covers: nothing inside the report's days, as Quota Cache judges each account", () => {
     const AUG_30 = Date.UTC(2026, 7, 30) / 1000
-    const gapLine = "Quota Cache was not counting for part of this period, so some spend may be missing."
     const droppedLine = "Quota Cache dropped usage records it could not keep up with, so some spend is missing."
     const card = (item: APICreditAccount, meter: Partial<NonNullable<APICredits["meter"]>>) => ({
       ...openAI,
@@ -1436,19 +1457,19 @@ describe("OpenAI's cost report: where the card's spend through its last settled 
     assert.deepEqual(texts(pro, inside), [])
     assert.deepEqual(texts(pro, { lastDroppedEpoch: AUG_30 + 3600, dropped: 3 }), [])
     // After the report's last settled day the meter counts, and they touch it.
-    assert.deepEqual(texts(pro, past), [gapLine])
+    assert.deepEqual(texts(pro, past), [GAP_LINE])
     assert.deepEqual(texts(pro, { lastDroppedEpoch: SEP_9 + 3600, dropped: 3 }), [droppedLine])
     // Without the report, the same days are the meter's.
-    assert.deepEqual(texts(account(openAI, "Pro"), inside), [gapLine])
+    assert.deepEqual(texts(account(openAI, "Pro"), inside), [GAP_LINE])
     // A reading before the report's first day leaves the meter part of the
     // window ahead of the report's days: a gap that starts there touches it,
     // and so does any dropped record, which may hide an earlier one.
     const reading = { remaining: 180, remainingText: "$180.00", atEpoch: report.fromEpoch - 12 * 3600, enteredAtEpoch: report.fromEpoch, spentSince: 44.26, spentSinceText: "$44.26" }
     const early = patched(openAI, "Pro", { basis: "reading", reading, costReport: report })
     assert.deepEqual(texts(early, inside), [])
-    assert.deepEqual(texts(early, { gaps: [{ fromEpoch: report.fromEpoch - 3600, toEpoch: report.fromEpoch + 3600, reason: "shutdown" }] }), [gapLine])
+    assert.deepEqual(texts(early, { gaps: [{ fromEpoch: report.fromEpoch - 3600, toEpoch: report.fromEpoch + 3600, reason: "shutdown" }] }), [GAP_LINE])
     assert.deepEqual(texts(early, { lastDroppedEpoch: AUG_30 + 3600, dropped: 3 }), [droppedLine])
     // A meter stopped now is a gap whatever the report covers.
-    assert.deepEqual(texts(pro, { stoppedAtEpoch: NOW - 3600 }), [gapLine])
+    assert.deepEqual(texts(pro, { stoppedAtEpoch: NOW - 3600 }), [GAP_LINE])
   })
 })

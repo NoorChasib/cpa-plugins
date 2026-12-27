@@ -24,7 +24,7 @@ buffers = {}
 # http counts every provider request; usage and profile split it, so the probe
 # can tell a poll from the account-detail read that rides on its first success.
 counts = {'http': 0, 'usage': 0, 'profile': 0}
-mode = {'status': 200}
+mode = {'status': 200, 'sibling': False}
 PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile'
 # The warm-up phases list one idle Claude subscription under a real-shaped auth
 # index and answer the model callbacks; cancel is off for a host before
@@ -40,6 +40,8 @@ def host_call(ctx, method, request, length, response):
         method = method.decode()
         if method == 'host.auth.list':
             result = {'files': [warm_entry() if warm['on'] else {'auth_index': 'synthetic-one', 'name': 'synthetic.json', 'provider': 'claude', 'source': 'file'}]}
+            if mode['sibling']:
+                result['files'].append({'auth_index': 'synthetic-two', 'name': 'sibling.json', 'provider': 'claude', 'source': 'file'})
         elif method == 'host.auth.get_runtime' and warm['on']:
             assert json.loads(c.string_at(request, length)) == {'auth_index': WARM_INDEX}
             warm['calls'].append(method)
@@ -92,6 +94,8 @@ library.cliproxy_plugin_init.restype = c.c_int
 host = Host(1, None, host_call, host_free)
 
 def call(api, method, value=None):
+    if method == 'management.handle' and value['Path'].startswith('/v0/management/'):
+        value = {**value, 'Headers': {'Authorization': ['Bearer synthetic-test-key']}}
     raw = json.dumps(value or {}).encode()
     request = c.create_string_buffer(raw)
     response = Buffer()
@@ -134,6 +138,7 @@ def start(path, extra=None):
 
 def snapshot(api):
     result = call(api, 'management.handle', {'Method': 'GET', 'Path': '/v0/management/plugins/quota-cache/status'})
+    assert result['StatusCode'] not in (401, 403), 'synthetic status request refused'
     return result['StatusCode'], json.loads(base64.b64decode(result['Body']))
 
 def await_warmup(api, done, what):
@@ -151,10 +156,25 @@ def await_result(api, expected_error, index='synthetic-one'):
     while time.monotonic() < deadline:
         status, data = snapshot(api)
         entry = data.get('entries', {}).get('claude:' + index, {})
-        if status == 200 and entry.get('last_attempt') and entry.get('last_error', '') == expected_error:
+        if status == 200 and not entry.get('last_attempt', '0001').startswith('0001') and entry.get('last_error', '') == expected_error:
             return data
         time.sleep(.02)
     raise AssertionError('cache did not complete synthetic poll')
+
+def after_restart(api, sibling=False):
+    # The status route reads the last published file. A second scan with a
+    # different time ensures the worker finished at least one eligible Step.
+    deadline = time.monotonic() + 15
+    scans = set()
+    while time.monotonic() < deadline:
+        status, data = snapshot(api)
+        scan = data.get('activity', {}).get('last_scan', '')
+        if status == 200 and scan and not scan.startswith('0001'):
+            scans.add(scan)
+            if len(scans) >= 2 and (not sibling or 'claude:synthetic-two' in data['entries']):
+                return data
+        time.sleep(.05)
+    raise AssertionError('reopened cache did not publish its roster after two scans')
 
 with tempfile.TemporaryDirectory(prefix='quota-cache-native-') as tmp:
     path = Path(tmp)/'success'/'snapshot.json'
@@ -180,9 +200,10 @@ with tempfile.TemporaryDirectory(prefix='quota-cache-native-') as tmp:
         api.shutdown()
     api = start(path)
     try:
-        await_result(api, '')
-        time.sleep(1.1)
-        assert counts['http'] == 2, 'restart bypassed persisted interval or re-read account details'
+        reloaded = after_restart(api)['entries']['claude:synthetic-one']
+        assert reloaded['last_attempt'] == entry['last_attempt']
+        assert reloaded['plan'] == entry['plan'] and reloaded['account_details'] == entry['account_details']
+        assert counts['usage'] == 1 and counts['profile'] == 1 and counts['http'] == 2, 'restart bypassed persisted interval or re-read account details'
     finally:
         api.shutdown()
     path = Path(tmp)/'limited'/'snapshot.json'
@@ -194,14 +215,18 @@ with tempfile.TemporaryDirectory(prefix='quota-cache-native-') as tmp:
         assert cooldown > datetime.now(timezone.utc)+timedelta(minutes=59)
     finally:
         api.shutdown()
+    mode['sibling'] = True
     api = start(path)
     try:
-        time.sleep(1.1)
-        assert counts['http'] == 3, 'restart bypassed persisted Retry-After'
+        limited = after_restart(api, sibling=True)
+        assert limited['provider_cooldown']['claude'] == data['provider_cooldown']['claude']
+        assert limited['entries']['claude:synthetic-one']['last_attempt'] == data['entries']['claude:synthetic-one']['last_attempt']
+        assert limited['entries']['claude:synthetic-two']['last_attempt'] == '0001-01-01T00:00:00Z'
+        assert counts['http'] == 3 and counts['usage'] == 2, 'restart bypassed persisted Retry-After'
         assert counts['profile'] == 1, 'a rate-limited poll read account details'
     finally:
         api.shutdown()
-    mode['status'] = 200
+    mode.update(status=200, sibling=False)
     warm['on'] = True
     path = Path(tmp)/'allowlist'/'snapshot.json'
     api = start(path, {'warmup-enabled': True, 'warmup-allowlist': 'synthetic@other.example'})
@@ -230,6 +255,7 @@ with tempfile.TemporaryDirectory(prefix='quota-cache-native-') as tmp:
         assert sent['model'] == 'claude-haiku-5-5', sent
         body = json.loads(base64.b64decode(sent['body']))
         assert body['model'] == 'claude-haiku-5-5' and body['output_config'] == {'effort': 'low'} and 'thinking' not in body, body
+        assert body['max_tokens'] == 32 and body['messages'] == [{'role': 'user', 'content': 'Reply only OK.'}]
         assert accounts[0]['auth_index'] == WARM_INDEX and not accounts[0].get('error'), accounts
         assert accounts[0]['state'] == 'awaiting_confirmation', accounts
         time.sleep(2.5)

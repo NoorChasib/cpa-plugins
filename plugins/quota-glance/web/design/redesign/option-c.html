@@ -19,7 +19,7 @@
    Palette, fonts and the activity ramp are the app's existing tokens
    (web/src/index.css). Fictional data only. No network, no fonts loaded. */
 :root{
-  --bg:#101114;--card:#181a1e;--card-2:#1e2126;--line:#262a30;--rule:#1f2227;
+  --bg:#101114;--card:#181a1e;--card-2:#1e2126;--line:#262a30;
   --ink:#eef0f3;--ink-2:#9aa1ab;--ink-3:#6b7280;--ink-4:#4a5059;
   --accent:#3987e5;--track:#2a2e35;--warn:#fab219;--crit:#d03b3b;
   --sel:#1e324d;--sel-line:#2f5e98;--sel-ink:#a9c3e6;--sel-ink-2:#7f9cc4;
@@ -234,7 +234,7 @@ dialog.live-dlg::backdrop{background:rgb(0 0 0/62%)}
   .fig{font-size:13px;margin-top:6px}
   .det{font-size:10.5px;margin-top:2px}
   .rgrid{grid-template-columns:minmax(0,1fr)}
-  .inset,.cursor,.tt-plan,.w-only{display:none}
+  .inset,.cursor,.tt-plan{display:none}
   .n-only{display:inline}
   .rtile{padding:10px 11px;gap:10px}
   .rt-ico{width:30px;height:30px}
@@ -297,25 +297,25 @@ const DATA = [
       {id:'ada', mail:'ada@northwind.dev', plan:'Pro 100', route:'cooldown', act:{l:'idle', b:IDLE},
        w:{w:[0,'4d 15h','Sat 10 Oct, 13:41'], h:[100,null,null]},
        bill:[{i:'cal', v:'Oct 29', l:'Renews', s:'in 24d'}, {i:'coins', v:'0', l:'Credit balance'}],
-       bank:{n:1, exp:'24d 14h', clears:'5-hour + Weekly'}},
+       bank:{n:1, exp:'24d 14h'}},
       {id:'ben', mail:'ben.k@example.com', plan:'Pro 200', act:{l:'now', b:[1,2,2,3,2,1,2,3,'f',2,3,3,2,1,2,3,'f',2,3,3]},
        w:{w:[46,'4d 15h','Sat 10 Oct, 13:41'], h:[28,'3h 2m','Tue 6 Oct, 01:43']},
        bill:[{i:'cal', v:'Oct 17', l:'Renews', s:'in 12d'}, {i:'coins', v:'57,706.15', l:'Credit balance'}],
-       bank:{n:2, exp:'17d 15h', clears:'5-hour + Weekly'}},
+       bank:{n:2, exp:'17d 15h'}},
     ], sel:'ben' },
   { id:'claude', name:'Claude', count:3,
     windows:[
-      {k:'w', t:'Weekly', pct:29, lv:'low', trend:'down', sub:'+100% when ops resets in 19h'},
+      {k:'w', t:'Weekly', pct:38, lv:'low', trend:'down', sub:'ops resets in 19h 22m'},
       {k:'h', t:'5-hour', pct:6, lv:'crit', sub:'+32% when ops resets in 1h'},
       {k:'f', t:'Weekly · Fable 5', pct:0, lv:'crit', sub:'+33% when ops resets in 19h'},
     ],
     accts:[
       {id:'ops', mail:'ops@northwind.dev', plan:'Team', route:'cooldown', act:{l:'idle', b:IDLE},
        w:{w:[100,'19h 22m','Tue 6 Oct, 18:03'], h:[5,'1h','Mon 5 Oct, 23:41'], f:[0,'19h','Tue 6 Oct, 17:41']},
-       bank:{n:1, exp:'26d', ready:true, clears:'5-hour + Weekly'}},
+       bank:{n:1, exp:'26d', ready:true}},
       {id:'cy', mail:'cy@example.com', plan:'Max 20x', act:{l:'now', b:[0,0,0,0,0,0,1,1,2,1,0,0,1,2,2,3,2,3,3,2]},
        w:{w:[13,'2d 4h','Thu 8 Oct, 02:41'], h:[5,'4h','Tue 6 Oct, 02:41'], f:[0,'2d 4h','Thu 8 Oct, 02:41']},
-       bank:{n:1, exp:'21d', hold:'cooling down · 5h 12m', clears:'5-hour + Weekly'}},
+       bank:{n:1, exp:'21d', hold:'cooling down · 5h 12m'}},
       {id:'dee', mail:'dee@example.com', plan:'Max 5x', route:'cooldown', act:{l:'37m ago', b:[0,1,1,2,1,2,'f',2,1,2,2,'f',1,1,2,1,0,0,0,0]},
        w:{w:[0,'2d 1h','Wed 7 Oct, 23:41'], h:[8,'2h 40m','Tue 6 Oct, 01:21'], f:[0,'2d 1h','Wed 7 Oct, 23:41']}},
     ], sel:'cy' },
@@ -332,7 +332,7 @@ const DATA = [
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const lvOf = p => p <= 10 ? 'crit' : p <= 30 ? 'low' : 'ok';
 const mail = m => { const a = m.indexOf('@'); return `${esc(m.slice(0,a))}<span>${esc(m.slice(a))}</span>`; };
-const strip = b => `<span class="act" role="img" aria-label="request activity">${b.map(x => `<i class="${x==='f'?'af':x?'a'+x:''}"></i>`).join('')}</span>`;
+const strip = b => `<span class="act" role="img" aria-label="request activity">${b.map(x => `<i class="${x?'a'+x:''}"></i>`).join('')}</span>`;
 const actLabel = l => `<span class="act-l num ${l==='now'?'now':l==='idle'?'idle':''}">${esc(l)}</span>`;
 const dotOf = a => a.route==='cooldown' ? '<span class="dot cool" title="cooldown"></span>' : a.route==='off' ? '<span class="dot off" title="off"></span>' : a.act.l==='now' ? '<span class="dot live" title="serving now"></span>' : '';
 const tightest = p => p.windows.reduce((m, w) => w.pct < m.pct ? w : m);

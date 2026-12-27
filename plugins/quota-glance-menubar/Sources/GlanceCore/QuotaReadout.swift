@@ -25,7 +25,6 @@ public struct QuotaReadoutSnapshot: Decodable {
 public struct QuotaReadoutState {
     public private(set) var windows: [QuotaWindow] = []
     private var receivedAt: Date?
-    private var stale = false
     private var unavailable = true
 
     public init() {}
@@ -43,21 +42,20 @@ public struct QuotaReadoutState {
         }
         windows = snapshot.windows
         receivedAt = date
-        stale = snapshot.stale
-        unavailable = false
+        unavailable = snapshot.stale
     }
 
     public mutating func markUnavailable() { unavailable = true }
 
     /// A reading counts only while the last summary is fresh, not stale, and under 150 seconds old.
     public func isCurrent(at now: Date = Date()) -> Bool {
-        guard !unavailable, !stale, let receivedAt else { return false }
+        guard !unavailable, let receivedAt else { return false }
         return (0...150).contains(now.timeIntervalSince(receivedAt))
     }
 
-    /// Whether any summary has listed its windows yet. Until one has, a chosen
-    /// window is unknown, not gone.
-    public var hasSummary: Bool { !windows.isEmpty }
+    /// An accepted summary can list no windows. Until the first one arrives,
+    /// a chosen window is unknown.
+    public var hasSummary: Bool { receivedAt != nil }
 
     /// One cell per chosen window, in order: its letter, provider and the
     /// remaining percent, or nil ("—") for a stale, missing or expired reading.
@@ -90,12 +88,10 @@ public struct QuotaReadoutState {
         guard let selection else { return ("", "Quota Glance — right-click for settings") }
         let window = windows.first { $0.selection == selection }
         let title = window?.title ?? "Selected quota"
-        guard !unavailable, !stale, let receivedAt,
-              (0...150).contains(now.timeIntervalSince(receivedAt)),
-              let percent = window?.remainingPercent else {
+        guard isCurrent(at: now), let percent = window?.remainingPercent else {
             return ("—%", "\(title): no current reading. Open the dashboard to check its connection and sign-in.")
         }
-        return ("\(percent)%", "\(title): \(percent)% remaining. Updates every minute while your Mac is awake.")
+        return ("\(percent)%", "\(title): \(percent)% remaining. \(ReadoutText.cadence)")
     }
 }
 
@@ -169,14 +165,8 @@ public enum QuotaTitles {
     /// `weekly_fable` → "Weekly (Fable)", `model_weekly:sonnet` → "Weekly (sonnet)",
     /// `raw:xai:product/BUILD` → "product/BUILD". Unknown keys are shown as they are.
     public static func row(_ rowID: String) -> String {
-        if rowID.hasPrefix("raw:") {
-            let rest = rowID.dropFirst(4)
-            if let colon = rest.firstIndex(of: ":") { return String(rest[rest.index(after: colon)...]) }
-            return String(rest)
-        }
-        let parts = rowID.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-        let key = String(parts[0])
-        let model = parts.count > 1 ? String(parts[1]) : ""
+        let (key, model) = ReadoutLetters.parse(rowID)
+        if rowID.hasPrefix("raw:") { return model }
         let base: String
         switch key {
         case "session", "model_session": base = "Session"

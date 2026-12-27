@@ -102,10 +102,8 @@ func TestSpentWeeklyHoldsItsSessionOut(t *testing.T) {
 	}
 }
 
-// The user's own example: every account's weekly burned through reads 0% on
-// session, weekly and Fable alike. The session has no member left, so it takes
-// the empty row's shape — critical, nothing ahead — while every account is
-// still listed with its idle session.
+// Spent weeklies leave no usable sessions now. The idle sessions remain
+// listed and all three become available at tomorrow's weekly unlock.
 func TestAPoolWithEveryWeeklySpentReadsEmpty(t *testing.T) {
 	spent := func(fableUsed float64) []qc.EntryWindow {
 		return []qc.EntryWindow{
